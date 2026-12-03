@@ -1,2 +1,63 @@
 # plan-approve-build
-A coding-agent pipeline where you write an issue, the agent proposes a plan, you sign off, it builds in a sandbox, and it opens a PR with the proof attached.
+
+> A coding-agent pipeline where you write an issue, the agent proposes a plan, you approve at three gates — the plan, a clean review, and the merge — while CI and review loop automatically on a sandboxed branch, and the PR opens with the proof attached.
+
+## What this is
+
+You describe a change as an issue. The agent proposes a plan. You approve it, or reject it with a note and it tries again. Only then does it write code, in a disposable sandbox on its own branch. CI then runs, and one or more read-only reviewers check the work — red CI and findings bounce back to implementation automatically, capped at three rounds before an escalation lands on you. You step in three times: the plan, the clean review, and the merge, where you also decide whether the change ships to the live system — plus one optional stop: a live-test stage where an agent boots the system on a dedicated VM and you test it yourself. Each PR carries the plan, the diff, and the proof, so you approve evidence, not claims.
+
+## High-level architecture
+
+```diagram
+  You write an issue
+        │
+        ▼
+  Plan: agent reads it and writes a PLAN
+        │
+        ▼
+  ⏸  YOUR GATE 1 — approve the plan, or reject with feedback ↺
+        │
+        ▼
+  Implement: agent implements it in a sandbox, on its own branch
+        │
+        ▼
+  Verification: CI/CD runs — no agent
+        │        fail ↺ old build session, error appended (≤3)
+        ▼
+  Review: read-only agents; they discuss, findings tagged
+        │        any finding ↺ old build session with findings → CI → old review session (≤3)
+        ▼
+  ⏸  YOUR GATE 2 — approve, or disapprove with feedback ↺ old review session
+        │   approve → run testing, or skip straight to the PR
+        ▼
+  Testing (optional): agent boots the system on VM B — you test it yourself
+        │
+        ▼
+  ⏸  YOUR GATE 3 — approve, or disapprove with feedback ↺ old build session (≤3)
+        │        skipped if you didn't run testing
+        ▼
+  Pull request: with plan + diff + evidence
+        │
+        ▼
+  ⏸  YOUR GATE 4 — merge, merge and push, or disapprove with feedback ↺ old build session (≤3)
+        ▼
+  Merged — pushed to VM C only if you chose push
+```
+
+## How it works
+
+- **Orchestration — LangGraph**: one thread per issue. Gates pause with `interrupt()` and checkpoint to a database — days-long waits and restarts resume exactly where the issue stopped. All loops are capped at three rounds, then escalate to you.
+- **Engine — OpenCode**: each stage opens a fresh session against the issue's branch, behind a thin adapter so the engine stays swappable. Retries resume the *old* session — the same agent remembers what it already did, with the feedback or error appended as new input.
+- **Every rejection has feedback**: a gate can never be answered "no" without a note — the note is what the resumed agent runs on.
+- **Verification is plain CI/CD today**: no agent — exit code and raw output are the evidence. An agent verification skill can be added after CI/CD later to make verification rounds more robust.
+- **Review is read-only, and may be several reviewers**: `edit: deny` — multiple review agents can run and discuss before anything returns, so implementation gets what they agree truly matters, not one agent's raw list. Found problems bounce back automatically, no gate; you see only a clean review. Each review states what changed and what was reviewed. Safety is structural: `git push` denied, access scoped to the issue's worktree, and only the orchestrator answers permission requests.
+- **Sandbox — three persistent VMs**: VM A runs the pipeline (orchestrator, OpenCode server, one disposable worktree per issue × repo — the branch is the record). VM B is the optional testing box: an agent boots the committed branch, a human does the testing. VM C is the live system — it receives code only via merge-and-push at GATE 4.
+- **Noted alternative — E2B**: LangGraph spins up an isolated VM per issue from a prebuilt template and pauses it at each gate (filesystem and memory survive; resume ~1s). True OS-level isolation; the adapter boundary means it can swap in later.
+
+# Reference
+
+1. https://claude.dev/blog/solving-code-review-at-anthropic/
+2. https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/
+3. https://docs.langchain.com/oss/python/langgraph/overview
+4. https://opencode.ai/docs
+5. https://docs.e2b.dev/
