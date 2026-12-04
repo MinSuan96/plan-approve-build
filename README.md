@@ -54,6 +54,10 @@ You describe a change as an issue. The agent proposes a plan. You approve it, or
 - **Sandbox — three persistent VMs**: VM A runs the pipeline (orchestrator, OpenCode server, one disposable worktree per issue × repo — the branch is the record). VM B is the optional testing box: an agent boots the committed branch, a human does the testing. VM C is the live system — it receives code only via merge-and-push at GATE 4.
 - **Noted alternative — E2B**: LangGraph spins up an isolated VM per issue from a prebuilt template and pauses it at each gate (filesystem and memory survive; resume ~1s). True OS-level isolation; the adapter boundary means it can swap in later.
 
+## Development setup
+
+Python project managed with [uv](https://docs.astral.sh/uv/), developed with OpenCode. Environment setup — dependencies, LangChain documentation MCP servers, and LangChain agent skills — is documented in [SETUP.md](SETUP.md).
+
 # Reference
 
 1. https://claude.dev/blog/solving-code-review-at-anthropic/
