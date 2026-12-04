@@ -1,0 +1,47 @@
+{
+  "skills": {
+    "langchain-agent-experiments": {
+      "commit": "6c72e573fe8b45edf8f14141811cea6b23a331d2",
+      "computedHash": "4772b4c6fb7826567c21e2881b28644ff925a23334a41b73862b536ac85915d6",
+      "skillPath": "skills/langchain-agent-experiments/SKILL.md",
+      "source": "langchain-ai/langchain-skills",
+      "sourceType": "github"
+    },
+    "langchain-agent-monitoring": {
+      "commit": "6c72e573fe8b45edf8f14141811cea6b23a331d2",
+      "computedHash": "9f887ed59f25bf74b770148ed6988e9f2b4734c5550726242cc98cc90cfe66b8",
+      "skillPath": "skills/langchain-agent-monitoring/SKILL.md",
+      "source": "langchain-ai/langchain-skills",
+      "sourceType": "github"
+    },
+    "langchain-agent-tracing": {
+      "commit": "6c72e573fe8b45edf8f14141811cea6b23a331d2",
+      "computedHash": "e42fc8881d73c1384d9b44264e367dbd1a3f63faa60ded268998372d78293573",
+      "skillPath": "skills/langchain-agent-tracing/SKILL.md",
+      "source": "langchain-ai/langchain-skills",
+      "sourceType": "github"
+    },
+    "langchain-build-agent": {
+      "commit": "6c72e573fe8b45edf8f14141811cea6b23a331d2",
+      "computedHash": "b3b13a326cb6ee154a1aec7117153e8df920fec6fc6731a3be841fd97f065c04",
+      "skillPath": "skills/langchain-build-agent/SKILL.md",
+      "source": "langchain-ai/langchain-skills",
+      "sourceType": "github"
+    },
+    "langchain-eval-engineering": {
+      "commit": "6c72e573fe8b45edf8f14141811cea6b23a331d2",
+      "computedHash": "6375fd644d36f7cd4b894fc83183baca731969221be1ed101cc111f3a10c6e6c",
+      "skillPath": "skills/langchain-eval-engineering/SKILL.md",
+      "source": "langchain-ai/langchain-skills",
+      "sourceType": "github"
+    },
+    "langchain-managed-deep-agents": {
+      "commit": "6c72e573fe8b45edf8f14141811cea6b23a331d2",
+      "computedHash": "9b3ced35a71778bb7b9e8f7edeee772233f80dc09d3bdf737b8a37f06860e45a",
+      "skillPath": "skills/langchain-managed-deep-agents/SKILL.md",
+      "source": "langchain-ai/langchain-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
