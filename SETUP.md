@@ -9,7 +9,7 @@ These instructions target **OpenCode** as the coding agent.
 The project uses [uv](https://docs.astral.sh/uv/) for dependency and virtual-environment management.
 
 - **Dependencies**: `aegra-api` + `aegra-cli` (the self-hosted Agent Protocol server and its CLI — the open-source replacement for LangSmith Deployments), `langgraph` (the graph library Aegra runs), `langgraph-sdk` (the client the CLI and the future dashboard use — Aegra is SDK-compatible), `langchain` / `langchain-anthropic` (top-level; everything else is pinned transitively in `uv.lock`)
-- **Python**: 3.13, pinned in `.python-version`. A standard CPython build is used — the machine default is a free-threaded 3.14 build, which was avoided for wheel compatibility.
+- **Python**: `requires-python = ">=3.12"` — local dev uses 3.13 (pinned in `.python-version`; the machine default is a free-threaded 3.14 build, which was avoided for wheel compatibility). The lower bound matches the aegra-generated Dockerfile base (`python:3.12-slim`): with `>=3.13` the in-container uv sync downloads a managed interpreter whose path doesn't exist in the final image, and the container crash-loops.
 - **Files**: `pyproject.toml` and `uv.lock` (both committed)
 
 ### Restore and run
