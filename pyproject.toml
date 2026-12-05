@@ -3,7 +3,12 @@ name = "plan-approve-build"
 version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [
+    "aegra-api>=0.13.2",
+    "aegra-cli>=0.13.2",
+    "httpx>=0.29.0",
     "langchain>=1.5.2",
     "langchain-anthropic>=1.8.0",
     "langgraph>=1.2.25",
+    "langgraph-sdk>=0.4.14",
+    "pytest>=9.2.0",
 ]

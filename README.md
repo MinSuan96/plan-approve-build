@@ -46,22 +46,22 @@ You describe a change as an issue. The agent proposes a plan. You approve it, or
 
 ## How it works
 
-- **Orchestration — LangGraph**: one thread per issue. Gates pause with `interrupt()` and checkpoint to a database — days-long waits and restarts resume exactly where the issue stopped. All loops are capped at three rounds, then escalate to you.
+- **Orchestration — Aegra**: one thread per issue. Aegra is an open-source (Apache 2.0), self-hosted Agent Protocol server that runs LangGraph graphs with the same SDK and APIs as LangSmith Deployments — no license key, no vendor lock-in. Gates pause with `interrupt()` and checkpoint to PostgreSQL (Redis-backed job queue with lease-based crash recovery) — days-long waits and restarts resume exactly where the issue stopped. All loops are capped at three rounds, then escalate to you.
 - **Engine — OpenCode**: each stage opens a fresh session against the issue's branch, behind a thin adapter so the engine stays swappable. Retries resume the *old* session — the same agent remembers what it already did, with the feedback or error appended as new input.
 - **Every rejection has feedback**: a gate can never be answered "no" without a note — the note is what the resumed agent runs on.
 - **Verification is plain CI/CD today**: no agent — exit code and raw output are the evidence. An agent verification skill can be added after CI/CD later to make verification rounds more robust.
 - **Review is read-only, and may be several reviewers**: `edit: deny` — multiple review agents can run and discuss before anything returns, so implementation gets what they agree truly matters, not one agent's raw list. Found problems bounce back automatically, no gate; you see only a clean review. Each review states what changed and what was reviewed. Safety is structural: `git push` denied, access scoped to the issue's worktree, and only the orchestrator answers permission requests.
 - **Sandbox — three persistent VMs**: VM A runs the pipeline (orchestrator, OpenCode server, one disposable worktree per issue × repo — the branch is the record). VM B is the optional testing box: an agent boots the committed branch, a human does the testing. VM C is the live system — it receives code only via merge-and-push at GATE 4.
-- **Noted alternative — E2B**: LangGraph spins up an isolated VM per issue from a prebuilt template and pauses it at each gate (filesystem and memory survive; resume ~1s). True OS-level isolation; the adapter boundary means it can swap in later.
+- **Noted alternative — E2B**: the orchestrator spins up an isolated VM per issue from a prebuilt template and pauses it at each gate (filesystem and memory survive; resume ~1s). True OS-level isolation; the adapter boundary means it can swap in later.
 
 ## Development setup
 
-Python project managed with [uv](https://docs.astral.sh/uv/), developed with OpenCode. Environment setup — dependencies, LangChain documentation MCP servers, and LangChain agent skills — is documented in [SETUP.md](SETUP.md).
+Python project managed with [uv](https://docs.astral.sh/uv/), developed with OpenCode. Environment setup — dependencies, the Aegra documentation MCP server, and the Aegra agent skill — is documented in [SETUP.md](SETUP.md).
 
 # Reference
 
 1. https://claude.dev/blog/solving-code-review-at-anthropic/
 2. https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/
-3. https://docs.langchain.com/oss/python/langgraph/overview
+3. https://docs.aegra.dev/introduction
 4. https://opencode.ai/docs
 5. https://docs.e2b.dev/
