@@ -1354,7 +1354,7 @@ wheels = [
 [[package]]
 name = "plan-approve-build"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "aegra-api" },
     { name = "aegra-cli" },

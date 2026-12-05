@@ -1,0 +1,1 @@
+"""Graph nodes for the pipeline skeleton."""

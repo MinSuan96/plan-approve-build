@@ -1,0 +1,8 @@
+{
+  "graphs": {
+    "pipeline": "./src/plan_approve_build/graph.py:graph"
+  },
+  "checkpointer": {
+    "durability": "sync"
+  }
+}

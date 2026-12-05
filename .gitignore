@@ -1,3 +1,11 @@
 # Python bytecode
 __pycache__/
 *.py[cod]
+
+# Local secrets / environment
+.env
+
+# Tooling caches
+.pytest_cache/
+# Build metadata
+*.egg-info/

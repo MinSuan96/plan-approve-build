@@ -12,3 +12,10 @@ dependencies = [
     "langgraph-sdk>=0.4.14",
     "pytest>=9.2.0",
 ]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

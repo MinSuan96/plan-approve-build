@@ -116,6 +116,34 @@ Note: the skills CLI's security audit (Snyk via skills.sh) may flag content patt
 
 Skills and MCP servers are configured independently — installing a skill does not register the MCP server, and vice versa. Both are needed for the full setup.
 
+## 4. Running the pipeline
+
+The orchestration server is **Aegra** (`aegra.json` declares the `pipeline` graph).
+
+```sh
+uv run aegra dev      # dev server + auto-managed PostgreSQL (Docker), http://localhost:2026
+uv run aegra down     # stop the compose services
+uv run pytest         # unit tests (server-free) + integration tests (server must be up)
+```
+
+First run: copy `.env.example` to `.env` (the `POSTGRES_*` values must match the
+container `aegra dev` creates). Health: `GET /health`. For the production-like
+full stack (server + Postgres + Redis): `uv run aegra up`.
+
+Interact with the pipeline via the CLI (same API the dashboard will use):
+
+```sh
+uv run cli.py start --issue "Add rate limiting to /api/build"
+uv run cli.py status <thread_id>        # state + pending gate interrupt
+uv run cli.py approve <thread_id>       # resume: approved
+uv run cli.py reject <thread_id> --note "..."   # resume: back to planning
+uv run cli.py list
+```
+
+Note: `docker-compose.yml` and `Dockerfile` in the repo root are generated and
+maintained by the Aegra CLI (`aegra dev`/`aegra up`) — committed, but treat them
+as tool-managed.
+
 ## Verification checklist
 
 ```sh
