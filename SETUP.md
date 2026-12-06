@@ -180,6 +180,55 @@ pin and may not resume correctly after a graph-structure change (their
 checkpoints predate the pinning mechanism). Recreate such threads; new threads
 are pinned automatically on first run.
 
+## 6. Dashboard
+
+A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
+layer: issues list with a "needs your attention" section, markdown issue entry,
+thread detail with the gate card (approve / reject-with-required-note) and live
+SSE run timeline, and a pipeline page (read-only compiled view + JSON editor
+with save-as-new-version).
+
+### Run it (development)
+
+```sh
+cd dashboard
+cp .env.local.example .env.local   # set DASHBOARD_PASSWORD
+npm install
+npm run dev                        # http://localhost:3000
+```
+
+`AEGRA_URL` in `.env.local` points the dashboard's proxy at the server
+(`http://localhost:2026` locally).
+
+### Run it (production / compose)
+
+```sh
+# from the repo root — plain `docker compose` merges docker-compose.override.yml
+docker compose up -d --build       # dashboard on http://localhost:3000
+```
+
+Note: `aegra up` passes `-f` explicitly and does **not** merge the override —
+for the full stack (with dashboard) use plain `docker compose up -d --build`.
+Set `DASHBOARD_PASSWORD` (and optionally `DASHBOARD_PORT`) in the root `.env`.
+
+### How auth works
+
+Single shared password (`DASHBOARD_PASSWORD`) → session cookie (7-day JWT,
+HttpOnly) → Next.js proxy (`proxy.ts`) gates every route. The browser never
+talks to Aegra directly; all API calls go through `/api/aegra/*` route handlers
+that stream responses (SSE included) back. Aegra itself stays open on :2026 for
+the CLI/tests (trusted-network tradeoff). Set `DASHBOARD_COOKIE_SECURE=true`
+only when serving over HTTPS (on by default in production builds).
+
+### Gotchas
+
+- `output: "standalone"` in `next.config.ts` — `next start` does not work with
+  it; run `node .next/standalone/server.js` (the Docker image does this).
+- The dashboard's SSE client sends `on_disconnect: "continue"` — Aegra defaults
+  to *cancelling* the run when the stream client disconnects, which would reset
+  the thread out of `interrupted` and block resume. Runs must survive tab
+  closes and network drops.
+
 ## Verification checklist
 
 ```sh
