@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { SESSION_COOKIE, sessionCookieOptions, signSession } from "@/lib/auth";
+import {
+  SESSION_COOKIE,
+  cookieSecure,
+  sessionCookieOptions,
+  signSession,
+} from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   let password: string;
@@ -15,6 +20,10 @@ export async function POST(req: NextRequest) {
   }
 
   const res = NextResponse.json({ ok: true });
-  res.cookies.set(SESSION_COOKIE, await signSession(), sessionCookieOptions);
+  res.cookies.set(
+    SESSION_COOKIE,
+    await signSession(),
+    sessionCookieOptions(cookieSecure(req)),
+  );
   return res;
 }

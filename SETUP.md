@@ -225,8 +225,11 @@ Single shared password (`DASHBOARD_PASSWORD`) → session cookie (7-day JWT,
 HttpOnly) → Next.js proxy (`proxy.ts`) gates every route. The browser never
 talks to Aegra directly; all API calls go through `/api/aegra/*` route handlers
 that stream responses (SSE included) back. Aegra itself stays open on :2026 for
-the CLI/tests (trusted-network tradeoff). Set `DASHBOARD_COOKIE_SECURE=true`
-only when serving over HTTPS (on by default in production builds).
+the CLI/tests (trusted-network tradeoff). The session cookie's `Secure` flag
+follows the scheme the request arrived with (override with
+`DASHBOARD_COOKIE_SECURE`) — phones and LAN addresses on plain http work out of
+the box, because browsers reject `Secure` cookies over http and the login would
+silently bounce back to /login.
 
 ### Gotchas
 
