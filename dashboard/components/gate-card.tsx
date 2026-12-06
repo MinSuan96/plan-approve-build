@@ -38,7 +38,11 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
     setError(null);
     try {
       await onDecide({ action, note: action === "reject" ? note.trim() : null });
+      // The gate re-pauses for the next round with the same card mounted —
+      // clear the note so the next rejection starts from an empty field.
+      setNote("");
     } catch (e) {
+      // Keep the note on failure so the decision can be retried.
       setError(String(e));
     } finally {
       setBusy(false);
