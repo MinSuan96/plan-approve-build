@@ -24,6 +24,11 @@ const STATUS_META: Record<
     style: "bg-danger/15 text-danger",
     label: "escalated",
   },
+  cancelled: {
+    icon: IconXCircle,
+    style: "bg-muted text-muted-foreground",
+    label: "cancelled",
+  },
   error: { icon: IconXCircle, style: "bg-danger/15 text-danger", label: "error" },
 };
 

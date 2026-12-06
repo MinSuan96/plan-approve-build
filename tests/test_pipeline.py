@@ -141,17 +141,18 @@ def test_multi_stage_config_runs_sequentially_then_gates():
     assert result["status"] == "done"
 
 
-def test_multi_stage_gate_cap_is_per_gate():
+def test_manual_rejects_are_unlimited():
+    """Rejects are human decisions: no cap escalation, even with a low
+    round_cap (reserved for future autonomous loops). The per-gate tally
+    keeps counting — informational only."""
     g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE)
-    result = _run(g, _initial())
+    _run(g, _initial())  # round_cap = 2 on review_gate
 
-    # cap = 2 for this gate: reject twice -> escalated.
-    result = _run(g, _initial(), resume={"action": "reject", "note": "first"})
-    assert "__interrupt__" in result  # looped back, gate re-paused
-    result = _run(g, _initial(), resume={"action": "reject", "note": "second"})
-    assert "__interrupt__" not in result
-    assert result["status"] == "escalated"
-    assert result["gate_attempts"]["review_gate"] == 2
+    for _ in range(3):  # more rejects than the old cap allowed
+        result = _run(g, _initial(), resume={"action": "reject", "note": "again"})
+        assert "__interrupt__" in result  # looped back, gate re-paused
+    assert result["status"] == "awaiting_gate"
+    assert result["gate_attempts"]["review_gate"] == 3
 
 
 def test_stub_stages_keep_status_running_before_gate():

@@ -174,8 +174,12 @@ Rules:
   thread to a specific named config before its first run.
 - **Stage kinds** (fixed enum, near-linear topology): `plan` (stub executor),
   `implement`/`verify`/`review`/`test` (placeholders until the engine/CI/review
-  phases), `gate` (interrupt + approve/reject-with-note, per-gate round cap),
-  `escalated` (terminal). Config validation lives in `pipeline_schema.py`
+  phases), `gate` (interrupt + approve/reject-with-note/escalate — manual
+  rejects are unlimited; `round_cap` is reserved for future autonomous loops),
+  `escalated` (terminal). Escalation hands the issue to the built-in
+  decision point: continue (one more round, no reset), restart (full reset),
+  restart with a rewritten issue, or cancel (`cancelled` status, history
+  kept). Config validation lives in `pipeline_schema.py`
   (pydantic); invalid configs fail the run loudly.
 - Configs are edited in place under their name (store API `PUT /store/items`,
   or the dashboard's `/pipeline` page). Deleting is guarded: the default config

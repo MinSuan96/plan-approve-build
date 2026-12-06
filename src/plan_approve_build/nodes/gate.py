@@ -5,8 +5,11 @@ render the gate (stage id, round, plan). The decision arrives as
 ``Command(resume=...)`` and is validated here: when ``note_required`` is set,
 a reject without a note is rejected — "no 'no' without a note".
 
-Each gate tracks its own reject count in ``state["gate_attempts"]``; the
-compiler's router escalates once the count reaches the gate's ``round_cap``.
+Decisions: ``approve`` (continue), ``reject`` (loop back with the note —
+unlimited, never auto-escalating), ``escalate`` (hand the issue to the
+escalation decision point). ``state["gate_attempts"]`` keeps a per-gate
+reject tally for display; nothing enforces a cap on manual rejects —
+``round_cap`` is reserved for future autonomous (agent-driven) loops.
 
 Side-effect free before the interrupt: resume replays the node from the top.
 """
@@ -44,9 +47,10 @@ def make_gate_node(
         action = decision.get("action")
         note = decision.get("note")
 
-        if action not in ("approve", "reject"):
+        if action not in ("approve", "reject", "escalate"):
             raise ValueError(
-                f"Invalid gate action: {action!r} (expected 'approve' or 'reject')"
+                f"Invalid gate action: {action!r} "
+                "(expected 'approve', 'reject' or 'escalate')"
             )
 
         if (
@@ -61,7 +65,7 @@ def make_gate_node(
             attempts[stage_id] = attempts.get(stage_id, 0) + 1
 
         decision_value = {"action": action, "note": note}
-        return {
+        updates: dict = {
             "gate": decision_value,
             "feedback": note if action == "reject" else None,
             "gate_attempts": attempts,
@@ -69,5 +73,11 @@ def make_gate_node(
             # interrupt, so this append happens exactly once per decision.
             "timeline": [timeline_event(stage_id, {"gate": decision_value})],
         }
+        if action == "escalate":
+            # Hand over to the escalation decision point: record where we
+            # came from (its router loops back here for "continue").
+            updates["escalation"] = {"gate": stage_id, "previous": previous_stage}
+            updates["status"] = "escalated"
+        return updates
 
     return gate

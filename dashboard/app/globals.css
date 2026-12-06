@@ -29,7 +29,9 @@
   --success-foreground: oklch(100% 0 0);
   --warning: oklch(50% 0.13 70);
   --warning-foreground: oklch(100% 0 0);
-  --danger: oklch(50% 0.19 27);
+  /* Deep, saturated red (darker than the old muted 50%/0.19, which read as
+     washed-out): high contrast with white text and clearly visible on cards. */
+  --danger: oklch(45% 0.21 27);
   --danger-foreground: oklch(100% 0 0);
 
   --scrollbar-thumb: oklch(68% 0.01 255);

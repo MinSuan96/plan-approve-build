@@ -31,7 +31,13 @@ CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 
 
 class GateSettings(BaseModel):
-    """A gate's loop/escalation settings."""
+    """A gate's loop settings.
+
+    ``round_cap`` is reserved for future autonomous (agent-driven) retry
+    loops — manual rejections are unlimited human decisions and never
+    auto-escalate (escalation is an explicit gate action or a future
+    autonomous cap, both handled by the escalation decision point).
+    """
 
     round_cap: int = Field(default=MAX_ROUNDS, ge=1)
     note_required: bool = True  # README: "no 'no' without a note"

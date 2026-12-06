@@ -18,14 +18,53 @@ export default function NewIssuePage() {
   const [issue, setIssue] = useState("");
   const [mode, setMode] = useState<EditorMode>("write");
   const [error, setError] = useState<string | null>(null);
-  // Pipeline config choice: "" = follow the store default at run time,
-  // otherwise a config name to pin this issue to.
-  const [configNames, setConfigNames] = useState<string[]>([]);
-  const [defaultName, setDefaultName] = useState<string | null>(null);
-  const [configChoice, setConfigChoice] = useState("");
+  // Edit mode (?edit=<thread_id>): prefilled from the thread's state;
+  // submitting restarts the pipeline with the edited issue (the thread is
+  // paused at an escalation decision point).
+  const [editId, setEditId] = useState<string | null>(null);
+  const [editLoaded, setEditLoaded] = useState(false);
   // Navigation is instantaneous now; this only blocks a double-click from
   // creating two threads (no busy UI — there is nothing to wait for).
   const submittingRef = useRef(false);
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("edit");
+    if (!id) return;
+    setEditId(id);
+    (async () => {
+      try {
+        const res = await fetch(`/api/aegra/threads/${id}/state`);
+        if (!res.ok) throw new Error(`thread state fetch failed: ${res.status}`);
+        const st = await res.json();
+        setTitle(st.values?.title ?? "");
+        setIssue(st.values?.issue ?? "");
+        // Pre-select the thread's current config (pin name, else default).
+        // Best-effort: a stale name degrades gracefully (the factory falls
+        // through to the store default when a pinned name is missing).
+        try {
+          const pins = await storeSearch(PINS_NS, 500);
+          const pin = pins.find((p) => p.key === id)?.value as
+            | { name?: string; config?: { name?: string } }
+            | undefined;
+          const current = pin?.name ?? pin?.config?.name ?? null;
+          if (current) setConfigChoice(current);
+        } catch {
+          // Pre-selection is best-effort; "" (Default) stays.
+        }
+        setEditLoaded(true);
+      } catch (e) {
+        setError(String(e));
+        setEditLoaded(true);
+      }
+    })();
+  }, []);
+
+  // Pipeline config choice: "" = follow the store default at run time,
+  // otherwise a config name to pin this issue to. In edit mode it pre-selects
+  // the thread's current config; submitting restarts with the selection.
+  const [configNames, setConfigNames] = useState<string[]>([]);
+  const [defaultName, setDefaultName] = useState<string | null>(null);
+  const [configChoice, setConfigChoice] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -58,6 +97,63 @@ export default function NewIssuePage() {
     submittingRef.current = true;
     setError(null);
     try {
+      if (editId) {
+        // Edit mode: the thread is paused at the escalation decision point —
+        // resume it with restart + the edited issue/title. If the decision
+        // point is gone (decided elsewhere), just save the edits.
+        const sRes = await fetch(`/api/aegra/threads/${editId}/state`);
+        if (!sRes.ok) throw new Error(`state fetch failed: ${sRes.status}`);
+        const st = await sRes.json();
+        const hasEscalation = (st.interrupts ?? []).some(
+          (i: { value?: { kind?: string } }) => i.value?.kind === "escalation",
+        );
+        if (hasEscalation) {
+          // Apply the config selection BEFORE the restart resumes: re-pin
+          // the thread (no snapshot — the factory re-resolves and snapshots
+          // the chosen config when the restarted run begins). "" = follow
+          // the store default.
+          const target = configChoice || defaultName;
+          if (target) {
+            await storePut(PINS_NS, editId, { name: target });
+          }
+          const rRes = await fetch(`/api/aegra/threads/${editId}/runs/stream`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              assistant_id: "pipeline",
+              stream_mode: ["updates"],
+              // Run survives the imminent navigation; the thread page polls.
+              on_disconnect: "continue",
+              command: {
+                resume: {
+                  action: "restart",
+                  issue: issue.trim(),
+                  title: title.trim() || undefined,
+                },
+              },
+            }),
+          });
+          if (!rRes.ok)
+            throw new Error(
+              `restart failed: ${rRes.status} ${(await rRes.text()).slice(0, 200)}`,
+            );
+        } else {
+          const uRes = await fetch(`/api/aegra/threads/${editId}/state`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              values: { issue: issue.trim(), title: title.trim() || undefined },
+            }),
+          });
+          if (!uRes.ok)
+            throw new Error(
+              `update failed: ${uRes.status} ${(await uRes.text()).slice(0, 200)}`,
+            );
+        }
+        router.push(`/issues/${editId}`);
+        return;
+      }
+
       // 1. create the thread
       const tRes = await fetch("/api/aegra/threads", {
         method: "POST",
@@ -118,7 +214,17 @@ export default function NewIssuePage() {
       className="flex h-[calc(100dvh-6.25rem)] min-h-[24rem] flex-col gap-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-xl font-semibold tracking-tight">New issue</h1>
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">
+            {editId !== null ? "Edit issue" : "New issue"}
+          </h1>
+          {editId !== null && (
+            <p className="text-sm text-muted-foreground">
+              Saving restarts the pipeline with the edited issue and the selected
+              config.
+            </p>
+          )}
+        </div>
         <div
           role="group"
           aria-label="Editor mode"
@@ -228,9 +334,10 @@ export default function NewIssuePage() {
         </button>
         <button
           type="submit"
-          className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground"
+          disabled={editId !== null && !editLoaded}
+          className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
         >
-          Submit issue
+          {editId !== null ? "Save & restart" : "Submit issue"}
         </button>
       </div>
     </form>

@@ -15,9 +15,11 @@ MAX_ROUNDS = 3
 
 
 class GateDecision(TypedDict):
-    """A gate answer. Reject requires a note — "no 'no' without a note"."""
+    """A gate answer. Reject requires a note — "no 'no' without a note".
+    Escalate hands the issue to the escalation decision point (no note
+    required); manual rejects are unlimited and never auto-escalate."""
 
-    action: Literal["approve", "reject"]
+    action: Literal["approve", "reject", "escalate"]
     note: str | None
 
 
@@ -38,8 +40,15 @@ class PipelineState(TypedDict, total=False):
     test_output: str  # stub test-stage output (see nodes/stubs.py)
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # rejection note fed into the next plan round
-    round: int  # plan-stage pass counter (UI/back-compat; loops bounded per-gate)
-    gate_attempts: dict[str, int]  # per-gate reject counter, keyed by stage id
-    status: Literal["planning", "running", "awaiting_gate", "done", "escalated"]
+    round: int  # plan-stage pass counter (informational; manual loops are uncapped)
+    gate_attempts: dict[str, int]  # per-gate reject tally, keyed by stage id (informational)
+    status: Literal[
+        "planning", "running", "awaiting_gate", "done", "escalated", "cancelled"
+    ]
+    # Escalation decision point: context {gate, previous} set when a human
+    # escalates; ``escalation_choice`` is the resume decision (continue /
+    # restart / cancel) the post-escalation router reads.
+    escalation: dict | None
+    escalation_choice: str | None
     # Append-only run-activity history (the reducer merges node writes).
     timeline: Annotated[list[TimelineEvent], add]

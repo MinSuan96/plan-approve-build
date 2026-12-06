@@ -1,7 +1,8 @@
 "use client";
 
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { EscalationCard } from "@/components/escalation-card";
 import { GateCard } from "@/components/gate-card";
 import { StatusBadge } from "@/components/status-badge";
 import { Timeline } from "@/components/timeline";
@@ -34,6 +35,7 @@ const FALLBACK_STAGES: StageConfig[] = [{ id: "plan", kind: "plan" }];
 
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const threadId = params.id;
 
   const [state, setState] = useState<ThreadState | null>(null);
@@ -146,7 +148,9 @@ export default function ThreadDetailPage() {
     };
   }, [threadId]);
 
-  async function decide(decision: { action: "approve" | "reject"; note: string | null }) {
+  // One resume channel for both interrupt kinds: gate decisions
+  // ({action, note}) and escalation decisions ({action, issue?}).
+  async function decide(decision: { action: string; note?: string | null; issue?: string }) {
     setActing(true);
     actingRef.current = true;
     setError(null);
@@ -217,9 +221,6 @@ export default function ThreadDetailPage() {
             </span>
           )}
           {values.status && <StatusBadge status={values.status} />}
-          {typeof values.round === "number" && (
-            <span className="text-xs text-muted-foreground">round {values.round}</span>
-          )}
         </div>
       </div>
 
@@ -244,6 +245,18 @@ export default function ThreadDetailPage() {
         interrupts={interrupts}
         acting={acting}
       />
+
+      {/* Escalation decision point: the pipeline paused waiting for the
+          human's call (continue / restart / edit+restart / cancel). */}
+      {interrupt &&
+        (interrupt.value as { kind?: string }).kind === "escalation" && (
+          <EscalationCard
+            interruptId={interrupt.id}
+            payload={interrupt.value as { gate?: string; issue?: string; round?: number }}
+            onDecide={decide}
+            onEditIssue={() => router.push(`/issues/new?edit=${threadId}`)}
+          />
+        )}
 
       {/* One collapsed panel per pipeline node, labeled by node name; the run
           activity below stays expanded. Click a header to maximize. The gate
@@ -365,6 +378,15 @@ function StageIndicator({
 
   if (interrupts.length > 0) {
     const kind = (interrupts[0].value as { kind?: string }).kind ?? "gate";
+    if (kind === "escalation") {
+      // The escalation card renders right below with the actions.
+      return (
+        <div className="flex items-center gap-2 rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger">
+          <IconAlertTriangle size={14} />
+          <span>Escalated — choose how to proceed below.</span>
+        </div>
+      );
+    }
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
         <IconPause size={14} />

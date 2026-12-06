@@ -12,15 +12,18 @@ interface InterruptPayload {
   plan?: string;
 }
 
+export type GateAction = "approve" | "reject" | "escalate";
+
 interface GateCardProps {
   interruptId: string;
   payload: InterruptPayload;
-  onDecide: (decision: { action: "approve" | "reject"; note: string | null }) => Promise<void>;
+  onDecide: (decision: { action: GateAction; note: string | null }) => Promise<void>;
 }
 
 /**
  * GATE card: renders the interrupt payload (plan markdown, round) and
- * collects the decision. Reject requires a note.
+ * collects the decision. Reject requires a note; escalate hands the issue
+ * to the escalation decision point (no note required).
  *
  * The heading names the stage the gate reviews (``after``), not the gate id.
  */
@@ -29,7 +32,7 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function decide(action: "approve" | "reject") {
+  async function decide(action: GateAction) {
     if (action === "reject" && !note.trim()) {
       setError("A rejected gate requires a note.");
       return;
@@ -37,7 +40,7 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
     setBusy(true);
     setError(null);
     try {
-      await onDecide({ action, note: action === "reject" ? note.trim() : null });
+      await onDecide({ action, note: note.trim() || null });
       // The gate re-pauses for the next round with the same card mounted —
       // clear the note so the next rejection starts from an empty field.
       setNote("");
@@ -93,7 +96,7 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
             {error}
           </p>
         )}
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => decide("approve")}
@@ -108,7 +111,16 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
             disabled={busy}
             className="rounded bg-danger px-4 py-1.5 text-sm font-medium text-danger-foreground disabled:opacity-60"
           >
-            {busy ? "Working…" : "Reject with note"}
+            {busy ? "Working…" : "Reject"}
+          </button>
+          <button
+            type="button"
+            onClick={() => decide("escalate")}
+            disabled={busy}
+            title="Hand this issue to the escalation decision point"
+            className="rounded border border-warning/60 px-4 py-1.5 text-sm font-medium text-warning hover:bg-warning/10 disabled:opacity-60"
+          >
+            Escalate
           </button>
         </div>
       </div>
