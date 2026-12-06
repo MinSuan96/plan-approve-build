@@ -11,8 +11,15 @@ import { IconAlertTriangle, IconPause, IconPlus } from "@/components/icons";
 interface ThreadRow {
   thread_id: string;
   created_at: string;
-  values?: { status?: string; round?: number; issue?: string };
+  values?: { status?: string; round?: number; issue?: string; title?: string };
   interrupted?: boolean;
+}
+
+/** Title if set, else the description's first line, else an em dash. */
+function IssueLabel({ values }: { values?: { title?: string; issue?: string } }) {
+  const text = values?.title?.trim() || values?.issue?.split("\n")[0]?.trim();
+  if (!text) return <span className="text-muted-foreground">—</span>;
+  return <>{text}</>;
 }
 
 async function fetchRows(): Promise<ThreadRow[]> {
@@ -81,7 +88,7 @@ export default function IssuesPage() {
   );
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-5xl space-y-6">
       <div className="flex items-center justify-between">
         <h1 className="text-xl font-semibold tracking-tight">Issues</h1>
         <Link
@@ -121,7 +128,9 @@ export default function IssuesPage() {
                 <StatusBadge status={rowStatus(r)} />
               </div>
               {r.values?.issue && (
-                <p className="mt-1 truncate text-sm">{r.values.issue}</p>
+                <p className="mt-1 truncate text-sm">
+                  <IssueLabel values={r.values} />
+                </p>
               )}
             </Link>
           ))}
@@ -188,7 +197,7 @@ export default function IssuesPage() {
                       </Link>
                     </th>
                     <td className="col-issue max-w-xs truncate">
-                      {r.values?.issue ?? <span className="text-muted-foreground">—</span>}
+                      <IssueLabel values={r.values} />
                     </td>
                     <td className="col-status">
                       <StatusBadge status={rowStatus(r)} />

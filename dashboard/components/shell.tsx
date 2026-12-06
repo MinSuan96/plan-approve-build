@@ -131,9 +131,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       </header>
-      <main id="main" className="mx-auto max-w-5xl px-4 py-6">
-        {children}
-      </main>
+      <main id="main" className="px-4 py-6">{children}</main>
     </div>
   );
 }

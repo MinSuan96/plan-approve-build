@@ -13,6 +13,7 @@ import { streamRun } from "@/lib/sse";
 interface ThreadState {
   values: {
     issue?: string;
+    title?: string;
     plan?: string;
     status?: string;
     round?: number;
@@ -114,11 +115,11 @@ export default function ThreadDetailPage() {
   const interrupt = interrupts[0];
 
   return (
-    <div className="space-y-4">
+    <div className="mx-auto max-w-5xl space-y-4">
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="truncate text-lg font-semibold tracking-tight">
-            {values.issue ?? "Issue"}
+            {values.title?.trim() || values.issue?.split("\n")[0]?.trim() || "Issue"}
           </h1>
           <p className="font-mono text-xs text-muted-foreground">{threadId}</p>
         </div>
@@ -149,6 +150,13 @@ export default function ThreadDetailPage() {
           <Spinner label="Pipeline running" size="0.875rem" />
           Running… (streaming updates)
         </p>
+      )}
+
+      {values.issue && (
+        <div className="rounded-lg border border-border bg-card p-4">
+          <h2 className="mb-1 text-xs font-medium text-muted-foreground">Issue</h2>
+          <Markdown content={values.issue} />
+        </div>
       )}
 
       {interrupt ? (
