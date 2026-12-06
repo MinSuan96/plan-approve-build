@@ -69,6 +69,11 @@ def make_gate_node(
             "gate": decision_value,
             "feedback": note if action == "reject" else None,
             "gate_attempts": attempts,
+            # Approve/reject keep the pipeline moving: mark it running NOW so
+            # dashboards never show a stale "waiting" while the next stage (or
+            # the reject loop's re-plan) executes. The next node overwrites
+            # with its own status when it completes.
+            "status": "running",
             # After the interrupt: resume replays the node up to the
             # interrupt, so this append happens exactly once per decision.
             "timeline": [timeline_event(stage_id, {"gate": decision_value})],

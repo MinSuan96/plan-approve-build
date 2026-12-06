@@ -16,7 +16,7 @@ const STATUS_META: Record<
   awaiting_gate: {
     icon: IconPause,
     style: "bg-warning/15 text-warning",
-    label: "awaiting gate",
+    label: "waiting",
   },
   done: { icon: IconCheckCircle, style: "bg-success/15 text-success", label: "done" },
   escalated: {
@@ -42,7 +42,7 @@ const UNKNOWN = {
 export const STATUS_FILTER_OPTIONS: { value: string; label: string }[] = [
   { value: "planning", label: "planning" },
   { value: "running", label: "running" },
-  { value: "awaiting_gate", label: "awaiting gate" },
+  { value: "awaiting_gate", label: "waiting" },
   { value: "done", label: "done" },
   { value: "escalated", label: "escalated" },
   { value: "cancelled", label: "cancelled" },
