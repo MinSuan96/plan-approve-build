@@ -188,7 +188,7 @@ export default function ThreadDetailPage() {
 
       {/* Live status for screen readers while a decision runs. */}
       <p aria-live="polite" className="visually-hidden">
-        {acting ? "Running — streaming updates" : ""}
+        {acting ? "Running" : ""}
       </p>
 
       <StageIndicator
@@ -310,7 +310,7 @@ function StageIndicator({
               <span className="font-mono text-xs text-foreground">{stage}</span> —{" "}
             </>
           )}
-          Running… (streaming updates)
+          Running…
         </span>
       </div>
     );

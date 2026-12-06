@@ -343,9 +343,6 @@ textarea:user-invalid {
   .table-wrap td.col-status::before {
     content: "Status: ";
   }
-  .table-wrap td.col-round::before {
-    content: "Round: ";
-  }
   .table-wrap td.col-created::before {
     content: "Created: ";
   }

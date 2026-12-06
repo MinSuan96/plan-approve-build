@@ -8,7 +8,7 @@ import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useToast } from "@/components/toast";
-import { IconAlertTriangle, IconPause, IconPlus, IconTrash } from "@/components/icons";
+import { IconAlertTriangle, IconPause, IconPlus, IconTrash, IconX } from "@/components/icons";
 
 interface ThreadRow {
   thread_id: string;
@@ -26,6 +26,21 @@ function IssueLabel({ values }: { values?: { title?: string; issue?: string } })
   const text = values?.title?.trim() || values?.issue?.split("\n")[0]?.trim();
   if (!text) return <span className="text-muted-foreground">—</span>;
   return <>{text}</>;
+}
+
+// "Needs your attention" dismissals: per-browser, keyed by thread id with the
+// status at dismissal time. A dismissal auto-releases when the thread's status
+// changes (something happened with it since), so nothing stays hidden forever.
+const DISMISS_KEY = "pab_attention_dismissed";
+
+type DismissMap = Record<string, string>;
+
+function loadDismissed(): DismissMap {
+  try {
+    return JSON.parse(localStorage.getItem(DISMISS_KEY) ?? "{}") as DismissMap;
+  } catch {
+    return {};
+  }
 }
 
 async function fetchRows(): Promise<ThreadRow[]> {
@@ -67,6 +82,24 @@ export default function IssuesPage() {
   const [rows, setRows] = useState<ThreadRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
+  const [dismissed, setDismissed] = useState<DismissMap>({});
+  const [showDismissed, setShowDismissed] = useState(false);
+
+  useEffect(() => {
+    setDismissed(loadDismissed());
+  }, []);
+
+  function dismiss(threadId: string, status: string) {
+    setDismissed((prev) => {
+      const next = { ...prev, [threadId]: status };
+      try {
+        localStorage.setItem(DISMISS_KEY, JSON.stringify(next));
+      } catch {
+        /* storage blocked — dismissal stays in-memory for this session */
+      }
+      return next;
+    });
+  }
 
   const refresh = useCallback(async () => {
     try {
@@ -110,12 +143,18 @@ export default function IssuesPage() {
     }
   }
 
-  const attention = (rows ?? []).filter(
-    (r) =>
-      r.values?.status === "awaiting_gate" ||
-      r.values?.status === "escalated" ||
-      r.interrupted,
-  );
+  const attention = (rows ?? []).filter((r) => {
+    const st = rowStatus(r);
+    const active = st === "awaiting_gate" || st === "escalated" || r.interrupted;
+    if (!active) return false;
+    const dismissedAt = dismissed[r.thread_id];
+    if (dismissedAt === undefined) return true; // never dismissed
+    if (dismissedAt !== st) return true; // status changed since — show again
+    return showDismissed;
+  });
+  const dismissedCount = (rows ?? []).filter(
+    (r) => dismissed[r.thread_id] !== undefined && dismissed[r.thread_id] === rowStatus(r),
+  ).length;
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -146,24 +185,43 @@ export default function IssuesPage() {
             Needs your attention ({attention.length})
           </h2>
           {attention.map((r) => (
-            <Link
-              key={r.thread_id}
-              href={`/issues/${r.thread_id}`}
-              className="entry-rise block rounded-lg border border-warning/40 bg-warning/5 px-4 py-3 hover:border-warning"
-            >
-              <div className="flex items-center justify-between gap-3">
-                <span className="truncate font-mono text-xs text-muted-foreground">
-                  {r.thread_id}
-                </span>
-                <StatusBadge status={rowStatus(r)} />
-              </div>
-              {r.values?.issue && (
-                <p className="mt-1 truncate text-sm">
-                  <IssueLabel values={r.values} />
-                </p>
-              )}
-            </Link>
+            <div key={r.thread_id} className="entry-rise relative">
+              <Link
+                href={`/issues/${r.thread_id}`}
+                className="block rounded-lg border border-warning/40 bg-warning/5 px-4 py-3 hover:border-warning"
+              >
+                <div className="flex items-center justify-between gap-3 pe-6">
+                  <span className="truncate font-mono text-xs text-muted-foreground">
+                    {r.thread_id}
+                  </span>
+                  <StatusBadge status={rowStatus(r)} />
+                </div>
+                {r.values?.issue && (
+                  <p className="mt-1 truncate text-sm">
+                    <IssueLabel values={r.values} />
+                  </p>
+                )}
+              </Link>
+              <button
+                type="button"
+                onClick={() => dismiss(r.thread_id, rowStatus(r))}
+                aria-label={`Dismiss ${labelOf(r.values)} from needs-attention`}
+                title="Dismiss from needs-attention"
+                className="absolute end-2 top-2 rounded p-1 text-muted-foreground hover:text-foreground"
+              >
+                <IconX size={12} />
+              </button>
+            </div>
           ))}
+          {dismissedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowDismissed((v) => !v)}
+              className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            >
+              {showDismissed ? "Hide dismissed" : `Show dismissed (${dismissedCount})`}
+            </button>
+          )}
         </section>
       )}
 
@@ -211,7 +269,6 @@ export default function IssuesPage() {
                   <th scope="col">Thread</th>
                   <th scope="col">Issue</th>
                   <th scope="col">Status</th>
-                  <th scope="col">Round</th>
                   <th scope="col">Created</th>
                   <th scope="col">
                     <span className="visually-hidden">Actions</span>
@@ -234,9 +291,6 @@ export default function IssuesPage() {
                     </td>
                     <td className="col-status">
                       <StatusBadge status={rowStatus(r)} />
-                    </td>
-                    <td className="col-round text-muted-foreground">
-                      {r.values?.round ?? "—"}
                     </td>
                     <td className="col-created text-xs text-muted-foreground">
                       <RelativeTime iso={r.created_at} />
