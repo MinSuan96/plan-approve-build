@@ -154,47 +154,49 @@ Store layout (namespace → key):
 
 | Namespace | Key | Content |
 | --- | --- | --- |
-| `pipeline/versions` | `v{n}` | a `PipelineConfig` JSON |
-| `pipeline/meta` | `latest` | `{"version": n}` pointer |
-| `pipeline/pins` | `<thread_id>` | `{"version": n}` — pinned on a thread's first access |
+| `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
+| `pipeline/meta` | `default` | `{"name": "<config>"}` pointer |
+| `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
+
+Legacy (version-number era) entries are still read: `pipeline/versions` (`v{n}`),
+`pipeline/meta.latest` (`{"version": n}`), and pins with a `version` field. The
+dashboard offers a one-shot migration (copy each `v{n}` to a named config,
+repoint pins, set `default`); old pins keep resolving either way.
 
 Rules:
 
-- **Empty store → built-in default** (`DEFAULT_PIPELINE_CONFIG`: `plan → gate1`,
-  the original one-gate pipeline). A fresh checkout behaves exactly like the
-  skeleton did before configs existed.
-- **Version pinning**: each thread pins its config version on first access, so
-  config edits never change an in-flight/paused thread's graph — checkpoints
-  stay consistent across resumes.
+- **Empty store → built-in default** (`DEFAULT_PIPELINE_CONFIG`, named
+  `default`: `test_plan → gate1 → test_run`). A fresh checkout behaves exactly
+  like the skeleton did before configs existed.
+- **Config pinning**: each thread pins its resolved config (name + snapshot) on
+  first access, so config edits never change an in-flight/paused thread's graph
+  — checkpoints stay consistent across resumes. The new-issue page can pin a
+  thread to a specific named config before its first run.
 - **Stage kinds** (fixed enum, near-linear topology): `plan` (stub executor),
   `implement`/`verify`/`review`/`test` (placeholders until the engine/CI/review
   phases), `gate` (interrupt + approve/reject-with-note, per-gate round cap),
   `escalated` (terminal). Config validation lives in `pipeline_schema.py`
   (pydantic); invalid configs fail the run loudly.
-- Editing configs today is via the store API (`PUT /store/items`); the
-  dashboard's `/pipeline` page provides the JSON editor (save = new version +
-  pointer bump).
-
-**Migration note**: threads created *before* the config-driven upgrade have no
-pin and may not resume correctly after a graph-structure change (their
-checkpoints predate the pinning mechanism). Recreate such threads; new threads
-are pinned automatically on first run.
+- Configs are edited in place under their name (store API `PUT /store/items`,
+  or the dashboard's `/pipeline` page). Deleting is guarded: the default config
+  and configs pinned by live threads can't be deleted.
 
 ## 6. Dashboard
 
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
-layer: issues list with a "needs your attention" section, markdown issue entry,
-thread detail with the gate card (approve / reject-with-required-note) and live
-SSE run timeline, and a pipeline page (read-only compiled view + JSON editor
-with save-as-new-version).
+layer: issues list with a "needs your attention" section, markdown issue entry
+(with a per-issue pipeline-config picker), thread detail with the gate card
+(approve / reject-with-required-note) and live SSE run timeline, and a pipeline
+page managing named configs (JSON editor, set default, guarded delete,
+legacy-version migration).
 
-The UI follows the Modern Web Guidance skill: native `<dialog>` version
-inspectors (see a config before promoting it) and confirmations,
-`popover`-based toasts with `ariaNotify()` announcements, `<progress>`-based
-spinners, `:user-invalid` form feedback, container-query responsive tables,
-markdown-rendered plans (sanitized with DOMPurify), system-aware dark mode via
-`color-scheme` (scrollbars and form controls theme with the page), and
-opt-in view transitions / entry animations that respect reduced motion.
+The UI follows the Modern Web Guidance skill: native `<dialog>` confirmations
+(issue deletion), `popover`-based toasts with `ariaNotify()` announcements,
+`<progress>`-based spinners, `:user-invalid` form feedback, container-query
+responsive tables, markdown-rendered plans (sanitized with DOMPurify),
+system-aware dark mode via `color-scheme` (scrollbars and form controls theme
+with the page), and opt-in view transitions / entry animations that respect
+reduced motion.
 
 ### Run it (development)
 

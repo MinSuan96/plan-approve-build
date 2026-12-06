@@ -23,12 +23,14 @@ export interface StageConfig {
 }
 
 export interface PipelineConfig {
-  version: number;
+  name: string;
   stages: StageConfig[];
 }
 
 export const RESERVED_IDS = ["done", "escalated"];
 const STAGE_ID_PATTERN = /^[a-z][a-z0-9_]*$/;
+// Config names: lowercase, start with a letter, dashes/underscores allowed.
+const CONFIG_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/;
 const STAGE_KINDS: StageKind[] = [
   "plan",
   "implement",
@@ -51,8 +53,10 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
   }
   const config = raw as Record<string, unknown>;
 
-  if (typeof config.version !== "number" || config.version < 1) {
-    errors.push("version must be an integer >= 1");
+  if (typeof config.name !== "string" || !CONFIG_NAME_PATTERN.test(config.name)) {
+    errors.push(
+      `name must match ${CONFIG_NAME_PATTERN.source} (lowercase, dashes/underscores)`,
+    );
   }
   if (!Array.isArray(config.stages)) {
     errors.push("stages must be a non-empty array");
@@ -122,10 +126,21 @@ export const PLACEHOLDER_KINDS: StageKind[] = [
   "test",
 ];
 
-// Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG (the original
-// one-gate pipeline). Used when the store is empty and to seed v1.
+// Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG (plan -> human gate
+// -> simulated test run). Used when the store is empty and to seed the
+// "default" config.
 export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
-  version: 1,
+  name: "default",
+  stages: [
+    { id: "test_plan", kind: "plan" },
+    { id: "gate1", kind: "gate", gate: { round_cap: 3, note_required: true } },
+    { id: "test_run", kind: "test" },
+  ],
+};
+
+// Starter template for "new config" drafts (name is edited by the user).
+export const NEW_CONFIG_TEMPLATE: PipelineConfig = {
+  name: "my-pipeline",
   stages: [
     { id: "plan", kind: "plan" },
     { id: "gate1", kind: "gate", gate: { round_cap: 3, note_required: true } },

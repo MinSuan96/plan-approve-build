@@ -1,5 +1,5 @@
 """Tests for the config-driven pipeline: schema validation, compiler, and the
-Aegra factory's config loading + per-thread version pinning."""
+Aegra factory's config loading + per-thread config pinning."""
 
 from __future__ import annotations
 
@@ -11,7 +11,15 @@ import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-from plan_approve_build.graph import META_NS, PINS_NS, VERSIONS_NS, build_graph, graph
+from plan_approve_build.graph import (
+    CONFIGS_NS,
+    META_NS,
+    PINS_NS,
+    VERSIONS_NS,
+    build_graph,
+    graph,
+    user_scoped,
+)
 from plan_approve_build.pipeline_schema import (
     DEFAULT_PIPELINE_CONFIG,
     PipelineConfig,
@@ -44,7 +52,7 @@ def _run(graph_obj, config_dict, resume=None):
 
 
 def test_default_config_is_the_original_pipeline():
-    assert DEFAULT_PIPELINE_CONFIG.version == 1
+    assert DEFAULT_PIPELINE_CONFIG.name == "default"
     assert [s.id for s in DEFAULT_PIPELINE_CONFIG.stages] == [
         "test_plan",
         "gate1",
@@ -60,30 +68,30 @@ def test_default_config_is_the_original_pipeline():
     [
         # duplicate ids
         (
-            {"version": 1, "stages": [{"id": "plan", "kind": "plan"}, {"id": "plan", "kind": "gate"}]},
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "plan", "kind": "gate"}]},
             "duplicate",
         ),
         # reserved id
         (
-            {"version": 1, "stages": [{"id": "plan", "kind": "plan"}, {"id": "done", "kind": "gate"}]},
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "done", "kind": "gate"}]},
             "reserved",
         ),
         # gate first (nothing to loop back to)
-        ({"version": 1, "stages": [{"id": "gate1", "kind": "gate"}, {"id": "plan", "kind": "plan"}]},
+        ({"name": "c", "stages": [{"id": "gate1", "kind": "gate"}, {"id": "plan", "kind": "plan"}]},
          "must follow a work stage",
         ),
         # gate settings on a non-gate stage
         (
-            {"version": 1, "stages": [{"id": "plan", "kind": "plan", "gate": {"round_cap": 2}}, {"id": "g", "kind": "gate"}]},
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan", "gate": {"round_cap": 2}}, {"id": "g", "kind": "gate"}]},
             "cannot carry gate settings",
         ),
         # bad id pattern
-        ({"version": 1, "stages": [{"id": "Plan!", "kind": "plan"}, {"id": "g", "kind": "gate"}]},
+        ({"name": "c", "stages": [{"id": "Plan!", "kind": "plan"}, {"id": "g", "kind": "gate"}]},
          "pattern",
         ),
         # escalated not last
         (
-            {"version": 1, "stages": [{"id": "plan", "kind": "plan"}, {"id": "end", "kind": "escalated"}, {"id": "g2", "kind": "plan"}]},
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "end", "kind": "escalated"}, {"id": "g2", "kind": "plan"}]},
             "must be the last",
         ),
     ],
@@ -95,7 +103,7 @@ def test_invalid_configs_rejected(config_dict, match):
 
 def test_gate_settings_defaults():
     config = PipelineConfig.model_validate(
-        {"version": 2, "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}]}
+        {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}]}
     )
     assert config.stages[1].gate.round_cap == 3
     assert config.stages[1].gate.note_required is True
@@ -108,7 +116,7 @@ def test_gate_settings_defaults():
 
 THREE_STAGE = PipelineConfig.model_validate(
     {
-        "version": 2,
+        "name": "three",
         "stages": [
             {"id": "plan", "kind": "plan"},
             {"id": "build", "kind": "implement"},
@@ -149,7 +157,7 @@ def test_multi_stage_gate_cap_is_per_gate():
 def test_stub_stages_keep_status_running_before_gate():
     config = PipelineConfig.model_validate(
         {
-            "version": 3,
+            "name": "c",
             "stages": [
                 {"id": "plan", "kind": "plan"},
                 {"id": "build", "kind": "implement"},
@@ -167,7 +175,7 @@ def test_stub_stages_keep_status_running_before_gate():
 def test_escalated_stage_is_terminal():
     config = PipelineConfig.model_validate(
         {
-            "version": 4,
+            "name": "c",
             "stages": [
                 {"id": "plan", "kind": "plan"},
                 {"id": "give_up", "kind": "escalated"},
@@ -186,7 +194,7 @@ def test_default_config_graph_nodes():
 
 
 # --------------------------------------------------------------------------
-# Factory: store loading + version pinning
+# Factory: store loading + per-thread config pinning
 # --------------------------------------------------------------------------
 
 
@@ -210,9 +218,16 @@ def _runtime(store):
     return SimpleNamespace(store=store)
 
 
-def _config_v2():
+def _ns(relative):
+    """Seed keys the way the HTTP API stores them (user-scoped). The factory
+    gets the same scoping via ``user_scoped`` — runs here have no auth user,
+    so they resolve to "anonymous"."""
+    return user_scoped("anonymous", relative)
+
+
+def _config_two():
     return {
-        "version": 2,
+        "name": "two",
         "stages": [
             {"id": "plan", "kind": "plan"},
             {"id": "build", "kind": "implement"},
@@ -233,43 +248,121 @@ def test_factory_no_store_uses_default():
     assert {"test_plan", "gate1", "test_run"} <= set(g.nodes)
 
 
-def test_factory_uses_latest_and_pins_thread():
+def test_factory_uses_default_config_and_pins_thread():
     store = FakeStore(
         {
-            (META_NS, "latest"): {"version": 2},
-            (VERSIONS_NS, "v2"): _config_v2(),
+            (_ns(META_NS), "default"): {"name": "two"},
+            (_ns(CONFIGS_NS), "two"): _config_two(),
         }
     )
     runtime = _runtime(store)
     g = asyncio.run(graph({"configurable": {"thread_id": "thread-x"}}, runtime))
 
     assert {"plan", "build", "gate1"} <= set(g.nodes)
-    # pin written for the thread
-    assert store.items[(PINS_NS, "thread-x")] == {"version": 2}
+    # Pin written for the thread: name + snapshot of the resolved config.
+    pin = store.items[(_ns(PINS_NS), "thread-x")]
+    assert pin["name"] == "two"
+    assert pin["config"] == _config_two()
 
 
-def test_factory_respects_existing_pin_over_newer_latest():
+def test_factory_respects_pinned_name_over_newer_default():
     store = FakeStore(
         {
-            (META_NS, "latest"): {"version": 2},
-            (VERSIONS_NS, "v1"): DEFAULT_PIPELINE_CONFIG.model_dump(),
-            (VERSIONS_NS, "v2"): _config_v2(),
-            (PINS_NS, "thread-y"): {"version": 1},
+            (_ns(META_NS), "default"): {"name": "two"},
+            (_ns(CONFIGS_NS), "one"): DEFAULT_PIPELINE_CONFIG.model_dump(),
+            (_ns(CONFIGS_NS), "two"): _config_two(),
+            (_ns(PINS_NS), "thread-y"): {"name": "one"},
         }
     )
     runtime = _runtime(store)
     g = asyncio.run(graph({"configurable": {"thread_id": "thread-y"}}, runtime))
 
-    # v1 (the pinned pipeline) — no "build" stage despite v2 being latest.
+    # "one" (the pinned config) — no "build" stage despite "two" being default.
     assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)
     assert "build" not in g.nodes
+
+
+def test_factory_pin_snapshot_survives_config_edit():
+    """Once a thread has run, editing the config must not change its graph."""
+    store = FakeStore(
+        {
+            (_ns(META_NS), "default"): {"name": "c"},
+            (_ns(CONFIGS_NS), "c"): _config_two(),
+        }
+    )
+    runtime = _runtime(store)
+    asyncio.run(graph({"configurable": {"thread_id": "thread-s"}}, runtime))
+
+    # Someone edits config "c" in place; thread-s must keep the old graph.
+    store.items[(_ns(CONFIGS_NS), "c")] = {
+        "name": "c",
+        "stages": [{"id": "solo", "kind": "plan"}, {"id": "g", "kind": "gate"}],
+    }
+    g = asyncio.run(graph({"configurable": {"thread_id": "thread-s"}}, runtime))
+    assert {"plan", "build", "gate1"} <= set(g.nodes)
+    assert "solo" not in g.nodes
+
+
+def test_factory_legacy_version_pin_still_resolves():
+    """Pins from the version-number era keep working via the legacy path."""
+    store = FakeStore(
+        {
+            (_ns(VERSIONS_NS), "v2"): _config_two(),
+            (_ns(PINS_NS), "old-thread"): {"version": 2},
+        }
+    )
+    runtime = _runtime(store)
+    g = asyncio.run(graph({"configurable": {"thread_id": "old-thread"}}, runtime))
+    assert {"plan", "build", "gate1"} <= set(g.nodes)
+
+
+def test_factory_legacy_default_pointer_fallback():
+    """No default pointer -> legacy 'latest' pointer still works."""
+    store = FakeStore(
+        {
+            (_ns(META_NS), "latest"): {"version": 2},
+            (_ns(VERSIONS_NS), "v2"): _config_two(),
+        }
+    )
+    runtime = _runtime(store)
+    g = asyncio.run(graph({"configurable": {"thread_id": "thread-z"}}, runtime))
+    assert {"plan", "build", "gate1"} <= set(g.nodes)
+
+
+def test_factory_respects_auth_user_scoping():
+    """Runs carry langgraph_auth_user_id; the factory must read/write that
+    user's scoped namespaces — the injected store is NOT auto-scoped like the
+    HTTP API (this was a real production bug: unscoped reads saw nothing and
+    every run silently fell back to the built-in default)."""
+    store = FakeStore(
+        {
+            (_ns(META_NS), "default"): {"name": "two"},  # anonymous' default
+            (user_scoped("alice", META_NS), "default"): {"name": "alice-cfg"},
+            (user_scoped("alice", CONFIGS_NS), "alice-cfg"): _config_two(),
+        }
+    )
+    runtime = _runtime(store)
+    g = asyncio.run(
+        graph(
+            {"configurable": {"thread_id": "t", "langgraph_auth_user_id": "alice"}},
+            runtime,
+        )
+    )
+    assert {"plan", "build", "gate1"} <= set(g.nodes)
+    pin = store.items[(user_scoped("alice", PINS_NS), "t")]
+    assert pin["name"] == "alice-cfg"
+    # The anonymous default must NOT have been touched.
+    assert (_ns(PINS_NS), "t") not in store.items
 
 
 def test_factory_invalid_stored_config_raises():
     store = FakeStore(
         {
-            (META_NS, "latest"): {"version": 9},
-            (VERSIONS_NS, "v9"): {"version": 9, "stages": [{"id": "plan", "kind": "nope"}]},
+            (_ns(META_NS), "default"): {"name": "bad"},
+            (_ns(CONFIGS_NS), "bad"): {
+                "name": "bad",
+                "stages": [{"id": "plan", "kind": "nope"}],
+            },
         }
     )
     runtime = _runtime(store)
@@ -282,7 +375,7 @@ def test_test_stage_waits_then_reports():
     from plan_approve_build.nodes.stubs import TEST_STAGE_DELAY_SECONDS
 
     config = PipelineConfig.model_validate(
-        {"version": 1, "stages": [{"id": "t", "kind": "test"}]}
+        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
     )
     g = build_graph(config=config)  # no checkpointer: plain invoke, no config
     started = time.monotonic()

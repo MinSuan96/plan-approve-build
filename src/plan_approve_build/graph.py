@@ -1,29 +1,65 @@
 """Graph entrypoint for Aegra: a factory graph compiled from pipeline config.
 
-The pipeline is data, not code: a ``PipelineConfig`` (JSON in the Aegra store,
-namespace ``pipeline/versions``) is compiled per request. Each thread pins its
-config version on first run (store namespace ``pipeline/pins``, keyed by
-thread_id), so later config edits never change a paused thread's graph and
-checkpoint resumes stay consistent.
+The pipeline is data, not code: named ``PipelineConfig`` items (JSON in the
+Aegra store) are compiled per request. ``pipeline/meta.default`` names the
+config used when a run doesn't choose one; each thread pins its config on
+first run — name plus a snapshot of it — so later edits never change a paused
+thread's graph and checkpoint resumes stay consistent.
 
-With an empty store the built-in ``DEFAULT_PIPELINE_CONFIG`` — the original
-hardcoded one-gate pipeline — is used, so a fresh checkout behaves exactly
-like the skeleton did before configs existed.
+Store namespaces are RELATIVE: the store injected into a factory graph is NOT
+auto-scoped like the HTTP API (which prefixes everything under
+``users/<user_id>``). Every store call here prefixes ``("users", <user_id>)``
+explicitly via :func:`user_scoped`, so factory reads/writes land in exactly
+the same items the dashboard writes through the API.
+
+Legacy data from the version-number era is still read (``pipeline/versions``
+keys ``v{n}``, ``pipeline/meta.latest``, pins with a ``version`` field) so
+threads pinned before the rename keep working; the dashboard offers an
+explicit migration to named configs.
+
+With an empty store the built-in ``DEFAULT_PIPELINE_CONFIG`` is used, so a
+fresh checkout behaves exactly like the skeleton did before configs existed.
 """
 
 from __future__ import annotations
 
-import structlog
 from langgraph_sdk.runtime import ServerRuntime
 
 from plan_approve_build.compiler import compile_pipeline
 from plan_approve_build.pipeline_schema import DEFAULT_PIPELINE_CONFIG, PipelineConfig
 
-logger = structlog.get_logger(__name__)
+# Relative namespaces (the user prefix is added by ``user_scoped``).
+CONFIGS_NS = ("pipeline", "configs")  # key: config name -> PipelineConfig JSON
+META_NS = ("pipeline", "meta")  # key "default" -> {"name": ...}; legacy "latest" -> {"version": n}
+PINS_NS = ("pipeline", "pins")  # key: thread_id -> {"name", "config"?} (legacy: {"version"})
+VERSIONS_NS = ("pipeline", "versions")  # legacy: key "v{n}" -> config JSON
 
-VERSIONS_NS = ("pipeline", "versions")  # key: "v{n}" -> PipelineConfig JSON
-META_NS = ("pipeline", "meta")  # key: "latest" -> {"version": n}
-PINS_NS = ("pipeline", "pins")  # key: thread_id -> {"version": n}
+DEFAULT_USER = "anonymous"
+
+
+def user_scoped(user_id: str | None, relative: tuple[str, ...]) -> tuple[str, ...]:
+    """Prefix a relative store namespace with the user's root, mirroring the
+    scoping the Aegra HTTP API applies automatically."""
+    return ("users", str(user_id or DEFAULT_USER), *relative)
+
+
+def _user_id(config: dict, runtime: ServerRuntime) -> str:
+    """The authenticated user for this run: the configurable key Aegra sets,
+    then runtime.user (dict/str), then anonymous (single-tenant deployments)."""
+    configurable = (config or {}).get("configurable") or {}
+    uid = configurable.get("langgraph_auth_user_id")
+    if uid:
+        return str(uid)
+    user = getattr(runtime, "user", None)
+    if isinstance(user, str):
+        return user
+    if isinstance(user, dict):
+        return str(user.get("user_id") or user.get("id") or DEFAULT_USER)
+    for attr in ("user_id", "id"):
+        value = getattr(user, attr, None)
+        if value:
+            return str(value)
+    return DEFAULT_USER
 
 
 def build_graph(checkpointer=None, config: PipelineConfig | None = None):
@@ -32,23 +68,78 @@ def build_graph(checkpointer=None, config: PipelineConfig | None = None):
     return compile_pipeline(config or DEFAULT_PIPELINE_CONFIG, checkpointer=checkpointer)
 
 
-async def _resolve_version(store, thread_id: str | None) -> int | None:
-    """Pinned version for this thread, else the store's latest, else None.
+async def _resolve_config(store, thread_id: str | None, user_id: str) -> PipelineConfig:
+    """The config this thread runs: pinned snapshot, pinned name, legacy pin,
+    then the store's default, then the legacy default, then built-in.
 
-    Pins are written on first sight of a thread so later config edits can't
-    change an in-flight thread's graph.
+    Whenever a config is resolved from the store for a thread that had no
+    usable pin, the result is pinned as {name, config snapshot} — so later
+    edits (and default switches) can never change a paused thread's graph.
+    Invalid stored configs propagate: a bad save must fail loudly on the next
+    run, not silently swap in the built-in pipeline.
     """
+    configs_ns = user_scoped(user_id, CONFIGS_NS)
+    meta_ns = user_scoped(user_id, META_NS)
+    pins_ns = user_scoped(user_id, PINS_NS)
+    versions_ns = user_scoped(user_id, VERSIONS_NS)
+
     if thread_id:
-        pin = await store.aget(PINS_NS, str(thread_id))
+        pin = await store.aget(pins_ns, str(thread_id))
         if pin is not None:
-            return pin.value.get("version")
+            value = pin.value or {}
+            if "config" in value:
+                return PipelineConfig.model_validate(value["config"])
+            if "name" in value:
+                item = await store.aget(configs_ns, str(value["name"]))
+                if item is not None:
+                    # Snapshot on first run: later edits can't change this
+                    # thread's graph mid-flight.
+                    await store.aput(
+                        pins_ns,
+                        str(thread_id),
+                        {"name": value["name"], "config": item.value},
+                    )
+                    return PipelineConfig.model_validate(item.value)
+            elif "version" in value:  # legacy pin from the version era
+                item = await store.aget(versions_ns, f"v{value['version']}")
+                if item is not None:
+                    # Upgrade the legacy pin to the snapshot format.
+                    await store.aput(
+                        pins_ns,
+                        str(thread_id),
+                        {"name": f"v{value['version']}", "config": item.value},
+                    )
+                    return PipelineConfig.model_validate(item.value)
 
-    latest = await store.aget(META_NS, "latest")
-    version = latest.value.get("version") if latest is not None else None
+        # No usable pin: resolve via the default pointer and pin the result.
+        default_meta = await store.aget(meta_ns, "default")
+        if default_meta is not None:
+            name = (default_meta.value or {}).get("name")
+            if name:
+                item = await store.aget(configs_ns, str(name))
+                if item is not None:
+                    await store.aput(
+                        pins_ns,
+                        str(thread_id),
+                        {"name": str(name), "config": item.value},
+                    )
+                    return PipelineConfig.model_validate(item.value)
 
-    if version is not None and thread_id:
-        await store.aput(PINS_NS, str(thread_id), {"version": version})
-    return version
+        # Legacy default pointer (version era).
+        latest = await store.aget(meta_ns, "latest")
+        if latest is not None:
+            version = (latest.value or {}).get("version")
+            if version is not None:
+                item = await store.aget(versions_ns, f"v{version}")
+                if item is not None:
+                    await store.aput(
+                        pins_ns,
+                        str(thread_id),
+                        {"name": f"v{version}", "config": item.value},
+                    )
+                    return PipelineConfig.model_validate(item.value)
+
+    return DEFAULT_PIPELINE_CONFIG
 
 
 async def _load_config(runtime: ServerRuntime, config: dict) -> PipelineConfig:
@@ -56,27 +147,11 @@ async def _load_config(runtime: ServerRuntime, config: dict) -> PipelineConfig:
     if store is None:
         return DEFAULT_PIPELINE_CONFIG
 
-    thread_id = (config or {}).get("configurable", {}).get("thread_id")
-    try:
-        version = await _resolve_version(store, thread_id)
-    except Exception:  # store unavailable -> fall back, don't kill the run
-        logger.warning("pipeline config store read failed; using default", exc_info=True)
-        return DEFAULT_PIPELINE_CONFIG
-
-    if version is None:
-        return DEFAULT_PIPELINE_CONFIG
-
-    item = await store.aget(VERSIONS_NS, f"v{version}")
-    if item is None:
-        logger.warning("pinned pipeline version missing from store; using default", version=version)
-        return DEFAULT_PIPELINE_CONFIG
-
-    # Validation errors intentionally propagate: a bad config must fail the
-    # run loudly, never silently fall back.
-    return PipelineConfig.model_validate(item.value)
+    thread_id = ((config or {}).get("configurable") or {}).get("thread_id")
+    return await _resolve_config(store, thread_id, _user_id(config or {}, runtime))
 
 
 async def graph(config: dict, runtime: ServerRuntime):
-    """Aegra factory graph: compile the pinned (or latest) pipeline config."""
+    """Aegra factory graph: compile the thread's pinned (or default) config."""
     cfg = await _load_config(runtime, config)
     return compile_pipeline(cfg)

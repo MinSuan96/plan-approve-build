@@ -4,6 +4,11 @@ Deliberately constrained: fixed stage kinds, near-linear topology, and exactly
 two branch mechanisms (reject-loop, escalation). NOT a general workflow DSL —
 keeping it that way is what makes the config editable from the dashboard
 without building a months-long graph editor.
+
+Configs are named entities (not numbered versions): the store keeps one item
+per name in ``pipeline/configs``; ``pipeline/meta.default`` names the config
+used when a run doesn't choose one; each thread pins its config name (and, on
+first run, a snapshot of it) so later edits never disturb in-flight issues.
 """
 
 from __future__ import annotations
@@ -20,6 +25,9 @@ StageKind = Literal["plan", "implement", "verify", "review", "test", "gate", "es
 RESERVED_IDS = frozenset({"done", "escalated"})
 
 STAGE_ID_PATTERN = r"^[a-z][a-z0-9_]*$"
+
+# Config names: lowercase, start with a letter, dashes/underscores allowed.
+CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 
 
 class GateSettings(BaseModel):
@@ -47,7 +55,7 @@ class StageConfig(BaseModel):
 
 
 class PipelineConfig(BaseModel):
-    version: int = Field(ge=1)
+    name: str = Field(pattern=CONFIG_NAME_PATTERN)
     stages: list[StageConfig] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -72,7 +80,7 @@ class PipelineConfig(BaseModel):
 #   test_plan -> gate1 -> (approve: test_run -> done | reject: loop back to
 #   test_plan, then escalated once the round cap is hit)
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
-    version=1,
+    name="default",
     stages=[
         StageConfig(id="test_plan", kind="plan"),
         StageConfig(id="gate1", kind="gate"),

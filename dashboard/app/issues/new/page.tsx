@@ -1,11 +1,16 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import { IconAlertTriangle } from "@/components/icons";
+import { storePut, storeSearch } from "@/lib/store";
 
 type EditorMode = "write" | "preview";
+
+const CONFIGS_NS = ["pipeline", "configs"];
+const META_NS = ["pipeline", "meta"];
+const PINS_NS = ["pipeline", "pins"];
 
 export default function NewIssuePage() {
   const router = useRouter();
@@ -13,9 +18,38 @@ export default function NewIssuePage() {
   const [issue, setIssue] = useState("");
   const [mode, setMode] = useState<EditorMode>("write");
   const [error, setError] = useState<string | null>(null);
+  // Pipeline config choice: "" = follow the store default at run time,
+  // otherwise a config name to pin this issue to.
+  const [configNames, setConfigNames] = useState<string[]>([]);
+  const [defaultName, setDefaultName] = useState<string | null>(null);
+  const [configChoice, setConfigChoice] = useState("");
   // Navigation is instantaneous now; this only blocks a double-click from
   // creating two threads (no busy UI — there is nothing to wait for).
   const submittingRef = useRef(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [cfgItems, metaItems] = await Promise.all([
+          storeSearch(CONFIGS_NS, 300),
+          storeSearch(META_NS, 50),
+        ]);
+        if (cancelled) return;
+        setConfigNames(cfgItems.map((i) => String(i.key)).sort());
+        setDefaultName(
+          (metaItems.find((i) => i.key === "default")?.value as
+            | { name?: string }
+            | undefined)?.name ?? null,
+        );
+      } catch {
+        // Store unreachable: the selector just offers "Default".
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -33,7 +67,14 @@ export default function NewIssuePage() {
       if (!tRes.ok) throw new Error(`thread create failed: ${tRes.status}`);
       const thread = await tRes.json();
 
-      // 2. start the run in the background and navigate immediately — the
+      // 2. pin the chosen config BEFORE the run starts, so the factory
+      //    snapshots exactly this config for the thread's whole life.
+      //    "" = no pin: follow whatever the store default is at run time.
+      if (configChoice) {
+        await storePut(PINS_NS, thread.thread_id, { name: configChoice });
+      }
+
+      // 3. start the run in the background and navigate immediately — the
       //    issue page polls state and shows the stage indicator while it runs
       //    (runs/wait would block here until the gate interrupts).
       const rRes = await fetch(`/api/aegra/threads/${thread.thread_id}/runs`, {
@@ -115,6 +156,28 @@ export default function NewIssuePage() {
           required
           className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-base outline-none focus:border-accent"
         />
+      </div>
+
+      <div>
+        <label htmlFor="config-choice" className="mb-1 block text-sm font-medium">
+          Pipeline config
+        </label>
+        <select
+          id="config-choice"
+          name="config"
+          value={configChoice}
+          onChange={(e) => setConfigChoice(e.target.value)}
+          className="rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+        >
+          <option value="">
+            {defaultName ? `Default (${defaultName})` : "Default"}
+          </option>
+          {configNames.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </select>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col">

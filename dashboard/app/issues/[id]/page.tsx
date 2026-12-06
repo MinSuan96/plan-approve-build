@@ -39,6 +39,7 @@ export default function ThreadDetailPage() {
   const [entries, setEntries] = useState<TimelineEntry[]>([]);
   const [acting, setActing] = useState(false);
   const [stages, setStages] = useState<StageConfig[] | null>(null);
+  const [configName, setConfigName] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actingRef = useRef(false);
 
@@ -76,29 +77,67 @@ export default function ThreadDetailPage() {
     };
   }, [refresh]);
 
-  // The thread's pinned pipeline config: one store search covers pins,
-  // the latest pointer and the version list. Drives the node-name panels.
+  // The thread's pipeline config, mirroring the server's resolution order:
+  // pinned snapshot > pinned name > legacy version pin > default pointer >
+  // legacy latest pointer. Drives the node-name panels.
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         const items = await storeSearch(["pipeline"], 300);
         const pin = items.find((i) => i.namespace.includes("pins") && i.key === threadId);
-        const latest = items.find((i) => i.namespace.includes("meta") && i.key === "latest");
-        const version =
-          (pin?.value as { version?: number } | undefined)?.version ??
-          (latest?.value as { version?: number } | undefined)?.version ??
-          null;
-        const item =
-          version != null
-            ? items.find(
-                (i) => i.namespace.includes("versions") && i.key === `v${version}`,
-              )
-            : undefined;
-        const cfg = item?.value as PipelineConfig | undefined;
-        if (!cancelled) setStages(cfg?.stages ?? null);
+        const pinVal = pin?.value as
+          | { name?: string; config?: PipelineConfig; version?: number }
+          | undefined;
+        let cfg: PipelineConfig | undefined;
+        let label: string | null = null;
+        if (pinVal?.config) {
+          cfg = pinVal.config;
+          label = pinVal.config.name ?? null;
+        } else if (pinVal?.name) {
+          label = pinVal.name;
+          cfg = items.find(
+            (i) => i.namespace.includes("configs") && i.key === pinVal.name,
+          )?.value as PipelineConfig | undefined;
+        } else if (pinVal?.version != null) {
+          label = `v${pinVal.version}`;
+          cfg = items.find(
+            (i) => i.namespace.includes("versions") && i.key === `v${pinVal.version}`,
+          )?.value as PipelineConfig | undefined;
+        } else {
+          const defName = (
+            items.find(
+              (i) => i.namespace.includes("meta") && i.key === "default",
+            )?.value as { name?: string } | undefined
+          )?.name;
+          if (defName) {
+            label = defName;
+            cfg = items.find(
+              (i) => i.namespace.includes("configs") && i.key === defName,
+            )?.value as PipelineConfig | undefined;
+          } else {
+            const legacyV = (
+              items.find(
+                (i) => i.namespace.includes("meta") && i.key === "latest",
+              )?.value as { version?: number } | undefined
+            )?.version;
+            if (legacyV != null) {
+              label = `v${legacyV}`;
+              cfg = items.find(
+                (i) => i.namespace.includes("versions") && i.key === `v${legacyV}`,
+              )?.value as PipelineConfig | undefined;
+            }
+          }
+        }
+        if (!cancelled) {
+          setStages(cfg?.stages ?? null);
+          setConfigName(label);
+        }
       } catch {
-        if (!cancelled) setStages(null);
+        if (!cancelled) {
+          setStages(null);
+          setConfigName(null);
+        }
       }
     })();
     return () => {
@@ -169,6 +208,14 @@ export default function ThreadDetailPage() {
           <p className="font-mono text-xs text-muted-foreground">{threadId}</p>
         </div>
         <div className="flex items-center gap-2">
+          {configName && (
+            <span
+              className="text-xs text-muted-foreground"
+              title="Pipeline config this thread runs"
+            >
+              config: <span className="font-mono">{configName}</span>
+            </span>
+          )}
           {values.status && <StatusBadge status={values.status} />}
           {typeof values.round === "number" && (
             <span className="text-xs text-muted-foreground">round {values.round}</span>
