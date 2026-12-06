@@ -188,6 +188,13 @@ thread detail with the gate card (approve / reject-with-required-note) and live
 SSE run timeline, and a pipeline page (read-only compiled view + JSON editor
 with save-as-new-version).
 
+The UI follows the Modern Web Guidance skill: native `<dialog>` confirmations,
+`popover`-based toasts with `ariaNotify()` announcements, `<progress>`-based
+spinners, `:user-invalid` form feedback, container-query responsive tables,
+markdown-rendered plans (sanitized with DOMPurify), system-aware dark mode via
+`color-scheme` (scrollbars and form controls theme with the page), and
+opt-in view transitions / entry animations that respect reduced motion.
+
 ### Run it (development)
 
 ```sh

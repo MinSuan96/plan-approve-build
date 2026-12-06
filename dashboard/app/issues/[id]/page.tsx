@@ -5,6 +5,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { GateCard } from "@/components/gate-card";
 import { StatusBadge } from "@/components/status-badge";
 import { Timeline, type TimelineEntry } from "@/components/timeline";
+import { Markdown } from "@/components/markdown";
+import { Spinner } from "@/components/spinner";
+import { IconAlertTriangle, IconCheckCircle } from "@/components/icons";
 import { streamRun } from "@/lib/sse";
 
 interface ThreadState {
@@ -87,11 +90,20 @@ export default function ThreadDetailPage() {
   }
 
   if (!state && !error) {
-    return <p className="text-sm text-muted-foreground">Loading…</p>;
+    return (
+      <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+        <Spinner label="Loading thread" />
+        Loading…
+      </div>
+    );
   }
   if (error && !state) {
     return (
-      <p className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+      <p
+        role="alert"
+        className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+      >
+        <IconAlertTriangle size={14} />
         {error}
       </p>
     );
@@ -119,13 +131,24 @@ export default function ThreadDetailPage() {
       </div>
 
       {error && (
-        <p className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+        <p
+          role="alert"
+          className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+        >
+          <IconAlertTriangle size={14} />
           {error}
         </p>
       )}
 
+      {/* Live status for screen readers while a decision runs. */}
+      <p aria-live="polite" className="visually-hidden">
+        {acting ? "Running — streaming updates" : ""}
+      </p>
       {acting && (
-        <p className="text-sm text-muted-foreground">Running… (streaming updates)</p>
+        <p className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Spinner label="Pipeline running" size="0.875rem" />
+          Running… (streaming updates)
+        </p>
       )}
 
       {interrupt ? (
@@ -137,8 +160,8 @@ export default function ThreadDetailPage() {
       ) : (
         values.plan && (
           <div className="rounded-lg border border-border bg-card p-4">
-            <h3 className="mb-1 text-xs font-medium text-muted-foreground">Current plan</h3>
-            <pre className="whitespace-pre-wrap text-sm">{values.plan}</pre>
+            <h2 className="mb-1 text-xs font-medium text-muted-foreground">Current plan</h2>
+            <Markdown content={values.plan} />
           </div>
         )
       )}
@@ -153,12 +176,14 @@ export default function ThreadDetailPage() {
       <Timeline entries={entries} />
 
       {values.status === "done" && (
-        <p className="rounded border border-success/40 bg-success/10 px-3 py-2 text-sm text-success">
+        <p className="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-success">
+          <IconCheckCircle size={16} />
           Approved — pipeline complete.
         </p>
       )}
       {values.status === "escalated" && (
-        <p className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+        <p className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+          <IconAlertTriangle size={16} />
           Escalated: the round cap was hit without approval. This issue needs human
           intervention.
         </p>

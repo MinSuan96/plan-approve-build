@@ -1,0 +1,52 @@
+- generic [active] [ref=f4e1]:
+  - generic [ref=f4e2]:
+    - link "Skip to content" [ref=f4e3] [cursor=pointer]:
+      - /url: "#main"
+    - banner [ref=f4e4]:
+      - generic [ref=f4e5]:
+        - link "plan-approve-build" [ref=f4e6] [cursor=pointer]:
+          - /url: /issues
+        - navigation "Main" [ref=f4e12]:
+          - link "Issues" [ref=f4e13] [cursor=pointer]:
+            - /url: /issues
+          - link "Pipeline" [ref=f4e14] [cursor=pointer]:
+            - /url: /pipeline
+        - generic [ref=f4e15]:
+          - button "Switch to dark theme" [ref=f4e16]
+          - button "Log out" [ref=f4e19]
+    - main [ref=f4e23]:
+      - generic [ref=f4e37]:
+        - generic [ref=f4e38]:
+          - generic [ref=f4e39]:
+            - heading "Add rate limiting to the build API. - 60 req/min per user - return 429 with Retry-After" [level=1] [ref=f4e40]
+            - paragraph [ref=f4e41]: 64d6d036-656e-4703-8e42-8bd36c08b248
+          - generic [ref=f4e42]:
+            - generic [ref=f4e43]: awaiting gate
+            - generic [ref=f4e46]: round 1
+        - paragraph [ref=f4e47]
+        - generic [ref=f4e48]:
+          - 'heading "Gate: gate1 — round 1" [level=2] [ref=f4e49]'
+          - generic [ref=f4e50]:
+            - heading "Plan" [level=3] [ref=f4e51]
+            - generic [ref=f4e53]:
+              - paragraph [ref=f4e54]: "PLAN (round 1)Issue: Add rate limiting to the build API."
+              - list [ref=f4e55]:
+                - listitem [ref=f4e56]: 60 req/min per user
+                - listitem [ref=f4e57]: return 429 with Retry-After
+              - list [ref=f4e58]:
+                - listitem [ref=f4e59]: Read the issue and locate the affected code.
+                - listitem [ref=f4e60]: Make the smallest change that satisfies the issue.
+                - listitem [ref=f4e61]: Keep the branch disposable; CI is the source of truth.
+          - group [ref=f4e62]:
+            - generic "Diff (later phase)" [ref=f4e63] [cursor=pointer]
+          - group [ref=f4e64]:
+            - generic "Evidence (later phase)" [ref=f4e65] [cursor=pointer]
+          - generic [ref=f4e66]:
+            - generic [ref=f4e67]: Rejection note (required to reject)
+            - textbox "Rejection note (required to reject)" [ref=f4e68]:
+              - /placeholder: What must the next round address?
+            - generic [ref=f4e69]:
+              - button "Approve" [ref=f4e70]
+              - button "Reject with note" [ref=f4e71]
+  - region "Notifications"
+  - alert [ref=f4e36]

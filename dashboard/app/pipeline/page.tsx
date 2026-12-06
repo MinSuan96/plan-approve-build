@@ -2,6 +2,7 @@
 
 import CodeMirror from "@uiw/react-codemirror";
 import { json } from "@codemirror/lang-json";
+import { useTheme } from "next-themes";
 import { useCallback, useEffect, useState } from "react";
 import {
   DEFAULT_PIPELINE_CONFIG,
@@ -10,6 +11,11 @@ import {
   type PipelineConfig,
 } from "@/lib/pipeline";
 import { storePut, storeSearch } from "@/lib/store";
+import { useToast } from "@/components/toast";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { EmptyState } from "@/components/empty-state";
+import { Spinner } from "@/components/spinner";
+import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconInfo } from "@/components/icons";
 
 const VERSIONS_NS = ["pipeline", "versions"];
 const META_NS = ["pipeline", "meta"];
@@ -25,14 +31,17 @@ const KIND_STYLES: Record<string, string> = {
 };
 
 export default function PipelinePage() {
+  const { toast } = useToast();
+  const { resolvedTheme } = useTheme();
   const [config, setConfig] = useState<PipelineConfig | null>(null);
   const [versions, setVersions] = useState<string[]>([]);
   const [latestVersion, setLatestVersion] = useState<number | null>(null);
   const [draft, setDraft] = useState<string>("");
   const [validation, setValidation] = useState<{ ok: boolean; errors: string[] } | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [storeEmpty, setStoreEmpty] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [rollbackTarget, setRollbackTarget] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -66,9 +75,15 @@ export default function PipelinePage() {
         setDraft(JSON.stringify(cfg, null, 2));
       }
     } catch (e) {
-      setMessage(`Failed to load pipeline config: ${e}`);
+      toast({
+        variant: "error",
+        title: "Failed to load pipeline config",
+        description: String(e),
+      });
+    } finally {
+      setLoading(false);
     }
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
     load();
@@ -89,21 +104,32 @@ export default function PipelinePage() {
 
   async function save() {
     const parsed = validateDraft();
-    if (!parsed) return;
+    if (!parsed) {
+      toast({
+        variant: "error",
+        title: "Config is not valid",
+        description: "Fix the listed errors before saving.",
+      });
+      return;
+    }
     setBusy(true);
-    setMessage(null);
     try {
-      // Next version = one above the highest of (stored versions, latest pointer,
-      // parsed.version) — append-only, never reuses a number.
+      // Next version = one above the highest of (stored versions, latest
+      // pointer, parsed.version) — append-only, never reuses a number.
       const maxExisting = versions.reduce((m, v) => Math.max(m, Number.parseInt(v.slice(1), 10)), 0);
       const version = Math.max(maxExisting, latestVersion ?? 0, parsed.version) + 1;
 
       await storePut(VERSIONS_NS, `v${version}`, { ...parsed, version });
       await storePut(META_NS, "latest", { version });
-      setMessage(`Saved v${version} — new runs will use it. Existing threads keep their pinned version.`);
+      toast({
+        variant: "success",
+        title: `Saved v${version}`,
+        description: "New runs will use it. Existing threads keep their pinned version.",
+      });
+      setValidation(null);
       await load();
     } catch (e) {
-      setMessage(`Save failed: ${e}`);
+      toast({ variant: "error", title: "Save failed", description: String(e) });
     } finally {
       setBusy(false);
     }
@@ -111,16 +137,20 @@ export default function PipelinePage() {
 
   async function useVersion(v: string) {
     setBusy(true);
-    setMessage(null);
     try {
       const version = Number.parseInt(v.slice(1), 10);
       await storePut(META_NS, "latest", { version });
-      setMessage(`Latest is now ${v}. New runs will use it.`);
+      toast({
+        variant: "success",
+        title: `Latest is now ${v}`,
+        description: "New runs will use it.",
+      });
       await load();
     } catch (e) {
-      setMessage(`Failed: ${e}`);
+      toast({ variant: "error", title: "Failed to switch version", description: String(e) });
     } finally {
       setBusy(false);
+      setRollbackTarget(null);
     }
   }
 
@@ -129,13 +159,26 @@ export default function PipelinePage() {
     try {
       await storePut(VERSIONS_NS, "v1", DEFAULT_PIPELINE_CONFIG);
       await storePut(META_NS, "latest", { version: 1 });
-      setMessage("Seeded the store with the default pipeline (v1).");
+      toast({
+        variant: "success",
+        title: "Seeded the store",
+        description: "Default pipeline saved as v1.",
+      });
       await load();
     } catch (e) {
-      setMessage(`Seed failed: ${e}`);
+      toast({ variant: "error", title: "Seed failed", description: String(e) });
     } finally {
       setBusy(false);
     }
+  }
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
+        <Spinner label="Loading pipeline" />
+        Loading pipeline…
+      </div>
+    );
   }
 
   return (
@@ -155,45 +198,51 @@ export default function PipelinePage() {
         )}
       </div>
 
-      {message && (
-        <p className="rounded border border-border bg-muted px-3 py-2 text-sm">{message}</p>
-      )}
-
       {storeEmpty && (
-        <div className="rounded-lg border border-border bg-card p-4">
-          <p className="mb-2 text-sm text-muted-foreground">
-            The store is empty — runs are using the built-in default pipeline. Seed it to
-            start editing:
-          </p>
-          <button
-            onClick={seedDefault}
-            disabled={busy}
-            className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-50"
-          >
-            Seed default as v1
-          </button>
-        </div>
+        <EmptyState
+          title="The store is empty"
+          description="Runs are using the built-in default pipeline. Seed the store to start editing."
+          action={
+            <button
+              type="button"
+              onClick={seedDefault}
+              disabled={busy}
+              className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+            >
+              Seed default as v1
+            </button>
+          }
+        />
       )}
 
-      {/* Read-only compiled view */}
+      {/* Read-only compiled view — stage flow */}
       {config && (
-        <section className="rounded-lg border border-border bg-card p-4">
-          <h2 className="mb-2 text-xs font-semibold text-muted-foreground">
+        <section aria-labelledby="current-pipeline-heading" className="rounded-lg border border-border bg-card p-4">
+          <h2 id="current-pipeline-heading" className="mb-3 text-xs font-semibold text-muted-foreground">
             Current pipeline (v{config.version})
           </h2>
-          <ol className="space-y-1.5">
+          <ol className="stage-flow">
             {config.stages.map((stage, i) => (
-              <li key={stage.id} className="flex items-center gap-2 text-sm">
-                <span className="font-mono text-xs text-muted-foreground">{i + 1}.</span>
-                <span className="font-medium">{stage.id}</span>
-                <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${KIND_STYLES[stage.kind] ?? ""}`}>
-                  {stage.kind}
-                  {PLACEHOLDER_KINDS.includes(stage.kind) && " (placeholder)"}
+              <li key={stage.id} className="contents">
+                <span className="stage-chip" data-kind={stage.kind}>
+                  <span className="font-mono text-xs text-muted-foreground">{i + 1}.</span>
+                  <span className="font-medium">{stage.id}</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-xs font-medium ${KIND_STYLES[stage.kind] ?? ""}`}
+                  >
+                    {stage.kind}
+                    {PLACEHOLDER_KINDS.includes(stage.kind) && " (placeholder)"}
+                  </span>
+                  {stage.gate && (
+                    <span className="text-xs text-muted-foreground">
+                      cap {stage.gate.round_cap ?? 3}
+                      {stage.gate.note_required === false && ", note optional"}
+                    </span>
+                  )}
                 </span>
-                {stage.gate && (
-                  <span className="text-xs text-muted-foreground">
-                    round cap {stage.gate.round_cap ?? 3}
-                    {stage.gate.note_required === false && ", note optional"}
+                {i < config.stages.length - 1 && (
+                  <span className="stage-arrow" aria-hidden="true">
+                    <IconArrowRight size={14} />
                   </span>
                 )}
               </li>
@@ -203,21 +252,26 @@ export default function PipelinePage() {
       )}
 
       {/* Editor */}
-      <section className="space-y-2">
+      <section aria-labelledby="editor-heading" className="space-y-2">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold text-muted-foreground">Config editor (JSON)</h2>
+          <h2 id="editor-heading" className="text-xs font-semibold text-muted-foreground">
+            Config editor (JSON)
+          </h2>
           <div className="flex gap-2">
             <button
+              type="button"
               onClick={validateDraft}
-              className="rounded border border-border px-3 py-1 text-xs text-muted-foreground hover:text-foreground"
+              className="rounded border border-border-strong px-3 py-1 text-xs text-muted-foreground hover:text-foreground"
             >
               Validate
             </button>
             <button
+              type="button"
               onClick={save}
               disabled={busy || !draft.trim()}
-              className="rounded bg-accent px-3 py-1 text-xs font-medium text-accent-foreground disabled:opacity-50"
+              className="flex items-center gap-1.5 rounded bg-accent px-3 py-1 text-xs font-medium text-accent-foreground disabled:opacity-60"
             >
+              {busy && <Spinner label="Saving" size="0.75rem" />}
               {busy ? "Saving…" : "Save as new version"}
             </button>
           </div>
@@ -229,44 +283,72 @@ export default function PipelinePage() {
             extensions={[json()]}
             onChange={setDraft}
             basicSetup={{ lineNumbers: true }}
+            theme={resolvedTheme === "dark" ? "dark" : "light"}
           />
         </div>
         {validation && !validation.ok && (
-          <ul className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+          <ul
+            role="alert"
+            className="space-y-1 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+          >
             {validation.errors.map((err, i) => (
-              <li key={i}>• {err}</li>
+              <li key={i} className="flex items-center gap-1.5">
+                <IconAlertTriangle size={13} />
+                {err}
+              </li>
             ))}
           </ul>
         )}
         {validation?.ok && (
-          <p className="text-sm text-success">Config is valid.</p>
+          <p className="flex items-center gap-1.5 text-sm text-success">
+            <IconCheckCircle size={14} />
+            Config is valid.
+          </p>
         )}
       </section>
 
       {/* Version history */}
       {versions.length > 0 && (
-        <section className="rounded-lg border border-border bg-card p-4">
-          <h2 className="mb-2 text-xs font-semibold text-muted-foreground">Versions</h2>
+        <section aria-labelledby="versions-heading" className="rounded-lg border border-border bg-card p-4">
+          <h2 id="versions-heading" className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+            <IconInfo size={13} />
+            Versions — click to make latest
+          </h2>
           <div className="flex flex-wrap gap-2">
-            {versions.map((v) => (
-              <button
-                key={v}
-                onClick={() => useVersion(v)}
-                disabled={busy || v === `v${latestVersion}`}
-                className={`rounded border px-2 py-1 font-mono text-xs ${
-                  v === `v${latestVersion}`
-                    ? "border-accent bg-accent/10 text-accent"
-                    : "border-border text-muted-foreground hover:text-foreground"
-                }`}
-                title={v === `v${latestVersion}` ? "current latest" : "make this latest"}
-              >
-                {v}
-                {v === `v${latestVersion}` && " (latest)"}
-              </button>
-            ))}
+            {versions.map((v) => {
+              const isLatest = v === `v${latestVersion}`;
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setRollbackTarget(v)}
+                  disabled={busy || isLatest}
+                  className={`rounded border px-2 py-1 font-mono text-xs ${
+                    isLatest
+                      ? "border-accent bg-accent/10 text-accent"
+                      : "border-border-strong text-muted-foreground hover:text-foreground"
+                  }`}
+                  title={isLatest ? "current latest" : `Make ${v} the latest`}
+                >
+                  {v}
+                  {isLatest && " (latest)"}
+                </button>
+              );
+            })}
           </div>
         </section>
       )}
+
+      <ConfirmDialog
+        open={rollbackTarget !== null}
+        title={`Make ${rollbackTarget ?? ""} the latest version?`}
+        description="New runs will compile this version. Threads already in flight keep their pinned version."
+        confirmLabel={`Make ${rollbackTarget ?? ""} latest`}
+        onConfirm={() => {
+          if (rollbackTarget) void useVersion(rollbackTarget);
+        }}
+        onClose={() => setRollbackTarget(null)}
+      />
     </div>
   );
 }

@@ -1,0 +1,92 @@
+- generic [ref=f5e1]:
+  - generic [ref=f5e2]:
+    - link "Skip to content" [ref=f5e3] [cursor=pointer]:
+      - /url: "#main"
+    - banner [ref=f5e4]:
+      - generic [ref=f5e5]:
+        - link "plan-approve-build" [ref=f5e6] [cursor=pointer]:
+          - /url: /issues
+        - navigation "Main" [ref=f5e12]:
+          - link "Issues" [ref=f5e13] [cursor=pointer]:
+            - /url: /issues
+          - link "Pipeline" [ref=f5e14] [cursor=pointer]:
+            - /url: /pipeline
+        - generic [ref=f5e15]:
+          - button "Switch to light theme" [active] [ref=f5e109]
+          - button "Log out" [ref=f5e19]
+    - main [ref=f5e23]:
+      - generic [ref=f5e24]:
+        - generic [ref=f5e28]:
+          - generic [ref=f5e29]:
+            - heading "Pipeline" [level=1] [ref=f5e30]
+            - paragraph [ref=f5e31]: "The pipeline is data: edit the JSON config, save a new version, and new runs compile it. Threads in flight keep their pinned version."
+          - generic [ref=f5e32]: "latest: v1"
+        - region "Current pipeline (v1)" [ref=f5e33]:
+          - heading "Current pipeline (v1)" [level=2] [ref=f5e34]
+          - list [ref=f5e35]:
+            - listitem [ref=f5e36]:
+              - generic [ref=f5e37]:
+                - generic [ref=f5e38]: "1."
+                - generic [ref=f5e39]: plan
+                - generic [ref=f5e40]: plan
+            - listitem [ref=f5e44]:
+              - generic [ref=f5e45]:
+                - generic [ref=f5e46]: "2."
+                - generic [ref=f5e47]: gate1
+                - generic [ref=f5e48]: gate
+                - generic [ref=f5e49]: cap 3
+        - region "Config editor (JSON)" [ref=f5e50]:
+          - generic [ref=f5e51]:
+            - heading "Config editor (JSON)" [level=2] [ref=f5e52]
+            - generic [ref=f5e53]:
+              - button "Validate" [ref=f5e54]
+              - button "Save as new version" [ref=f5e55]
+          - generic [ref=f5e59]:
+            - generic [aria-hidden] [ref=f5e60]:
+              - generic [ref=f5e113]:
+                - generic [ref=f5e114]: "1"
+                - generic [ref=f5e115]: "2"
+                - generic [ref=f5e116]: "3"
+                - generic [ref=f5e117]: "4"
+                - generic [ref=f5e118]: "5"
+                - generic [ref=f5e119]: "6"
+                - generic [ref=f5e120]: "7"
+                - generic [ref=f5e121]: "8"
+                - generic [ref=f5e122]: "9"
+                - generic [ref=f5e123]: "10"
+                - generic [ref=f5e124]: "11"
+                - generic [ref=f5e125]: "12"
+                - generic [ref=f5e126]: "13"
+                - generic [ref=f5e127]: "14"
+                - generic [ref=f5e128]: "15"
+                - generic [ref=f5e129]: "16"
+                - generic [ref=f5e130]: "17"
+              - generic [ref=f5e131]:
+                - generic [ref=f5e132]: ⌄
+                - generic [ref=f5e133]: ⌄
+                - generic [ref=f5e134]: ⌄
+                - generic [ref=f5e135]: ⌄
+                - generic [ref=f5e136]: ⌄
+            - textbox [ref=f5e85]:
+              - generic [ref=f5e86]: "{"
+              - generic [ref=f5e87]: "\"stages\": ["
+              - generic [ref=f5e88]: "{"
+              - generic [ref=f5e89]: "\"id\": \"plan\","
+              - generic [ref=f5e90]: "\"kind\": \"plan\""
+              - generic [ref=f5e91]: "},"
+              - generic [ref=f5e92]: "{"
+              - generic [ref=f5e93]: "\"id\": \"gate1\","
+              - generic [ref=f5e94]: "\"gate\": {"
+              - generic [ref=f5e95]: "\"round_cap\": 3,"
+              - generic [ref=f5e96]: "\"note_required\": true"
+              - generic [ref=f5e97]: "},"
+              - generic [ref=f5e98]: "\"kind\": \"gate\""
+              - generic [ref=f5e99]: "}"
+              - generic [ref=f5e100]: "],"
+              - generic [ref=f5e101]: "\"version\": 1"
+              - generic [ref=f5e102]: "}"
+        - region "Versions — click to make latest" [ref=f5e103]:
+          - heading "Versions — click to make latest" [level=2] [ref=f5e104]
+          - button "v1 (latest)" [disabled] [ref=f5e108]
+  - region "Notifications"
+  - alert [ref=f5e27]

@@ -2,6 +2,8 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { IconAlertTriangle } from "@/components/icons";
+import { Spinner } from "@/components/spinner";
 
 export default function NewIssuePage() {
   const router = useRouter();
@@ -11,7 +13,7 @@ export default function NewIssuePage() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!issue.trim()) return;
+    if (!issue.trim()) return; // `required` blocks empty natively; belt & braces
     setBusy(true);
     setError(null);
     try {
@@ -40,7 +42,8 @@ export default function NewIssuePage() {
           },
         }),
       });
-      if (!rRes.ok) throw new Error(`run failed: ${rRes.status} ${(await rRes.text()).slice(0, 200)}`);
+      if (!rRes.ok)
+        throw new Error(`run failed: ${rRes.status} ${(await rRes.text()).slice(0, 200)}`);
 
       router.push(`/issues/${thread.thread_id}`);
     } catch (err) {
@@ -56,17 +59,32 @@ export default function NewIssuePage() {
       <p className="text-sm text-muted-foreground">
         Describe the change. The agent proposes a plan; you approve it at the gate.
       </p>
-      <form onSubmit={submit} className="space-y-3">
-        <textarea
-          value={issue}
-          onChange={(e) => setIssue(e.target.value)}
-          placeholder="e.g. Add rate limiting to /api/build"
-          rows={6}
-          className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm outline-none focus:border-accent"
-          autoFocus
-        />
+      <form onSubmit={submit} className="space-y-3 entry-rise" aria-label="New issue">
+        <div>
+          <label htmlFor="issue" className="mb-1 block text-sm font-medium">
+            Issue description
+          </label>
+          <p id="issue-help" className="mb-1.5 text-xs text-muted-foreground">
+            Markdown supported. Be specific about the desired outcome.
+          </p>
+          <textarea
+            id="issue"
+            name="issue"
+            value={issue}
+            onChange={(e) => setIssue(e.target.value)}
+            placeholder="e.g. Add rate limiting to /api/build"
+            required
+            aria-describedby="issue-help"
+            className="autosize w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+            autoFocus
+          />
+        </div>
         {error && (
-          <p className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+          <p
+            role="alert"
+            className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+          >
+            <IconAlertTriangle size={14} />
             {error}
           </p>
         )}
@@ -74,15 +92,16 @@ export default function NewIssuePage() {
           <button
             type="button"
             onClick={() => router.back()}
-            className="rounded border border-border px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+            className="rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
           >
             Cancel
           </button>
           <button
             type="submit"
-            disabled={busy || !issue.trim()}
-            className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-50"
+            disabled={busy}
+            className="flex items-center gap-2 rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
           >
+            {busy && <Spinner label="Planning" size="0.875rem" />}
             {busy ? "Planning…" : "Submit issue"}
           </button>
         </div>

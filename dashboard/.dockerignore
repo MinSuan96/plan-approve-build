@@ -1,0 +1,11 @@
+# Keep host artifacts out of the image build context:
+# node_modules/.next are rebuilt inside the image (npm ci + next build);
+# copying the host's Windows node_modules into a Linux image is slow and fragile.
+node_modules
+.next
+.out
+.env*
+!.env.example
+npm-debug.log*
+Dockerfile
+.dockerignore

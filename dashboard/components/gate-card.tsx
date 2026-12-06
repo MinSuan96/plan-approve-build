@@ -1,4 +1,8 @@
+"use client";
+
 import { useState } from "react";
+import { Markdown } from "./markdown";
+import { IconAlertTriangle } from "./icons";
 
 interface InterruptPayload {
   kind?: string;
@@ -13,8 +17,8 @@ interface GateCardProps {
 }
 
 /**
- * GATE card: renders the interrupt payload (plan text, round) and collects the
- * decision. Reject requires a note — "no 'no' without a note".
+ * GATE card: renders the interrupt payload (plan markdown, round) and
+ * collects the decision. Reject requires a note — "no 'no' without a note".
  *
  * Diff and Evidence sections are reserved for later phases (empty + disabled).
  */
@@ -22,8 +26,6 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
   const [note, setNote] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [showDiff, setShowDiff] = useState(false);
-  const [showEvidence, setShowEvidence] = useState(false);
 
   async function decide(action: "approve" | "reject") {
     if (action === "reject" && !note.trim()) {
@@ -42,21 +44,26 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
   }
 
   return (
-    <div className="rounded-lg border border-warning/50 bg-card p-4" data-interrupt-id={interruptId}>
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-sm font-semibold text-warning">
-          Gate: {payload.kind ?? "approval"} — round {payload.round ?? "?"}
-        </h2>
-      </div>
+    <div
+      className="entry-rise rounded-lg border border-warning/50 bg-card p-4"
+      data-interrupt-id={interruptId}
+    >
+      <h2 className="mb-3 text-sm font-semibold text-warning">
+        Gate: {payload.kind ?? "approval"} — round {payload.round ?? "?"}
+      </h2>
 
       <div className="mb-3">
         <h3 className="mb-1 text-xs font-medium text-muted-foreground">Plan</h3>
-        <pre className="whitespace-pre-wrap rounded border border-border bg-muted px-3 py-2 text-sm">
-          {payload.plan ?? "(empty plan)"}
-        </pre>
+        <div className="rounded border border-border bg-muted px-3 py-2">
+          {payload.plan ? (
+            <Markdown content={payload.plan} />
+          ) : (
+            <p className="text-sm text-muted-foreground">(empty plan)</p>
+          )}
+        </div>
       </div>
 
-      <details className="mb-3" open={showDiff} onToggle={(e) => setShowDiff((e.target as HTMLDetailsElement).open)}>
+      <details className="mb-3">
         <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
           Diff <span className="text-[10px]">(later phase)</span>
         </summary>
@@ -65,7 +72,7 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
         </p>
       </details>
 
-      <details className="mb-3" open={showEvidence} onToggle={(e) => setShowEvidence((e.target as HTMLDetailsElement).open)}>
+      <details className="mb-3">
         <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
           Evidence <span className="text-[10px]">(later phase)</span>
         </summary>
@@ -75,31 +82,44 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
       </details>
 
       <div className="space-y-2">
-        <label className="block text-xs font-medium text-muted-foreground">
-          Rejection note (required to reject)
+        <label htmlFor="gate-note" className="block text-xs font-medium text-muted-foreground">
+          Rejection note <span className="text-danger">(required to reject)</span>
         </label>
         <textarea
+          id="gate-note"
           value={note}
           onChange={(e) => setNote(e.target.value)}
           placeholder="What must the next round address?"
           rows={3}
-          className="w-full rounded border border-border bg-background px-3 py-2 text-sm outline-none focus:border-accent"
+          aria-describedby={error ? "gate-note-error" : undefined}
+          className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent"
         />
-        {error && <p className="text-sm text-danger">{error}</p>}
+        {error && (
+          <p
+            id="gate-note-error"
+            role="alert"
+            className="flex items-center gap-1.5 text-sm text-danger"
+          >
+            <IconAlertTriangle size={14} />
+            {error}
+          </p>
+        )}
         <div className="flex gap-2">
           <button
+            type="button"
             onClick={() => decide("approve")}
             disabled={busy}
-            className="rounded bg-success px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+            className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
           >
-            {busy ? "…" : "Approve"}
+            {busy ? "Working…" : "Approve"}
           </button>
           <button
+            type="button"
             onClick={() => decide("reject")}
             disabled={busy}
-            className="rounded bg-danger px-4 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+            className="rounded bg-danger px-4 py-1.5 text-sm font-medium text-danger-foreground disabled:opacity-60"
           >
-            {busy ? "…" : "Reject with note"}
+            {busy ? "Working…" : "Reject with note"}
           </button>
         </div>
       </div>

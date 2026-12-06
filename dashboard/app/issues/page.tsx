@@ -3,10 +3,13 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { StatusBadge } from "@/components/status-badge";
+import { RelativeTime } from "@/components/relative-time";
+import { EmptyState } from "@/components/empty-state";
+import { Spinner } from "@/components/spinner";
+import { IconAlertTriangle, IconPause, IconPlus } from "@/components/icons";
 
 interface ThreadRow {
   thread_id: string;
-  status: string;
   created_at: string;
   values?: { status?: string; round?: number; issue?: string };
   interrupted?: boolean;
@@ -22,7 +25,7 @@ async function fetchRows(): Promise<ThreadRow[]> {
   const threads: { thread_id: string; created_at: string }[] = await res.json();
 
   // Values aren't in the search payload — fetch state per thread (capped).
-  const rows = await Promise.all(
+  return Promise.all(
     threads.slice(0, 50).map(async (t) => {
       try {
         const sres = await fetch(`/api/aegra/threads/${t.thread_id}/state`);
@@ -31,21 +34,19 @@ async function fetchRows(): Promise<ThreadRow[]> {
         const interrupts = state.interrupts ?? [];
         return {
           thread_id: t.thread_id,
-          status: state.values?.status ?? "unknown",
           created_at: t.created_at,
           values: state.values ?? {},
           interrupted: interrupts.length > 0,
         } satisfies ThreadRow;
       } catch {
-        return {
-          thread_id: t.thread_id,
-          status: "error",
-          created_at: t.created_at,
-        } satisfies ThreadRow;
+        return { thread_id: t.thread_id, created_at: t.created_at } satisfies ThreadRow;
       }
     }),
   );
-  return rows;
+}
+
+function rowStatus(r: ThreadRow): string {
+  return r.values?.status ?? (r.interrupted ? "awaiting_gate" : "error");
 }
 
 export default function IssuesPage() {
@@ -73,7 +74,10 @@ export default function IssuesPage() {
   }, [refresh]);
 
   const attention = (rows ?? []).filter(
-    (r) => r.status === "awaiting_gate" || r.status === "escalated" || r.interrupted,
+    (r) =>
+      r.values?.status === "awaiting_gate" ||
+      r.values?.status === "escalated" ||
+      r.interrupted,
   );
 
   return (
@@ -82,34 +86,39 @@ export default function IssuesPage() {
         <h1 className="text-xl font-semibold tracking-tight">Issues</h1>
         <Link
           href="/issues/new"
-          className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground"
+          className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground"
         >
+          <IconPlus size={14} />
           New issue
         </Link>
       </div>
 
       {error && (
-        <p className="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+        <p
+          role="alert"
+          className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+        >
+          <IconAlertTriangle size={14} />
           {error} — is the Aegra server running?
         </p>
       )}
 
       {attention.length > 0 && (
-        <section className="space-y-2">
-          <h2 className="text-sm font-semibold text-warning">
+        <section aria-labelledby="attention-heading" className="space-y-2">
+          <h2 id="attention-heading" className="text-sm font-semibold text-warning">
             Needs your attention ({attention.length})
           </h2>
           {attention.map((r) => (
             <Link
               key={r.thread_id}
               href={`/issues/${r.thread_id}`}
-              className="block rounded-lg border border-warning/40 bg-warning/5 px-4 py-3 hover:border-warning"
+              className="entry-rise block rounded-lg border border-warning/40 bg-warning/5 px-4 py-3 hover:border-warning"
             >
               <div className="flex items-center justify-between gap-3">
                 <span className="truncate font-mono text-xs text-muted-foreground">
                   {r.thread_id}
                 </span>
-                <StatusBadge status={r.status} />
+                <StatusBadge status={rowStatus(r)} />
               </div>
               {r.values?.issue && (
                 <p className="mt-1 truncate text-sm">{r.values.issue}</p>
@@ -119,51 +128,83 @@ export default function IssuesPage() {
         </section>
       )}
 
-      <section className="space-y-2">
-        <h2 className="text-sm font-semibold text-muted-foreground">
+      <section aria-labelledby="all-threads-heading" className="space-y-2">
+        <h2 id="all-threads-heading" className="text-sm font-semibold text-muted-foreground">
           All threads ({rows?.length ?? "…"})
         </h2>
-        <div className="overflow-hidden rounded-lg border border-border">
-          <table className="w-full text-sm">
-            <thead className="bg-muted text-xs text-muted-foreground">
-              <tr>
-                <th className="px-3 py-2 text-left font-medium">Thread</th>
-                <th className="px-3 py-2 text-left font-medium">Issue</th>
-                <th className="px-3 py-2 text-left font-medium">Status</th>
-                <th className="px-3 py-2 text-left font-medium">Round</th>
-                <th className="px-3 py-2 text-left font-medium">Created</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(rows ?? []).map((r) => (
-                <tr key={r.thread_id} className="border-t border-border hover:bg-muted/50">
-                  <td className="px-3 py-2">
-                    <Link href={`/issues/${r.thread_id}`} className="font-mono text-xs text-accent">
-                      {r.thread_id.slice(0, 8)}…
-                    </Link>
-                  </td>
-                  <td className="max-w-xs truncate px-3 py-2">
-                    {r.values?.issue ?? <span className="text-muted-foreground">—</span>}
-                  </td>
-                  <td className="px-3 py-2">
-                    <StatusBadge status={r.status} />
-                  </td>
-                  <td className="px-3 py-2 text-muted-foreground">{r.values?.round ?? "—"}</td>
-                  <td className="px-3 py-2 text-xs text-muted-foreground">
-                    {new Date(r.created_at).toLocaleString()}
-                  </td>
-                </tr>
-              ))}
-              {rows && rows.length === 0 && (
+
+        {rows === null && !error && (
+          <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
+            <Spinner label="Loading issues" />
+            Loading issues…
+          </div>
+        )}
+
+        {rows !== null && rows.length === 0 && (
+          <EmptyState
+            title="No issues yet"
+            description="Write an issue and the agent will propose a plan for your approval."
+            action={
+              <Link
+                href="/issues/new"
+                className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground"
+              >
+                <IconPlus size={14} />
+                Create your first issue
+              </Link>
+            }
+          />
+        )}
+
+        {rows !== null && rows.length > 0 && (
+          <div
+            className="table-wrap"
+            tabIndex={0}
+            role="region"
+            aria-label="All pipeline threads"
+          >
+            <table>
+              <caption className="visually-hidden">
+                All pipeline threads with their status, round and creation time
+              </caption>
+              <thead>
                 <tr>
-                  <td colSpan={5} className="px-3 py-6 text-center text-muted-foreground">
-                    No issues yet — create one.
-                  </td>
+                  <th scope="col">Thread</th>
+                  <th scope="col">Issue</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Round</th>
+                  <th scope="col">Created</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.thread_id}>
+                    <th scope="row">
+                      <Link
+                        href={`/issues/${r.thread_id}`}
+                        className="font-mono text-xs text-accent underline-offset-2 hover:underline"
+                      >
+                        {r.thread_id.slice(0, 8)}…
+                      </Link>
+                    </th>
+                    <td className="col-issue max-w-xs truncate">
+                      {r.values?.issue ?? <span className="text-muted-foreground">—</span>}
+                    </td>
+                    <td className="col-status">
+                      <StatusBadge status={rowStatus(r)} />
+                    </td>
+                    <td className="col-round text-muted-foreground">
+                      {r.values?.round ?? "—"}
+                    </td>
+                    <td className="col-created text-xs text-muted-foreground">
+                      <RelativeTime iso={r.created_at} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </div>
   );

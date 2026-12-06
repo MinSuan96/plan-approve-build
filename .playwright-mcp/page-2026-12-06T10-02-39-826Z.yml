@@ -1,0 +1,22 @@
+- generic [active] [ref=f5e1]:
+  - generic [ref=f5e2]:
+    - link "Skip to content" [ref=f5e3] [cursor=pointer]:
+      - /url: "#main"
+    - banner [ref=f5e4]:
+      - generic [ref=f5e5]:
+        - link "plan-approve-build" [ref=f5e6] [cursor=pointer]:
+          - /url: /issues
+        - navigation "Main" [ref=f5e12]:
+          - link "Issues" [ref=f5e13] [cursor=pointer]:
+            - /url: /issues
+          - link "Pipeline" [ref=f5e14] [cursor=pointer]:
+            - /url: /pipeline
+        - generic [ref=f5e15]:
+          - button "Switch to dark theme" [ref=f5e16]
+          - button "Log out" [ref=f5e19]
+    - main [ref=f5e23]:
+      - generic [ref=f5e24]:
+        - progressbar "Loading pipeline" [ref=f5e25]
+        - text: Loading pipeline…
+  - region "Notifications"
+  - alert [ref=f5e27]

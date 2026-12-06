@@ -1,0 +1,100 @@
+- generic [active] [ref=f5e1]:
+  - generic [ref=f5e2]:
+    - link "Skip to content" [ref=f5e3] [cursor=pointer]:
+      - /url: "#main"
+    - banner [ref=f5e4]:
+      - generic [ref=f5e5]:
+        - link "plan-approve-build" [ref=f5e6] [cursor=pointer]:
+          - /url: /issues
+        - navigation "Main" [ref=f5e12]:
+          - link "Issues" [ref=f5e13] [cursor=pointer]:
+            - /url: /issues
+          - link "Pipeline" [ref=f5e14] [cursor=pointer]:
+            - /url: /pipeline
+        - generic [ref=f5e15]:
+          - button "Switch to light theme" [ref=f5e109]
+          - button "Log out" [ref=f5e19]
+    - main [ref=f5e23]:
+      - generic [ref=f5e24]:
+        - generic [ref=f5e28]:
+          - generic [ref=f5e29]:
+            - heading "Pipeline" [level=1] [ref=f5e30]
+            - paragraph [ref=f5e31]: "The pipeline is data: edit the JSON config, save a new version, and new runs compile it. Threads in flight keep their pinned version."
+          - generic [ref=f5e32]: "latest: v2"
+        - region "Current pipeline (v2)" [ref=f5e137]:
+          - heading "Current pipeline (v2)" [level=2] [ref=f5e138]
+          - list [ref=f5e35]:
+            - listitem [ref=f5e36]:
+              - generic [ref=f5e37]:
+                - generic [ref=f5e38]: "1."
+                - generic [ref=f5e39]: plan
+                - generic [ref=f5e40]: plan
+            - listitem [ref=f5e44]:
+              - generic [ref=f5e45]:
+                - generic [ref=f5e46]: "2."
+                - generic [ref=f5e47]: gate1
+                - generic [ref=f5e48]: gate
+                - generic [ref=f5e49]: cap 3
+        - region "Config editor (JSON)" [ref=f5e50]:
+          - generic [ref=f5e51]:
+            - heading "Config editor (JSON)" [level=2] [ref=f5e52]
+            - generic [ref=f5e53]:
+              - button "Validate" [ref=f5e54]
+              - button "Save as new version" [ref=f5e55]
+          - generic [ref=f5e59]:
+            - generic [aria-hidden] [ref=f5e60]:
+              - generic [ref=f5e139]:
+                - generic [ref=f5e140]: "1"
+                - generic [ref=f5e141]: "2"
+                - generic [ref=f5e142]: "3"
+                - generic [ref=f5e143]: "4"
+                - generic [ref=f5e144]: "5"
+                - generic [ref=f5e145]: "6"
+                - generic [ref=f5e146]: "7"
+                - generic [ref=f5e147]: "8"
+                - generic [ref=f5e148]: "9"
+                - generic [ref=f5e149]: "10"
+                - generic [ref=f5e150]: "11"
+                - generic [ref=f5e151]: "12"
+                - generic [ref=f5e152]: "13"
+                - generic [ref=f5e153]: "14"
+                - generic [ref=f5e154]: "15"
+                - generic [ref=f5e155]: "16"
+                - generic [ref=f5e156]: "17"
+              - generic [ref=f5e157]:
+                - generic [ref=f5e158]: ⌄
+                - generic [ref=f5e159]: ⌄
+                - generic [ref=f5e160]: ⌄
+                - generic [ref=f5e161]: ⌄
+                - generic [ref=f5e162]: ⌄
+            - textbox [ref=f5e85]:
+              - generic [ref=f5e86]: "{"
+              - generic [ref=f5e87]: "\"stages\": ["
+              - generic [ref=f5e102]: "{"
+              - generic [ref=f5e163]: "\"id\": \"plan\","
+              - generic [ref=f5e164]: "\"kind\": \"plan\""
+              - generic [ref=f5e165]: "},"
+              - generic [ref=f5e166]: "{"
+              - generic [ref=f5e167]: "\"id\": \"gate1\","
+              - generic [ref=f5e168]: "\"gate\": {"
+              - generic [ref=f5e169]: "\"round_cap\": 3,"
+              - generic [ref=f5e170]: "\"note_required\": true"
+              - generic [ref=f5e171]: "},"
+              - generic [ref=f5e172]: "\"kind\": \"gate\""
+              - generic [ref=f5e173]: "}"
+              - generic [ref=f5e174]: "],"
+              - generic [ref=f5e175]: "\"version\": 2"
+              - generic [ref=f5e176]: "}"
+        - region "Versions — click to make latest" [ref=f5e103]:
+          - heading "Versions — click to make latest" [level=2] [ref=f5e104]
+          - generic [ref=f5e107]:
+            - button "v1" [ref=f5e177]
+            - button "v2 (latest)" [disabled] [ref=f5e178]
+  - region "Notifications":
+    - generic [ref=f5e179]:
+      - generic [ref=f5e184]:
+        - paragraph [ref=f5e185]: Saved v2
+        - paragraph [ref=f5e186]: New runs will use it. Existing threads keep their pinned version.
+      - 'button "Close notification: Saved v2" [ref=f5e187]'
+  - generic [ref=f5e26]: "Saved v2. New runs will use it. Existing threads keep their pinned version.. Actions available: close."
+  - alert [ref=f5e27]

@@ -5,7 +5,7 @@ export interface TimelineEntry {
 
 /**
  * Live run timeline: one row per node update streamed from the run.
- * Shows the node name and the interesting bits of its state delta.
+ * New entries animate in (opt-in motion; static under reduced motion).
  */
 export function Timeline({ entries }: { entries: TimelineEntry[] }) {
   if (entries.length === 0) return null;
@@ -19,7 +19,7 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
           const round = entry.delta.round;
           const gate = entry.delta.gate as { action?: string; note?: string | null } | undefined;
           return (
-            <li key={i} className="flex items-baseline gap-2 text-sm">
+            <li key={i} className="entry-rise flex items-baseline gap-2 text-sm">
               <span className="font-mono text-xs text-accent">{entry.node}</span>
               {typeof status === "string" && (
                 <span className="text-xs text-muted-foreground">→ {status}</span>

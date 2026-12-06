@@ -1,0 +1,14 @@
+- generic [active] [ref=e1]:
+  - main [ref=e2]:
+    - generic [ref=e3]:
+      - heading "plan-approve-build" [level=1] [ref=e10]
+      - paragraph [ref=e11]: Sign in to continue.
+      - form "Sign in" [ref=e12]:
+        - generic [ref=e13]:
+          - text: Password
+          - generic [ref=e14]:
+            - textbox "Password" [ref=e15]
+            - button "Show password" [ref=e16]
+        - button "Sign in" [ref=e20]
+  - region "Notifications"
+  - alert [ref=e22]
