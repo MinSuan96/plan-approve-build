@@ -6,6 +6,8 @@ import { IconAlertTriangle } from "./icons";
 
 interface InterruptPayload {
   kind?: string;
+  /** Stage the gate reviews (the node compiled before it), e.g. "plan". */
+  after?: string;
   round?: number;
   plan?: string;
 }
@@ -18,9 +20,9 @@ interface GateCardProps {
 
 /**
  * GATE card: renders the interrupt payload (plan markdown, round) and
- * collects the decision. Reject requires a note — "no 'no' without a note".
+ * collects the decision. Reject requires a note.
  *
- * Diff and Evidence sections are reserved for later phases (empty + disabled).
+ * The heading names the stage the gate reviews (``after``), not the gate id.
  */
 export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
   const [note, setNote] = useState("");
@@ -29,7 +31,7 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
 
   async function decide(action: "approve" | "reject") {
     if (action === "reject" && !note.trim()) {
-      setError("A rejected gate requires a note (no 'no' without a note).");
+      setError("A rejected gate requires a note.");
       return;
     }
     setBusy(true);
@@ -49,7 +51,8 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
       data-interrupt-id={interruptId}
     >
       <h2 className="mb-3 text-sm font-semibold text-warning">
-        Gate: {payload.kind ?? "approval"} — round {payload.round ?? "?"}
+        Gate: {payload.after ?? payload.kind ?? "approval"} — round{" "}
+        {payload.round ?? "?"}
       </h2>
 
       <div className="mb-3">
@@ -62,24 +65,6 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
           )}
         </div>
       </div>
-
-      <details className="mb-3">
-        <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-          Diff <span className="text-[10px]">(later phase)</span>
-        </summary>
-        <p className="mt-1 text-xs text-muted-foreground">
-          The implementation diff will appear here once the implement/verify stages land.
-        </p>
-      </details>
-
-      <details className="mb-3">
-        <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-          Evidence <span className="text-[10px]">(later phase)</span>
-        </summary>
-        <p className="mt-1 text-xs text-muted-foreground">
-          CI output and review findings will appear here once verification lands.
-        </p>
-      </details>
 
       <div className="space-y-2">
         <label htmlFor="gate-note" className="block text-xs font-medium text-muted-foreground">

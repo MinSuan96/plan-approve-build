@@ -19,17 +19,23 @@ from plan_approve_build.pipeline_schema import GateSettings
 from plan_approve_build.state import PipelineState
 
 
-def make_gate_node(stage_id: str, settings: GateSettings):
-    """Build a gate executor bound to a stage id and its settings."""
+def make_gate_node(
+    stage_id: str,
+    settings: GateSettings,
+    previous_stage: str | None = None,
+):
+    """Build a gate executor bound to a stage id, its settings, and the stage
+    it gates (the node before it — dashboards show that as the gate's subject)."""
 
     def gate(state: PipelineState) -> dict:
-        decision = interrupt(
-            {
-                "kind": stage_id,
-                "round": state.get("round", 0),
-                "plan": state.get("plan", ""),
-            }
-        )
+        payload: dict = {
+            "kind": stage_id,
+            "round": state.get("round", 0),
+            "plan": state.get("plan", ""),
+        }
+        if previous_stage:
+            payload["after"] = previous_stage
+        decision = interrupt(payload)
 
         if not isinstance(decision, dict):
             raise ValueError(f"Invalid gate decision (expected an object): {decision!r}")

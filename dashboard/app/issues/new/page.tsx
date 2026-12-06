@@ -100,7 +100,7 @@ export default function NewIssuePage() {
 
       <div>
         <label htmlFor="issue-title" className="mb-1 block text-sm font-medium">
-          Title
+          Title <span className="text-danger" aria-hidden="true">*</span>
         </label>
         <input
           id="issue-title"
@@ -108,21 +108,15 @@ export default function NewIssuePage() {
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           placeholder="e.g. Add rate limiting to /api/build"
+          required
           className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-base outline-none focus:border-accent"
         />
-        <p className="mt-1 text-xs text-muted-foreground">
-          Optional — shown in issue lists and the thread header; falls back to the
-          first line of the description.
-        </p>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col">
         <label htmlFor="issue" className="mb-1 block text-sm font-medium">
           Issue description
         </label>
-        <p id="issue-help" className="mb-1.5 text-xs text-muted-foreground">
-          Markdown supported. The agent proposes a plan; you approve it at the gate.
-        </p>
         {mode === "write" ? (
           <textarea
             id="issue"
@@ -131,7 +125,6 @@ export default function NewIssuePage() {
             onChange={(e) => setIssue(e.target.value)}
             placeholder={"What should change, and why?\n\n- Acceptance criteria\n- Constraints"}
             required
-            aria-describedby="issue-help"
             className="w-full flex-1 resize-vertical rounded-lg border border-border-strong bg-card px-3 py-2 text-sm leading-relaxed outline-none focus:border-accent"
           />
         ) : (

@@ -34,7 +34,9 @@ def test_approve_path_reaches_done():
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"
     assert intr.value["round"] == 1
-    assert "PLAN" in intr.value["plan"]
+    # Renderable payload: the plan carries step text. (The stub no longer
+    # echoes the issue text — the gate card shows the issue title instead.)
+    assert "Read the issue" in intr.value["plan"]
 
     result = graph.invoke(Command(resume={"action": "approve", "note": None}), config)
     assert "__interrupt__" not in result

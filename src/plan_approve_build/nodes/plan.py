@@ -1,8 +1,9 @@
 """PLAN stage — stub executor factory.
 
-Produces a canned plan from the issue text. No LLM call yet: the skeleton is
-purely about orchestration mechanics. The real engine adapter (OpenCode) slots
-in here in a later phase.
+Produces canned plan steps. No LLM call yet: the skeleton is purely about
+orchestration mechanics. The real engine adapter (OpenCode) slots in here in a
+later phase. The issue text is not echoed into the plan — dashboards show the
+issue title instead.
 """
 
 from __future__ import annotations
@@ -19,13 +20,10 @@ def make_plan_node(*, next_is_gate: bool):
     """
 
     def plan(state: PipelineState) -> dict:
-        issue = state.get("issue", "")
         feedback = state.get("feedback")
         rnd = state.get("round", 0) + 1
 
         lines = [
-            f"PLAN (round {rnd})",
-            f"Issue: {issue}",
             "1. Read the issue and locate the affected code.",
             "2. Make the smallest change that satisfies the issue.",
             "3. Keep the branch disposable; CI is the source of truth.",

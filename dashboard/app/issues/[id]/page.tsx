@@ -152,13 +152,6 @@ export default function ThreadDetailPage() {
         </p>
       )}
 
-      {values.issue && (
-        <div className="rounded-lg border border-border bg-card p-4">
-          <h2 className="mb-1 text-xs font-medium text-muted-foreground">Issue</h2>
-          <Markdown content={values.issue} />
-        </div>
-      )}
-
       {interrupt ? (
         <GateCard
           interruptId={interrupt.id}

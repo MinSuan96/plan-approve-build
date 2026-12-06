@@ -28,7 +28,9 @@ def _executor_for(index: int, stage: StageConfig, stages: list[StageConfig]):
     if stage.kind == "plan":
         return make_plan_node(next_is_gate=next_is_gate)
     if stage.kind == "gate":
-        return make_gate_node(stage.id, stage.gate)  # type: ignore[arg-type]
+        # The stage the gate reviews is the one compiled before it.
+        previous = stages[index - 1].id if index > 0 else None
+        return make_gate_node(stage.id, stage.gate, previous)  # type: ignore[arg-type]
     if stage.kind in STUB_KINDS:
         return make_stub_node(stage.kind, next_is_gate=next_is_gate)
     if stage.kind == "escalated":
