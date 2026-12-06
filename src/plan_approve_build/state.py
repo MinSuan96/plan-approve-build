@@ -25,5 +25,6 @@ class PipelineState(TypedDict, total=False):
     plan: str  # stub plan output
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # rejection note fed into the next plan round
-    round: int  # plan/gate attempt counter (cap = MAX_ROUNDS)
-    status: Literal["planning", "awaiting_gate", "done", "escalated"]
+    round: int  # plan-stage pass counter (UI/back-compat; loops bounded per-gate)
+    gate_attempts: dict[str, int]  # per-gate reject counter, keyed by stage id
+    status: Literal["planning", "running", "awaiting_gate", "done", "escalated"]

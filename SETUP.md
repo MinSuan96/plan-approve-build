@@ -144,6 +144,42 @@ Note: `docker-compose.yml` and `Dockerfile` in the repo root are generated and
 maintained by the Aegra CLI (`aegra dev`/`aegra up`) — committed, but treat them
 as tool-managed.
 
+## 5. Config-driven pipeline
+
+The pipeline is **data, not code**. `src/plan_approve_build/graph.py` is an
+Aegra *factory graph*: per request it loads a `PipelineConfig` (JSON) from the
+Aegra store, compiles it with `compiler.py`, and runs it.
+
+Store layout (namespace → key):
+
+| Namespace | Key | Content |
+| --- | --- | --- |
+| `pipeline/versions` | `v{n}` | a `PipelineConfig` JSON |
+| `pipeline/meta` | `latest` | `{"version": n}` pointer |
+| `pipeline/pins` | `<thread_id>` | `{"version": n}` — pinned on a thread's first access |
+
+Rules:
+
+- **Empty store → built-in default** (`DEFAULT_PIPELINE_CONFIG`: `plan → gate1`,
+  the original one-gate pipeline). A fresh checkout behaves exactly like the
+  skeleton did before configs existed.
+- **Version pinning**: each thread pins its config version on first access, so
+  config edits never change an in-flight/paused thread's graph — checkpoints
+  stay consistent across resumes.
+- **Stage kinds** (fixed enum, near-linear topology): `plan` (stub executor),
+  `implement`/`verify`/`review`/`test` (placeholders until the engine/CI/review
+  phases), `gate` (interrupt + approve/reject-with-note, per-gate round cap),
+  `escalated` (terminal). Config validation lives in `pipeline_schema.py`
+  (pydantic); invalid configs fail the run loudly.
+- Editing configs today is via the store API (`PUT /store/items`); the
+  dashboard's `/pipeline` page provides the JSON editor (save = new version +
+  pointer bump).
+
+**Migration note**: threads created *before* the config-driven upgrade have no
+pin and may not resume correctly after a graph-structure change (their
+checkpoints predate the pinning mechanism). Recreate such threads; new threads
+are pinned automatically on first run.
+
 ## Verification checklist
 
 ```sh
