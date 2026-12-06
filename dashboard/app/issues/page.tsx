@@ -6,7 +6,9 @@ import { StatusBadge } from "@/components/status-badge";
 import { RelativeTime } from "@/components/relative-time";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
-import { IconAlertTriangle, IconPause, IconPlus } from "@/components/icons";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { useToast } from "@/components/toast";
+import { IconAlertTriangle, IconPause, IconPlus, IconTrash } from "@/components/icons";
 
 interface ThreadRow {
   thread_id: string;
@@ -16,6 +18,10 @@ interface ThreadRow {
 }
 
 /** Title if set, else the description's first line, else an em dash. */
+function labelOf(values?: { title?: string; issue?: string }): string {
+  return values?.title?.trim() || values?.issue?.split("\n")[0]?.trim() || "untitled issue";
+}
+
 function IssueLabel({ values }: { values?: { title?: string; issue?: string } }) {
   const text = values?.title?.trim() || values?.issue?.split("\n")[0]?.trim();
   if (!text) return <span className="text-muted-foreground">—</span>;
@@ -57,8 +63,10 @@ function rowStatus(r: ThreadRow): string {
 }
 
 export default function IssuesPage() {
+  const { toast } = useToast();
   const [rows, setRows] = useState<ThreadRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -79,6 +87,28 @@ export default function IssuesPage() {
       window.removeEventListener("focus", onFocus);
     };
   }, [refresh]);
+
+  async function confirmDelete() {
+    const target = deleteTarget;
+    // Close the dialog first; the delete runs behind the refreshed list.
+    setDeleteTarget(null);
+    if (!target) return;
+    try {
+      const res = await fetch(`/api/aegra/threads/${target.thread_id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) throw new Error(`delete failed: ${res.status}`);
+      toast({
+        variant: "success",
+        title: "Issue deleted",
+        description: labelOf(target.values),
+      });
+    } catch (e) {
+      toast({ variant: "error", title: "Delete failed", description: String(e) });
+    } finally {
+      await refresh();
+    }
+  }
 
   const attention = (rows ?? []).filter(
     (r) =>
@@ -183,6 +213,9 @@ export default function IssuesPage() {
                   <th scope="col">Status</th>
                   <th scope="col">Round</th>
                   <th scope="col">Created</th>
+                  <th scope="col">
+                    <span className="visually-hidden">Actions</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -208,6 +241,17 @@ export default function IssuesPage() {
                     <td className="col-created text-xs text-muted-foreground">
                       <RelativeTime iso={r.created_at} />
                     </td>
+                    <td className="col-actions">
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(r)}
+                        aria-label={`Delete issue: ${labelOf(r.values)}`}
+                        title="Delete issue"
+                        className="rounded p-1.5 text-muted-foreground hover:text-danger"
+                      >
+                        <IconTrash size={14} />
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -215,6 +259,20 @@ export default function IssuesPage() {
           </div>
         )}
       </section>
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        destructive
+        title="Delete issue?"
+        description={
+          deleteTarget
+            ? `Permanently delete “${labelOf(deleteTarget.values)}”? The thread, its checkpoints and run history will be gone.`
+            : undefined
+        }
+        confirmLabel="Delete"
+        onConfirm={confirmDelete}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
   );
 }

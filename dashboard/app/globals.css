@@ -280,6 +280,13 @@ textarea:user-invalid {
   border-block-start: 1px solid var(--border);
 }
 
+/* Actions column: narrow, right-aligned on desktop. */
+.table-wrap td.col-actions {
+  inline-size: 1%;
+  white-space: nowrap;
+  text-align: end;
+}
+
 .table-wrap tbody tr:hover th,
 .table-wrap tbody tr:hover td {
   background: color-mix(in oklab, var(--muted) 70%, var(--card));
