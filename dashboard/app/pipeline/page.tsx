@@ -6,34 +6,25 @@ import { useTheme } from "next-themes";
 import { useCallback, useEffect, useState } from "react";
 import {
   DEFAULT_PIPELINE_CONFIG,
-  PLACEHOLDER_KINDS,
   validatePipelineConfig,
   type PipelineConfig,
 } from "@/lib/pipeline";
 import { storePut, storeSearch } from "@/lib/store";
 import { useToast } from "@/components/toast";
-import { ConfirmDialog } from "@/components/confirm-dialog";
+import { VersionDialog } from "@/components/version-dialog";
+import { StageFlow } from "@/components/stage-flow";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
-import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconInfo } from "@/components/icons";
+import { IconAlertTriangle, IconCheckCircle, IconInfo } from "@/components/icons";
 
 const VERSIONS_NS = ["pipeline", "versions"];
 const META_NS = ["pipeline", "meta"];
-
-const KIND_STYLES: Record<string, string> = {
-  plan: "bg-accent/15 text-accent",
-  implement: "bg-muted text-muted-foreground",
-  verify: "bg-muted text-muted-foreground",
-  review: "bg-muted text-muted-foreground",
-  test: "bg-muted text-muted-foreground",
-  gate: "bg-warning/15 text-warning",
-  escalated: "bg-danger/15 text-danger",
-};
 
 export default function PipelinePage() {
   const { toast } = useToast();
   const { resolvedTheme } = useTheme();
   const [config, setConfig] = useState<PipelineConfig | null>(null);
+  const [configs, setConfigs] = useState<Record<string, PipelineConfig>>({});
   const [versions, setVersions] = useState<string[]>([]);
   const [latestVersion, setLatestVersion] = useState<number | null>(null);
   const [draft, setDraft] = useState<string>("");
@@ -41,7 +32,7 @@ export default function PipelinePage() {
   const [busy, setBusy] = useState(false);
   const [storeEmpty, setStoreEmpty] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [rollbackTarget, setRollbackTarget] = useState<string | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -51,6 +42,11 @@ export default function PipelinePage() {
         | undefined;
 
       const versionItems = await storeSearch(VERSIONS_NS);
+      const cfgMap: Record<string, PipelineConfig> = {};
+      for (const item of versionItems) {
+        cfgMap[String(item.key)] = item.value as PipelineConfig;
+      }
+      setConfigs(cfgMap);
       const nums = versionItems
         .map((i) => Number.parseInt(String(i.key).replace(/^v/, ""), 10))
         .filter((n) => Number.isFinite(n))
@@ -150,7 +146,7 @@ export default function PipelinePage() {
       toast({ variant: "error", title: "Failed to switch version", description: String(e) });
     } finally {
       setBusy(false);
-      setRollbackTarget(null);
+      setPreviewTarget(null);
     }
   }
 
@@ -221,33 +217,7 @@ export default function PipelinePage() {
           <h2 id="current-pipeline-heading" className="mb-3 text-xs font-semibold text-muted-foreground">
             Current pipeline (v{config.version})
           </h2>
-          <ol className="stage-flow">
-            {config.stages.map((stage, i) => (
-              <li key={stage.id} className="contents">
-                <span className="stage-chip" data-kind={stage.kind}>
-                  <span className="font-mono text-xs text-muted-foreground">{i + 1}.</span>
-                  <span className="font-medium">{stage.id}</span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-xs font-medium ${KIND_STYLES[stage.kind] ?? ""}`}
-                  >
-                    {stage.kind}
-                    {PLACEHOLDER_KINDS.includes(stage.kind) && " (placeholder)"}
-                  </span>
-                  {stage.gate && (
-                    <span className="text-xs text-muted-foreground">
-                      cap {stage.gate.round_cap ?? 3}
-                      {stage.gate.note_required === false && ", note optional"}
-                    </span>
-                  )}
-                </span>
-                {i < config.stages.length - 1 && (
-                  <span className="stage-arrow" aria-hidden="true">
-                    <IconArrowRight size={14} />
-                  </span>
-                )}
-              </li>
-            ))}
-          </ol>
+          <StageFlow config={config} />
         </section>
       )}
 
@@ -312,7 +282,7 @@ export default function PipelinePage() {
         <section aria-labelledby="versions-heading" className="rounded-lg border border-border bg-card p-4">
           <h2 id="versions-heading" className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
             <IconInfo size={13} />
-            Versions — click to make latest
+            Versions — click to inspect
           </h2>
           <div className="flex flex-wrap gap-2">
             {versions.map((v) => {
@@ -321,14 +291,13 @@ export default function PipelinePage() {
                 <button
                   key={v}
                   type="button"
-                  onClick={() => setRollbackTarget(v)}
-                  disabled={busy || isLatest}
+                  onClick={() => setPreviewTarget(v)}
                   className={`rounded border px-2 py-1 font-mono text-xs ${
                     isLatest
                       ? "border-accent bg-accent/10 text-accent"
                       : "border-border-strong text-muted-foreground hover:text-foreground"
                   }`}
-                  title={isLatest ? "current latest" : `Make ${v} the latest`}
+                  title={isLatest ? "current latest — click to inspect" : `Inspect ${v}`}
                 >
                   {v}
                   {isLatest && " (latest)"}
@@ -339,15 +308,14 @@ export default function PipelinePage() {
         </section>
       )}
 
-      <ConfirmDialog
-        open={rollbackTarget !== null}
-        title={`Make ${rollbackTarget ?? ""} the latest version?`}
-        description="New runs will compile this version. Threads already in flight keep their pinned version."
-        confirmLabel={`Make ${rollbackTarget ?? ""} latest`}
-        onConfirm={() => {
-          if (rollbackTarget) void useVersion(rollbackTarget);
+      <VersionDialog
+        version={previewTarget}
+        config={previewTarget ? (configs[previewTarget] ?? null) : null}
+        isLatest={previewTarget === `v${latestVersion}`}
+        onMakeLatest={() => {
+          if (previewTarget) void useVersion(previewTarget);
         }}
-        onClose={() => setRollbackTarget(null)}
+        onClose={() => setPreviewTarget(null)}
       />
     </div>
   );
