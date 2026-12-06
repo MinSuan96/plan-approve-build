@@ -102,7 +102,7 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
             type="button"
             disabled={busy}
             onClick={() => void decide("continue")}
-            title="One more round at the previous stage — rounds are not reset"
+            title="Go back to the gate — decide again; nothing is re-run"
             className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
           >
             Continue

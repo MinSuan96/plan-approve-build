@@ -61,8 +61,8 @@ def _gate_router(previous_id: str, next_id: str):
 
 def _escalation_router(stages: list[StageConfig]):
     """Routing after the escalation decision point: cancel -> END,
-    continue -> the stage the gate was reviewing (fallback: first),
-    restart -> the first stage."""
+    continue -> BACK TO THE GATE itself (resume the decision; the work stage
+    is not re-run), restart -> the first stage."""
     first = stages[0].id
     ids = {s.id for s in stages}
 
@@ -71,7 +71,11 @@ def _escalation_router(stages: list[StageConfig]):
         if choice == "cancel":
             return END
         if choice == "continue":
-            previous = (state.get("escalation") or {}).get("previous")
+            context = state.get("escalation") or {}
+            gate = context.get("gate")
+            if gate in ids:
+                return gate
+            previous = context.get("previous")
             return previous if previous in ids else first
         return first
 

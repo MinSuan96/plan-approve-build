@@ -117,17 +117,19 @@ def test_escalation_restart_with_rewritten_issue():
     assert "__interrupt__" in result
 
 
-def test_escalation_continue_reruns_previous_without_reset():
+def test_escalation_continue_returns_to_the_gate():
+    """Continue resumes the decision: the pipeline goes back to the gate
+    itself — the work stage is NOT re-run and rounds are unchanged."""
     graph, config = _new_graph("esc-continue")
     result = graph.invoke(_initial(), config)
     assert result["round"] == 1
     graph.invoke(Command(resume={"action": "escalate", "note": None}), config)
-    # Continue = one more round at the gated stage's previous stage (here
-    # test_plan), rounds NOT reset.
     result = graph.invoke(Command(resume={"action": "continue"}), config)
     assert "__interrupt__" in result
-    assert result["round"] == 2
-    assert result["gate"] is None or result["gate"]["action"] == "escalate"
+    intr = result["__interrupt__"][0]
+    assert intr.value["kind"] == "gate1"  # back at the gate
+    assert result["round"] == 1  # no re-plan: the round is unchanged
+    assert result["status"] == "awaiting_gate"
 
 
 def test_escalation_cancel_terminates_as_cancelled():

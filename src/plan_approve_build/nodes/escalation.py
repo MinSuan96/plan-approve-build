@@ -4,8 +4,8 @@ Instead of dead-ending (the old behavior: ``escalated`` was terminal and the
 user could do nothing but delete the thread), the pipeline pauses here and
 asks how to proceed. The decision arrives as ``Command(resume=...)``:
 
-- ``continue`` — one more round at the stage the gate was reviewing, rounds
-  NOT reset (escalation treated as a soft reject);
+- ``continue`` — go BACK TO THE GATE itself: the decision is re-presented
+  without re-running the work stage (nothing is reset);
 - ``restart`` — full pipeline restart from the first stage (rounds, plan,
   gate, feedback reset); optionally carries a rewritten ``issue`` and/or
   ``title`` (the dashboard's edit-issue page collects them);
@@ -62,10 +62,15 @@ def make_escalation_node(first_stage: str):
                 "timeline": [timeline_event("escalated", {"status": "cancelled"})],
             }
 
+        # Continue goes back to the gate, which pauses again: mark the thread
+        # awaiting a decision (the gate node writes no status before its
+        # interrupt — normally the work stage does that). Restart hands off
+        # to the first stage, which sets its own status as it runs.
+        status = "awaiting_gate" if action == "continue" else "running"
         updates: dict = {
-            "status": "running",
+            "status": status,
             "escalation_choice": action,
-            "timeline": [timeline_event("escalated", {"status": "running"})],
+            "timeline": [timeline_event("escalated", {"status": status})],
         }
         if action == "restart":
             updates.update(
