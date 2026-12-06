@@ -40,6 +40,7 @@ export default function ThreadDetailPage() {
   const [acting, setActing] = useState(false);
   const [stages, setStages] = useState<StageConfig[] | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const actingRef = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -55,12 +56,17 @@ export default function ThreadDetailPage() {
     }
   }, [threadId]);
 
-  // Load + poll while a run is in flight (next non-empty, no interrupt).
+  // Load + poll while a run is in flight. The acting ref matters: right after
+  // a gate decision the stale state still carries the old interrupt, which
+  // would otherwise freeze the poller (and the stage indicator) for the whole
+  // reject-loop run.
   useEffect(() => {
     refresh();
     pollRef.current = setInterval(() => {
       setState((cur) => {
-        const running = cur && cur.next.length > 0 && cur.interrupts.length === 0;
+        const running =
+          actingRef.current ||
+          (cur && cur.next.length > 0 && cur.interrupts.length === 0);
         if (running) refresh();
         return cur;
       });
@@ -102,6 +108,7 @@ export default function ThreadDetailPage() {
 
   async function decide(decision: { action: "approve" | "reject"; note: string | null }) {
     setActing(true);
+    actingRef.current = true;
     setError(null);
     const controller = new AbortController();
     try {
@@ -123,6 +130,7 @@ export default function ThreadDetailPage() {
     } finally {
       controller.abort();
       setActing(false);
+      actingRef.current = false;
       await refresh();
     }
   }
@@ -182,17 +190,12 @@ export default function ThreadDetailPage() {
       <p aria-live="polite" className="visually-hidden">
         {acting ? "Running — streaming updates" : ""}
       </p>
-      {acting && (
-        <p className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Spinner label="Pipeline running" size="0.875rem" />
-          Running… (streaming updates)
-        </p>
-      )}
 
       <StageIndicator
         values={values}
         next={state?.next ?? []}
         interrupts={interrupts}
+        acting={acting}
       />
 
       {/* One collapsed panel per pipeline node, labeled by node name; the run
@@ -287,11 +290,32 @@ function StageIndicator({
   values,
   next,
   interrupts,
+  acting,
 }: {
   values: ThreadState["values"];
   next: string[];
   interrupts: ThreadState["interrupts"];
+  acting: boolean;
 }) {
+  const stage = next?.[0];
+
+  if (acting) {
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+        <Spinner label="Pipeline running" size="0.875rem" />
+        <span>
+          {stage && (
+            <>
+              Current stage:{" "}
+              <span className="font-mono text-xs text-foreground">{stage}</span> —{" "}
+            </>
+          )}
+          Running… (streaming updates)
+        </span>
+      </div>
+    );
+  }
+
   if (interrupts.length > 0) {
     const kind = (interrupts[0].value as { kind?: string }).kind ?? "gate";
     return (
@@ -328,7 +352,6 @@ function StageIndicator({
       </div>
     );
   }
-  const stage = next?.[0];
   return (
     <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
       <Spinner label="Pipeline running" size="0.875rem" />
