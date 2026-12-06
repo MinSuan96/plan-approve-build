@@ -29,7 +29,10 @@
   --success-foreground: oklch(100% 0 0);
   --warning: oklch(50% 0.13 70);
   --warning-foreground: oklch(100% 0 0);
-  --danger: oklch(70% 0.19 25);
+  /* Accessible red: dark enough that white text (buttons) and the red itself
+     (error text on white cards) both clear WCAG AA 4.5:1. Tuned by measured
+     contrast, not guesswork. */
+  --danger: oklch(55% 0.22 26);
   --danger-foreground: oklch(100% 0 0);
 
   --scrollbar-thumb: oklch(68% 0.01 255);
