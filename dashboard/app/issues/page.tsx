@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { StatusBadge } from "@/components/status-badge";
+import { STATUS_FILTER_OPTIONS, StatusBadge } from "@/components/status-badge";
 import { RelativeTime } from "@/components/relative-time";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
@@ -84,6 +84,10 @@ export default function IssuesPage() {
   const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
   const [dismissed, setDismissed] = useState<DismissMap>({});
   const [showDismissed, setShowDismissed] = useState(false);
+  // List filters: free-text title search + status. Live client-side (the
+  // rows are already loaded) — no form submission involved.
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
 
   useEffect(() => {
     setDismissed(loadDismissed());
@@ -156,6 +160,20 @@ export default function IssuesPage() {
     (r) => dismissed[r.thread_id] !== undefined && dismissed[r.thread_id] === rowStatus(r),
   ).length;
 
+  const filterActive = search.trim() !== "" || statusFilter !== "all";
+  const filtered = (rows ?? []).filter((r) => {
+    if (statusFilter !== "all" && rowStatus(r) !== statusFilter) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    // Matches the displayed label: title, else the issue's first line.
+    return labelOf(r.values).toLowerCase().includes(q);
+  });
+
+  function clearFilters() {
+    setSearch("");
+    setStatusFilter("all");
+  }
+
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <div className="flex items-center justify-between">
@@ -225,10 +243,61 @@ export default function IssuesPage() {
         </section>
       )}
 
-      <section aria-labelledby="all-threads-heading" className="space-y-2">
-        <h2 id="all-threads-heading" className="text-sm font-semibold text-muted-foreground">
-          All threads ({rows?.length ?? "…"})
+      <section aria-labelledby="all-threads-heading" className="space-y-3">
+        <h2
+          id="all-threads-heading"
+          aria-live="polite"
+          className="text-sm font-semibold text-muted-foreground"
+        >
+          {filterActive
+            ? `Issues (${filtered.length} of ${rows?.length ?? 0})`
+            : `All threads (${rows?.length ?? "…"})`}
         </h2>
+
+        {/* Filter toolbar (live, client-side). <search> wrapper + labeled
+            controls per the forms guide; type="search" gives the native
+            clear affordance. */}
+        <search aria-label="Filter issues" className="flex flex-wrap items-end gap-3">
+          <div className="flex min-w-52 flex-1 flex-col gap-1">
+            <label
+              htmlFor="issue-search"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              Search by title
+            </label>
+            <input
+              id="issue-search"
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter by issue title…"
+              autoComplete="off"
+              spellCheck={false}
+              className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label
+              htmlFor="status-filter"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              Status
+            </label>
+            <select
+              id="status-filter"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+            >
+              <option value="all">All statuses</option>
+              {STATUS_FILTER_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </search>
 
         {rows === null && !error && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
@@ -253,7 +322,22 @@ export default function IssuesPage() {
           />
         )}
 
-        {rows !== null && rows.length > 0 && (
+        {rows !== null && rows.length > 0 && filtered.length === 0 && (
+          <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
+            <p className="text-sm text-muted-foreground">
+              No issues match your filters.
+            </p>
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="mt-2 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
+        {filtered.length > 0 && (
           <div
             className="table-wrap"
             tabIndex={0}
@@ -262,7 +346,7 @@ export default function IssuesPage() {
           >
             <table>
               <caption className="visually-hidden">
-                All pipeline threads with their status, round and creation time
+                Pipeline threads with their status and creation time
               </caption>
               <thead>
                 <tr>
@@ -276,7 +360,7 @@ export default function IssuesPage() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r) => (
+                {filtered.map((r) => (
                   <tr key={r.thread_id}>
                     <th scope="row">
                       <Link

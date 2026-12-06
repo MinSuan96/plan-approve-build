@@ -38,6 +38,16 @@ const UNKNOWN = {
   label: "unknown",
 };
 
+/** Status filter options for the issues list (labels match the badges). */
+export const STATUS_FILTER_OPTIONS: { value: string; label: string }[] = [
+  { value: "planning", label: "planning" },
+  { value: "running", label: "running" },
+  { value: "awaiting_gate", label: "awaiting gate" },
+  { value: "done", label: "done" },
+  { value: "escalated", label: "escalated" },
+  { value: "cancelled", label: "cancelled" },
+];
+
 /**
  * Status pill: icon + text + color (never color alone — WCAG 1.4.1).
  */
