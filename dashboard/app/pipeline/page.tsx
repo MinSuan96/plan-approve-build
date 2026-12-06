@@ -9,7 +9,7 @@ import {
   validatePipelineConfig,
   type PipelineConfig,
 } from "@/lib/pipeline";
-import { storePut, storeSearch } from "@/lib/store";
+import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { useToast } from "@/components/toast";
 import { VersionDialog } from "@/components/version-dialog";
 import { StageFlow } from "@/components/stage-flow";
@@ -19,6 +19,7 @@ import { IconAlertTriangle, IconCheckCircle, IconInfo } from "@/components/icons
 
 const VERSIONS_NS = ["pipeline", "versions"];
 const META_NS = ["pipeline", "meta"];
+const PINS_NS = ["pipeline", "pins"];
 
 export default function PipelinePage() {
   const { toast } = useToast();
@@ -168,6 +169,53 @@ export default function PipelinePage() {
     }
   }
 
+  /**
+   * Permanently delete a stored config version. Guardrails:
+   * - the latest version cannot be deleted (move latest elsewhere first);
+   * - versions pinned by live threads cannot be deleted (their resumes would
+   *   fall back to a different graph mid-flight).
+   */
+  async function deleteVersion(v: string) {
+    const n = Number.parseInt(v.slice(1), 10);
+    if (latestVersion === n) {
+      toast({
+        variant: "error",
+        title: `Cannot delete ${v}`,
+        description: "This is the latest version — move latest elsewhere first.",
+      });
+      return;
+    }
+    try {
+      const pins = await storeSearch(PINS_NS, 500);
+      const tRes = await fetch("/api/aegra/threads/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ metadata: { graph: "pipeline" }, limit: 200 }),
+      });
+      const threads: { thread_id: string }[] = tRes.ok ? await tRes.json() : [];
+      const liveIds = new Set(threads.map((t) => t.thread_id));
+      const pinned = pins.filter(
+        (p) =>
+          liveIds.has(String(p.key)) &&
+          (p.value as { version?: number } | undefined)?.version === n,
+      );
+      if (pinned.length > 0) {
+        toast({
+          variant: "error",
+          title: `Cannot delete ${v}`,
+          description: `${pinned.length} thread(s) are pinned to it — deleting would break their resumes.`,
+        });
+        return;
+      }
+      await storeDelete(VERSIONS_NS, v);
+      toast({ variant: "success", title: `Deleted ${v}` });
+      setPreviewTarget(null);
+      await load();
+    } catch (e) {
+      toast({ variant: "error", title: "Delete failed", description: String(e) });
+    }
+  }
+
   if (loading) {
     return (
       <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
@@ -312,6 +360,10 @@ export default function PipelinePage() {
         version={previewTarget}
         config={previewTarget ? (configs[previewTarget] ?? null) : null}
         isLatest={previewTarget === `v${latestVersion}`}
+        canDelete={previewTarget !== null && previewTarget !== `v${latestVersion}`}
+        onDelete={() =>
+          previewTarget ? deleteVersion(previewTarget) : Promise.resolve()
+        }
         onMakeLatest={() => {
           if (previewTarget) void useVersion(previewTarget);
         }}

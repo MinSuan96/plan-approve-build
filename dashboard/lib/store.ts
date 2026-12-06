@@ -29,3 +29,13 @@ export async function storePut(namespace: string[], key: string, value: unknown)
   });
   if (!res.ok) throw new Error(`store put failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
 }
+
+export async function storeDelete(namespace: string[], key: string): Promise<void> {
+  const res = await fetch("/api/aegra/store/items", {
+    method: "DELETE",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ namespace, key }),
+  });
+  if (!res.ok)
+    throw new Error(`store delete failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+}
