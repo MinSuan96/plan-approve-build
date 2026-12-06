@@ -8,7 +8,13 @@ issue title instead.
 
 from __future__ import annotations
 
+import time
+
+from langchain_core.runnables import RunnableLambda
+
 from plan_approve_build.state import PipelineState
+
+TEST_STAGE_DELAY_SECONDS = 10.0
 
 
 def make_plan_node(*, next_is_gate: bool):
@@ -22,6 +28,8 @@ def make_plan_node(*, next_is_gate: bool):
     def plan(state: PipelineState) -> dict:
         feedback = state.get("feedback")
         rnd = state.get("round", 0) + 1
+
+        time.sleep(TEST_STAGE_DELAY_SECONDS)
 
         lines = [
             "1. Read the issue and locate the affected code.",
@@ -41,4 +49,6 @@ def make_plan_node(*, next_is_gate: bool):
             "feedback": None,
         }
 
-    return plan
+    # Sync body inside a RunnableLambda: sync invokes block the caller; async
+    # invokes run it in a worker thread — the event loop never blocks.
+    return RunnableLambda(plan)

@@ -31,8 +31,10 @@ export default function NewIssuePage() {
       if (!tRes.ok) throw new Error(`thread create failed: ${tRes.status}`);
       const thread = await tRes.json();
 
-      // 2. start the run (waits until it settles — the gate interrupts fast)
-      const rRes = await fetch(`/api/aegra/threads/${thread.thread_id}/runs/wait`, {
+      // 2. start the run in the background and navigate immediately — the
+      //    issue page polls state and shows the stage indicator while it runs
+      //    (runs/wait would block here until the gate interrupts).
+      const rRes = await fetch(`/api/aegra/threads/${thread.thread_id}/runs`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -49,7 +51,7 @@ export default function NewIssuePage() {
         }),
       });
       if (!rRes.ok)
-        throw new Error(`run failed: ${rRes.status} ${(await rRes.text()).slice(0, 200)}`);
+        throw new Error(`run start failed: ${rRes.status} ${(await rRes.text()).slice(0, 200)}`);
 
       router.push(`/issues/${thread.thread_id}`);
     } catch (err) {
@@ -165,7 +167,7 @@ export default function NewIssuePage() {
           className="flex items-center gap-2 rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
         >
           {busy && <Spinner label="Planning" size="0.875rem" />}
-          {busy ? "Planning…" : "Submit issue"}
+          {busy ? "Starting…" : "Submit issue"}
         </button>
       </div>
     </form>

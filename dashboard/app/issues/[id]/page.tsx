@@ -7,7 +7,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { Timeline, type TimelineEntry } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { Spinner } from "@/components/spinner";
-import { IconAlertTriangle, IconCheckCircle } from "@/components/icons";
+import { IconAlertTriangle, IconCheckCircle, IconPause } from "@/components/icons";
 import { storeSearch } from "@/lib/store";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun } from "@/lib/sse";
@@ -189,22 +189,39 @@ export default function ThreadDetailPage() {
         </p>
       )}
 
-      {interrupt ? (
-        <GateCard
-          interruptId={interrupt.id}
-          payload={interrupt.value as { kind?: string; round?: number; plan?: string }}
-          onDecide={decide}
-        />
-      ) : (
-        // One collapsed panel per pipeline node, labeled by node name; the
-        // run activity below stays expanded. Click a header to maximize.
-        (stages ?? FALLBACK_STAGES).map((stage) => (
-          <details key={stage.id} className="rounded-lg border border-border bg-card p-4">
+      <StageIndicator
+        values={values}
+        next={state?.next ?? []}
+        interrupts={interrupts}
+      />
+
+      {/* One collapsed panel per pipeline node, labeled by node name; the run
+          activity below stays expanded. Click a header to maximize. The gate
+          decision UI lives inside the gate panel — the indicator's "Open gate"
+          button expands it. Nothing jumps between pages. */}
+      {(stages ?? FALLBACK_STAGES).map((stage) => {
+        const pending =
+          interrupt !== undefined &&
+          stage.kind === "gate" &&
+          (interrupt.value as { kind?: string }).kind === stage.id;
+        return (
+          <details
+            key={stage.id}
+            id={`panel-${stage.id}`}
+            className={`rounded-lg border bg-card p-4 ${
+              pending ? "border-warning/60" : "border-border"
+            }`}
+          >
             <summary className="cursor-pointer text-sm font-medium">
               <span className="font-mono text-xs text-accent">{stage.id}</span>{" "}
               <span className="text-xs font-normal text-muted-foreground">
                 ({stage.kind})
               </span>
+              {pending && (
+                <span className="ms-2 text-xs font-medium text-warning">
+                  awaiting decision
+                </span>
+              )}
             </summary>
             <div className="mt-2">
               {stage.kind === "plan" &&
@@ -220,7 +237,15 @@ export default function ThreadDetailPage() {
                   <p className="text-sm text-muted-foreground">(no output yet)</p>
                 ))}
               {stage.kind === "gate" &&
-                (values.gate ? (
+                (pending && interrupt ? (
+                  <GateCard
+                    interruptId={interrupt.id}
+                    payload={
+                      interrupt.value as { kind?: string; round?: number; plan?: string }
+                    }
+                    onDecide={decide}
+                  />
+                ) : values.gate ? (
                   <p className="text-sm">
                     decision: <strong>{values.gate.action}</strong>
                     {values.gate.note ? ` — “${values.gate.note}”` : ""}
@@ -235,24 +260,85 @@ export default function ThreadDetailPage() {
               )}
             </div>
           </details>
-        ))
-      )}
+        );
+      })}
 
       <Timeline entries={entries} />
+    </div>
+  );
+}
 
-      {values.status === "done" && (
-        <p className="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-success">
-          <IconCheckCircle size={16} />
-          Approved — pipeline complete.
-        </p>
-      )}
-      {values.status === "escalated" && (
-        <p className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
-          <IconAlertTriangle size={16} />
-          Escalated: the round cap was hit without approval. This issue needs human
-          intervention.
-        </p>
-      )}
+/** Expand a node panel by id and bring it into view (reduced-motion aware). */
+function openNodePanel(id: string) {
+  const el = document.getElementById(`panel-${id}`) as HTMLDetailsElement | null;
+  if (!el) return;
+  el.open = true;
+  el.scrollIntoView({
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    block: "center",
+  });
+}
+
+/**
+ * Current-stage banner: what the pipeline is doing right now, so the page
+ * never needs to swap layouts or "jump" when the gate interrupts.
+ */
+function StageIndicator({
+  values,
+  next,
+  interrupts,
+}: {
+  values: ThreadState["values"];
+  next: string[];
+  interrupts: ThreadState["interrupts"];
+}) {
+  if (interrupts.length > 0) {
+    const kind = (interrupts[0].value as { kind?: string }).kind ?? "gate";
+    return (
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
+        <IconPause size={14} />
+        <span>
+          Current stage: <span className="font-mono text-xs">{kind}</span> — awaiting
+          your decision.
+        </span>
+        <button
+          type="button"
+          onClick={() => openNodePanel(kind)}
+          className="ms-auto rounded border border-warning/60 px-2 py-0.5 text-xs font-medium hover:bg-warning/20"
+        >
+          Open gate
+        </button>
+      </div>
+    );
+  }
+  if (values.status === "done") {
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2 text-sm text-success">
+        <IconCheckCircle size={16} />
+        Pipeline complete.
+      </div>
+    );
+  }
+  if (values.status === "escalated") {
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
+        <IconAlertTriangle size={16} />
+        Escalated: the round cap was hit without approval. This issue needs human
+        intervention.
+      </div>
+    );
+  }
+  const stage = next?.[0];
+  return (
+    <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+      <Spinner label="Pipeline running" size="0.875rem" />
+      <span>
+        Current stage:{" "}
+        <span className="font-mono text-xs text-foreground">
+          {stage ?? values.status ?? "…"}
+        </span>{" "}
+        — running…
+      </span>
     </div>
   );
 }

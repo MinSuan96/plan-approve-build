@@ -20,7 +20,7 @@ from plan_approve_build.state import PipelineState
 STUB_KINDS = ("implement", "verify", "review", "test")
 
 # How long the simulated test stage waits before reporting.
-TEST_STAGE_DELAY_SECONDS = 2.0
+TEST_STAGE_DELAY_SECONDS = 10.0
 
 
 def make_stub_node(kind: str, *, next_is_gate: bool):
