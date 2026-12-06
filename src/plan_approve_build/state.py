@@ -24,6 +24,7 @@ class PipelineState(TypedDict, total=False):
     issue: str  # the issue text, set at thread start
     title: str  # human-readable title for lists/headers (optional; falls back to issue's first line)
     plan: str  # stub plan output
+    test_output: str  # stub test-stage output (see nodes/stubs.py)
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # rejection note fed into the next plan round
     round: int  # plan-stage pass counter (UI/back-compat; loops bounded per-gate)

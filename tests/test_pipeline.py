@@ -4,6 +4,7 @@ Aegra factory's config loading + per-thread version pinning."""
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -44,8 +45,12 @@ def _run(graph_obj, config_dict, resume=None):
 
 def test_default_config_is_the_original_pipeline():
     assert DEFAULT_PIPELINE_CONFIG.version == 1
-    assert [s.id for s in DEFAULT_PIPELINE_CONFIG.stages] == ["plan", "gate1"]
-    assert [s.kind for s in DEFAULT_PIPELINE_CONFIG.stages] == ["plan", "gate"]
+    assert [s.id for s in DEFAULT_PIPELINE_CONFIG.stages] == [
+        "test_plan",
+        "gate1",
+        "test_run",
+    ]
+    assert [s.kind for s in DEFAULT_PIPELINE_CONFIG.stages] == ["plan", "gate", "test"]
     assert DEFAULT_PIPELINE_CONFIG.stages[1].gate.round_cap == 3
     assert DEFAULT_PIPELINE_CONFIG.stages[1].gate.note_required is True
 
@@ -177,7 +182,7 @@ def test_escalated_stage_is_terminal():
 
 def test_default_config_graph_nodes():
     g = build_graph(checkpointer=MemorySaver())
-    assert {"plan", "gate1", "done", "escalated"} <= set(g.nodes)
+    assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)
 
 
 # --------------------------------------------------------------------------
@@ -219,13 +224,13 @@ def _config_v2():
 def test_factory_empty_store_uses_default():
     runtime = _runtime(FakeStore())
     g = asyncio.run(graph({"configurable": {"thread_id": "a"}}, runtime))
-    assert {"plan", "gate1", "done", "escalated"} <= set(g.nodes)
+    assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)
 
 
 def test_factory_no_store_uses_default():
     runtime = SimpleNamespace(store=None)
     g = asyncio.run(graph({"configurable": {"thread_id": "a"}}, runtime))
-    assert {"plan", "gate1"} <= set(g.nodes)
+    assert {"test_plan", "gate1", "test_run"} <= set(g.nodes)
 
 
 def test_factory_uses_latest_and_pins_thread():
@@ -255,8 +260,8 @@ def test_factory_respects_existing_pin_over_newer_latest():
     runtime = _runtime(store)
     g = asyncio.run(graph({"configurable": {"thread_id": "thread-y"}}, runtime))
 
-    # v1 (the original pipeline) — no "build" stage despite v2 being latest.
-    assert {"plan", "gate1", "done", "escalated"} <= set(g.nodes)
+    # v1 (the pinned pipeline) — no "build" stage despite v2 being latest.
+    assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)
     assert "build" not in g.nodes
 
 
@@ -270,3 +275,20 @@ def test_factory_invalid_stored_config_raises():
     runtime = _runtime(store)
     with pytest.raises(Exception):
         asyncio.run(graph({"configurable": {"thread_id": "z"}}, runtime))
+
+
+def test_test_stage_waits_then_reports():
+    """The simulated test stage waits a few seconds, then reports a result."""
+    from plan_approve_build.nodes.stubs import TEST_STAGE_DELAY_SECONDS
+
+    config = PipelineConfig.model_validate(
+        {"version": 1, "stages": [{"id": "t", "kind": "test"}]}
+    )
+    g = build_graph(config=config)  # no checkpointer: plain invoke, no config
+    started = time.monotonic()
+    result = g.invoke(_initial())
+    elapsed = time.monotonic() - started
+    # time.sleep never returns early, so the floor is exact.
+    assert elapsed >= TEST_STAGE_DELAY_SECONDS
+    assert "TEST OK" in result["test_output"]
+    assert result["status"] == "done"

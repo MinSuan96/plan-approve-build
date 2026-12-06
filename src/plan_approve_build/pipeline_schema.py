@@ -68,12 +68,14 @@ class PipelineConfig(BaseModel):
         return self
 
 
-# The built-in default IS the original hardcoded one-gate pipeline:
-#   plan -> gate1 -> (approve: done | reject: loop <=3 rounds, then escalated)
+# The built-in default: a plan stage, a human gate, and a simulated test run.
+#   test_plan -> gate1 -> (approve: test_run -> done | reject: loop back to
+#   test_plan, then escalated once the round cap is hit)
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
     version=1,
     stages=[
-        StageConfig(id="plan", kind="plan"),
+        StageConfig(id="test_plan", kind="plan"),
         StageConfig(id="gate1", kind="gate"),
+        StageConfig(id="test_run", kind="test"),
     ],
 )

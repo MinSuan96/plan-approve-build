@@ -8,6 +8,8 @@ import { Timeline, type TimelineEntry } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle } from "@/components/icons";
+import { storeSearch } from "@/lib/store";
+import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun } from "@/lib/sse";
 
 interface ThreadState {
@@ -15,6 +17,7 @@ interface ThreadState {
     issue?: string;
     title?: string;
     plan?: string;
+    test_output?: string;
     status?: string;
     round?: number;
     gate?: { action: string; note: string | null } | null;
@@ -24,6 +27,9 @@ interface ThreadState {
   interrupts: { id: string; value: Record<string, unknown> }[];
 }
 
+// Shown when the pinned config can't be resolved (empty store, store down).
+const FALLBACK_STAGES: StageConfig[] = [{ id: "plan", kind: "plan" }];
+
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const threadId = params.id;
@@ -32,6 +38,7 @@ export default function ThreadDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [entries, setEntries] = useState<TimelineEntry[]>([]);
   const [acting, setActing] = useState(false);
+  const [stages, setStages] = useState<StageConfig[] | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const refresh = useCallback(async () => {
@@ -62,6 +69,36 @@ export default function ThreadDetailPage() {
       if (pollRef.current) clearInterval(pollRef.current);
     };
   }, [refresh]);
+
+  // The thread's pinned pipeline config: one store search covers pins,
+  // the latest pointer and the version list. Drives the node-name panels.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const items = await storeSearch(["pipeline"], 300);
+        const pin = items.find((i) => i.namespace.includes("pins") && i.key === threadId);
+        const latest = items.find((i) => i.namespace.includes("meta") && i.key === "latest");
+        const version =
+          (pin?.value as { version?: number } | undefined)?.version ??
+          (latest?.value as { version?: number } | undefined)?.version ??
+          null;
+        const item =
+          version != null
+            ? items.find(
+                (i) => i.namespace.includes("versions") && i.key === `v${version}`,
+              )
+            : undefined;
+        const cfg = item?.value as PipelineConfig | undefined;
+        if (!cancelled) setStages(cfg?.stages ?? null);
+      } catch {
+        if (!cancelled) setStages(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [threadId]);
 
   async function decide(decision: { action: "approve" | "reject"; note: string | null }) {
     setActing(true);
@@ -159,19 +196,46 @@ export default function ThreadDetailPage() {
           onDecide={decide}
         />
       ) : (
-        values.plan && (
-          <div className="rounded-lg border border-border bg-card p-4">
-            <h2 className="mb-1 text-xs font-medium text-muted-foreground">Current plan</h2>
-            <Markdown content={values.plan} />
-          </div>
-        )
-      )}
-
-      {values.gate && (
-        <p className="text-xs text-muted-foreground">
-          Last decision: {values.gate.action}
-          {values.gate.note ? ` — “${values.gate.note}”` : ""}
-        </p>
+        // One collapsed panel per pipeline node, labeled by node name; the
+        // run activity below stays expanded. Click a header to maximize.
+        (stages ?? FALLBACK_STAGES).map((stage) => (
+          <details key={stage.id} className="rounded-lg border border-border bg-card p-4">
+            <summary className="cursor-pointer text-sm font-medium">
+              <span className="font-mono text-xs text-accent">{stage.id}</span>{" "}
+              <span className="text-xs font-normal text-muted-foreground">
+                ({stage.kind})
+              </span>
+            </summary>
+            <div className="mt-2">
+              {stage.kind === "plan" &&
+                (values.plan ? (
+                  <Markdown content={values.plan} />
+                ) : (
+                  <p className="text-sm text-muted-foreground">(no plan yet)</p>
+                ))}
+              {stage.kind === "test" &&
+                (values.test_output ? (
+                  <Markdown content={values.test_output} />
+                ) : (
+                  <p className="text-sm text-muted-foreground">(no output yet)</p>
+                ))}
+              {stage.kind === "gate" &&
+                (values.gate ? (
+                  <p className="text-sm">
+                    decision: <strong>{values.gate.action}</strong>
+                    {values.gate.note ? ` — “${values.gate.note}”` : ""}
+                  </p>
+                ) : (
+                  <p className="text-sm text-muted-foreground">(no decision yet)</p>
+                ))}
+              {!["plan", "test", "gate"].includes(stage.kind) && (
+                <p className="text-sm text-muted-foreground">
+                  (placeholder stage — no output yet)
+                </p>
+              )}
+            </div>
+          </details>
+        ))
       )}
 
       <Timeline entries={entries} />
