@@ -188,6 +188,31 @@ def test_escalated_stage_is_terminal():
     assert result["status"] == "escalated"
 
 
+def test_timeline_accumulates_across_reject_loop():
+    """Run activity is checkpointed: every executor appends an event, and the
+    history spans the whole reject loop — not just the latest stream."""
+    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE)
+    result = _run(g, _initial())
+    assert [e["node"] for e in result["timeline"]] == ["plan", "build"]
+    # plan's next stage is work (-> "running"); build's next is the gate
+    # (-> "awaiting_gate") — each node records the status it wrote.
+    assert result["timeline"][0]["delta"]["status"] == "running"
+    assert result["timeline"][1]["delta"]["status"] == "awaiting_gate"
+    assert all(e["at"] for e in result["timeline"])
+
+    # Reject routes back to the stage before the gate ("build"), which reruns
+    # and re-pauses at the gate — the history keeps every hop.
+    result = _run(g, _initial(), resume={"action": "reject", "note": "first"})
+    assert [e["node"] for e in result["timeline"]] == [
+        "plan",
+        "build",
+        "review_gate",
+        "build",
+    ]
+    gate_events = [e for e in result["timeline"] if "gate" in e["delta"]]
+    assert gate_events[0]["delta"]["gate"] == {"action": "reject", "note": "first"}
+
+
 def test_default_config_graph_nodes():
     g = build_graph(checkpointer=MemorySaver())
     assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)

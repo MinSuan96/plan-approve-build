@@ -12,14 +12,16 @@ import time
 
 from langchain_core.runnables import RunnableLambda
 
+from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
 TEST_STAGE_DELAY_SECONDS = 10.0
 
 
-def make_plan_node(*, next_is_gate: bool):
+def make_plan_node(stage_id: str, *, next_is_gate: bool):
     """Build the plan-stage executor.
 
+    ``stage_id`` names this stage in the run-activity timeline;
     ``next_is_gate`` is bound at compile time: the status written after the
     plan completes reflects whether a gate interrupts next ("awaiting_gate")
     or more work follows ("running").
@@ -42,11 +44,13 @@ def make_plan_node(*, next_is_gate: bool):
         # status is checkpointed before the gate node pauses (when a gate
         # follows), so a dashboard reading state mid-wait sees exactly where
         # the issue is.
+        status = "awaiting_gate" if next_is_gate else "running"
         return {
             "plan": "\n".join(lines),
             "round": rnd,
-            "status": "awaiting_gate" if next_is_gate else "running",
+            "status": status,
             "feedback": None,
+            "timeline": [timeline_event(stage_id, {"status": status})],
         }
 
     # Sync body inside a RunnableLambda: sync invokes block the caller; async

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from langgraph.types import interrupt
 
+from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.pipeline_schema import GateSettings
 from plan_approve_build.state import PipelineState
 
@@ -59,10 +60,14 @@ def make_gate_node(
         if action == "reject":
             attempts[stage_id] = attempts.get(stage_id, 0) + 1
 
+        decision_value = {"action": action, "note": note}
         return {
-            "gate": {"action": action, "note": note},
+            "gate": decision_value,
             "feedback": note if action == "reject" else None,
             "gate_attempts": attempts,
+            # After the interrupt: resume replays the node up to the
+            # interrupt, so this append happens exactly once per decision.
+            "timeline": [timeline_event(stage_id, {"gate": decision_value})],
         }
 
     return gate

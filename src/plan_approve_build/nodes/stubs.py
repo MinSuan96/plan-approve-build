@@ -15,6 +15,7 @@ import time
 
 from langchain_core.runnables import RunnableLambda
 
+from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
 STUB_KINDS = ("implement", "verify", "review", "test")
@@ -23,7 +24,11 @@ STUB_KINDS = ("implement", "verify", "review", "test")
 TEST_STAGE_DELAY_SECONDS = 10.0
 
 
-def make_stub_node(kind: str, *, next_is_gate: bool):
+def make_stub_node(stage_id: str, kind: str, *, next_is_gate: bool):
+    """Build a placeholder executor. ``stage_id`` names this stage in the
+    run-activity timeline; ``kind`` selects the simulated behavior."""
+    status = "awaiting_gate" if next_is_gate else "running"
+
     if kind == "test":
 
         def test_run(state: PipelineState) -> dict:
@@ -32,18 +37,22 @@ def make_stub_node(kind: str, *, next_is_gate: bool):
             # it in a worker thread — the event loop never blocks.
             time.sleep(TEST_STAGE_DELAY_SECONDS)
             return {
-                "status": "awaiting_gate" if next_is_gate else "running",
+                "status": status,
                 "test_output": (
                     "TEST OK (stub): 3/3 checks passed after "
                     f"{TEST_STAGE_DELAY_SECONDS:g}s."
                 ),
+                "timeline": [timeline_event(stage_id, {"status": status})],
             }
 
         return RunnableLambda(test_run)
 
     def stub(state: PipelineState) -> dict:
         # TODO(engine-adapter phase): real work per stage kind.
-        return {"status": "awaiting_gate" if next_is_gate else "running"}
+        return {
+            "status": status,
+            "timeline": [timeline_event(stage_id, {"status": status})],
+        }
 
     stub.__name__ = f"{kind}_stub"
     return stub

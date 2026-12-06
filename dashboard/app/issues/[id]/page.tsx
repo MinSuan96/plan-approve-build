@@ -4,7 +4,7 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { GateCard } from "@/components/gate-card";
 import { StatusBadge } from "@/components/status-badge";
-import { Timeline, type TimelineEntry } from "@/components/timeline";
+import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconPause } from "@/components/icons";
@@ -22,6 +22,8 @@ interface ThreadState {
     round?: number;
     gate?: { action: string; note: string | null } | null;
     feedback?: string | null;
+    /** Checkpointed run-activity history (full history, across reloads). */
+    timeline?: { node: string; at?: string; delta: Record<string, unknown> }[];
   };
   next: string[];
   interrupts: { id: string; value: Record<string, unknown> }[];
@@ -36,7 +38,6 @@ export default function ThreadDetailPage() {
 
   const [state, setState] = useState<ThreadState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [entries, setEntries] = useState<TimelineEntry[]>([]);
   const [acting, setActing] = useState(false);
   const [stages, setStages] = useState<StageConfig[] | null>(null);
   const [configName, setConfigName] = useState<string | null>(null);
@@ -151,17 +152,16 @@ export default function ThreadDetailPage() {
     setError(null);
     const controller = new AbortController();
     try {
-      // Live: stream the resumed run so the user sees what happens.
-      for await (const evt of streamRun(
+      // Drain the resumed run's stream: liveness + early error surfacing.
+      // Run activity itself comes from the checkpointed state timeline
+      // (the poller refreshes while ``actingRef`` is set), so the history
+      // survives reloads instead of living only in this browser session.
+      for await (const _evt of streamRun(
         threadId,
         { command: { resume: decision } },
         controller.signal,
       )) {
-        if (evt.event === "updates" && typeof evt.data === "object") {
-          for (const [node, delta] of Object.entries(evt.data as Record<string, unknown>)) {
-            setEntries((prev) => [...prev, { node, delta: (delta ?? {}) as Record<string, unknown> }]);
-          }
-        }
+        // intentionally empty — state polling renders the activity
       }
     } catch (e) {
       // Disconnects are normal for long gate waits — fall back to state poll.
@@ -313,7 +313,7 @@ export default function ThreadDetailPage() {
         );
       })}
 
-      <Timeline entries={entries} />
+      <Timeline entries={state?.values.timeline ?? []} />
     </div>
   );
 }
