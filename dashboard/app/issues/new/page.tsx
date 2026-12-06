@@ -1,10 +1,9 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import { IconAlertTriangle } from "@/components/icons";
-import { Spinner } from "@/components/spinner";
 
 type EditorMode = "write" | "preview";
 
@@ -13,13 +12,16 @@ export default function NewIssuePage() {
   const [title, setTitle] = useState("");
   const [issue, setIssue] = useState("");
   const [mode, setMode] = useState<EditorMode>("write");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Navigation is instantaneous now; this only blocks a double-click from
+  // creating two threads (no busy UI — there is nothing to wait for).
+  const submittingRef = useRef(false);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!issue.trim()) return; // `required` blocks empty natively; belt & braces
-    setBusy(true);
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setError(null);
     try {
       // 1. create the thread
@@ -55,9 +57,9 @@ export default function NewIssuePage() {
 
       router.push(`/issues/${thread.thread_id}`);
     } catch (err) {
+      // Re-arm so a failed submit can be retried.
+      submittingRef.current = false;
       setError(String(err));
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -163,11 +165,9 @@ export default function NewIssuePage() {
         </button>
         <button
           type="submit"
-          disabled={busy}
-          className="flex items-center gap-2 rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+          className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground"
         >
-          {busy && <Spinner label="Planning" size="0.875rem" />}
-          {busy ? "Starting…" : "Submit issue"}
+          Submit issue
         </button>
       </div>
     </form>
