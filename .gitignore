@@ -9,3 +9,6 @@ __pycache__/
 .pytest_cache/
 # Build metadata
 *.egg-info/
+
+# Playwright MCP session artifacts (screenshots, snapshots, console logs)
+.playwright-mcp/
