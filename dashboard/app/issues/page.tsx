@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { STATUS_FILTER_OPTIONS, StatusBadge } from "@/components/status-badge";
 import { RelativeTime } from "@/components/relative-time";
 import { EmptyState } from "@/components/empty-state";
@@ -88,6 +88,11 @@ export default function IssuesPage() {
   // rows are already loaded) — no form submission involved.
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  // Multi-select: thread ids checked in the table (survives filter changes);
+  // bulkDeleteOpen drives the confirm dialog for deleting them together.
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const selectAllRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setDismissed(loadDismissed());
@@ -125,36 +130,38 @@ export default function IssuesPage() {
     };
   }, [refresh]);
 
+  /** Delete one thread + its store side items (pin — else it orphans and
+   * blocks config deletes — plus session-tracking and full-output items).
+   * Side-item cleanup is best-effort; a thread-delete failure propagates. */
+  async function deleteThreadSafely(threadId: string) {
+    const res = await fetch(`/api/aegra/threads/${threadId}`, { method: "DELETE" });
+    if (!res.ok && res.status !== 404) throw new Error(`delete failed: ${res.status}`);
+    try {
+      await storeDelete(["pipeline", "pins"], threadId);
+    } catch {
+      /* best effort */
+    }
+    for (const ns of [["pipeline", "sessions"], ["pipeline", "outputs"]] as const) {
+      try {
+        const items = await storeSearch([...ns], 500);
+        for (const item of items) {
+          if (item.namespace.includes(threadId)) {
+            await storeDelete([...ns], item.key);
+          }
+        }
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+
   async function confirmDelete() {
     const target = deleteTarget;
     // Close the dialog first; the delete runs behind the refreshed list.
     setDeleteTarget(null);
     if (!target) return;
     try {
-      const res = await fetch(`/api/aegra/threads/${target.thread_id}`, {
-        method: "DELETE",
-      });
-      if (!res.ok) throw new Error(`delete failed: ${res.status}`);
-      // Remove the thread's store side items (pin — else it orphans and blocks
-      // config deletes — plus its session-tracking and full-output items).
-      // Best-effort: a failed cleanup never blocks the deletion itself.
-      try {
-        await storeDelete(["pipeline", "pins"], target.thread_id);
-      } catch {
-        /* best effort */
-      }
-      for (const ns of [["pipeline", "sessions"], ["pipeline", "outputs"]] as const) {
-        try {
-          const items = await storeSearch([...ns], 500);
-          for (const item of items) {
-            if (item.namespace.includes(target.thread_id)) {
-              await storeDelete([...ns], item.key);
-            }
-          }
-        } catch {
-          /* best effort */
-        }
-      }
+      await deleteThreadSafely(target.thread_id);
       toast({
         variant: "success",
         title: "Issue deleted",
@@ -165,6 +172,37 @@ export default function IssuesPage() {
     } finally {
       await refresh();
     }
+  }
+
+  /** Delete every selected issue (one dialog, many threads). Failures are
+   * counted and reported; selection clears regardless. */
+  async function confirmBulkDelete() {
+    setBulkDeleteOpen(false);
+    const ids = Array.from(selected);
+    setSelected(new Set());
+    if (ids.length === 0) return;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        await deleteThreadSafely(id);
+      } catch {
+        failed += 1;
+      }
+    }
+    const ok = ids.length - failed;
+    toast(
+      failed > 0
+        ? {
+            variant: "error",
+            title: `Deleted ${ok} of ${ids.length} issue(s)`,
+            description: `${failed} could not be deleted.`,
+          }
+        : {
+            variant: "success",
+            title: `Deleted ${ids.length} issue(s)`,
+          },
+    );
+    await refresh();
   }
 
   // Needs attention: active (waiting / escalated / interrupted) and not
@@ -191,6 +229,57 @@ export default function IssuesPage() {
     setSearch("");
     setStatusFilter("all");
   }
+
+  // --- Multi-select over the filtered rows ---
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((r) => selected.has(r.thread_id));
+  const someFilteredSelected = filtered.some((r) => selected.has(r.thread_id));
+
+  function toggleAll() {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const r of filtered) next.delete(r.thread_id);
+      } else {
+        for (const r of filtered) next.add(r.thread_id);
+      }
+      return next;
+    });
+  }
+
+  function toggleOne(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function clearSelection() {
+    setSelected(new Set());
+  }
+
+  // The header checkbox shows the indeterminate (dash) state when only some
+  // filtered rows are selected — set via the DOM property (no HTML attribute).
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someFilteredSelected && !allFilteredSelected;
+    }
+  }, [someFilteredSelected, allFilteredSelected]);
+
+  // Drop selections whose thread no longer exists (deleted elsewhere) — the
+  // poll would otherwise keep a stale id selected. Returns `prev` unchanged
+  // when nothing was pruned so this never loops.
+  useEffect(() => {
+    if (!rows) return;
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const ids = new Set(rows.map((r) => r.thread_id));
+      const next = new Set([...prev].filter((id) => ids.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [rows]);
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -308,6 +397,37 @@ export default function IssuesPage() {
           </div>
         </search>
 
+        {/* Bulk-action bar: shown while any issue is selected. */}
+        {selected.size > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2"
+          >
+            <span className="text-sm">
+              <span className="font-medium">{selected.size}</span> issue
+              {selected.size === 1 ? "" : "s"} selected
+            </span>
+            <span className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkDeleteOpen(true)}
+                className="flex items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90"
+              >
+                <IconTrash size={12} />
+                Delete {selected.size}
+              </button>
+            </span>
+          </div>
+        )}
+
         {rows === null && !error && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
             <Spinner label="Loading issues" />
@@ -359,6 +479,17 @@ export default function IssuesPage() {
               </caption>
               <thead>
                 <tr>
+                  <th scope="col" className="col-select">
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      checked={allFilteredSelected}
+                      onChange={toggleAll}
+                      aria-label="Select all issues"
+                      title="Select all"
+                      className="col-select-box size-3.5 cursor-pointer align-middle"
+                    />
+                  </th>
                   <th scope="col">Thread</th>
                   <th scope="col">Issue</th>
                   <th scope="col">Status</th>
@@ -371,6 +502,15 @@ export default function IssuesPage() {
               <tbody>
                 {filtered.map((r) => (
                   <tr key={r.thread_id}>
+                    <td className="col-select">
+                      <input
+                        type="checkbox"
+                        checked={selected.has(r.thread_id)}
+                        onChange={() => toggleOne(r.thread_id)}
+                        aria-label={`Select issue: ${labelOf(r.values)}`}
+                        className="col-select-box size-3.5 cursor-pointer align-middle"
+                      />
+                    </td>
                     <th scope="row">
                       <Link
                         href={`/issues/${r.thread_id}`}
@@ -420,6 +560,30 @@ export default function IssuesPage() {
         onConfirm={confirmDelete}
         onClose={() => setDeleteTarget(null)}
       />
+
+      <ConfirmDialog
+        open={bulkDeleteOpen}
+        destructive
+        title={`Delete ${selected.size} issue${selected.size === 1 ? "" : "s"}?`}
+        description="The selected threads, their checkpoints, run history, and pins will be permanently deleted."
+        confirmLabel={`Delete ${selected.size}`}
+        onConfirm={() => void confirmBulkDelete()}
+        onClose={() => setBulkDeleteOpen(false)}
+      >
+        <ul className="mt-3 max-h-56 space-y-1 overflow-y-auto">
+          {(rows ?? [])
+            .filter((r) => selected.has(r.thread_id))
+            .map((r) => (
+              <li
+                key={r.thread_id}
+                className="truncate rounded border border-border-strong px-2.5 py-1.5 text-left text-sm"
+                title={r.thread_id}
+              >
+                {labelOf(r.values)}
+              </li>
+            ))}
+        </ul>
+      </ConfirmDialog>
     </div>
   );
 }

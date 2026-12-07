@@ -290,6 +290,16 @@ textarea:user-invalid {
   text-align: end;
 }
 
+/* Selection column: narrow; the checkbox sits centered. */
+.table-wrap thead th.col-select,
+.table-wrap tbody td.col-select {
+  inline-size: 1%;
+  white-space: nowrap;
+}
+.table-wrap tbody td.col-select {
+  text-align: center;
+}
+
 .table-wrap tbody tr:hover th,
 .table-wrap tbody tr:hover td {
   background: color-mix(in oklab, var(--muted) 70%, var(--card));
@@ -310,10 +320,21 @@ textarea:user-invalid {
   }
 
   .table-wrap tr {
+    position: relative;
     margin-block-end: 0.75rem;
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     overflow: clip;
+  }
+
+  /* The select checkbox floats to the card's top-right corner (the header
+     row — and its select-all — is hidden in the stacked layout). */
+  .table-wrap td.col-select {
+    position: absolute;
+    inset-block-start: 0.5rem;
+    inset-inline-end: 0.75rem;
+    z-index: 3;
+    padding: 0.25rem;
   }
 
   .table-wrap tbody th {
