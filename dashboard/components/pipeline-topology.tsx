@@ -12,6 +12,8 @@ interface PipelineTopologyProps {
   onMove: (index: number, dir: -1 | 1) => void;
   onRemove: (index: number) => void;
   onAdd: () => void;
+  /** Read-only baseline config: no drawer, no reorder/remove/add. */
+  readOnly?: boolean;
 }
 
 /** One-line summary of a stage's configured settings. */
@@ -45,6 +47,7 @@ export function PipelineTopology({
   onMove,
   onRemove,
   onAdd,
+  readOnly = false,
 }: PipelineTopologyProps) {
   return (
     <div className="space-y-1">
@@ -66,9 +69,11 @@ export function PipelineTopology({
                 </span>
                 <button
                   type="button"
-                  onClick={() => onSelect(stage.id)}
+                  onClick={() => {
+                    if (!readOnly) onSelect(stage.id);
+                  }}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                  title={`Edit ${stage.id}`}
+                  title={readOnly ? `${stage.id} (read-only baseline)` : `Edit ${stage.id}`}
                 >
                   <span className="font-mono text-sm font-medium">{stage.id}</span>
                   <span
@@ -82,34 +87,36 @@ export function PipelineTopology({
                     <span className="truncate text-xs text-muted-foreground">{summary}</span>
                   )}
                 </button>
-                <div className="flex shrink-0 items-center gap-1 opacity-60 group-hover:opacity-100">
-                  <button
-                    type="button"
-                    onClick={() => onMove(i, -1)}
-                    disabled={i === 0}
-                    aria-label={`Move ${stage.id} up`}
-                    className="rounded px-1.5 py-0.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
-                  >
-                    ↑
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onMove(i, 1)}
-                    disabled={i === config.stages.length - 1}
-                    aria-label={`Move ${stage.id} down`}
-                    className="rounded px-1.5 py-0.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
-                  >
-                    ↓
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRemove(i)}
-                    aria-label={`Remove ${stage.id}`}
-                    className="rounded px-1.5 py-0.5 text-danger hover:bg-danger/10"
-                  >
-                    <IconTrash size={14} />
-                  </button>
-                </div>
+                {!readOnly && (
+                  <div className="flex shrink-0 items-center gap-1 opacity-60 group-hover:opacity-100">
+                    <button
+                      type="button"
+                      onClick={() => onMove(i, -1)}
+                      disabled={i === 0}
+                      aria-label={`Move ${stage.id} up`}
+                      className="rounded px-1.5 py-0.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onMove(i, 1)}
+                      disabled={i === config.stages.length - 1}
+                      aria-label={`Move ${stage.id} down`}
+                      className="rounded px-1.5 py-0.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-30"
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemove(i)}
+                      aria-label={`Remove ${stage.id}`}
+                      className="rounded px-1.5 py-0.5 text-danger hover:bg-danger/10"
+                    >
+                      <IconTrash size={14} />
+                    </button>
+                  </div>
+                )}
               </div>
               {i < config.stages.length - 1 && (
                 <div className="flex justify-center py-0.5 text-muted-foreground" aria-hidden="true">
@@ -122,20 +129,22 @@ export function PipelineTopology({
           );
         })}
       </ol>
-      <div className="pt-1">
-        <button
-          type="button"
-          onClick={onAdd}
-          className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
-        >
-          + Add node
-        </button>
-        <p className="mt-2 text-xs text-muted-foreground/80">
-          Click a node for its settings (model, prompt, timeout, command…). Automatic loops
-          (CI red / review findings / merge conflicts) bounce back to implement — capped by
-          the loop cap above.
-        </p>
-      </div>
+      {!readOnly && (
+        <div className="pt-1">
+          <button
+            type="button"
+            onClick={onAdd}
+            className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+          >
+            + Add node
+          </button>
+          <p className="mt-2 text-xs text-muted-foreground/80">
+            Click a node for its settings (model, prompt, timeout, command…). Automatic loops
+            (CI red / review findings / merge conflicts) bounce back to implement — capped by
+            the loop cap above.
+          </p>
+        </div>
+      )}
     </div>
   );
 }

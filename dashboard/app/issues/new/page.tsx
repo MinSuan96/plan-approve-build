@@ -117,11 +117,23 @@ export default function NewIssuePage() {
     };
   }, []);
 
+  // Pre-select the default config once known — the selector has no synthetic
+  // "Default" option (one default, named in the list).
+  useEffect(() => {
+    if (!configChoice && defaultName && configNames.includes(defaultName)) {
+      setConfigChoice(defaultName);
+    }
+  }, [configNames, defaultName, configChoice]);
+
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!issue.trim()) return; // `required` blocks empty natively; belt & braces
     if (!repo) {
       setError("Pick a repo for this issue.");
+      return;
+    }
+    if (configNames.length > 0 && !configChoice) {
+      setError("Pick a pipeline config.");
       return;
     }
     if (submittingRef.current) return;
@@ -348,11 +360,14 @@ export default function NewIssuePage() {
           className="rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
         >
           <option value="">
-            {defaultName ? `Default (${defaultName})` : "Default"}
+            {configNames.length > 0
+              ? "Pick a config…"
+              : "Built-in default (no configs in store)"}
           </option>
           {configNames.map((name) => (
             <option key={name} value={name}>
               {name}
+              {name === defaultName ? " (default)" : ""}
             </option>
           ))}
         </select>

@@ -256,6 +256,14 @@ export default function PipelinePage() {
       });
       return;
     }
+    if (config.name === "default" && editingName !== "default") {
+      toast({
+        variant: "error",
+        title: 'Cannot rename into "default"',
+        description: "The default config is the read-only README baseline — duplicate it to customize.",
+      });
+      return;
+    }
     setBusy(true);
     try {
       const isNew = !(config.name in configs);
@@ -427,6 +435,33 @@ export default function PipelinePage() {
     }
   }
 
+  /** Duplicate a config (how you customize the read-only baseline): creates
+   * "<name>-copy" (or -copy-2, ...) as a new editable config. */
+  async function duplicateConfig(name: string) {
+    const src = configs[name];
+    if (!src) return;
+    setBusy(true);
+    try {
+      let copyName = `${name}-copy`;
+      let n = 2;
+      while (copyName in configs) {
+        copyName = `${name}-copy-${n}`;
+        n += 1;
+      }
+      await storePut(CONFIGS_NS, copyName, { ...src, name: copyName });
+      toast({
+        variant: "success",
+        title: `Duplicated as "${copyName}"`,
+        description: "The copy is fully editable; the baseline stays read-only.",
+      });
+      await load(copyName);
+    } catch (e) {
+      toast({ variant: "error", title: "Duplicate failed", description: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function seedDefault() {
     setBusy(true);
     try {
@@ -459,8 +494,11 @@ export default function PipelinePage() {
 
   const isEditingDefault = editingName !== null && editingName === defaultName;
   const canDeleteEditing = editingName !== null && !isEditingDefault;
+  // The config named "default" IS the README pipeline: a read-only baseline
+  // (view-only; duplicate to customize). Deletion was already guarded.
+  const readOnly = editingName === "default";
   const drawerStage =
-    drawerIndex != null && draft ? draft.stages[drawerIndex] ?? null : null;
+    drawerIndex != null && draft && !readOnly ? draft.stages[drawerIndex] ?? null : null;
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -558,7 +596,11 @@ export default function PipelinePage() {
                       ? "border-accent bg-accent/10 text-accent"
                       : "border-border-strong text-muted-foreground hover:text-foreground"
                   }`}
-                  title={isDefault ? "default config — click to edit" : `Edit ${name}`}
+                  title={
+                    isDefault
+                      ? "default config — read-only README baseline"
+                      : `Edit ${name}`
+                  }
                 >
                   {name}
                   {isDefault && " (default)"}
@@ -617,8 +659,9 @@ export default function PipelinePage() {
                   value={draft.max_rounds ?? ""}
                   onChange={(e) => onMaxRoundsChange(e.target.value)}
                   placeholder="3"
+                  disabled={readOnly}
                   title="Automatic retry rounds (verify red / review findings / merge conflicts) before escalation. Empty = 3."
-                  className="w-14 rounded border border-border-strong bg-background px-1.5 py-1 text-xs focus:border-accent focus:outline-none"
+                  className="w-14 rounded border border-border-strong bg-background px-1.5 py-1 text-xs focus:border-accent focus:outline-none disabled:opacity-60"
                 />
               </label>
             </div>
@@ -635,6 +678,7 @@ export default function PipelinePage() {
               onMove={onMove}
               onRemove={onRemove}
               onAdd={onAdd}
+              readOnly={readOnly}
             />
           ) : (
             <div className="overflow-hidden rounded-lg border border-border">
@@ -645,6 +689,7 @@ export default function PipelinePage() {
                 onChange={onJsonChange}
                 basicSetup={{ lineNumbers: true }}
                 theme={resolvedTheme === "dark" ? "dark" : "light"}
+                readOnly={readOnly}
               />
             </div>
           )}
@@ -671,7 +716,21 @@ export default function PipelinePage() {
 
           {/* Actions */}
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {confirmDelete && editingName !== null ? (
+            {readOnly ? (
+              <>
+                <span className="text-xs text-muted-foreground">
+                  Read-only baseline — the README pipeline. Duplicate it to customize.
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void duplicateConfig("default")}
+                  className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+                >
+                  Duplicate
+                </button>
+              </>
+            ) : confirmDelete && editingName !== null ? (
               <>
                 <span className="text-sm text-danger">Delete {editingName} permanently?</span>
                 <button
