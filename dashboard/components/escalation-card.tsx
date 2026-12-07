@@ -80,7 +80,12 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
 
-  const loadModels = useCallback(async () => {
+  // Loads the dev server's model list. Auto-runs once when the card opens
+  // (the effect below); a transient failure (store/API hiccup) is retried
+  // once automatically so a momentary blip never forces a manual Reload —
+  // the Reload button stays only as a manual fallback. A hard failure (no
+  // dev server configured) surfaces the error instead of retrying.
+  const loadModels = useCallback(async (attempt = 0) => {
     setModelsLoading(true);
     setModelsError(null);
     try {
@@ -97,20 +102,25 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
         body: JSON.stringify({ url: v.url, password: v.password ?? "" }),
       });
       if (!res.ok) {
-        setModelsError(`model list unavailable: ${(await res.text()).slice(0, 120)}`);
-        return;
+        throw new Error(`model list unavailable: ${(await res.text()).slice(0, 120)}`);
       }
       const data = (await res.json()) as {
         models?: { providerID: string; id: string; name?: string }[];
       };
       setModels(data.models ?? []);
     } catch (e) {
+      if (attempt < 1) {
+        // Transient — retry once after a short pause, no user action needed.
+        await new Promise((r) => setTimeout(r, 800));
+        return loadModels(attempt + 1);
+      }
       setModelsError(String(e));
     } finally {
       setModelsLoading(false);
     }
   }, []);
 
+  // Auto-load once when the card opens.
   useEffect(() => {
     void loadModels();
   }, [loadModels]);
