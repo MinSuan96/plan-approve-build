@@ -397,37 +397,6 @@ export default function IssuesPage() {
           </div>
         </search>
 
-        {/* Bulk-action bar: shown while any issue is selected. */}
-        {selected.size > 0 && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2"
-          >
-            <span className="text-sm">
-              <span className="font-medium">{selected.size}</span> issue
-              {selected.size === 1 ? "" : "s"} selected
-            </span>
-            <span className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={clearSelection}
-                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
-              >
-                Clear
-              </button>
-              <button
-                type="button"
-                onClick={() => setBulkDeleteOpen(true)}
-                className="flex items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90"
-              >
-                <IconTrash size={12} />
-                Delete {selected.size}
-              </button>
-            </span>
-          </div>
-        )}
-
         {rows === null && !error && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
             <Spinner label="Loading issues" />
@@ -543,6 +512,38 @@ export default function IssuesPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Bulk-action bar: shown while any issue is selected, below the
+            table so the selection stays in view while scrolling it. */}
+        {selected.size > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2"
+          >
+            <span className="text-sm">
+              <span className="font-medium">{selected.size}</span> issue
+              {selected.size === 1 ? "" : "s"} selected
+            </span>
+            <span className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={() => setBulkDeleteOpen(true)}
+                className="flex items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90"
+              >
+                <IconTrash size={12} />
+                Delete {selected.size}
+              </button>
+            </span>
           </div>
         )}
       </section>
