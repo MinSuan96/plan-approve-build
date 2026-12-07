@@ -1,9 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Markdown } from "./markdown";
 import { IconAlertTriangle } from "./icons";
-import { storeSearch } from "@/lib/store";
+import { CuratedModelSelect } from "./model-select";
 
 export type EscalationAction = "continue" | "restart" | "cancel";
 
@@ -62,8 +62,9 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
  * - edit issue & restart: opens the issue editor (create page, edit mode);
  * - cancel: soft-close the issue (history kept, out of attention).
  *
- * The model picker mirrors the settings page's (dev server's model list) but
- * loads automatically. Cancel gets its own confirm step — no nested modals.
+ * The model picker offers the models curated in Settings (a store read — the
+ * thread page calls no model APIs), like the repo picker. Cancel gets its own
+ * confirm step — no nested modals.
  */
 export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: EscalationCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false);
@@ -72,58 +73,10 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
   // Retry settings: model override (applies to continue & restart — the
   // dashboard rewrites the thread's pinned config) and feedback (continue
   // only — the retried node consumes state.feedback like a gate-reject note).
+  // The model picker offers the models curated in Settings (a store read —
+  // the thread page calls no model APIs).
   const [model, setModel] = useState("");
   const [feedback, setFeedback] = useState("");
-  // Model list: the dev server's models, auto-loaded (settings-page picker
-  // parity, minus the manual "Load models" click).
-  const [models, setModels] = useState<{ providerID: string; id: string; name?: string }[]>([]);
-  const [modelsLoading, setModelsLoading] = useState(false);
-  const [modelsError, setModelsError] = useState<string | null>(null);
-
-  // Loads the dev server's model list. Auto-runs once when the card opens
-  // (the effect below); a transient failure (store/API hiccup) is retried
-  // once automatically so a momentary blip never forces a manual Reload —
-  // the Reload button stays only as a manual fallback. A hard failure (no
-  // dev server configured) surfaces the error instead of retrying.
-  const loadModels = useCallback(async (attempt = 0) => {
-    setModelsLoading(true);
-    setModelsError(null);
-    try {
-      const items = await storeSearch(["pipeline", "servers"], 10);
-      const dev = items.find((i) => i.key === "dev");
-      const v = (dev?.value ?? {}) as { url?: string; password?: string };
-      if (!v.url) {
-        setModelsError("no dev server configured");
-        return;
-      }
-      const res = await fetch("/api/servers/models", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ url: v.url, password: v.password ?? "" }),
-      });
-      if (!res.ok) {
-        throw new Error(`model list unavailable: ${(await res.text()).slice(0, 120)}`);
-      }
-      const data = (await res.json()) as {
-        models?: { providerID: string; id: string; name?: string }[];
-      };
-      setModels(data.models ?? []);
-    } catch (e) {
-      if (attempt < 1) {
-        // Transient — retry once after a short pause, no user action needed.
-        await new Promise((r) => setTimeout(r, 800));
-        return loadModels(attempt + 1);
-      }
-      setModelsError(String(e));
-    } finally {
-      setModelsLoading(false);
-    }
-  }, []);
-
-  // Auto-load once when the card opens.
-  useEffect(() => {
-    void loadModels();
-  }, [loadModels]);
 
   async function decide(action: EscalationAction, issue?: string) {
     setBusy(true);
@@ -187,44 +140,7 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
           >
             Model for the retry
           </label>
-          <div className="flex gap-2">
-            <select
-              id="esc-model"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              disabled={modelsLoading}
-              className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 font-mono text-xs focus:border-accent focus:outline-none disabled:opacity-60"
-            >
-              <option value="">
-                {modelsLoading
-                  ? "Loading models…"
-                  : models.length > 0
-                    ? "Keep current config"
-                    : modelsError
-                      ? "No list loaded"
-                      : "Keep current config"}
-              </option>
-              {models.map((m) => (
-                <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
-                  {m.name ? `${m.name} — ${m.providerID}/${m.id}` : `${m.providerID}/${m.id}`}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => void loadModels()}
-              disabled={modelsLoading}
-              className="shrink-0 rounded border border-border-strong px-2 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
-              title="Reload the model list from the dev server"
-            >
-              Reload
-            </button>
-          </div>
-          {modelsError && (
-            <p role="alert" className="mt-1 text-xs text-danger">
-              {modelsError}
-            </p>
-          )}
+          <CuratedModelSelect id="esc-model" value={model} onChange={setModel} disabled={busy} />
           <p className="mt-1 text-xs text-muted-foreground">
             Applied to the agent stages of this issue&apos;s config (continue &amp;
             restart); the retried session is recreated on it.

@@ -176,6 +176,11 @@ export default function SettingsPage() {
   const [repoSelection, setRepoSelection] = useState<string[]>([]);
   const [repoOptionsError, setRepoOptionsError] = useState<string | null>(null);
 
+  // Issue-model-picker curation: the checked subset of the dev server's model
+  // list (stored in pipeline/meta -> models). The gate + escalation cards on
+  // the thread pages read ONLY this subset — no model API calls there.
+  const [modelSelection, setModelSelection] = useState<string[]>([]);
+
   // Default model + default timeout
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultTimeout, setDefaultTimeout] = useState("");
@@ -235,6 +240,16 @@ export default function SettingsPage() {
       const reposItem = metaItems.find((i) => i.key === "repos");
       const savedNames = (reposItem?.value as { names?: string[] } | undefined)?.names;
       setRepoSelection(Array.isArray(savedNames) ? savedNames : []);
+
+      // Saved model-picker selection (pruned against the dev server's list
+      // once that loads — see the effect below).
+      const modelsItem = metaItems.find((i) => i.key === "models");
+      const savedModels = (modelsItem?.value as { models?: unknown } | undefined)?.models;
+      setModelSelection(
+        Array.isArray(savedModels)
+          ? savedModels.filter((m): m is string => typeof m === "string")
+          : [],
+      );
 
       const metaItem = metaItems.find((i) => i.key === "default_model");
       const mv = metaItem?.value as { model?: string } | undefined;
@@ -314,6 +329,30 @@ export default function SettingsPage() {
   useEffect(() => {
     void loadRepoOptions();
   }, [loadRepoOptions]);
+
+  // The dev server's model list loads once on mount (once the dev server is
+  // known): THIS settings page is the only place that calls the model API —
+  // the gate/escalation cards read the curated selection from the store.
+  useEffect(() => {
+    if (configured.dev) void loadModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [configured.dev]);
+
+  // A curated model the dev server no longer offers is dropped from the
+  // selection (and the saved list) — the user picks again.
+  useEffect(() => {
+    if (models.length === 0) return;
+    const ids = new Set(models.map((m) => `${m.providerID}/${m.id}`));
+    setModelSelection((prev) => {
+      const pruned = prev.filter((m) => ids.has(m));
+      if (pruned.length !== prev.length) {
+        // Persist the pruned list so the thread pages never offer a model
+        // the server no longer has (fire-and-forget; idempotent).
+        void storePut(META_NS, "models", { models: pruned }).catch(() => {});
+      }
+      return pruned;
+    });
+  }, [models, modelSelection]);
 
   // -- server actions -----------------------------------------------------
 
@@ -441,6 +480,28 @@ export default function SettingsPage() {
     setRepoSelection((sel) =>
       sel.includes(name) ? sel.filter((n) => n !== name) : [...sel, name],
     );
+  }
+
+  function toggleModel(id: string) {
+    setModelSelection((sel) =>
+      sel.includes(id) ? sel.filter((m) => m !== id) : [...sel, id],
+    );
+  }
+
+  async function saveModelSelection() {
+    setBusy(true);
+    try {
+      await storePut(META_NS, "models", { models: modelSelection });
+      toast({
+        variant: "success",
+        title: "Model picker saved",
+        description: `${modelSelection.length} model(s) will show up on the gate and escalation cards.`,
+      });
+    } catch (e) {
+      toast({ variant: "error", title: "Save failed", description: String(e) });
+    } finally {
+      setBusy(false);
+    }
   }
 
   // -- default model -----------------------------------------------------------
@@ -752,6 +813,87 @@ export default function SettingsPage() {
             </button>
             <span className="text-xs text-muted-foreground">
               {repoSelection.length} selected
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Section: which models the gate/escalation cards offer */}
+      <section aria-labelledby="models-picker-heading" className="space-y-3">
+        <h2
+          id="models-picker-heading"
+          className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
+        >
+          <IconInfo size={13} />
+          Issue model picker
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          Which models the thread pages offer when changing the model at a gate
+          or retrying an escalation. The thread pages read this selection and
+          call no model APIs — this page loads the dev server&apos;s list once
+          (the only model-API call in the dashboard). A curated model the server
+          no longer offers is dropped automatically; pick a replacement.
+        </p>
+        <div className="rounded-lg border border-border bg-card p-4">
+          {modelsError && (
+            <p className="mb-2 flex items-center gap-1.5 text-sm text-danger" role="alert">
+              <IconAlertTriangle size={13} />
+              {modelsError}
+            </p>
+          )}
+          {modelsLoading ? (
+            <p className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Spinner label="Loading model list" size="0.875rem" />
+              Loading model list from the dev server…
+            </p>
+          ) : models.length > 0 ? (
+            <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
+              {models.map((m) => {
+                const id = `${m.providerID}/${m.id}`;
+                return (
+                  <label
+                    key={id}
+                    className="flex items-center gap-2 rounded px-2 py-1 text-sm hover:bg-accent/5"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={modelSelection.includes(id)}
+                      onChange={() => toggleModel(id)}
+                    />
+                    <span className="font-mono text-xs">{id}</span>
+                    {m.name && (
+                      <span className="text-xs text-muted-foreground">{m.name}</span>
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+          ) : (
+            !modelsError && (
+              <p className="text-sm text-muted-foreground">
+                No model list loaded — save the dev server, then Reload list.
+              </p>
+            )
+          )}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void saveModelSelection()}
+              disabled={busy}
+              className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+            >
+              Save selection
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadModels()}
+              disabled={modelsLoading}
+              className="rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-60"
+            >
+              Reload list
+            </button>
+            <span className="text-xs text-muted-foreground">
+              {modelSelection.length} selected
             </span>
           </div>
         </div>

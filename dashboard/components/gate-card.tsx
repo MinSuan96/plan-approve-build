@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { IconAlertTriangle } from "./icons";
+import { CuratedModelSelect } from "./model-select";
 
 interface InterruptPayload {
   kind?: string;
@@ -22,7 +23,13 @@ export type GateAction =
 interface GateCardProps {
   interruptId: string;
   payload: InterruptPayload;
-  onDecide: (decision: { action: GateAction; note: string | null }) => Promise<void>;
+  /** `model` (a curated provider/model-id) rewrites the issue's pinned config
+   * before the decision resumes — the next agent stages run on it. */
+  onDecide: (decision: {
+    action: GateAction;
+    note: string | null;
+    model?: string;
+  }) => Promise<void>;
 }
 
 /**
@@ -39,6 +46,7 @@ interface GateCardProps {
  */
 export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
   const [note, setNote] = useState("");
+  const [model, setModel] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const release = payload.release === true;
@@ -51,10 +59,17 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
     setBusy(true);
     setError(null);
     try {
-      await onDecide({ action, note: note.trim() || null });
+      await onDecide({
+        action,
+        note: note.trim() || null,
+        model: model.trim() || undefined,
+      });
       // The gate re-pauses for the next round with the same card mounted —
-      // clear the note so the next rejection starts from an empty field.
+      // clear the note so the next rejection starts from an empty field. The
+      // model reset is safe too: a chosen model was already written to the
+      // issue's pinned config, so "Keep current config" now means it.
       setNote("");
+      setModel("");
     } catch (e) {
       // Keep the note on failure so the decision can be retried.
       setError(String(e));
@@ -96,6 +111,16 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
             {error}
           </p>
         )}
+        <div>
+          <label htmlFor="gate-model" className="mb-1 block text-xs font-medium text-muted-foreground">
+            Model for the next stages
+          </label>
+          <CuratedModelSelect id="gate-model" value={model} onChange={setModel} disabled={busy} />
+          <p className="mt-1 text-xs text-muted-foreground">
+            Optional: rewrites this issue&apos;s config — the agent stages that
+            run after this gate use it (sessions recreate on a new model).
+          </p>
+        </div>
         <div className="flex flex-wrap gap-2">
           {release ? (
             <>

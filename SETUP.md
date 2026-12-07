@@ -159,7 +159,10 @@ Store layout (namespace → key):
 | `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
 | `pipeline/meta` | `default_timeout` | `{"seconds": n}` — default wait cap for agent stages whose `work.timeout` is unset |
 | `pipeline/meta` | `default_shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) whose `work.timeout` is unset |
+| `pipeline/meta` | `repos` | `{"names": [...]}` — the repos curated on Settings → Issue picker repos; the new-issue page reads only this selection (no repo APIs there) |
+| `pipeline/meta` | `models` | `{"models": ["provider/model-id", ...]}` — the models curated on Settings → Issue model picker; the gate + escalation cards' model pickers read only this list (the settings page is the only place that calls the model API) |
 | `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item; the graph state keeps only the truncated tail — the dashboard's "view full output" reads this back). OpenCode's shell-output API returns ~64KB pages; the client follows its `cursor` to collect the complete output (collection cap 4MB, store cap ~2MB with a `truncated` marker) |
+| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` — the session id an agent stage created, recorded the moment it exists so the Stop button can interrupt a session whose run was cancelled before the id reached the graph state |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` — the workspace is the folder repos live in; an issue picks its repo from it (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
