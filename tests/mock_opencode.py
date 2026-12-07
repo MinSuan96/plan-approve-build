@@ -97,6 +97,7 @@ class MockOpenCode:
                 "responses": [],
                 "env": {},
                 "directory": location.get("directory"),
+                "model": body.get("model"),  # Model.Ref or None (server default)
             }
             return self._json({"data": {"id": sid, "projectID": self.project_id}})
         m = re.fullmatch(r"/api/session/([^/]+)", path)

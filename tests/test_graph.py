@@ -413,6 +413,126 @@ def test_merge_conflict_recovery_after_resolution():
 
 
 # --------------------------------------------------------------------------
+# Node config knobs: default model, prompt overrides, max_rounds
+# --------------------------------------------------------------------------
+
+
+def test_default_model_applies_when_stage_has_no_model():
+    """services.default_model (pipeline/meta -> default_model) is used when
+    the stage's work.model is unset."""
+    services, mock, gh = mock_services()
+    services.default_model = "opencode/hy4-flash-free"
+    g = build_graph(config=_minimal_config(), services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "dm"}})
+    session = mock.sessions[result["sessions"]["plan"]]
+    assert session["model"] == {"providerID": "opencode", "id": "hy4-flash-free"}
+
+
+def test_stage_model_overrides_the_default():
+    services, mock, gh = mock_services()
+    services.default_model = "opencode/hy4-flash-free"
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "plan", "kind": "plan", "work": {"model": "strata/qwen4"}},
+                {"id": "g", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "dm2"}})
+    session = mock.sessions[result["sessions"]["plan"]]
+    assert session["model"] == {"providerID": "strata", "id": "qwen4"}
+
+
+def test_no_model_anywhere_sends_no_ref():
+    services, mock, gh = mock_services()
+    g = build_graph(config=_minimal_config(), services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "dm3"}})
+    session = mock.sessions[result["sessions"]["plan"]]
+    assert session["model"] is None  # server default
+
+
+def test_prompt_override_replaces_the_template():
+    """work.prompt wins over the hardcoded template; its variables still
+    interpolate."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {
+                    "id": "plan",
+                    "kind": "plan",
+                    "work": {"prompt": "CUSTOM: plan this — {issue}"},
+                },
+                {"id": "g", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "po"}})
+    prompts = mock.prompts_for(result["sessions"]["plan"])
+    assert prompts[0] == f"CUSTOM: plan this — {ISSUE}"
+    assert "PLANNING stage" not in prompts[0]
+
+
+def test_prompt_override_with_stray_braces_is_used_verbatim():
+    """A JSON example with unescaped braces would crash str.format — the
+    override degrades to the raw text instead of failing the stage."""
+    services, mock, gh = mock_services()
+    raw = 'reply with {"ok": true} for {issue}'
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "plan", "kind": "plan", "work": {"prompt": raw}},
+                {"id": "g", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "po2"}})
+    prompts = mock.prompts_for(result["sessions"]["plan"])
+    assert prompts[0] == raw  # verbatim, no interpolation, no crash
+
+
+def test_max_rounds_config_caps_the_verify_loop():
+    """Config-level max_rounds replaces the built-in 3-round cap: with 1, the
+    first verify failure escalates (implement ran exactly once)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "capped",
+            "max_rounds": 1,
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "verify", "kind": "verify"},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    mock.shell_handler = (
+        lambda cmd, cwd: (1, "FAIL: tests failed") if "make test" in cmd else None
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "mr"}}
+    g.invoke(_initial(), cfg)
+    result = g.invoke(Command(resume={"action": "approve", "note": None}), cfg)
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "verify_failed"
+    assert result["verify_status"] == "fail_capped"
+    assert result["attempts"]["implement"] == 1  # default cap would be 3
+    assert result["attempts"]["verify"] == 1
+
+
+# --------------------------------------------------------------------------
 # Hard failures + worktree/branch mechanics
 # --------------------------------------------------------------------------
 

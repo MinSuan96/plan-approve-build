@@ -5,6 +5,9 @@ Round 1: the agent pushes the branch and opens the PR via the GitHub API
 node then finds the PR deterministically by branch (no parsing the agent's
 prose). On gate-4 merge conflicts the SAME session is resumed to resolve
 them (round 2+): merge the base in, fix conflicts, re-run tests, push.
+
+``work.prompt`` overrides the PR-CREATION prompt only — conflict resolution
+keeps the built-in CONFLICT template (it's an internal recovery prompt).
 """
 
 from __future__ import annotations
@@ -88,7 +91,9 @@ def make_pr_node(
         review_summary = "clean" if not findings else f"{len(findings)} findings addressed"
         test_summary = "see test report" if state.get("test_output") else "not run"
 
-        prompt = prompts.PR.format(
+        prompt = prompts.render(
+            work.prompt,
+            prompts.PR,
             issue=state.get("issue", ""),
             plan=state.get("plan", ""),
             branch=branch,

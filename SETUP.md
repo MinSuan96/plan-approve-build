@@ -156,6 +156,7 @@ Store layout (namespace → key):
 | --- | --- | --- |
 | `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
 | `pipeline/meta` | `default` | `{"name": "<config>"}` pointer |
+| `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "repo_directory", "base_branch"}` |
 | `pipeline/github` | `config` | `{"owner", "repo", "token"}` — the release flow (PR merge, conflict checks) |
@@ -182,18 +183,26 @@ Rules:
   its approve actions are `merge` / `merge_and_deploy`, it must be preceded by
   a `pr` stage and followed by a `deploy` stage; only one per pipeline.
   Automatic loops (CI red / review findings → implement, merge conflict → pr)
-  are capped at `MAX_ROUNDS` (3) and then escalate. Escalation hands the
+  are capped (3 rounds by default; override per config with `max_rounds`) and
+  then escalate. Escalation hands the
   issue to the built-in decision point: continue (retry the triggering
   node/gate), restart (full reset), restart with a rewritten issue, or cancel
   (`cancelled` status, history kept). Config validation lives in
   `pipeline_schema.py` (pydantic); invalid configs fail the run loudly.
 - **Work settings**: work stages take an optional `work` object — `model`
-  (`"provider/model-id"`), `command` (verify/deploy/test), `cwd`, `timeout`,
+  (`"provider/model-id"`; unset = the default model, then the server default),
+  `prompt` (agent stages: override the hardcoded prompt template — variables
+  like `{issue}`/`{diff}` still interpolate; dropping a contract variable
+  changes what the agent sees), `command` (verify/deploy/test), `cwd`,
+  `timeout` (all work stages — agent wait cap / shell command timeout),
   `reviewers` (review), `server` (`testing`/`production`, deploy target),
   `base` (pr). Only the fields valid for the stage's kind are allowed.
-- Configs are edited in place under their name (store API `PUT /store/items`,
-  or the dashboard's `/pipeline` page). Deleting is guarded: the default config
-  and configs pinned by live threads can't be deleted.
+  Config-level `max_rounds` overrides the 3-round cap on the automatic loops.
+- Configs are edited on the dashboard's `/pipeline` page: a **topology view**
+  (the node chain — add/remove/reorder, click a node for its settings drawer)
+  plus an "Edit JSON" mode for everything else (store API `PUT /store/items`
+  works too). Deleting is guarded: the default config and configs pinned by
+  live threads can't be deleted.
 
 ## 5a. OpenCode integration
 
@@ -211,6 +220,10 @@ with the server password). The stage kind fixes the server role:
   feedback/error/findings as a new prompt). Session ids live in
   `state.sessions`; per-stage attempt counters in `state.attempts` bound the
   automatic loops.
+- **Default model**: agent stages resolve their model as
+  `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
+  Settings page) → the server's own default. The stage's prompt comes from
+  `work.prompt` if set, otherwise the hardcoded template in `nodes/prompts.py`.
 - **Permissions**: per-session rulesets — reviewers are read-only (edits and
   shell denied), plan/test deny edits, `.env` reads denied for read-only
   stages. The GitHub token reaches the PR agent via the session environment
@@ -228,9 +241,14 @@ with the server password). The stage kind fixes the server role:
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
 layer: issues list with a "needs your attention" section, markdown issue entry
 (with a per-issue pipeline-config picker), thread detail with the gate card
-(approve / reject-with-required-note) and live SSE run timeline, and a pipeline
-page managing named configs (JSON editor, set default, guarded delete,
-legacy-version migration).
+(approve / reject-with-required-note) and live SSE run timeline, a pipeline
+page managing named configs (topology view of the node chain with a per-node
+settings drawer — model, prompt override, timeout, commands — plus an
+"Edit JSON" mode, set default, guarded delete, legacy-version migration, and
+a config-level loop cap), and a settings page for the infrastructure config
+(OpenCode servers per role with test-connection, GitHub owner/repo/token with
+test-connection, and the default model with a "load models" list from the dev
+server).
 
 The UI follows the Modern Web Guidance skill: native `<dialog>` confirmations
 (issue deletion), `popover`-based toasts with `ariaNotify()` announcements,

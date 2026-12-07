@@ -38,7 +38,7 @@ from plan_approve_build.nodes.review import make_review_node
 from plan_approve_build.nodes.test import make_test_node
 from plan_approve_build.nodes.verify import make_verify_node
 from plan_approve_build.pipeline_schema import WORK_KINDS, PipelineConfig, StageConfig, WorkSettings
-from plan_approve_build.state import PipelineState
+from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
 
 # -- routing helpers -------------------------------------------------------------
@@ -179,7 +179,13 @@ def _escalation_router(stages: list[StageConfig]):
 # -- executor factory ----------------------------------------------------------------
 
 
-def _executor_for(index: int, stage: StageConfig, stages: list[StageConfig], services):
+def _executor_for(
+    index: int,
+    stage: StageConfig,
+    stages: list[StageConfig],
+    services,
+    max_rounds: int,
+):
     next_stage = stages[index + 1] if index + 1 < len(stages) else None
     next_is_gate = next_stage is not None and next_stage.kind == "gate"
     work = stage.work or WorkSettings()
@@ -193,12 +199,14 @@ def _executor_for(index: int, stage: StageConfig, stages: list[StageConfig], ser
             stage.id, services, work,
             next_is_gate=next_is_gate,
             bounce_target=_bounce_target(stages, index),
+            max_rounds=max_rounds,
         )
     if stage.kind == "review":
         return make_review_node(
             stage.id, services, work,
             next_is_gate=next_is_gate,
             bounce_target=_bounce_target(stages, index),
+            max_rounds=max_rounds,
         )
     if stage.kind == "test":
         return make_test_node(stage.id, services, work, next_is_gate=next_is_gate)
@@ -220,6 +228,8 @@ def _executor_for(index: int, stage: StageConfig, stages: list[StageConfig], ser
 def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     stages = config.stages
     builder = StateGraph(PipelineState)
+    # Config-level cap on automatic retry rounds (unset -> the built-in 3).
+    max_rounds = config.max_rounds or MAX_ROUNDS
 
     # The release merge node exists when a release gate is present.
     release_index = next(
@@ -229,10 +239,10 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     merge_pr_stage: str | None = None
     if release_index is not None:
         merge_pr_stage = _find_pr_stage(stages, release_index)
-        builder.add_node("merge", make_merge_node(services, merge_pr_stage))
+        builder.add_node("merge", make_merge_node(services, merge_pr_stage, max_rounds))
 
     for index, stage in enumerate(stages):
-        builder.add_node(stage.id, _executor_for(index, stage, stages, services))
+        builder.add_node(stage.id, _executor_for(index, stage, stages, services, max_rounds))
     builder.add_node("done", done)
     # The built-in "escalated" node is the escalation DECISION point (not
     # terminal): it interrupts, and the router below picks the target from

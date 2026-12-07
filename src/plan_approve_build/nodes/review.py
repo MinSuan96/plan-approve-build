@@ -37,6 +37,7 @@ def make_review_node(
     *,
     next_is_gate: bool,
     bounce_target: str,
+    max_rounds: int = MAX_ROUNDS,
 ) -> RunnableLambda:
     def review(state: PipelineState, config: dict) -> dict:
         thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
@@ -57,7 +58,9 @@ def make_review_node(
             diff = f"(diff unavailable: {tail(diff, 500)})"
         diff = tail(diff, DIFF_TRUNCATE_CHARS)
 
-        prompt = prompts.REVIEW.format(
+        prompt = prompts.render(
+            work.prompt,
+            prompts.REVIEW,
             issue=state.get("issue", ""),
             plan=state.get("plan", ""),
             branch=state.get("branch", ""),
@@ -82,6 +85,7 @@ def make_review_node(
                         directory=worktree,
                         permissions=permissions_for("review"),
                         session_key=key,
+                        timeout=float(work.timeout) if work.timeout else None,
                     )
 
                 return fn
@@ -103,7 +107,7 @@ def make_review_node(
         attempts = bump_attempts(state, stage_id)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
         dirty = len(all_findings) > 0
-        capped = dirty and bounce_attempts >= MAX_ROUNDS
+        capped = dirty and bounce_attempts >= max_rounds
 
         if not dirty:
             review_status = "clean"

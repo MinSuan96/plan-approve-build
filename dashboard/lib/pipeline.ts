@@ -22,13 +22,17 @@ export interface GateSettings {
 }
 
 export interface WorkSettings {
-  /** "provider/model-id" — agent stages only. */
+  /** "provider/model-id" — agent stages only. Unset = the default model
+   * (pipeline/meta -> default_model), then the server default. */
   model?: string | { providerID?: string; id?: string };
+  /** Agent stages: prompt override — replaces the hardcoded template.
+   * Variables ({issue}, {diff}, ...) still interpolate when present. */
+  prompt?: string;
   /** verify: CI command; deploy: deploy command; test: boot command. */
   command?: string;
   /** verify/deploy: working directory. */
   cwd?: string;
-  /** verify/deploy/test: seconds. */
+  /** All work stages: seconds (agent stages: wait cap; shell: command timeout). */
   timeout?: number;
   /** review: parallel reviewer count. */
   reviewers?: number;
@@ -48,13 +52,16 @@ export interface StageConfig {
 export interface PipelineConfig {
   name: string;
   stages: StageConfig[];
+  /** Config-level cap on automatic retry rounds (verify red / review findings
+   * / merge conflicts). Unset = the built-in 3. */
+  max_rounds?: number;
 }
 
 export const RESERVED_IDS = ["done", "escalated", "merge"];
-const STAGE_ID_PATTERN = /^[a-z][a-z0-9_]*$/;
+export const STAGE_ID_PATTERN = /^[a-z][a-z0-9_]*$/;
 // Config names: lowercase, start with a letter, dashes/underscores allowed.
 const CONFIG_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/;
-const STAGE_KINDS: StageKind[] = [
+export const STAGE_KINDS: StageKind[] = [
   "plan",
   "implement",
   "verify",
@@ -68,12 +75,12 @@ const STAGE_KINDS: StageKind[] = [
 
 // Which work-setting fields each kind may set (mirrors the Python validator).
 const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
-  plan: ["model"],
-  implement: ["model"],
+  plan: ["model", "prompt", "timeout"],
+  implement: ["model", "prompt", "timeout"],
   verify: ["command", "cwd", "timeout"],
-  review: ["model", "reviewers"],
-  test: ["model", "command", "timeout"],
-  pr: ["model", "base"],
+  review: ["model", "prompt", "timeout", "reviewers"],
+  test: ["model", "prompt", "command", "timeout"],
+  pr: ["model", "prompt", "timeout", "base"],
   deploy: ["command", "cwd", "timeout", "server"],
 };
 
@@ -93,6 +100,15 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
     errors.push(
       `name must match ${CONFIG_NAME_PATTERN.source} (lowercase, dashes/underscores)`,
     );
+  }
+  if (
+    config.max_rounds !== undefined &&
+    config.max_rounds !== null &&
+    (typeof config.max_rounds !== "number" ||
+      !Number.isInteger(config.max_rounds) ||
+      config.max_rounds < 1)
+  ) {
+    errors.push("max_rounds must be an integer >= 1");
   }
   if (!Array.isArray(config.stages)) {
     errors.push("stages must be a non-empty array");

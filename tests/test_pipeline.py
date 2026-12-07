@@ -164,6 +164,21 @@ def test_default_config_is_the_full_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan", "work": {"reviewers": 2}}, {"id": "g", "kind": "gate"}]},
             "cannot set work settings",
         ),
+        # prompt override is agent-stage only (verify is plain CI)
+        (
+            {"name": "c", "stages": [{"id": "v", "kind": "verify", "work": {"prompt": "x"}}]},
+            "cannot set work settings",
+        ),
+        # prompt override is agent-stage only (deploy runs a command)
+        (
+            {"name": "c", "stages": [{"id": "d", "kind": "deploy", "work": {"prompt": "x"}}]},
+            "cannot set work settings",
+        ),
+        # max_rounds must be a positive integer
+        (
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}], "max_rounds": 0},
+            "max_rounds",
+        ),
     ],
 )
 def test_invalid_configs_rejected(config_dict, match):
@@ -185,6 +200,32 @@ def test_work_settings_valid_per_kind():
     assert config.stages[0].work.command == "make ci"
     assert config.stages[1].work.reviewers == 3
     assert config.stages[2].work.server == "testing"
+
+
+def test_work_settings_new_knobs_valid_per_kind():
+    """prompt + timeout on every agent stage; max_rounds at config level."""
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "p", "kind": "plan", "work": {"prompt": "do it", "timeout": 90}},
+                {"id": "i", "kind": "implement", "work": {"prompt": "go", "timeout": 300}},
+                {"id": "r", "kind": "review", "work": {"prompt": "review", "timeout": 60}},
+                {"id": "t", "kind": "test", "work": {"prompt": "boot", "timeout": 120}},
+                {"id": "pr", "kind": "pr", "work": {"prompt": "open pr", "timeout": 120}},
+            ],
+            "max_rounds": 5,
+        }
+    )
+    assert config.stages[0].work.prompt == "do it"
+    assert config.stages[0].work.timeout == 90
+    assert config.stages[4].work.prompt == "open pr"
+    assert config.max_rounds == 5
+    # unset max_rounds stays None (-> the built-in cap at compile time)
+    plain = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "p", "kind": "plan"}]}
+    )
+    assert plain.max_rounds is None
 
 
 def test_gate_settings_defaults():
@@ -380,6 +421,21 @@ def test_services_empty_store():
     services = asyncio.run(PipelineServices.from_store(FakeStore(), "anonymous"))
     assert not services.registry
     assert services.github is None
+
+
+def test_services_load_default_model():
+    """pipeline/meta -> default_model ({"model": ...}) becomes the services'
+    default model; blank/absent entries stay unset."""
+    store = FakeStore(
+        {
+            (_ns(("pipeline", "meta")), "default_model"): {"model": "opencode/hy4-flash-free"},
+        }
+    )
+    services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
+    assert services.default_model == "opencode/hy4-flash-free"
+
+    blank = FakeStore({(_ns(("pipeline", "meta")), "default_model"): {"model": "   "}})
+    assert asyncio.run(PipelineServices.from_store(blank, "anonymous")).default_model is None
 
 
 # --------------------------------------------------------------------------

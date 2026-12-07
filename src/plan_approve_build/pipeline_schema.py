@@ -43,13 +43,16 @@ CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 
 # Which ``work`` settings fields each kind may set (the rest must stay unset —
 # a misconfigured stage fails loudly at config validation, not at run time).
+# ``prompt`` overrides the stage's hardcoded prompt template (variables like
+# {issue}/{diff} are still interpolated when present — see prompts.render);
+# ``timeout`` bounds an agent stage's wait (shell stages: the command itself).
 _WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
-    "plan": frozenset({"model"}),
-    "implement": frozenset({"model"}),
+    "plan": frozenset({"model", "prompt", "timeout"}),
+    "implement": frozenset({"model", "prompt", "timeout"}),
     "verify": frozenset({"command", "cwd", "timeout"}),
-    "review": frozenset({"model", "reviewers"}),
-    "test": frozenset({"model", "command", "timeout"}),
-    "pr": frozenset({"model", "base"}),
+    "review": frozenset({"model", "prompt", "timeout", "reviewers"}),
+    "test": frozenset({"model", "prompt", "command", "timeout"}),
+    "pr": frozenset({"model", "prompt", "timeout", "base"}),
     "deploy": frozenset({"command", "cwd", "timeout", "server"}),
 }
 
@@ -78,8 +81,14 @@ class WorkSettings(BaseModel):
     stage's kind may be set (validated against ``_WORK_FIELDS_BY_KIND``)."""
 
     # Agent stages (plan/implement/review/test/pr): model override
-    # ("provider/model-id" or {"providerID", "id"}); unset = server default.
+    # ("provider/model-id" or {"providerID", "id"}); unset = the default model
+    # (pipeline/meta -> default_model), then the server default.
     model: str | dict | None = None
+    # Agent stages: prompt override — replaces the hardcoded template.
+    # Variables ({issue}, {diff}, ...) are still interpolated when present;
+    # an override that drops them changes what the agent sees (review: the
+    # verdict contract must be kept or reviews fail safe to "findings").
+    prompt: str | None = None
     # verify: the CI command (default "make test"); deploy: the deploy
     # command (placeholder until configured); test: the boot command (unset =
     # the agent works out how to boot the system from the repo).
@@ -87,7 +96,8 @@ class WorkSettings(BaseModel):
     # verify/deploy: working directory (default: the issue worktree on dev,
     # the server's directory elsewhere).
     cwd: str | None = None
-    # verify/deploy/test: how long the step may take, seconds.
+    # All work stages: how long the step may take, seconds (agent stages:
+    # the wait-for-idle cap; shell stages: the command timeout).
     timeout: int | None = Field(default=None, ge=1)
     # review: how many parallel read-only reviewers (default 1).
     reviewers: int | None = Field(default=None, ge=1)
@@ -133,6 +143,9 @@ class StageConfig(BaseModel):
 class PipelineConfig(BaseModel):
     name: str = Field(pattern=CONFIG_NAME_PATTERN)
     stages: list[StageConfig] = Field(min_length=1)
+    # Config-level cap on automatic retry rounds (verify red / review findings
+    # / merge conflicts bounce back to implement/pr). Unset = MAX_ROUNDS (3).
+    max_rounds: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _validate(self) -> "PipelineConfig":

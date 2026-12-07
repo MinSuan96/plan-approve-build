@@ -9,19 +9,30 @@ import {
   NEW_CONFIG_TEMPLATE,
   validatePipelineConfig,
   type PipelineConfig,
+  type StageConfig,
 } from "@/lib/pipeline";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { useToast } from "@/components/toast";
-import { StageFlow } from "@/components/stage-flow";
+import { PipelineTopology } from "@/components/pipeline-topology";
+import { NodeDrawer, type ModelOption } from "@/components/node-drawer";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconInfo } from "@/components/icons";
 
 const CONFIGS_NS = ["pipeline", "configs"]; // key: config name
-const META_NS = ["pipeline", "meta"]; // key "default" -> {name}
+const META_NS = ["pipeline", "meta"]; // key "default" -> {name}; "default_model" -> model ref
 const PINS_NS = ["pipeline", "pins"]; // key: thread_id -> {name, config?}
+const SERVERS_NS = ["pipeline", "servers"]; // key: role -> ServerInfo (for the model list)
 // Legacy (version-number era) namespaces — read for migration + old pins.
 const VERSIONS_NS = ["pipeline", "versions"];
+
+/** A unique stage id for a newly added node (node1, node2, ...). */
+function nextNodeId(stages: StageConfig[]): string {
+  const taken = new Set(stages.map((s) => s.id));
+  let n = 1;
+  while (taken.has(`node${n}`)) n += 1;
+  return `node${n}`;
+}
 
 export default function PipelinePage() {
   const { toast } = useToast();
@@ -32,13 +43,21 @@ export default function PipelinePage() {
   const [legacyKeys, setLegacyKeys] = useState<string[]>([]);
   // The config open in the editor; null means "new config" (unsaved draft).
   const [editingName, setEditingName] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  // Draft as an object (topology edits mutate it); the JSON editor keeps its
+  // own text and applies it back when valid.
+  const [draft, setDraft] = useState<PipelineConfig | null>(null);
+  const [mode, setMode] = useState<"topology" | "json">("topology");
+  const [jsonText, setJsonText] = useState("");
   const [validation, setValidation] = useState<{ ok: boolean; errors: string[] } | null>(
     null,
   );
+  const [drawerIndex, setDrawerIndex] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  // Model list for the node drawer's model field (best-effort from the dev
+  // server; free text works without it).
+  const [models, setModels] = useState<ModelOption[]>([]);
 
   const load = useCallback(
     async (prefer?: string | null) => {
@@ -68,7 +87,10 @@ export default function PipelinePage() {
         const target =
           (prefer && cfgMap[prefer] ? prefer : null) ?? defName ?? sorted[0] ?? null;
         setEditingName(target);
-        setDraft(target ? JSON.stringify(cfgMap[target], null, 2) : "");
+        setDraft(target ? cfgMap[target] : null);
+        setJsonText(target ? JSON.stringify(cfgMap[target], null, 2) : "");
+        setValidation(null);
+        setDrawerIndex(null);
         setConfirmDelete(false);
       } catch (e) {
         toast({
@@ -84,39 +106,149 @@ export default function PipelinePage() {
   );
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
-  function validateDraft() {
-    let parsed: unknown;
+  // Best-effort model list from the dev server (for the drawer's model field).
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const items = await storeSearch(SERVERS_NS, 10);
+        const dev = items.find((i) => i.key === "dev");
+        const v = (dev?.value ?? {}) as { url?: string; password?: string };
+        if (!v.url || cancelled) return;
+        const res = await fetch("/api/servers/models", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ url: v.url, password: v.password ?? "" }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { models?: ModelOption[] };
+        if (!cancelled) setModels(data.models ?? []);
+      } catch {
+        // free-text model input still works
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // -- mode switching ---------------------------------------------------------
+
+  function switchMode(next: "topology" | "json") {
+    if (next === mode) return;
+    if (next === "json") {
+      setJsonText(draft ? JSON.stringify(draft, null, 2) : "");
+      setMode("json");
+      return;
+    }
+    // Back to topology: apply the JSON text when it parses and validates, so
+    // edits made there are not silently dropped.
     try {
-      parsed = JSON.parse(draft);
+      const parsed = JSON.parse(jsonText);
+      const result = validatePipelineConfig(parsed);
+      setValidation(result);
+      if (result.ok) setDraft(parsed as PipelineConfig);
+    } catch {
+      // invalid JSON: keep the last valid draft; the error is already shown
+    }
+    setMode("topology");
+  }
+
+  function onJsonChange(text: string) {
+    setJsonText(text);
+    try {
+      const parsed = JSON.parse(text);
+      const result = validatePipelineConfig(parsed);
+      setValidation(result);
+      if (result.ok) setDraft(parsed as PipelineConfig);
     } catch (e) {
       setValidation({ ok: false, errors: [`Invalid JSON: ${e}`] });
-      return null;
     }
-    const result = validatePipelineConfig(parsed);
-    setValidation(result);
-    return result.ok ? (parsed as PipelineConfig) : null;
   }
 
-  function selectConfig(name: string) {
-    setEditingName(name);
-    setDraft(JSON.stringify(configs[name], null, 2));
+  // -- topology edits (mutate the draft object) ---------------------------------
+
+  function mutateDraft(fn: (cfg: PipelineConfig) => PipelineConfig) {
+    setDraft((d) => (d ? fn(d) : d));
     setValidation(null);
-    setConfirmDelete(false);
   }
 
-  function startNewConfig() {
-    setEditingName(null);
-    setDraft(JSON.stringify(NEW_CONFIG_TEMPLATE, null, 2));
-    setValidation(null);
-    setConfirmDelete(false);
+  function onMove(index: number, dir: -1 | 1) {
+    mutateDraft((cfg) => {
+      const stages = [...cfg.stages];
+      const target = index + dir;
+      if (target < 0 || target >= stages.length) return cfg;
+      [stages[index], stages[target]] = [stages[target], stages[index]];
+      return { ...cfg, stages };
+    });
+  }
+
+  function onRemove(index: number) {
+    mutateDraft((cfg) => ({
+      ...cfg,
+      stages: cfg.stages.filter((_, i) => i !== index),
+    }));
+    setDrawerIndex(null);
+  }
+
+  function onAdd() {
+    mutateDraft((cfg) => {
+      const stages = [...cfg.stages];
+      // Insert before a trailing 'escalated' node (it must stay last).
+      const at = stages[stages.length - 1]?.kind === "escalated" ? stages.length - 1 : stages.length;
+      stages.splice(at, 0, { id: nextNodeId(stages), kind: "plan" });
+      return { ...cfg, stages };
+    });
+  }
+
+  function onDrawerSave(stage: StageConfig) {
+    if (drawerIndex == null) return;
+    mutateDraft((cfg) => {
+      const stages = [...cfg.stages];
+      stages[drawerIndex] = stage;
+      return { ...cfg, stages };
+    });
+    setDrawerIndex(null);
+  }
+
+  function onMaxRoundsChange(value: string) {
+    mutateDraft((cfg) => {
+      const n = Number(value);
+      return { ...cfg, max_rounds: value.trim() !== "" && Number.isInteger(n) && n >= 1 ? n : undefined };
+    });
+  }
+
+  // -- save / validate -----------------------------------------------------------
+
+  /** The config the Save/Validate buttons act on: the parsed JSON text in
+   * JSON mode, the draft object in topology mode. */
+  function currentConfig(): { config: PipelineConfig | null; errors: string[] } {
+    if (mode === "json") {
+      try {
+        const parsed = JSON.parse(jsonText);
+        const result = validatePipelineConfig(parsed);
+        return { config: result.ok ? (parsed as PipelineConfig) : null, errors: result.errors };
+      } catch (e) {
+        return { config: null, errors: [`Invalid JSON: ${e}`] };
+      }
+    }
+    if (!draft) return { config: null, errors: ["No config loaded"] };
+    const result = validatePipelineConfig(draft);
+    return { config: result.ok ? draft : null, errors: result.errors };
+  }
+
+  function validateDraft() {
+    const { errors } = currentConfig();
+    setValidation({ ok: errors.length === 0, errors });
   }
 
   async function save() {
-    const parsed = validateDraft();
-    if (!parsed) {
+    const { config, errors } = currentConfig();
+    if (!config) {
+      setValidation({ ok: false, errors });
       toast({
         variant: "error",
         title: "Config is not valid",
@@ -126,24 +258,42 @@ export default function PipelinePage() {
     }
     setBusy(true);
     try {
-      const isNew = !(parsed.name in configs);
-      // Saving writes under the draft's name: existing name overwrites in
+      const isNew = !(config.name in configs);
+      // Saving writes under the config's name: existing name overwrites in
       // place, a different name creates a new config (the old one stays).
-      await storePut(CONFIGS_NS, parsed.name, parsed);
+      await storePut(CONFIGS_NS, config.name, config);
       toast({
         variant: "success",
-        title: isNew ? `Created "${parsed.name}"` : `Saved "${parsed.name}"`,
+        title: isNew ? `Created "${config.name}"` : `Saved "${config.name}"`,
         description: isNew
           ? "Pick it on the new-issue page, or make it the default."
           : "Threads already running keep their pinned snapshot.",
       });
       setValidation(null);
-      await load(parsed.name);
+      await load(config.name);
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
     } finally {
       setBusy(false);
     }
+  }
+
+  function selectConfig(name: string) {
+    setEditingName(name);
+    setDraft(configs[name]);
+    setJsonText(JSON.stringify(configs[name], null, 2));
+    setValidation(null);
+    setDrawerIndex(null);
+    setConfirmDelete(false);
+  }
+
+  function startNewConfig() {
+    setEditingName(null);
+    setDraft(NEW_CONFIG_TEMPLATE);
+    setJsonText(JSON.stringify(NEW_CONFIG_TEMPLATE, null, 2));
+    setValidation(null);
+    setDrawerIndex(null);
+    setConfirmDelete(false);
   }
 
   async function setDefault(name: string) {
@@ -307,17 +457,10 @@ export default function PipelinePage() {
   const storeEmpty = names.length === 0 && legacyKeys.length === 0;
   const needsMigration = names.length === 0 && legacyKeys.length > 0;
 
-  // Live preview: parse the draft so new-config drafts preview too.
-  let preview: PipelineConfig | null = null;
-  try {
-    const parsed = JSON.parse(draft);
-    if (validatePipelineConfig(parsed).ok) preview = parsed as PipelineConfig;
-  } catch {
-    // invalid JSON — no preview
-  }
-
   const isEditingDefault = editingName !== null && editingName === defaultName;
   const canDeleteEditing = editingName !== null && !isEditingDefault;
+  const drawerStage =
+    drawerIndex != null && draft ? draft.stages[drawerIndex] ?? null : null;
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -426,34 +569,111 @@ export default function PipelinePage() {
         </section>
       )}
 
-      {/* Preview of the config being edited */}
-      {preview && (
-        <section
-          aria-labelledby="preview-heading"
-          className="rounded-lg border border-border bg-card p-4"
-        >
-          <h2
-            id="preview-heading"
-            className="mb-3 text-xs font-semibold text-muted-foreground"
-          >
-            Pipeline preview{editingName ? ` — ${editingName}` : " (new)"}
-          </h2>
-          <StageFlow config={preview} />
-        </section>
-      )}
+      {/* Editor: topology (primary) + JSON (advanced) */}
+      {draft && (
+        <section aria-labelledby="editor-heading" className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="editor-heading" className="text-xs font-semibold text-muted-foreground">
+              {editingName !== null ? `Editing: ${editingName}` : "New config"}
+            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Mode toggle */}
+              <div
+                role="group"
+                aria-label="Editor mode"
+                className="flex overflow-hidden rounded border border-border-strong"
+              >
+                <button
+                  type="button"
+                  onClick={() => switchMode("topology")}
+                  aria-pressed={mode === "topology"}
+                  className={`px-2.5 py-1 text-xs ${
+                    mode === "topology"
+                      ? "bg-accent/15 font-medium text-accent"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  Topology
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode("json")}
+                  aria-pressed={mode === "json"}
+                  className={`px-2.5 py-1 text-xs ${
+                    mode === "json"
+                      ? "bg-accent/15 font-medium text-accent"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  Edit JSON
+                </button>
+              </div>
+              {/* Config-level loop cap */}
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                Loop cap
+                <input
+                  type="number"
+                  min={1}
+                  value={draft.max_rounds ?? ""}
+                  onChange={(e) => onMaxRoundsChange(e.target.value)}
+                  placeholder="3"
+                  title="Automatic retry rounds (verify red / review findings / merge conflicts) before escalation. Empty = 3."
+                  className="w-14 rounded border border-border-strong bg-background px-1.5 py-1 text-xs focus:border-accent focus:outline-none"
+                />
+              </label>
+            </div>
+          </div>
 
-      {/* Editor */}
-      <section aria-labelledby="editor-heading" className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 id="editor-heading" className="text-xs font-semibold text-muted-foreground">
-            {editingName !== null ? `Editing: ${editingName}` : "New config"}
-          </h2>
-          <div className="flex flex-wrap items-center gap-2">
+          {mode === "topology" ? (
+            <PipelineTopology
+              config={draft}
+              selectedId={drawerIndex != null ? draft.stages[drawerIndex]?.id ?? null : null}
+              onSelect={(id) => {
+                const idx = draft.stages.findIndex((s) => s.id === id);
+                setDrawerIndex(idx >= 0 ? idx : null);
+              }}
+              onMove={onMove}
+              onRemove={onRemove}
+              onAdd={onAdd}
+            />
+          ) : (
+            <div className="overflow-hidden rounded-lg border border-border">
+              <CodeMirror
+                value={jsonText}
+                height="380px"
+                extensions={[json()]}
+                onChange={onJsonChange}
+                basicSetup={{ lineNumbers: true }}
+                theme={resolvedTheme === "dark" ? "dark" : "light"}
+              />
+            </div>
+          )}
+
+          {validation && !validation.ok && (
+            <ul
+              role="alert"
+              className="space-y-1 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
+            >
+              {validation.errors.map((err, i) => (
+                <li key={i} className="flex items-center gap-1.5">
+                  <IconAlertTriangle size={13} />
+                  {err}
+                </li>
+              ))}
+            </ul>
+          )}
+          {validation?.ok && (
+            <p className="flex items-center gap-1.5 text-sm text-success">
+              <IconCheckCircle size={14} />
+              Config is valid.
+            </p>
+          )}
+
+          {/* Actions */}
+          <div className="flex flex-wrap items-center justify-end gap-2">
             {confirmDelete && editingName !== null ? (
               <>
-                <span className="text-sm text-danger">
-                  Delete {editingName} permanently?
-                </span>
+                <span className="text-sm text-danger">Delete {editingName} permanently?</span>
                 <button
                   type="button"
                   onClick={() => setConfirmDelete(false)}
@@ -463,8 +683,8 @@ export default function PipelinePage() {
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
                   onClick={() => void deleteConfig(editingName)}
+                  disabled={busy}
                   className="rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground disabled:opacity-60"
                 >
                   {busy ? "Deleting…" : `Delete ${editingName}`}
@@ -500,8 +720,8 @@ export default function PipelinePage() {
                 </button>
                 <button
                   type="button"
-                  onClick={save}
-                  disabled={busy || !draft.trim()}
+                  onClick={() => void save()}
+                  disabled={busy}
                   className="flex items-center gap-1.5 rounded bg-accent px-2.5 py-1 text-xs font-medium text-accent-foreground disabled:opacity-60"
                 >
                   {busy && <Spinner label="Saving" size="0.75rem" />}
@@ -510,37 +730,19 @@ export default function PipelinePage() {
               </>
             )}
           </div>
-        </div>
-        <div className="overflow-hidden rounded-lg border border-border">
-          <CodeMirror
-            value={draft}
-            height="320px"
-            extensions={[json()]}
-            onChange={setDraft}
-            basicSetup={{ lineNumbers: true }}
-            theme={resolvedTheme === "dark" ? "dark" : "light"}
-          />
-        </div>
-        {validation && !validation.ok && (
-          <ul
-            role="alert"
-            className="space-y-1 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger"
-          >
-            {validation.errors.map((err, i) => (
-              <li key={i} className="flex items-center gap-1.5">
-                <IconAlertTriangle size={13} />
-                {err}
-              </li>
-            ))}
-          </ul>
-        )}
-        {validation?.ok && (
-          <p className="flex items-center gap-1.5 text-sm text-success">
-            <IconCheckCircle size={14} />
-            Config is valid.
-          </p>
-        )}
-      </section>
+        </section>
+      )}
+
+      {/* Node settings drawer */}
+      {drawerStage && (
+        <NodeDrawer
+          key={drawerIndex}
+          stage={drawerStage}
+          models={models}
+          onSave={onDrawerSave}
+          onClose={() => setDrawerIndex(null)}
+        />
+      )}
     </div>
   );
 }

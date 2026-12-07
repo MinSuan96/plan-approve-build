@@ -40,7 +40,9 @@ def make_implement_node(
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
 
-        prompt = prompts.IMPLEMENT.format(
+        prompt = prompts.render(
+            work.prompt,
+            prompts.IMPLEMENT,
             issue=state.get("issue", ""),
             plan=state.get("plan", ""),
             branch=state.get("branch", ""),
@@ -57,6 +59,7 @@ def make_implement_node(
             model=work.model,
             directory=worktree,
             permissions=permissions_for("implement"),
+            timeout=float(work.timeout) if work.timeout else None,
         )
 
         status = "awaiting_gate" if next_is_gate else "running"

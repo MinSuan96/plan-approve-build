@@ -9,6 +9,8 @@ Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
 - ``pipeline/servers``  — keys ``dev`` / ``test`` / ``production`` -> ServerInfo
 - ``pipeline/github``   — key ``config`` -> {owner, repo, token} for the
                           release merge (gate 4) and PR lookup
+- ``pipeline/meta``     — key ``default_model`` -> {"model": "provider/model-id"}
+                          used when a stage's ``work.model`` is unset
 
 ``client_factory`` / ``github_factory`` exist so tests can wire mock
 transports; production uses the defaults (real HTTP).
@@ -44,6 +46,9 @@ class GitHubConfig:
 class PipelineServices:
     registry: ServerRegistry
     github: GitHubConfig | None = None
+    # Default model for agent stages whose ``work.model`` is unset
+    # (pipeline/meta -> default_model). Unset = the server's own default.
+    default_model: str | None = None
     client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
     github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
     _clients: dict[str, OpenCodeClient] = field(default_factory=dict, repr=False)
@@ -82,4 +87,12 @@ class PipelineServices:
         gh_item = await store.aget(user_scoped(user_id, ("pipeline", "github")), "config")
         if gh_item is not None and gh_item.value:
             github = GitHubConfig.from_value(gh_item.value)
-        return cls(registry=registry, github=github)
+        default_model: str | None = None
+        meta_item = await store.aget(user_scoped(user_id, ("pipeline", "meta")), "default_model")
+        if meta_item is not None and meta_item.value:
+            # Store items must be dicts: {"model": "provider/model-id"}.
+            value = meta_item.value
+            candidate = value.get("model") if isinstance(value, dict) else value
+            if isinstance(candidate, str) and candidate.strip():
+                default_model = candidate.strip()
+        return cls(registry=registry, github=github, default_model=default_model)

@@ -31,6 +31,7 @@ def make_verify_node(
     *,
     next_is_gate: bool,
     bounce_target: str,
+    max_rounds: int = MAX_ROUNDS,
 ) -> RunnableLambda:
     def verify(state: PipelineState, config: dict) -> dict:
         thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
@@ -68,7 +69,7 @@ def make_verify_node(
                 ],
             }
 
-        capped = bounce_attempts >= MAX_ROUNDS
+        capped = bounce_attempts >= max_rounds
         status = "escalated" if capped else ("awaiting_gate" if next_is_gate else "running")
         updates: dict = {
             "verify_status": "fail_capped" if capped else "fail",

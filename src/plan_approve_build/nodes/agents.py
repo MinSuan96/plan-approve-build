@@ -134,7 +134,10 @@ def _find_worktree(client: Any, project_id: str, repo_dir: str, branch: str) -> 
     for directory in client.list_worktrees(project_id):
         if directory.replace("\\", "/").rstrip("/").lower() == repo_norm:
             continue  # the main checkout itself
-        code, out = client.run_shell_command("git branch --show-current", cwd=directory)
+        try:
+            code, out = client.run_shell_command("git branch --show-current", cwd=directory)
+        except Exception:  # noqa: BLE001 - stale worktree listing (dir gone): skip it
+            continue
         if code == 0 and out.strip() == branch:
             return directory
     return None
@@ -202,12 +205,16 @@ def run_stage_agent(
     """Run (or resume) the stage's agent session; returns (text, outcome, updates).
 
     Round 1 creates the session (with model/permissions/env); retries resume
-    the SAME session — README: "retries resume the old session".
+    the SAME session — README: "retries resume the old session". The model
+    resolves as: explicit ``model`` argument -> ``services.default_model`` ->
+    the server's own default (unset model).
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
     key = session_key or stage_id
     client = services.client_for(role)
+    if model is None:
+        model = getattr(services, "default_model", None)
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
     if not session_id:

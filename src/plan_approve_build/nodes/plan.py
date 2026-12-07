@@ -43,7 +43,9 @@ def make_plan_node(
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
 
-        prompt = prompts.PLAN.format(
+        prompt = prompts.render(
+            work.prompt,
+            prompts.PLAN,
             issue=state.get("issue", ""),
             feedback_section=prompts.feedback_section(
                 state.get("feedback"), "feedback from the previous round"
@@ -58,6 +60,7 @@ def make_plan_node(
             model=work.model,
             directory=worktree,
             permissions=permissions_for("plan"),
+            timeout=float(work.timeout) if work.timeout else None,
         )
 
         rnd = state.get("round", 0) + 1

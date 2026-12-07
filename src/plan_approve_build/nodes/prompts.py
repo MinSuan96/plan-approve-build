@@ -134,6 +134,24 @@ FOOTER = """
 End with a short summary of what you did."""
 
 
+def render(override: str | None, default: str, **variables: str) -> str:
+    """Render a stage prompt: the config override (``work.prompt``) wins over
+    the hardcoded template; variables are interpolated when the template
+    contains them (unused variables are fine).
+
+    An override with stray braces (e.g. a JSON example) would crash
+    ``str.format`` — such an override is then used verbatim instead, so a
+    misconfigured prompt degrades (the agent sees the raw text) rather than
+    failing the stage. Dropping a CONTRACT variable (e.g. {diff} in review)
+    changes what the agent sees — the config schema docs carry the warning.
+    """
+    template = override if override and override.strip() else default
+    try:
+        return template.format(**variables)
+    except (KeyError, IndexError, ValueError):
+        return template
+
+
 def feedback_section(feedback: str | None, label: str = "previous feedback") -> str:
     if not feedback or not feedback.strip():
         return ""

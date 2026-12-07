@@ -21,7 +21,7 @@ from plan_approve_build.opencode.github import MergeConflictError
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
 
-def make_merge_node(services, pr_stage_id: str) -> RunnableLambda:
+def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) -> RunnableLambda:
     """Build the merge executor. ``pr_stage_id`` is the pr stage whose session
     resolves conflicts (and whose attempts bound the conflict loop)."""
 
@@ -35,7 +35,7 @@ def make_merge_node(services, pr_stage_id: str) -> RunnableLambda:
 
         def conflict_path() -> dict:
             bounce_attempts = (state.get("attempts") or {}).get(pr_stage_id, 0)
-            capped = bounce_attempts >= MAX_ROUNDS
+            capped = bounce_attempts >= max_rounds
             timeline_delta = {"status": "escalated" if capped else "running", "pr": pr_number}
             # The conflict context is set on BOTH paths: when the cap is hit,
             # "continue" from escalation must retry conflict RESOLUTION (not

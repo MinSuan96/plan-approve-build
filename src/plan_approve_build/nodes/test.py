@@ -37,7 +37,9 @@ def make_test_node(
         if work.command:
             command_section = f"\n## Boot command\nRun: {work.command}\n"
 
-        prompt = prompts.TEST.format(
+        prompt = prompts.render(
+            work.prompt,
+            prompts.TEST,
             issue=state.get("issue", ""),
             branch=state.get("branch", ""),
             command_section=command_section,
