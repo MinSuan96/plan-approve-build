@@ -213,14 +213,14 @@ with the server password). The stage kind fixes the server role:
 `deploy` → its configured target (`work.server`, default production).
 
 - **Repo per issue**: servers carry a **workspace** (folder of repos), not a
-  repo. The new-issue page's repo picker lists **your GitHub repos**
-  (`GET /user/repos`) joined with the workspace's local checkouts (cloned ones
-  marked as such); picking a not-yet-cloned repo **clones it into the
-  workspace** (`workspace/<name>`) at the first work stage that needs it, using
-  the GitHub token from settings. `state.repo` is the workspace-relative path;
-  every node resolves its repo dir as `workspace + state.repo`, and the GitHub
-  repo name is the repo path's basename. A run without a repo fails loudly at
-  the first work stage.
+  repo. The settings page curates which of your GitHub repos (`GET /user/repos`)
+  appear in the new-issue repo picker (checkboxes, stored in `pipeline/meta` →
+  `repos`); the issue page reads only that selection and calls no repo APIs —
+  whether a picked repo is cloned is a run-time question. A bare repo name
+  resolves at run time to `workspace/<name>` (where auto-clones land), then
+  `workspace/repo/<name>` (the hand-cloned layout); if neither exists it is
+  cloned into `workspace/<name>` at the first work stage that needs it (token
+  from settings). A run without a repo fails loudly at the first work stage.
 - **Worktrees**: the first dev stage creates the issue's branch
   (`issue/<slug-from-title>`, thread-suffixed on collision) and its worktree
   on the dev server; every dev stage reuses them, and the branch is pushed
@@ -260,15 +260,16 @@ with the server password). The stage kind fixes the server role:
 
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
 layer: issues list with a "needs your attention" section, markdown issue entry
-(with a repo picker + per-issue pipeline-config picker), thread detail with the gate card
+(with a repo picker fed by the settings page's curated selection + a
+per-issue pipeline-config picker), thread detail with the gate card
 (approve / reject-with-required-note) and live SSE run timeline, a pipeline
 page managing named configs (topology view of the node chain with a per-node
 settings drawer — model, prompt override, timeout, commands — plus an
 "Edit JSON" mode, set default, guarded delete, legacy-version migration, and
 a config-level loop cap), and a settings page for the infrastructure config
 (OpenCode servers per role with workspace + test-connection, GitHub owner/token
-with test-connection, and the default model + default timeout with a "load
-models" list from the dev server).
+with test-connection, the curated repo selection for the issue picker, and the
+default model + default timeout with a "load models" list from the dev server).
 
 The UI follows the Modern Web Guidance skill: native `<dialog>` confirmations
 (issue deletion), `popover`-based toasts with `ariaNotify()` announcements,

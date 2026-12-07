@@ -468,6 +468,34 @@ def test_plain_folder_in_workspace_errors():
     assert "not a git repository" in result["stage_error"]["error"]
 
 
+def test_repo_name_resolves_to_nested_existing_checkout():
+    """A bare repo name resolves to workspace/repo/<name> when the flat
+    workspace/<name> doesn't exist (the hand-cloned layout) — no clone."""
+    services, mock, gh = mock_services(workspace="/ws", project_dir="/ws/repo/demo")
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git rev-parse --is-inside-work-tree"):
+            if cwd == "/ws/repo/demo":
+                return (0, "true")
+            raise RuntimeError("failed to spawn: directory missing")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    g = build_graph(
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}]}
+        ),
+        services=services,
+    )
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "nested"}}
+    )
+    assert result["status"] == "awaiting_gate"
+    assert not any("git clone" in s["command"] for s in mock.shells.values())
+    assert result["worktree"] == "/wt/0"
+
+
 # --------------------------------------------------------------------------
 # Services loading
 # --------------------------------------------------------------------------

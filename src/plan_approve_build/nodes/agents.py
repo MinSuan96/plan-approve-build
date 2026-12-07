@@ -146,9 +146,17 @@ def _join_path(workspace: str, repo: str) -> str:
 
 
 def repo_dir(services: Any, role: str, state: PipelineState) -> str:
-    """The issue's repo checkout directory on a server role: the role server's
-    workspace + the issue's repo (``state.repo``). Raises when either is
-    missing — a run without a repo fails loudly, never in a wrong directory."""
+    """The issue's repo checkout directory on a server role's workspace.
+
+    A bare repo name (what the picker stores) resolves in order: the workspace
+    root (``workspace/<name>``, where auto-clones land), then the ``repo/``
+    subfolder (``workspace/repo/<name>``, where hand-cloned repos live) — the
+    first that is a git repo wins. If neither exists the clone target
+    (``workspace/<name>``) is returned so ``ensure_checkout`` can clone it.
+    A repo value containing a slash is a legacy relative path, used as-is.
+    Raises when the repo/workspace is missing — a run without a repo fails
+    loudly, never in a wrong directory.
+    """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
     repo = (state.get("repo") or "").strip()
@@ -162,7 +170,16 @@ def repo_dir(services: Any, role: str, state: PipelineState) -> str:
         raise RuntimeError(
             f"{role} server has no workspace configured (pipeline/servers -> {role})"
         )
-    return _join_path(info.workspace, repo)
+    if "/" in repo or "\\" in repo:
+        return _join_path(info.workspace, repo)
+    client = services.client_for(role)
+    flat = _join_path(info.workspace, repo)
+    if _is_git_repo(client, flat) is True:
+        return flat
+    nested = _join_path(info.workspace, f"repo/{repo}")
+    if _is_git_repo(client, nested) is True:
+        return nested
+    return flat  # clone target: neither checkout exists yet
 
 
 def repo_name(state: PipelineState) -> str:

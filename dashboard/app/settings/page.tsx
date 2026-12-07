@@ -170,6 +170,12 @@ export default function SettingsPage() {
   const [ghConfigured, setGhConfigured] = useState(false);
   const [ghTest, setGhTest] = useState<TestResult>(null);
 
+  // Issue-picker repo curation: the full GitHub list + the checked subset
+  // (stored in pipeline/meta -> repos). The issue page reads ONLY the subset.
+  const [repoOptions, setRepoOptions] = useState<{ name: string; private: boolean }[]>([]);
+  const [repoSelection, setRepoSelection] = useState<string[]>([]);
+  const [repoOptionsError, setRepoOptionsError] = useState<string | null>(null);
+
   // Default model + default timeout
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultTimeout, setDefaultTimeout] = useState("");
@@ -221,6 +227,36 @@ export default function SettingsPage() {
         token: typeof ghv.token === "string" ? ghv.token : "",
       });
       setGhConfigured(Boolean(ghv.owner && ghv.token));
+
+      // Saved picker selection + the full GitHub list (the only place the
+      // list API is called — the issue page reads the stored selection).
+      const reposItem = metaItems.find((i) => i.key === "repos");
+      const savedNames = (reposItem?.value as { names?: string[] } | undefined)?.names;
+      setRepoSelection(Array.isArray(savedNames) ? savedNames : []);
+      if (typeof ghv.token === "string" && ghv.token) {
+        try {
+          const rres = await fetch("/api/github/repos", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: ghv.token }),
+          });
+          if (rres.ok) {
+            const rdata = (await rres.json()) as {
+              repos?: { name: string; private: boolean }[];
+            };
+            setRepoOptions(rdata.repos ?? []);
+            setRepoOptionsError(null);
+          } else {
+            setRepoOptionsError(
+              `repo list unavailable: ${(await rres.text()).slice(0, 120)}`,
+            );
+          }
+        } catch (e) {
+          setRepoOptionsError(String(e));
+        }
+      } else {
+        setRepoOptionsError("configure the GitHub token first");
+      }
 
       const metaItem = metaItems.find((i) => i.key === "default_model");
       const mv = metaItem?.value as { model?: string } | undefined;
@@ -349,6 +385,28 @@ export default function SettingsPage() {
     } finally {
       setBusy(false);
     }
+  }
+
+  async function saveRepoSelection() {
+    setBusy(true);
+    try {
+      await storePut(META_NS, "repos", { names: repoSelection });
+      toast({
+        variant: "success",
+        title: "Picker selection saved",
+        description: `${repoSelection.length} repo(s) will show up on the new-issue page.`,
+      });
+    } catch (e) {
+      toast({ variant: "error", title: "Save failed", description: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function toggleRepo(name: string) {
+    setRepoSelection((sel) =>
+      sel.includes(name) ? sel.filter((n) => n !== name) : [...sel, name],
+    );
   }
 
   // -- default model -----------------------------------------------------------
@@ -577,6 +635,68 @@ export default function SettingsPage() {
               Test connection
             </button>
             <TestBadge result={ghTest} />
+          </div>
+        </div>
+      </section>
+
+      {/* Section: which repos the new-issue page offers */}
+      <section aria-labelledby="repos-heading" className="space-y-3">
+        <h2
+          id="repos-heading"
+          className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
+        >
+          <IconInfo size={13} />
+          Issue picker repos
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          Which of your GitHub repos show up in the new-issue repo picker. The
+          issue page reads this selection and calls no repo APIs itself; whether
+          a picked repo is cloned in a workspace is checked at run time (missing
+          repos are cloned on the first stage that needs them).
+        </p>
+        <div className="rounded-lg border border-border bg-card p-4">
+          {repoOptionsError && (
+            <p className="mb-2 flex items-center gap-1.5 text-sm text-danger" role="alert">
+              <IconAlertTriangle size={13} />
+              {repoOptionsError}
+            </p>
+          )}
+          {repoOptions.length > 0 ? (
+            <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
+              {repoOptions.map((repo) => (
+                <label
+                  key={repo.name}
+                  className="flex items-center gap-2 rounded px-2 py-1 text-sm hover:bg-accent/5"
+                >
+                  <input
+                    type="checkbox"
+                    checked={repoSelection.includes(repo.name)}
+                    onChange={() => toggleRepo(repo.name)}
+                  />
+                  <span className="font-mono text-xs">{repo.name}</span>
+                  {repo.private && (
+                    <span className="text-xs text-muted-foreground">private</span>
+                  )}
+                </label>
+              ))}
+            </div>
+          ) : (
+            !repoOptionsError && (
+              <p className="text-sm text-muted-foreground">No repo list loaded.</p>
+            )
+          )}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void saveRepoSelection()}
+              disabled={busy}
+              className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+            >
+              Save selection
+            </button>
+            <span className="text-xs text-muted-foreground">
+              {repoSelection.length} selected
+            </span>
           </div>
         </div>
       </section>
