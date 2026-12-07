@@ -117,11 +117,16 @@ export default function NewIssuePage() {
     };
   }, []);
 
-  // Pre-select the default config once known — the selector has no synthetic
-  // "Default" option (one default, named in the list).
+  // Pre-select a config once known (no placeholder option): the pointer
+  // target if it exists, else the first config — so the select always shows
+  // a real value and submission never carries "".
   useEffect(() => {
-    if (!configChoice && defaultName && configNames.includes(defaultName)) {
-      setConfigChoice(defaultName);
+    if (!configChoice && configNames.length > 0) {
+      const target =
+        defaultName && configNames.includes(defaultName)
+          ? defaultName
+          : configNames[0];
+      setConfigChoice(target);
     }
   }, [configNames, defaultName, configChoice]);
 
@@ -359,11 +364,6 @@ export default function NewIssuePage() {
           onChange={(e) => setConfigChoice(e.target.value)}
           className="rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
         >
-          <option value="">
-            {configNames.length > 0
-              ? "Pick a config…"
-              : "Built-in default (no configs in store)"}
-          </option>
           {configNames.map((name) => (
             <option key={name} value={name}>
               {name}

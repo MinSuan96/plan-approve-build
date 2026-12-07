@@ -180,13 +180,13 @@ class PipelineConfig(BaseModel):
         return self
 
 
-# The built-in default: the full README pipeline.
+# The built-in baseline: the full README pipeline (the store's "base" config).
 #   plan -> gate1 -> implement -> verify -> review -> gate2 -> test -> gate3
 #        -> pr -> gate4 (release) -> deploy
 # Automatic loops (verify red / review findings / merge conflict) bounce to
 # the implement stage (pr for conflicts) up to MAX_ROUNDS, then escalate.
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
-    name="default",
+    name="base",
     stages=[
         StageConfig(id="plan", kind="plan"),
         StageConfig(id="gate1", kind="gate"),

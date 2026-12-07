@@ -15,6 +15,7 @@ import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { useToast } from "@/components/toast";
 import { PipelineTopology } from "@/components/pipeline-topology";
 import { NodeDrawer, type ModelOption } from "@/components/node-drawer";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconInfo } from "@/components/icons";
@@ -52,6 +53,7 @@ export default function PipelinePage() {
     null,
   );
   const [drawerIndex, setDrawerIndex] = useState<number | null>(null);
+  const [basePopup, setBasePopup] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -256,11 +258,11 @@ export default function PipelinePage() {
       });
       return;
     }
-    if (config.name === "default" && editingName !== "default") {
+    if (config.name === "base" && editingName !== "base") {
       toast({
         variant: "error",
-        title: 'Cannot rename into "default"',
-        description: "The default config is the read-only README baseline — duplicate it to customize.",
+        title: 'Cannot rename into "base"',
+        description: "The base config is the read-only README baseline — duplicate it to customize.",
       });
       return;
     }
@@ -465,14 +467,14 @@ export default function PipelinePage() {
   async function seedDefault() {
     setBusy(true);
     try {
-      await storePut(CONFIGS_NS, "default", DEFAULT_PIPELINE_CONFIG);
-      await storePut(META_NS, "default", { name: "default" });
+      await storePut(CONFIGS_NS, "base", DEFAULT_PIPELINE_CONFIG);
+      await storePut(META_NS, "default", { name: "base" });
       toast({
         variant: "success",
         title: "Seeded the store",
-        description: 'Built-in pipeline saved as the "default" config.',
+        description: 'Built-in pipeline saved as the read-only "base" config.',
       });
-      await load("default");
+      await load("base");
     } catch (e) {
       toast({ variant: "error", title: "Seed failed", description: String(e) });
     } finally {
@@ -494,9 +496,9 @@ export default function PipelinePage() {
 
   const isEditingDefault = editingName !== null && editingName === defaultName;
   const canDeleteEditing = editingName !== null && !isEditingDefault;
-  // The config named "default" IS the README pipeline: a read-only baseline
+  // The config named "base" IS the README pipeline: a read-only baseline
   // (view-only; duplicate to customize). Deletion was already guarded.
-  const readOnly = editingName === "default";
+  const readOnly = editingName === "base";
   const drawerStage =
     drawerIndex != null && draft && !readOnly ? draft.stages[drawerIndex] ?? null : null;
 
@@ -597,9 +599,11 @@ export default function PipelinePage() {
                       : "border-border-strong text-muted-foreground hover:text-foreground"
                   }`}
                   title={
-                    isDefault
-                      ? "default config — read-only README baseline"
-                      : `Edit ${name}`
+                    name === "base"
+                      ? "base — read-only README baseline"
+                      : isDefault
+                        ? "default config — followed by new issues"
+                        : `Edit ${name}`
                   }
                 >
                   {name}
@@ -672,6 +676,11 @@ export default function PipelinePage() {
               config={draft}
               selectedId={drawerIndex != null ? draft.stages[drawerIndex]?.id ?? null : null}
               onSelect={(id) => {
+                if (readOnly) {
+                  // Trying to edit the read-only baseline: explain, offer duplicate.
+                  setBasePopup(true);
+                  return;
+                }
                 const idx = draft.stages.findIndex((s) => s.id === id);
                 setDrawerIndex(idx >= 0 ? idx : null);
               }}
@@ -724,7 +733,7 @@ export default function PipelinePage() {
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => void duplicateConfig("default")}
+                  onClick={() => void duplicateConfig("base")}
                   className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
                 >
                   Duplicate
@@ -800,6 +809,22 @@ export default function PipelinePage() {
           models={models}
           onSave={onDrawerSave}
           onClose={() => setDrawerIndex(null)}
+        />
+      )}
+
+      {/* Read-only baseline: edit attempt popup */}
+      {basePopup && (
+        <ConfirmDialog
+          open
+          title="Base config is not editable"
+          description="The base config is the read-only README baseline pipeline. Duplicate it to create an editable copy you can change."
+          confirmLabel="Duplicate"
+          cancelLabel="Close"
+          onConfirm={() => {
+            setBasePopup(false);
+            void duplicateConfig("base");
+          }}
+          onClose={() => setBasePopup(false)}
         />
       )}
     </div>

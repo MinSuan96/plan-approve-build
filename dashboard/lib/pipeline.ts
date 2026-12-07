@@ -203,9 +203,9 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
 }
 
 // Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG — the full README
-// pipeline. Used when the store is empty and to seed the "default" config.
+// pipeline. Used when the store is empty and to seed the "base" config.
 export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
-  name: "default",
+  name: "base",
   stages: [
     { id: "plan", kind: "plan" },
     { id: "gate1", kind: "gate", gate: { round_cap: 3, note_required: true } },

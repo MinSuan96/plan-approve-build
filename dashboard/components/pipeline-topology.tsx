@@ -69,9 +69,9 @@ export function PipelineTopology({
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (!readOnly) onSelect(stage.id);
-                  }}
+                  // Always selectable: the page decides (read-only baseline ->
+                  // "not editable" popup instead of the settings drawer).
+                  onClick={() => onSelect(stage.id)}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                   title={readOnly ? `${stage.id} (read-only baseline)` : `Edit ${stage.id}`}
                 >

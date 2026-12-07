@@ -54,7 +54,7 @@ def _run(graph_obj, config_dict, resume=None):
 
 
 def test_default_config_is_the_full_pipeline():
-    assert DEFAULT_PIPELINE_CONFIG.name == "default"
+    assert DEFAULT_PIPELINE_CONFIG.name == "base"
     assert [s.id for s in DEFAULT_PIPELINE_CONFIG.stages] == [
         "plan",
         "gate1",

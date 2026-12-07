@@ -169,9 +169,9 @@ repoint pins, set `default`); old pins keep resolving either way.
 
 Rules:
 
-- **Empty store → built-in default** (`DEFAULT_PIPELINE_CONFIG`, named
-  `default`: the full README pipeline — `plan → gate1 → implement → verify →
-  review → gate2 → test → gate3 → pr → gate4 (release) → deploy`).
+- **Empty store → built-in baseline** (`DEFAULT_PIPELINE_CONFIG`, named `base`:
+  the full README pipeline — `plan → gate1 → implement → verify → review →
+  gate2 → test → gate3 → pr → gate4 (release) → deploy`).
 - **Config pinning**: each thread pins its resolved config (name + snapshot) on
   first access, so config edits never change an in-flight/paused thread's graph
   — checkpoints stay consistent across resumes. The new-issue page can pin a
@@ -202,12 +202,13 @@ Rules:
 - Configs are edited on the dashboard's `/pipeline` page: a **topology view**
   (the node chain — add/remove/reorder, click a node for its settings drawer)
   plus an "Edit JSON" mode for everything else (store API `PUT /store/items`
-  works too). The config named `default` is a **read-only baseline** — the
-  README pipeline: view-only topology and JSON, no edit/delete controls;
-  **Duplicate** creates an editable copy to customize. Deleting is guarded:
-  the default config and configs pinned by live threads can't be deleted. The
-  new-issue page's config selector lists the named configs (the default
-  marked) and pre-selects it — one default, no synthetic option.
+  works too). The config named `base` is a **read-only baseline** — the README
+  pipeline: clicking a node pops up "Base config is not editable" (with a
+  Duplicate shortcut), no edit/delete controls otherwise; **Duplicate** creates
+  an editable copy to customize. Deleting is guarded: the default config and
+  configs pinned by live threads can't be deleted. The new-issue page's config
+  selector lists the named configs (the default marked) and pre-selects it —
+  no placeholder option.
 
 ## 5a. OpenCode integration
 
