@@ -339,17 +339,20 @@ export default function SettingsPage() {
   }, [configured.dev]);
 
   // A curated model the dev server no longer offers is dropped from the
-  // selection (and the saved list) — the user picks again.
+  // selection (and the saved list) — the user picks again. Returning `prev`
+  // when nothing was pruned is ESSENTIAL: `filter` always allocates a new
+  // array, and setting state to a fresh reference re-triggers this effect
+  // (modelSelection is a dep) — an infinite render loop that crashes the
+  // page (max update depth) and kills client-side navigation.
   useEffect(() => {
     if (models.length === 0) return;
     const ids = new Set(models.map((m) => `${m.providerID}/${m.id}`));
     setModelSelection((prev) => {
       const pruned = prev.filter((m) => ids.has(m));
-      if (pruned.length !== prev.length) {
-        // Persist the pruned list so the thread pages never offer a model
-        // the server no longer has (fire-and-forget; idempotent).
-        void storePut(META_NS, "models", { models: pruned }).catch(() => {});
-      }
+      if (pruned.length === prev.length) return prev; // same ref -> React bails
+      // Persist the pruned list so the thread pages never offer a model
+      // the server no longer has (fire-and-forget; idempotent).
+      void storePut(META_NS, "models", { models: pruned }).catch(() => {});
       return pruned;
     });
   }, [models, modelSelection]);
