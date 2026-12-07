@@ -185,6 +185,45 @@ export default function ThreadDetailPage() {
     }
   }
 
+  const values = state?.values ?? {};
+  const interrupts = state?.interrupts ?? [];
+  const interrupt = interrupts[0];
+
+  // Panel highlighting, derived before the early return so the auto-open
+  // effect below can run unconditionally:
+  // - a pending gate highlights ITS panel and the node it reviews (the stage
+  //   compiled right before it) and opens both;
+  // - the node currently executing (the run's next node while no interrupt
+  //   is up) gets its own accent highlight.
+  const stageList = stages ?? FALLBACK_STAGES;
+  const interruptKind = interrupt
+    ? ((interrupt.value as { kind?: string }).kind ?? null)
+    : null;
+  const gateIdx =
+    interruptKind !== null && interruptKind !== "escalation"
+      ? stageList.findIndex((s) => s.kind === "gate" && s.id === interruptKind)
+      : -1;
+  const pendingGateId = gateIdx >= 0 ? stageList[gateIdx].id : null;
+  const pendingSubjectId = gateIdx > 0 ? stageList[gateIdx - 1].id : null;
+  const status = values.status ?? "";
+  const runningId =
+    interrupts.length === 0 && status !== "done" && status !== "cancelled"
+      ? (state?.next?.[0] ?? null)
+      : null;
+
+  // Auto-open the pending gate's panel AND its subject node's panel, so the
+  // decision context is visible without hunting through collapsed panels.
+  // Keyed on the interrupt id: collapsing a panel afterwards is respected
+  // (the effect only fires when a NEW interrupt arrives / stages load).
+  useEffect(() => {
+    if (!pendingGateId) return;
+    for (const id of [pendingGateId, pendingSubjectId]) {
+      if (!id) continue;
+      const el = document.getElementById(`panel-${id}`) as HTMLDetailsElement | null;
+      if (el) el.open = true;
+    }
+  }, [interrupt?.id, pendingGateId, pendingSubjectId, stages]);
+
   if (!state && !error) {
     return (
       <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
@@ -204,10 +243,6 @@ export default function ThreadDetailPage() {
       </p>
     );
   }
-
-  const values = state?.values ?? {};
-  const interrupts = state?.interrupts ?? [];
-  const interrupt = interrupts[0];
 
   return (
     <div className="mx-auto max-w-5xl space-y-4">
@@ -312,17 +347,20 @@ export default function ThreadDetailPage() {
           decision UI lives inside the gate panel — the indicator's "Open gate"
           button expands it. Nothing jumps between pages. */}
       {(stages ?? FALLBACK_STAGES).map((stage) => {
-        const pending =
-          interrupt !== undefined &&
-          stage.kind === "gate" &&
-          (interrupt.value as { kind?: string }).kind === stage.id;
+        const pending = pendingGateId === stage.id;
+        const isSubject = pendingGateId !== null && stage.id === pendingSubjectId;
+        const isRunning = stage.id === runningId;
+        const border =
+          pending || isSubject
+            ? "border-warning/60"
+            : isRunning
+              ? "border-accent"
+              : "border-border";
         return (
           <details
             key={stage.id}
             id={`panel-${stage.id}`}
-            className={`rounded-lg border bg-card p-4 ${
-              pending ? "border-warning/60" : "border-border"
-            }`}
+            className={`rounded-lg border bg-card p-4 ${border}`}
           >
             <summary className="cursor-pointer text-sm font-medium">
               <span className="font-mono text-xs text-accent">{stage.id}</span>{" "}
@@ -332,6 +370,20 @@ export default function ThreadDetailPage() {
               {pending && (
                 <span className="ms-2 text-xs font-medium text-warning">
                   awaiting decision
+                </span>
+              )}
+              {isSubject && (
+                <span className="ms-2 text-xs font-medium text-warning">
+                  up for review at {pendingGateId}
+                </span>
+              )}
+              {isRunning && (
+                <span className="ms-2 inline-flex items-center gap-1.5 text-xs font-medium text-accent">
+                  <span
+                    className="inline-block size-1.5 animate-pulse rounded-full bg-accent"
+                    aria-hidden="true"
+                  />
+                  running…
                 </span>
               )}
             </summary>
