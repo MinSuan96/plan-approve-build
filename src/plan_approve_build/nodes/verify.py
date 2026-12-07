@@ -1,0 +1,94 @@
+"""VERIFY stage — plain CI: a shell command on the dev server, no agent.
+
+README: "Verification is plain CI/CD today — exit code and raw output are
+the evidence." The command runs in the issue's worktree (``work.command``,
+default ``make test``). Red CI bounces back to the implement stage with the
+output appended — up to MAX_ROUNDS, then escalate.
+"""
+
+from __future__ import annotations
+
+from langchain_core.runnables import RunnableLambda
+
+from plan_approve_build.nodes.agents import (
+    bump_attempts,
+    ensure_worktree,
+    tail,
+    work_node,
+)
+from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.pipeline_schema import WorkSettings
+from plan_approve_build.state import MAX_ROUNDS, PipelineState
+
+DEFAULT_VERIFY_COMMAND = "make test"
+OUTPUT_TRUNCATE_CHARS = 20_000
+
+
+def make_verify_node(
+    stage_id: str,
+    services,
+    work: WorkSettings,
+    *,
+    next_is_gate: bool,
+    bounce_target: str,
+) -> RunnableLambda:
+    def verify(state: PipelineState, config: dict) -> dict:
+        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        wt_updates = ensure_worktree(
+            state,
+            services,
+            thread_id=thread_id,
+            title=state.get("title", ""),
+            issue=state.get("issue", ""),
+        )
+        worktree = wt_updates.get("worktree", state.get("worktree"))
+
+        client = services.client_for("dev")
+        command = work.command or DEFAULT_VERIFY_COMMAND
+        cwd = work.cwd or worktree
+        exit_code, output = client.run_shell_command(
+            command, cwd=cwd, timeout=float(work.timeout or 600)
+        )
+
+        attempts = bump_attempts(state, stage_id)
+        evidence = tail(output, OUTPUT_TRUNCATE_CHARS)
+        bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
+
+        if exit_code == 0:
+            status = "awaiting_gate" if next_is_gate else "running"
+            return {
+                "verify_status": "pass",
+                "verify_output": evidence,
+                "feedback": None,
+                "status": status,
+                "attempts": attempts,
+                **wt_updates,
+                "timeline": [
+                    timeline_event(stage_id, {"status": status, "exit": exit_code})
+                ],
+            }
+
+        capped = bounce_attempts >= MAX_ROUNDS
+        status = "escalated" if capped else ("awaiting_gate" if next_is_gate else "running")
+        updates: dict = {
+            "verify_status": "fail_capped" if capped else "fail",
+            "verify_output": evidence,
+            "feedback": f"CI failed (exit {exit_code}):\n{tail(output)}",
+            "status": status,
+            "attempts": attempts,
+            **wt_updates,
+            "timeline": [
+                timeline_event(
+                    stage_id, {"status": status, "exit": exit_code, "capped": capped}
+                )
+            ],
+        }
+        if capped:
+            updates["escalation"] = {
+                "node": bounce_target,
+                "reason": "verify_failed",
+                "exit": exit_code,
+            }
+        return updates
+
+    return work_node(stage_id, verify)

@@ -9,6 +9,13 @@ Configs are named entities (not numbered versions): the store keeps one item
 per name in ``pipeline/configs``; ``pipeline/meta.default`` names the config
 used when a run doesn't choose one; each thread pins its config name (and, on
 first run, a snapshot of it) so later edits never disturb in-flight issues.
+
+Stage kinds map to fixed OpenCode server roles (except ``deploy``, which may
+target the testing or the production server): plan/implement/verify/review/pr
+run on the DEV server, test on the TESTING server, deploy on its configured
+target. Work stages take a ``work`` settings object (model, commands, ...);
+gates take ``gate`` settings — a gate with ``release: true`` offers the
+merge / merge-and-deploy actions and must be followed by a ``deploy`` stage.
 """
 
 from __future__ import annotations
@@ -19,44 +26,107 @@ from pydantic import BaseModel, Field, model_validator
 
 from plan_approve_build.state import MAX_ROUNDS
 
-StageKind = Literal["plan", "implement", "verify", "review", "test", "gate", "escalated"]
+StageKind = Literal[
+    "plan", "implement", "verify", "review", "test", "pr", "deploy", "gate", "escalated"
+]
+
+# Kinds that run real work (OpenCode agents or shell commands).
+WORK_KINDS = ("plan", "implement", "verify", "review", "test", "pr", "deploy")
 
 # Terminal node names the compiler reserves — stage ids may not collide.
-RESERVED_IDS = frozenset({"done", "escalated"})
+RESERVED_IDS = frozenset({"done", "escalated", "merge"})
 
 STAGE_ID_PATTERN = r"^[a-z][a-z0-9_]*$"
 
 # Config names: lowercase, start with a letter, dashes/underscores allowed.
 CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 
+# Which ``work`` settings fields each kind may set (the rest must stay unset —
+# a misconfigured stage fails loudly at config validation, not at run time).
+_WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
+    "plan": frozenset({"model"}),
+    "implement": frozenset({"model"}),
+    "verify": frozenset({"command", "cwd", "timeout"}),
+    "review": frozenset({"model", "reviewers"}),
+    "test": frozenset({"model", "command", "timeout"}),
+    "pr": frozenset({"model", "base"}),
+    "deploy": frozenset({"command", "cwd", "timeout", "server"}),
+}
+
 
 class GateSettings(BaseModel):
     """A gate's loop settings.
 
-    ``round_cap`` is reserved for future autonomous (agent-driven) retry
-    loops — manual rejections are unlimited human decisions and never
-    auto-escalate (escalation is an explicit gate action or a future
-    autonomous cap, both handled by the escalation decision point).
+    ``round_cap`` is reserved for future per-gate cap tuning — automatic loops
+    (CI red, review findings, merge conflicts) currently share the global
+    ``MAX_ROUNDS`` cap. Manual rejects are unlimited human decisions and never
+    auto-escalate.
+
+    ``release`` marks the ship-it gate (GATE 4): its approve actions become
+    ``merge`` (merge the PR to the base branch) and ``merge_and_deploy`` (the
+    same, then run the deploy stage). A release gate must be followed by a
+    ``deploy`` stage.
     """
 
     round_cap: int = Field(default=MAX_ROUNDS, ge=1)
     note_required: bool = True  # README: "no 'no' without a note"
+    release: bool = False
+
+
+class WorkSettings(BaseModel):
+    """Per-stage options for work stages. Only the fields valid for the
+    stage's kind may be set (validated against ``_WORK_FIELDS_BY_KIND``)."""
+
+    # Agent stages (plan/implement/review/test/pr): model override
+    # ("provider/model-id" or {"providerID", "id"}); unset = server default.
+    model: str | dict | None = None
+    # verify: the CI command (default "make test"); deploy: the deploy
+    # command (placeholder until configured); test: the boot command (unset =
+    # the agent works out how to boot the system from the repo).
+    command: str | None = None
+    # verify/deploy: working directory (default: the issue worktree on dev,
+    # the server's directory elsewhere).
+    cwd: str | None = None
+    # verify/deploy/test: how long the step may take, seconds.
+    timeout: int | None = Field(default=None, ge=1)
+    # review: how many parallel read-only reviewers (default 1).
+    reviewers: int | None = Field(default=None, ge=1)
+    # deploy: target server role (default "production").
+    server: Literal["testing", "production"] | None = None
+    # pr: base branch for the PR (default: the repo's default branch).
+    base: str | None = None
 
 
 class StageConfig(BaseModel):
     id: str = Field(pattern=STAGE_ID_PATTERN)
     kind: StageKind
     gate: GateSettings | None = None
+    work: WorkSettings | None = None
 
     @model_validator(mode="after")
-    def _gate_settings_consistency(self) -> "StageConfig":
+    def _settings_consistency(self) -> "StageConfig":
         if self.kind == "gate":
             if self.gate is None:
                 self.gate = GateSettings()
-        elif self.gate is not None:
-            raise ValueError(
-                f"stage '{self.id}' (kind={self.kind}) cannot carry gate settings"
-            )
+            if self.work is not None:
+                raise ValueError(f"stage '{self.id}' (kind=gate) cannot carry work settings")
+        elif self.kind == "escalated":
+            if self.gate is not None or self.work is not None:
+                raise ValueError(f"stage '{self.id}' (kind=escalated) cannot carry settings")
+        else:
+            if self.gate is not None:
+                raise ValueError(
+                    f"stage '{self.id}' (kind={self.kind}) cannot carry gate settings"
+                )
+            if self.work is not None:
+                allowed = _WORK_FIELDS_BY_KIND[self.kind]
+                set_fields = self.work.model_fields_set
+                disallowed = set_fields - allowed
+                if disallowed:
+                    raise ValueError(
+                        f"stage '{self.id}' (kind={self.kind}) cannot set work settings "
+                        f"{sorted(disallowed)} (allowed: {sorted(allowed)})"
+                    )
         return self
 
 
@@ -79,17 +149,42 @@ class PipelineConfig(BaseModel):
                 )
             if stage.kind == "escalated" and i != len(self.stages) - 1:
                 raise ValueError("an 'escalated' stage must be the last stage")
+            if stage.kind == "gate" and stage.gate and stage.gate.release:
+                nxt = self.stages[i + 1] if i + 1 < len(self.stages) else None
+                if nxt is None or nxt.kind != "deploy":
+                    raise ValueError(
+                        f"release gate '{stage.id}' must be followed by a 'deploy' stage"
+                    )
+                if any(
+                    s.kind == "gate" and s.gate and s.gate.release
+                    for s in self.stages[:i]
+                ):
+                    raise ValueError("only one release gate per pipeline")
+                if not any(s.kind == "pr" for s in self.stages[:i]):
+                    raise ValueError(
+                        f"release gate '{stage.id}' must be preceded by a 'pr' stage"
+                    )
         return self
 
 
-# The built-in default: a plan stage, a human gate, and a simulated test run.
-#   test_plan -> gate1 -> (approve: test_run -> done | reject: loop back to
-#   test_plan, then escalated once the round cap is hit)
+# The built-in default: the full README pipeline.
+#   plan -> gate1 -> implement -> verify -> review -> gate2 -> test -> gate3
+#        -> pr -> gate4 (release) -> deploy
+# Automatic loops (verify red / review findings / merge conflict) bounce to
+# the implement stage (pr for conflicts) up to MAX_ROUNDS, then escalate.
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
     name="default",
     stages=[
-        StageConfig(id="test_plan", kind="plan"),
+        StageConfig(id="plan", kind="plan"),
         StageConfig(id="gate1", kind="gate"),
-        StageConfig(id="test_run", kind="test"),
+        StageConfig(id="implement", kind="implement"),
+        StageConfig(id="verify", kind="verify"),
+        StageConfig(id="review", kind="review"),
+        StageConfig(id="gate2", kind="gate"),
+        StageConfig(id="test", kind="test"),
+        StageConfig(id="gate3", kind="gate"),
+        StageConfig(id="pr", kind="pr"),
+        StageConfig(id="gate4", kind="gate", gate=GateSettings(release=True)),
+        StageConfig(id="deploy", kind="deploy"),
     ],
 )

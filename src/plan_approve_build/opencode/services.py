@@ -1,0 +1,85 @@
+"""Pipeline services: the server registry + GitHub config, injected at compile.
+
+The graph factory builds these from the Aegra store (user-scoped) and passes
+them to the compiler, so every agent/shell node gets clients through one
+object. Tests inject services backed by mock transports instead.
+
+Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
+
+- ``pipeline/servers``  — keys ``dev`` / ``test`` / ``production`` -> ServerInfo
+- ``pipeline/github``   — key ``config`` -> {owner, repo, token} for the
+                          release merge (gate 4) and PR lookup
+
+``client_factory`` / ``github_factory`` exist so tests can wire mock
+transports; production uses the defaults (real HTTP).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from plan_approve_build.opencode.client import OpenCodeClient
+from plan_approve_build.opencode.github import GitHubClient
+from plan_approve_build.opencode.servers import ServerInfo, ServerRegistry
+
+
+@dataclass(frozen=True)
+class GitHubConfig:
+    owner: str
+    repo: str
+    token: str
+
+    @classmethod
+    def from_value(cls, value: dict[str, Any]) -> "GitHubConfig":
+        owner = value.get("owner")
+        repo = value.get("repo")
+        token = value.get("token")
+        if not (owner and repo and token):
+            raise ValueError("github config needs owner, repo and token")
+        return cls(owner=str(owner), repo=str(repo), token=str(token))
+
+
+@dataclass
+class PipelineServices:
+    registry: ServerRegistry
+    github: GitHubConfig | None = None
+    client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
+    github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
+    _clients: dict[str, OpenCodeClient] = field(default_factory=dict, repr=False)
+
+    def client_for(self, role: str) -> OpenCodeClient:
+        """The (cached) OpenCode client for a server role."""
+        client = self._clients.get(role)
+        if client is None:
+            info = self.registry.get(role)
+            if self.client_factory is not None:
+                client = self.client_factory(info)
+            else:
+                client = OpenCodeClient(info.url, info.password)
+            self._clients[role] = client
+        return client
+
+    def github_client(self) -> GitHubClient:
+        """A GitHub client for the release flow. Raises when unconfigured —
+        the calling node turns that into an escalation, not a crash."""
+        if self.github is None:
+            raise RuntimeError(
+                "pipeline/github config missing (owner/repo/token) — "
+                "the release flow needs it"
+            )
+        if self.github_factory is not None:
+            return self.github_factory(self.github)
+        return GitHubClient(self.github.owner, self.github.repo, self.github.token)
+
+    @classmethod
+    async def from_store(cls, store: Any, user_id: str) -> "PipelineServices":
+        """Resolve services from the store; raises on malformed entries."""
+        from plan_approve_build.graph import user_scoped
+
+        registry = await ServerRegistry.from_store(store, user_id)
+        github: GitHubConfig | None = None
+        gh_item = await store.aget(user_scoped(user_id, ("pipeline", "github")), "config")
+        if gh_item is not None and gh_item.value:
+            github = GitHubConfig.from_value(gh_item.value)
+        return cls(registry=registry, github=github)

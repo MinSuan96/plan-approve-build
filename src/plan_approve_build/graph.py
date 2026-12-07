@@ -17,8 +17,11 @@ keys ``v{n}``, ``pipeline/meta.latest``, pins with a ``version`` field) so
 threads pinned before the rename keep working; the dashboard offers an
 explicit migration to named configs.
 
-With an empty store the built-in ``DEFAULT_PIPELINE_CONFIG`` is used, so a
-fresh checkout behaves exactly like the skeleton did before configs existed.
+With an empty store the built-in ``DEFAULT_PIPELINE_CONFIG`` is used (the full
+pipeline: plan → gates → implement → verify → review → test → pr → release →
+deploy); work stages need OpenCode servers configured in
+``pipeline/servers`` (without them, a run fails per-thread at the escalation
+decision point with an actionable message).
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from __future__ import annotations
 from langgraph_sdk.runtime import ServerRuntime
 
 from plan_approve_build.compiler import compile_pipeline
+from plan_approve_build.opencode.services import PipelineServices
 from plan_approve_build.pipeline_schema import DEFAULT_PIPELINE_CONFIG, PipelineConfig
 
 # Relative namespaces (the user prefix is added by ``user_scoped``).
@@ -62,10 +66,13 @@ def _user_id(config: dict, runtime: ServerRuntime) -> str:
     return DEFAULT_USER
 
 
-def build_graph(checkpointer=None, config: PipelineConfig | None = None):
+def build_graph(checkpointer=None, config: PipelineConfig | None = None, services=None):
     """Compile a config (default: the built-in pipeline). Used by tests and
-    local runs; the Aegra server uses the ``graph`` factory below."""
-    return compile_pipeline(config or DEFAULT_PIPELINE_CONFIG, checkpointer=checkpointer)
+    local runs; the Aegra server uses the ``graph`` factory below. ``services``
+    carries the OpenCode clients + GitHub config the work stages need."""
+    return compile_pipeline(
+        config or DEFAULT_PIPELINE_CONFIG, checkpointer=checkpointer, services=services
+    )
 
 
 async def _resolve_config(store, thread_id: str | None, user_id: str) -> PipelineConfig:
@@ -151,7 +158,19 @@ async def _load_config(runtime: ServerRuntime, config: dict) -> PipelineConfig:
     return await _resolve_config(store, thread_id, _user_id(config or {}, runtime))
 
 
+async def _load_services(runtime: ServerRuntime, config: dict) -> PipelineServices | None:
+    """OpenCode server registry + GitHub config from the store (user-scoped).
+    An empty store yields an empty registry: the graph still compiles, and
+    work stages fail per-thread at the escalation decision point with an
+    actionable message instead of crashing the run."""
+    store = getattr(runtime, "store", None)
+    if store is None:
+        return None
+    return await PipelineServices.from_store(store, _user_id(config or {}, runtime))
+
+
 async def graph(config: dict, runtime: ServerRuntime):
     """Aegra factory graph: compile the thread's pinned (or default) config."""
     cfg = await _load_config(runtime, config)
-    return compile_pipeline(cfg)
+    services = await _load_services(runtime, config)
+    return compile_pipeline(cfg, services=services)

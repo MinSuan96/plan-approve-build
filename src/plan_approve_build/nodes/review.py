@@ -1,0 +1,144 @@
+"""REVIEW stage — N parallel READ-ONLY reviewer sessions, findings aggregated.
+
+The diff goes into each prompt (the diff is in the prompt, so reviewers get
+no shell — edits and shell are both denied by their session ruleset). Each
+reviewer must answer with the verdict contract (``VERDICT: clean`` /
+``VERDICT: findings`` + tagged lines); unparseable answers count as findings
+(the safe side). Findings bounce back to the implement stage — up to
+MAX_ROUNDS, then escalate. A clean review proceeds to the gate.
+"""
+
+from __future__ import annotations
+
+from langchain_core.runnables import RunnableLambda
+
+from plan_approve_build.nodes import prompts
+from plan_approve_build.nodes.agents import (
+    DIFF_TRUNCATE_CHARS,
+    bump_attempts,
+    detect_base_branch,
+    ensure_worktree,
+    parse_review,
+    permissions_for,
+    run_parallel,
+    run_stage_agent,
+    tail,
+    work_node,
+)
+from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.pipeline_schema import WorkSettings
+from plan_approve_build.state import MAX_ROUNDS, PipelineState
+
+
+def make_review_node(
+    stage_id: str,
+    services,
+    work: WorkSettings,
+    *,
+    next_is_gate: bool,
+    bounce_target: str,
+) -> RunnableLambda:
+    def review(state: PipelineState, config: dict) -> dict:
+        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        wt_updates = ensure_worktree(
+            state,
+            services,
+            thread_id=thread_id,
+            title=state.get("title", ""),
+            issue=state.get("issue", ""),
+        )
+        worktree = wt_updates.get("worktree", state.get("worktree"))
+
+        dev_info = services.registry.get("dev")
+        client = services.client_for("dev")
+        base = detect_base_branch(client, dev_info.repo_directory, dev_info.base_branch)
+        diff_code, diff = client.run_shell_command(f"git diff {base}...HEAD", cwd=worktree)
+        if diff_code != 0:
+            diff = f"(diff unavailable: {tail(diff, 500)})"
+        diff = tail(diff, DIFF_TRUNCATE_CHARS)
+
+        prompt = prompts.REVIEW.format(
+            issue=state.get("issue", ""),
+            plan=state.get("plan", ""),
+            branch=state.get("branch", ""),
+            base=base,
+            diff=diff,
+        )
+
+        count = work.reviewers or 1
+        tasks = []
+        for i in range(count):
+            session_key = f"{stage_id}:{i}"
+
+            def make_fn(key: str = session_key) -> object:
+                def fn():
+                    return run_stage_agent(
+                        state,
+                        services,
+                        role="dev",
+                        stage_id=stage_id,
+                        prompt=prompt,
+                        model=work.model,
+                        directory=worktree,
+                        permissions=permissions_for("review"),
+                        session_key=key,
+                    )
+
+                return fn
+
+            tasks.append((session_key, make_fn()))
+
+        results = run_parallel(tasks)
+
+        sessions = dict(state.get("sessions") or {})
+        all_findings: list[str] = []
+        for index, (_key, _fn), (text, _outcome, updates) in zip(
+            range(count), tasks, results
+        ):
+            sessions.update(updates.get("sessions") or {})
+            verdict, findings = parse_review(text)
+            if verdict != "clean":
+                all_findings.extend(f"[reviewer {index + 1}] {f}" for f in findings)
+
+        attempts = bump_attempts(state, stage_id)
+        bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
+        dirty = len(all_findings) > 0
+        capped = dirty and bounce_attempts >= MAX_ROUNDS
+
+        if not dirty:
+            review_status = "clean"
+            feedback = None
+            status = "awaiting_gate" if next_is_gate else "running"
+        elif capped:
+            review_status = "findings_capped"
+            feedback = "Review findings:\n" + "\n".join(all_findings)
+            status = "escalated"
+        else:
+            review_status = "findings"
+            feedback = "Review findings:\n" + "\n".join(all_findings)
+            status = "awaiting_gate" if next_is_gate else "running"
+
+        updates_out: dict = {
+            "review_status": review_status,
+            "review_findings": all_findings,
+            "feedback": feedback,
+            "status": status,
+            "sessions": sessions,
+            "attempts": attempts,
+            **wt_updates,
+            "timeline": [
+                timeline_event(
+                    stage_id,
+                    {"status": status, "reviewers": count, "findings": len(all_findings)},
+                )
+            ],
+        }
+        if capped:
+            updates_out["escalation"] = {
+                "node": bounce_target,
+                "reason": "review_findings",
+                "count": len(all_findings),
+            }
+        return updates_out
+
+    return work_node(stage_id, review)

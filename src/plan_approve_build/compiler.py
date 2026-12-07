@@ -1,15 +1,25 @@
 """Compile a PipelineConfig into a LangGraph StateGraph.
 
 Topology rules (deliberately narrow):
+
 - stages execute in order;
-- a gate approves -> next stage (or ``done`` when it was the last stage);
+- a gate approves -> the next stage (or ``done`` when it was the last);
 - a gate rejects -> the PREVIOUS stage with feedback (unlimited — manual
-  rejects are human decisions and never auto-escalate; ``gate_attempts``
-  keeps an informational tally, ``round_cap`` is reserved for future
-  autonomous loops);
-- a gate escalates -> the built-in ``escalated`` decision point: interrupt
-  with continue / restart / cancel (see ``nodes/escalation.py``);
-- ``escalated`` kind stages are terminal and must be last.
+  rejects are human decisions and never auto-escalate);
+- a RELEASE gate (``gate.release``) merges the PR via the compiler-internal
+  ``merge`` node: ``merge`` -> done, ``merge_and_deploy`` -> the deploy stage;
+- verify red / review findings bounce back to the implement stage (its old
+  session + the error/findings appended) up to ``MAX_ROUNDS``, then escalate;
+- a merge conflict bounces to the pr stage (its session resolves conflicts,
+  round-capped the same way), then escalate;
+- a work node's hard failure escalates (``stage_error``) instead of crashing
+  the run — "continue" retries exactly the triggering node;
+- escalate -> the built-in ``escalated`` decision point: continue (back to
+  the triggering node/gate), restart (first stage), cancel (END).
+
+``services`` (OpenCode clients + GitHub config) is injected by the graph
+factory; without it, work nodes fail per-thread at the escalation decision
+point with an actionable message rather than crashing the run.
 """
 
 from __future__ import annotations
@@ -17,34 +27,45 @@ from __future__ import annotations
 from langgraph.graph import END, START, StateGraph
 
 from plan_approve_build.nodes.done import done, escalated
+from plan_approve_build.nodes.deploy import make_deploy_node
 from plan_approve_build.nodes.escalation import make_escalation_node
 from plan_approve_build.nodes.gate import make_gate_node
+from plan_approve_build.nodes.implement import make_implement_node
+from plan_approve_build.nodes.merge import make_merge_node
 from plan_approve_build.nodes.plan import make_plan_node
-from plan_approve_build.nodes.stubs import STUB_KINDS, make_stub_node
-from plan_approve_build.pipeline_schema import PipelineConfig, StageConfig
+from plan_approve_build.nodes.pr import make_pr_node
+from plan_approve_build.nodes.review import make_review_node
+from plan_approve_build.nodes.test import make_test_node
+from plan_approve_build.nodes.verify import make_verify_node
+from plan_approve_build.pipeline_schema import WORK_KINDS, PipelineConfig, StageConfig, WorkSettings
 from plan_approve_build.state import PipelineState
 
 
-def _executor_for(index: int, stage: StageConfig, stages: list[StageConfig]):
-    next_stage = stages[index + 1] if index + 1 < len(stages) else None
-    next_is_gate = next_stage is not None and next_stage.kind == "gate"
+# -- routing helpers -------------------------------------------------------------
 
-    if stage.kind == "plan":
-        return make_plan_node(stage.id, next_is_gate=next_is_gate)
-    if stage.kind == "gate":
-        # The stage the gate reviews is the one compiled before it.
-        previous = stages[index - 1].id if index > 0 else None
-        return make_gate_node(stage.id, stage.gate, previous)
-    if stage.kind in STUB_KINDS:
-        return make_stub_node(stage.id, stage.kind, next_is_gate=next_is_gate)
-    if stage.kind == "escalated":
-        return escalated
-    raise ValueError(f"unhandled stage kind: {stage.kind}")  # pragma: no cover
+
+def _bounce_target(stages: list[StageConfig], index: int) -> str:
+    """Where verify/review failures bounce: the nearest preceding implement
+    stage, else the previous stage, else the first."""
+    for i in range(index - 1, -1, -1):
+        if stages[i].kind == "implement":
+            return stages[i].id
+    if index > 0:
+        return stages[index - 1].id
+    return stages[0].id
+
+
+def _find_pr_stage(stages: list[StageConfig], index: int) -> str:
+    """The pr stage a release gate merges (nearest preceding pr stage)."""
+    for i in range(index - 1, -1, -1):
+        if stages[i].kind == "pr":
+            return stages[i].id
+    raise ValueError("a release gate must be preceded by a 'pr' stage")
 
 
 def _gate_router(previous_id: str, next_id: str):
-    """Decision routing for a gate stage: approve -> next, escalate -> the
-    escalation decision point, reject -> the previous stage (unlimited)."""
+    """Normal gate: approve -> next, escalate -> decision point,
+    reject -> previous (unlimited)."""
 
     def route(state: PipelineState) -> str:
         decision = state.get("gate")
@@ -59,10 +80,83 @@ def _gate_router(previous_id: str, next_id: str):
     return route
 
 
+def _release_gate_router(previous_id: str):
+    """Release gate: merge / merge_and_deploy -> the merge node, escalate ->
+    decision point, reject -> previous."""
+
+    def route(state: PipelineState) -> str:
+        decision = state.get("gate") or {}
+        action = decision.get("action")
+        if action in ("merge", "merge_and_deploy"):
+            return "merge"
+        if action == "escalate":
+            return "escalated"
+        return previous_id
+
+    return route
+
+
+def _merge_router(pr_stage_id: str, deploy_id: str):
+    """After the merge node: merged -> deploy (merge_and_deploy) or done;
+    conflict -> the pr stage (resolve in its session); capped -> escalated."""
+
+    def route(state: PipelineState) -> str:
+        if state.get("stage_error"):
+            return "escalated"
+        outcome = state.get("merge_outcome")
+        if outcome == "merged":
+            decision = state.get("gate") or {}
+            return deploy_id if decision.get("action") == "merge_and_deploy" else "done"
+        if outcome == "conflict_capped":
+            return "escalated"
+        return pr_stage_id  # "conflict"
+
+    return route
+
+
+def _pr_router(gate_id: str):
+    """After the pr stage: a conflict resolution goes straight back to the
+    merge node (no re-approval); a fresh PR goes to its gate."""
+
+    def route(state: PipelineState) -> str:
+        if state.get("stage_error"):
+            return "escalated"
+        return "merge" if state.get("pr_outcome") == "resolved" else gate_id
+
+    return route
+
+
+def _work_router(kind: str, next_id: str, bounce_target: str | None = None):
+    """Work stages: hard failure -> escalated; verify/review add their loop
+    markers (pass/clean -> next; fail/findings -> bounce or escalated when
+    the node already recorded the cap)."""
+
+    def route(state: PipelineState) -> str:
+        if state.get("stage_error"):
+            return "escalated"
+        if kind == "verify":
+            status = state.get("verify_status")
+            if status == "pass":
+                return next_id
+            if status == "fail_capped":
+                return "escalated"
+            return bounce_target or next_id
+        if kind == "review":
+            status = state.get("review_status")
+            if status == "clean":
+                return next_id
+            if status == "findings_capped":
+                return "escalated"
+            return bounce_target or next_id
+        return next_id
+
+    return route
+
+
 def _escalation_router(stages: list[StageConfig]):
     """Routing after the escalation decision point: cancel -> END,
-    continue -> BACK TO THE GATE itself (resume the decision; the work stage
-    is not re-run), restart -> the first stage."""
+    continue -> the TRIGGERING node (escalation.node) or the gate it came
+    from, restart -> the first stage."""
     first = stages[0].id
     ids = {s.id for s in stages}
 
@@ -72,22 +166,73 @@ def _escalation_router(stages: list[StageConfig]):
             return END
         if choice == "continue":
             context = state.get("escalation") or {}
-            gate = context.get("gate")
-            if gate in ids:
-                return gate
-            previous = context.get("previous")
-            return previous if previous in ids else first
+            for key in ("node", "gate", "previous"):
+                target = context.get(key)
+                if target in ids:
+                    return target
+            return first
         return first
 
     return route
 
 
-def compile_pipeline(config: PipelineConfig, checkpointer=None):
+# -- executor factory ----------------------------------------------------------------
+
+
+def _executor_for(index: int, stage: StageConfig, stages: list[StageConfig], services):
+    next_stage = stages[index + 1] if index + 1 < len(stages) else None
+    next_is_gate = next_stage is not None and next_stage.kind == "gate"
+    work = stage.work or WorkSettings()
+
+    if stage.kind == "plan":
+        return make_plan_node(stage.id, services, work, next_is_gate=next_is_gate)
+    if stage.kind == "implement":
+        return make_implement_node(stage.id, services, work, next_is_gate=next_is_gate)
+    if stage.kind == "verify":
+        return make_verify_node(
+            stage.id, services, work,
+            next_is_gate=next_is_gate,
+            bounce_target=_bounce_target(stages, index),
+        )
+    if stage.kind == "review":
+        return make_review_node(
+            stage.id, services, work,
+            next_is_gate=next_is_gate,
+            bounce_target=_bounce_target(stages, index),
+        )
+    if stage.kind == "test":
+        return make_test_node(stage.id, services, work, next_is_gate=next_is_gate)
+    if stage.kind == "pr":
+        return make_pr_node(stage.id, services, work, next_is_gate=next_is_gate)
+    if stage.kind == "deploy":
+        return make_deploy_node(stage.id, services, work, next_is_gate=next_is_gate)
+    if stage.kind == "gate":
+        previous = stages[index - 1].id if index > 0 else None
+        return make_gate_node(stage.id, stage.gate, previous)
+    if stage.kind == "escalated":
+        return escalated
+    raise ValueError(f"unhandled stage kind: {stage.kind}")  # pragma: no cover
+
+
+# -- compiler ----------------------------------------------------------------------------
+
+
+def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     stages = config.stages
     builder = StateGraph(PipelineState)
 
+    # The release merge node exists when a release gate is present.
+    release_index = next(
+        (i for i, s in enumerate(stages) if s.kind == "gate" and s.gate and s.gate.release),
+        None,
+    )
+    merge_pr_stage: str | None = None
+    if release_index is not None:
+        merge_pr_stage = _find_pr_stage(stages, release_index)
+        builder.add_node("merge", make_merge_node(services, merge_pr_stage))
+
     for index, stage in enumerate(stages):
-        builder.add_node(stage.id, _executor_for(index, stage, stages))
+        builder.add_node(stage.id, _executor_for(index, stage, stages, services))
     builder.add_node("done", done)
     # The built-in "escalated" node is the escalation DECISION point (not
     # terminal): it interrupts, and the router below picks the target from
@@ -98,20 +243,53 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None):
 
     for index, stage in enumerate(stages):
         next_stage = stages[index + 1] if index + 1 < len(stages) else None
+        next_id = next_stage.id if next_stage is not None else "done"
 
         if stage.kind == "gate":
             previous_id = stages[index - 1].id
-            next_id = next_stage.id if next_stage is not None else "done"
-            router = _gate_router(previous_id, next_id)
-            targets = {previous_id: previous_id, next_id: next_id, "escalated": "escalated"}
+            if stage.gate and stage.gate.release:
+                router = _release_gate_router(previous_id)
+                targets = {previous_id: previous_id, "merge": "merge", "escalated": "escalated"}
+            else:
+                router = _gate_router(previous_id, next_id)
+                targets = {
+                    previous_id: previous_id,
+                    next_id: next_id,
+                    "escalated": "escalated",
+                }
             builder.add_conditional_edges(stage.id, router, targets)
         elif stage.kind == "escalated":
             # terminal: the escalated executor sets status; go straight to END
             builder.add_edge(stage.id, END)
-        elif next_stage is not None:
-            builder.add_edge(stage.id, next_stage.id)
+        elif stage.kind == "pr" and merge_pr_stage == stage.id:
+            # the release PR: created -> its gate, resolved -> the merge node
+            router = _pr_router(next_id)
+            builder.add_conditional_edges(
+                stage.id, router, {next_id: next_id, "merge": "merge", "escalated": "escalated"}
+            )
+        elif stage.kind in WORK_KINDS:
+            bounce = _bounce_target(stages, index) if stage.kind in ("verify", "review") else None
+            router = _work_router(stage.kind, next_id, bounce)
+            targets = {next_id: next_id, "escalated": "escalated"}
+            if bounce:
+                targets[bounce] = bounce
+            builder.add_conditional_edges(stage.id, router, targets)
         else:
-            builder.add_edge(stage.id, "done")
+            builder.add_edge(stage.id, next_id)
+
+    # The merge node's outgoing edges (only when a release gate exists).
+    if release_index is not None and merge_pr_stage is not None:
+        deploy_stage = stages[release_index + 1]  # schema guarantees it's a deploy stage
+        builder.add_conditional_edges(
+            "merge",
+            _merge_router(merge_pr_stage, deploy_stage.id),
+            {
+                deploy_stage.id: deploy_stage.id,
+                "done": "done",
+                merge_pr_stage: merge_pr_stage,
+                "escalated": "escalated",
+            },
+        )
 
     builder.add_edge("done", END)
     escalation_targets = {s.id: s.id for s in stages}

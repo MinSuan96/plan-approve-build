@@ -4,13 +4,13 @@ Aegra factory's config loading + per-thread config pinning."""
 from __future__ import annotations
 
 import asyncio
-import time
 from types import SimpleNamespace
 
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
+from mock_opencode import mock_services
 from plan_approve_build.graph import (
     CONFIGS_NS,
     META_NS,
@@ -20,6 +20,7 @@ from plan_approve_build.graph import (
     graph,
     user_scoped,
 )
+from plan_approve_build.opencode.services import PipelineServices
 from plan_approve_build.pipeline_schema import (
     DEFAULT_PIPELINE_CONFIG,
     PipelineConfig,
@@ -51,15 +52,38 @@ def _run(graph_obj, config_dict, resume=None):
 # --------------------------------------------------------------------------
 
 
-def test_default_config_is_the_original_pipeline():
+def test_default_config_is_the_full_pipeline():
     assert DEFAULT_PIPELINE_CONFIG.name == "default"
     assert [s.id for s in DEFAULT_PIPELINE_CONFIG.stages] == [
-        "test_plan",
+        "plan",
         "gate1",
-        "test_run",
+        "implement",
+        "verify",
+        "review",
+        "gate2",
+        "test",
+        "gate3",
+        "pr",
+        "gate4",
+        "deploy",
     ]
-    assert [s.kind for s in DEFAULT_PIPELINE_CONFIG.stages] == ["plan", "gate", "test"]
-    assert DEFAULT_PIPELINE_CONFIG.stages[1].gate.round_cap == 3
+    assert [s.kind for s in DEFAULT_PIPELINE_CONFIG.stages] == [
+        "plan",
+        "gate",
+        "implement",
+        "verify",
+        "review",
+        "gate",
+        "test",
+        "gate",
+        "pr",
+        "gate",
+        "deploy",
+    ]
+    # The release gate: merge / merge-and-deploy, followed by deploy.
+    gate4 = DEFAULT_PIPELINE_CONFIG.stages[9]
+    assert gate4.gate.release is True
+    assert DEFAULT_PIPELINE_CONFIG.stages[10].kind == "deploy"
     assert DEFAULT_PIPELINE_CONFIG.stages[1].gate.note_required is True
 
 
@@ -76,6 +100,11 @@ def test_default_config_is_the_original_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "done", "kind": "gate"}]},
             "reserved",
         ),
+        # reserved id: merge (compiler-internal release node)
+        (
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "merge", "kind": "gate"}]},
+            "reserved",
+        ),
         # gate first (nothing to loop back to)
         ({"name": "c", "stages": [{"id": "gate1", "kind": "gate"}, {"id": "plan", "kind": "plan"}]},
          "must follow a work stage",
@@ -84,6 +113,11 @@ def test_default_config_is_the_original_pipeline():
         (
             {"name": "c", "stages": [{"id": "plan", "kind": "plan", "gate": {"round_cap": 2}}, {"id": "g", "kind": "gate"}]},
             "cannot carry gate settings",
+        ),
+        # work settings on a gate stage
+        (
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate", "work": {"model": "x"}}]},
+            "cannot carry work settings",
         ),
         # bad id pattern
         ({"name": "c", "stages": [{"id": "Plan!", "kind": "plan"}, {"id": "g", "kind": "gate"}]},
@@ -94,11 +128,63 @@ def test_default_config_is_the_original_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "end", "kind": "escalated"}, {"id": "g2", "kind": "plan"}]},
             "must be the last",
         ),
+        # release gate without a deploy stage after it
+        (
+            {"name": "c", "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "pr", "kind": "pr"},
+                {"id": "g", "kind": "gate", "gate": {"release": True}},
+            ]},
+            "must be followed by a 'deploy' stage",
+        ),
+        # release gate without a pr stage before it
+        (
+            {"name": "c", "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate", "gate": {"release": True}},
+                {"id": "d", "kind": "deploy"},
+            ]},
+            "must be preceded by a 'pr' stage",
+        ),
+        # two release gates
+        (
+            {"name": "c", "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "pr1", "kind": "pr"},
+                {"id": "g1", "kind": "gate", "gate": {"release": True}},
+                {"id": "d1", "kind": "deploy"},
+                {"id": "pr2", "kind": "pr"},
+                {"id": "g2", "kind": "gate", "gate": {"release": True}},
+                {"id": "d2", "kind": "deploy"},
+            ]},
+            "only one release gate",
+        ),
+        # work settings field not valid for the kind (reviewers on plan)
+        (
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan", "work": {"reviewers": 2}}, {"id": "g", "kind": "gate"}]},
+            "cannot set work settings",
+        ),
     ],
 )
 def test_invalid_configs_rejected(config_dict, match):
     with pytest.raises(Exception, match=match):
         PipelineConfig.model_validate(config_dict)
+
+
+def test_work_settings_valid_per_kind():
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "v", "kind": "verify", "work": {"command": "make ci", "cwd": "/x", "timeout": 120}},
+                {"id": "r", "kind": "review", "work": {"reviewers": 3, "model": "p/m"}},
+                {"id": "d", "kind": "deploy", "work": {"server": "testing", "command": "make deploy"}},
+            ],
+        }
+    )
+    assert config.stages[0].work.command == "make ci"
+    assert config.stages[1].work.reviewers == 3
+    assert config.stages[2].work.server == "testing"
 
 
 def test_gate_settings_defaults():
@@ -107,10 +193,11 @@ def test_gate_settings_defaults():
     )
     assert config.stages[1].gate.round_cap == 3
     assert config.stages[1].gate.note_required is True
+    assert config.stages[1].gate.release is False
 
 
 # --------------------------------------------------------------------------
-# Compiler
+# Compiler + execution (mocked OpenCode/GitHub)
 # --------------------------------------------------------------------------
 
 
@@ -127,10 +214,11 @@ THREE_STAGE = PipelineConfig.model_validate(
 
 
 def test_multi_stage_config_runs_sequentially_then_gates():
-    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE)
+    services, mock, gh = mock_services()
+    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE, services=services)
     result = _run(g, _initial())
 
-    # plan + build run, then the gate interrupts (stub stages pass through).
+    # plan + build run, then the gate interrupts.
     assert "__interrupt__" in result
     assert result["status"] == "awaiting_gate"
     intr = result["__interrupt__"][0]
@@ -143,9 +231,10 @@ def test_multi_stage_config_runs_sequentially_then_gates():
 
 def test_manual_rejects_are_unlimited():
     """Rejects are human decisions: no cap escalation, even with a low
-    round_cap (reserved for future autonomous loops). The per-gate tally
+    round_cap (reserved for future per-gate tuning). The per-gate tally
     keeps counting — informational only."""
-    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE)
+    services, mock, gh = mock_services()
+    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE, services=services)
     _run(g, _initial())  # round_cap = 2 on review_gate
 
     for _ in range(3):  # more rejects than the old cap allowed
@@ -155,18 +244,9 @@ def test_manual_rejects_are_unlimited():
     assert result["gate_attempts"]["review_gate"] == 3
 
 
-def test_stub_stages_keep_status_running_before_gate():
-    config = PipelineConfig.model_validate(
-        {
-            "name": "c",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "build", "kind": "implement"},
-                {"id": "g", "kind": "gate"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config)
+def test_work_stages_keep_status_coherent_before_gate():
+    services, mock, gh = mock_services()
+    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE, services=services)
     result = _run(g, _initial())
     # plan ran (next=build -> running), build ran (next=gate -> awaiting_gate)
     assert result["status"] == "awaiting_gate"
@@ -174,6 +254,7 @@ def test_stub_stages_keep_status_running_before_gate():
 
 
 def test_escalated_stage_is_terminal():
+    services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
             "name": "c",
@@ -183,7 +264,7 @@ def test_escalated_stage_is_terminal():
             ],
         }
     )
-    g = build_graph(checkpointer=MemorySaver(), config=config)
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
     result = _run(g, _initial())
     assert "__interrupt__" not in result
     assert result["status"] == "escalated"
@@ -192,11 +273,10 @@ def test_escalated_stage_is_terminal():
 def test_timeline_accumulates_across_reject_loop():
     """Run activity is checkpointed: every executor appends an event, and the
     history spans the whole reject loop — not just the latest stream."""
-    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE)
+    services, mock, gh = mock_services()
+    g = build_graph(checkpointer=MemorySaver(), config=THREE_STAGE, services=services)
     result = _run(g, _initial())
     assert [e["node"] for e in result["timeline"]] == ["plan", "build"]
-    # plan's next stage is work (-> "running"); build's next is the gate
-    # (-> "awaiting_gate") — each node records the status it wrote.
     assert result["timeline"][0]["delta"]["status"] == "running"
     assert result["timeline"][1]["delta"]["status"] == "awaiting_gate"
     assert all(e["at"] for e in result["timeline"])
@@ -215,12 +295,31 @@ def test_timeline_accumulates_across_reject_loop():
 
 
 def test_default_config_graph_nodes():
-    g = build_graph(checkpointer=MemorySaver())
-    assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)
+    services, mock, gh = mock_services()
+    g = build_graph(checkpointer=MemorySaver(), services=services)
+    assert {
+        "plan", "gate1", "implement", "verify", "review", "gate2",
+        "test", "gate3", "pr", "gate4", "deploy", "merge", "done", "escalated",
+    } <= set(g.nodes)
+
+
+def test_test_stage_reports_access_info():
+    """The test stage runs its agent on the testing server and reports."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
+    )
+    g = build_graph(config=config, services=services)  # no checkpointer: plain invoke
+    result = g.invoke(_initial())
+    assert "localhost:8080" in result["test_output"]
+    assert result["status"] == "done"
+    # The session ran on the testing server's repo directory.
+    session = mock.sessions[result["sessions"]["t"]]
+    assert session["directory"] == "/repo"
 
 
 # --------------------------------------------------------------------------
-# Factory: store loading + per-thread config pinning
+# Services loading
 # --------------------------------------------------------------------------
 
 
@@ -251,6 +350,43 @@ def _ns(relative):
     return user_scoped("anonymous", relative)
 
 
+def test_services_load_from_store():
+    store = FakeStore(
+        {
+            (_ns(("pipeline", "servers")), "dev"): {
+                "url": "http://dev:4097",
+                "password": "pw",
+                "repo_directory": "/repo",
+            },
+            (_ns(("pipeline", "servers")), "test"): {"url": "http://test:4097"},
+            (_ns(("pipeline", "github")), "config"): {
+                "owner": "octo",
+                "repo": "demo",
+                "token": "tok",
+            },
+        }
+    )
+    services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
+    assert services.registry.get("dev").url == "http://dev:4097"
+    assert services.registry.get("dev").repo_directory == "/repo"
+    assert services.registry.get("test").url == "http://test:4097"
+    assert services.github.owner == "octo"
+    # Unconfigured role -> actionable error.
+    with pytest.raises(LookupError, match="no OpenCode server configured"):
+        services.registry.get("production")
+
+
+def test_services_empty_store():
+    services = asyncio.run(PipelineServices.from_store(FakeStore(), "anonymous"))
+    assert not services.registry
+    assert services.github is None
+
+
+# --------------------------------------------------------------------------
+# Factory: store loading + per-thread config pinning
+# --------------------------------------------------------------------------
+
+
 def _config_two():
     return {
         "name": "two",
@@ -265,13 +401,13 @@ def _config_two():
 def test_factory_empty_store_uses_default():
     runtime = _runtime(FakeStore())
     g = asyncio.run(graph({"configurable": {"thread_id": "a"}}, runtime))
-    assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)
+    assert {"plan", "gate1", "deploy", "merge", "done", "escalated"} <= set(g.nodes)
 
 
 def test_factory_no_store_uses_default():
     runtime = SimpleNamespace(store=None)
     g = asyncio.run(graph({"configurable": {"thread_id": "a"}}, runtime))
-    assert {"test_plan", "gate1", "test_run"} <= set(g.nodes)
+    assert {"plan", "gate1", "deploy"} <= set(g.nodes)
 
 
 def test_factory_uses_default_config_and_pins_thread():
@@ -304,7 +440,7 @@ def test_factory_respects_pinned_name_over_newer_default():
     g = asyncio.run(graph({"configurable": {"thread_id": "thread-y"}}, runtime))
 
     # "one" (the pinned config) — no "build" stage despite "two" being default.
-    assert {"test_plan", "gate1", "test_run", "done", "escalated"} <= set(g.nodes)
+    assert {"plan", "gate1", "deploy", "merge"} <= set(g.nodes)
     assert "build" not in g.nodes
 
 
@@ -394,20 +530,3 @@ def test_factory_invalid_stored_config_raises():
     runtime = _runtime(store)
     with pytest.raises(Exception):
         asyncio.run(graph({"configurable": {"thread_id": "z"}}, runtime))
-
-
-def test_test_stage_waits_then_reports():
-    """The simulated test stage waits a few seconds, then reports a result."""
-    from plan_approve_build.nodes.stubs import TEST_STAGE_DELAY_SECONDS
-
-    config = PipelineConfig.model_validate(
-        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
-    )
-    g = build_graph(config=config)  # no checkpointer: plain invoke, no config
-    started = time.monotonic()
-    result = g.invoke(_initial())
-    elapsed = time.monotonic() - started
-    # time.sleep never returns early, so the floor is exact.
-    assert elapsed >= TEST_STAGE_DELAY_SECONDS
-    assert "TEST OK" in result["test_output"]
-    assert result["status"] == "done"

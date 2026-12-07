@@ -10,6 +10,10 @@ Skipped automatically when no server is reachable at LANGGRAPH_URL
 (default http://localhost:2026). Start the stack with:
 
     uv run aegra dev
+
+The full pipeline needs an OpenCode server configured in the store
+(``pipeline/servers``); pipeline-dependent tests additionally require
+PAB_OPENCODE_URL to be set (the store entry must point at it).
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import pytest
 URL = os.environ.get("LANGGRAPH_URL", "http://localhost:2026")
 ASSISTANT = "pipeline"
 ISSUE = "Add rate limiting to /api/build"
+OPENCODE_URL = os.environ.get("PAB_OPENCODE_URL", "")
 
 
 def _server_up() -> bool:
@@ -34,6 +39,9 @@ def _server_up() -> bool:
 
 pytestmark = pytest.mark.skipif(
     not _server_up(), reason=f"Aegra server not running at {URL}"
+)
+requires_opencode = pytest.mark.skipif(
+    not OPENCODE_URL, reason="PAB_OPENCODE_URL not set (store needs pipeline/servers)"
 )
 
 
@@ -66,7 +74,8 @@ def test_health():
     assert httpx.get(f"{URL}/health", timeout=5).status_code == 200
 
 
-def test_start_pauses_at_gate_then_approve_completes():
+@requires_opencode
+def test_start_pauses_at_gate():
     async def run():
         client = _client()
         thread_id = await _start_thread(client)
@@ -75,19 +84,13 @@ def test_start_pauses_at_gate_then_approve_completes():
         assert state["values"]["status"] == "awaiting_gate"
         assert state["interrupts"], "run must be paused at GATE 1"
         assert state["interrupts"][0]["value"]["kind"] == "gate1"
-
-        await client.runs.wait(
-            thread_id,
-            ASSISTANT,
-            command={"resume": {"action": "approve", "note": None}},
-        )
-
-        state = await client.threads.get_state(thread_id)
-        assert state["values"]["status"] == "done"
+        # The plan came from the agent (not a stub).
+        assert state["values"]["plan"]
 
     asyncio.run(run())
 
 
+@requires_opencode
 def test_reject_cycle_persists_across_runs():
     async def run():
         client = _client()
@@ -102,12 +105,12 @@ def test_reject_cycle_persists_across_runs():
         state = await client.threads.get_state(thread_id)
         assert state["values"]["status"] == "awaiting_gate"
         assert state["values"]["round"] == 2
-        assert "misses the retry path" in state["values"]["plan"]
         assert state["interrupts"], "must be paused at the gate again"
 
     asyncio.run(run())
 
 
+@requires_opencode
 def test_threads_are_listed():
     async def run():
         client = _client()

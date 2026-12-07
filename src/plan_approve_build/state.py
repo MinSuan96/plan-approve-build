@@ -1,8 +1,14 @@
 """Pipeline state schema.
 
-Kept deliberately stage-oriented so the future dashboard can render stage
-progress without a schema change: node names map 1:1 to pipeline stages and
-every gate interrupt carries its own payload.
+Kept deliberately stage-oriented so the dashboard can render stage progress
+without a schema change: node names map 1:1 to pipeline stages and every gate
+interrupt carries its own payload.
+
+OpenCode integration adds: per-stage session ids (round-1 session, resumed on
+every retry), per-stage attempt counters (the automatic-loop cap), the issue
+branch/worktree, stage outputs (CI, findings, PR, deploy), and the routing
+markers the compiler's conditional edges read (verify/review status, pr
+outcome, merge outcome, stage errors).
 """
 
 from __future__ import annotations
@@ -10,16 +16,22 @@ from __future__ import annotations
 from operator import add
 from typing import Annotated, Any, Literal, TypedDict
 
-# Hard cap on plan/gate rounds before escalation (README: loops capped at 3).
+# Hard cap on automatic retry rounds before escalation (README: loops capped
+# at 3): a work stage runs at most MAX_ROUNDS times (initial run + retries);
+# a failure beyond the cap escalates instead of bouncing again.
 MAX_ROUNDS = 3
 
 
 class GateDecision(TypedDict):
     """A gate answer. Reject requires a note — "no 'no' without a note".
     Escalate hands the issue to the escalation decision point (no note
-    required); manual rejects are unlimited and never auto-escalate."""
+    required); manual rejects are unlimited and never auto-escalate.
 
-    action: Literal["approve", "reject", "escalate"]
+    Release gates (GATE 4) use ``merge`` / ``merge_and_deploy`` in place of
+    ``approve``: both merge the PR; only ``merge_and_deploy`` continues to the
+    deploy stage."""
+
+    action: Literal["approve", "reject", "escalate", "merge", "merge_and_deploy"]
     note: str | None
 
 
@@ -30,24 +42,44 @@ class TimelineEvent(TypedDict):
 
     node: str  # stage id that produced it
     at: str  # ISO-8601 UTC timestamp
-    delta: dict[str, Any]  # curated output: status / gate decision
+    delta: dict[str, Any]  # curated output: status / gate decision / results
 
 
 class PipelineState(TypedDict, total=False):
     issue: str  # the issue text, set at thread start
     title: str  # human-readable title for lists/headers (optional; falls back to issue's first line)
-    plan: str  # stub plan output
-    test_output: str  # stub test-stage output (see nodes/stubs.py)
+    plan: str  # plan-stage output (agent-written)
+    test_output: str  # test-stage output: how to reach the booted system
+    verify_output: str  # latest CI output (evidence for the PR)
+    review_findings: list[str]  # aggregated reviewer findings (empty = clean)
+    pr_number: int | None  # GitHub PR number (pr stage)
+    pr_url: str | None  # GitHub PR URL
+    deploy_output: str | None  # deploy-stage command output
     gate: GateDecision | None  # last gate decision
-    feedback: str | None  # rejection note fed into the next plan round
+    feedback: str | None  # note/error/findings fed into the next work stage
     round: int  # plan-stage pass counter (informational; manual loops are uncapped)
     gate_attempts: dict[str, int]  # per-gate reject tally, keyed by stage id (informational)
+    # OpenCode session per stage: created on the stage's first run, resumed on
+    # every retry (README: "retries resume the old session").
+    sessions: dict[str, str]
+    # Per-stage execution count — the automatic-loop cap reads this: a stage
+    # runs at most MAX_ROUNDS times before its failure escalates.
+    attempts: dict[str, int]
+    branch: str | None  # the issue's branch (issue/<slug>) on the dev server
+    worktree: str | None  # the issue's worktree directory on the dev server
+    conflict: str | None  # merge-conflict context for pr retries (gate 4)
+    pr_outcome: str | None  # "created" (-> gate) | "resolved" (-> merge node)
+    verify_status: str | None  # "pass" | "fail" | "fail_capped" (verify stage)
+    review_status: str | None  # "clean" | "findings" | "findings_capped" (review stage)
+    merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (merge node)
+    stage_error: dict | None  # {node, error} set when a work node fails hard
     status: Literal[
         "planning", "running", "awaiting_gate", "done", "escalated", "cancelled"
     ]
-    # Escalation decision point: context {gate, previous} set when a human
-    # escalates; ``escalation_choice`` is the resume decision (continue /
-    # restart / cancel) the post-escalation router reads.
+    # Escalation decision point context: {gate, previous} for manual gate
+    # escalations, {node, reason} for automatic ones (reason: verify_failed /
+    # review_findings / merge_conflict / stage_error). ``node`` is the stage
+    # "continue" retries; ``escalation_choice`` is the resume decision.
     escalation: dict | None
     escalation_choice: str | None
     # Append-only run-activity history (the reducer merges node writes).

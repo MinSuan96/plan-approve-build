@@ -1,11 +1,26 @@
-"""Unit tests for the pipeline graph (MemorySaver — pure orchestration logic)."""
+"""Unit tests for the pipeline graph (MemorySaver + mocked OpenCode/GitHub).
 
+The graph runs against ``tests/mock_opencode.py``: real client code over a
+mock transport, scripted agent replies and shell results. Covers the
+orchestration machinery: gates, reject loops, escalation decisions, the
+automatic retry loops (CI red / review findings / merge conflict) with the
+round cap, the release gate (merge vs merge-and-deploy), hard-failure
+escalation, and session/worktree reuse.
+"""
+
+from __future__ import annotations
+
+import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
+from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
+from plan_approve_build.pipeline_schema import PipelineConfig
 
 ISSUE = "Add rate limiting to /api/build"
+BRANCH = "issue/add-rate-limiting-to-api-build"
+PR_HEAD = f"octo:{BRANCH}"
 
 
 def _initial(issue: str = ISSUE) -> dict:
@@ -19,78 +34,139 @@ def _initial(issue: str = ISSUE) -> dict:
     }
 
 
-def _new_graph(thread_id: str):
-    graph = build_graph(checkpointer=MemorySaver())
-    return graph, {"configurable": {"thread_id": thread_id}}
+def _minimal_config():
+    """plan -> gate1: the smallest config that exercises gate/escalation."""
+    return PipelineConfig.model_validate(
+        {
+            "name": "minimal",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+
+
+def _new_graph(thread_id: str, config=None):
+    services, mock, gh = mock_services()
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=config or _minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": thread_id}}
+    return graph, cfg, mock, gh
+
+
+def _full_graph(thread_id: str, github: bool = True):
+    services, mock, gh = mock_services(github=github)
+    gh.add_pull(1, PR_HEAD)
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": thread_id}}
+    return graph, cfg, mock, gh
+
+
+def _approve(resume={"action": "approve", "note": None}):
+    return Command(resume=resume)
+
+
+# --------------------------------------------------------------------------
+# Gates: approve / reject / validation
+# --------------------------------------------------------------------------
 
 
 def test_approve_path_reaches_done():
-    graph, config = _new_graph("approve")
-    result = graph.invoke(_initial(), config)
+    graph, cfg, mock, gh = _new_graph("approve")
+    result = graph.invoke(_initial(), cfg)
 
     # Paused at GATE 1 with a renderable payload.
     assert "__interrupt__" in result
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"
     assert intr.value["round"] == 1
-    # Renderable payload: the plan carries step text. (The stub no longer
-    # echoes the issue text — the gate card shows the issue title instead.)
-    assert "Read the issue" in intr.value["plan"]
+    # The plan came from the agent (mock reply).
+    assert "Read the code" in intr.value["plan"]
 
-    result = graph.invoke(Command(resume={"action": "approve", "note": None}), config)
+    result = graph.invoke(_approve(), cfg)
     assert "__interrupt__" not in result
     assert result["status"] == "done"
     assert result["round"] == 1
     assert result["gate"] == {"action": "approve", "note": None}
 
 
-def test_reject_loops_back_with_feedback_unbounded():
-    """Manual rejects are human decisions: they loop back indefinitely and
-    never auto-escalate (the old round-cap behavior is gone; round_cap is
-    reserved for future autonomous loops)."""
-    graph, config = _new_graph("reject")
-    result = graph.invoke(_initial(), config)
-    assert "__interrupt__" in result
+def test_reject_loops_back_with_feedback_and_resumes_the_session():
+    """Manual rejects are human decisions: they loop back indefinitely. The
+    plan stage RESUMES its round-1 session with the note appended."""
+    graph, cfg, mock, gh = _new_graph("reject")
+    result = graph.invoke(_initial(), cfg)
     assert result["round"] == 1
+    plan_session = result["sessions"]["plan"]
 
-    # Round 1 reject -> plan round 2, feedback carried into the plan.
-    result = graph.invoke(
-        Command(resume={"action": "reject", "note": "misses the retry path"}), config
-    )
+    result = graph.invoke(Command(resume={"action": "reject", "note": "misses the retry path"}), cfg)
     assert "__interrupt__" in result
     assert result["round"] == 2
-    assert "misses the retry path" in result["plan"]
 
-    # Round 2 reject -> round 3: no cap; the gate simply re-pauses.
-    result = graph.invoke(
-        Command(resume={"action": "reject", "note": "still wrong"}), config
-    )
-    assert "__interrupt__" in result
+    # Same session, second prompt carries the feedback.
+    prompts = mock.prompts_for(plan_session)
+    assert len(prompts) == 2
+    assert "misses the retry path" in prompts[1]
+
+    # Round 3: no cap; the gate simply re-pauses.
+    result = graph.invoke(Command(resume={"action": "reject", "note": "still wrong"}), cfg)
     assert result["round"] == 3
     assert result["status"] == "awaiting_gate"
+    assert len(mock.prompts_for(plan_session)) == 3
+
+
+def test_reject_without_note_is_rejected():
+    graph, cfg, mock, gh = _new_graph("no-note")
+    graph.invoke(_initial(), cfg)
+    with pytest.raises(ValueError, match="note"):
+        graph.invoke(Command(resume={"action": "reject", "note": None}), cfg)
+
+
+def test_invalid_action_is_rejected():
+    graph, cfg, mock, gh = _new_graph("bad-action")
+    graph.invoke(_initial(), cfg)
+    with pytest.raises(ValueError, match="Invalid gate action"):
+        graph.invoke(Command(resume={"action": "maybe", "note": None}), cfg)
+
+
+# --------------------------------------------------------------------------
+# Escalation decision point (manual gate escalation)
+# --------------------------------------------------------------------------
 
 
 def test_gate_escalate_pauses_at_escalation_decision():
-    """Escalate is an explicit gate action: the run pauses at the escalation
-    decision point instead of dead-ending."""
-    graph, config = _new_graph("escalate")
-    graph.invoke(_initial(), config)
-    result = graph.invoke(Command(resume={"action": "escalate", "note": None}), config)
+    graph, cfg, mock, gh = _new_graph("escalate")
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     assert "__interrupt__" in result
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "escalation"
     assert intr.value["gate"] == "gate1"
-    assert intr.value["previous"] == "test_plan"
+    assert intr.value["previous"] == "plan"
+    assert intr.value["reason"] is None  # manual escalation: no reason
     assert result["status"] == "escalated"
 
 
+def test_escalation_continue_returns_to_the_gate():
+    """Continue resumes the decision: back to the gate itself, nothing re-run."""
+    graph, cfg, mock, gh = _new_graph("esc-continue")
+    result = graph.invoke(_initial(), cfg)
+    assert result["round"] == 1
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert "__interrupt__" in result
+    intr = result["__interrupt__"][0]
+    assert intr.value["kind"] == "gate1"  # back at the gate
+    assert result["round"] == 1  # no re-plan: the round is unchanged
+    assert result["status"] == "awaiting_gate"
+
+
 def test_escalation_restart_resets_the_pipeline():
-    graph, config = _new_graph("esc-restart")
-    graph.invoke(_initial(), config)
-    graph.invoke(Command(resume={"action": "escalate", "note": None}), config)
-    result = graph.invoke(Command(resume={"action": "restart"}), config)
-    # Full reset: the first stage re-runs (round back to 1), gate re-pauses,
-    # the previous decision is cleared.
+    graph, cfg, mock, gh = _new_graph("esc-restart")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
     assert "__interrupt__" in result
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"
@@ -99,9 +175,9 @@ def test_escalation_restart_resets_the_pipeline():
 
 
 def test_escalation_restart_with_rewritten_issue():
-    graph, config = _new_graph("esc-rewrite")
-    graph.invoke(_initial(), config)
-    graph.invoke(Command(resume={"action": "escalate", "note": None}), config)
+    graph, cfg, mock, gh = _new_graph("esc-rewrite")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(
         Command(
             resume={
@@ -110,66 +186,282 @@ def test_escalation_restart_with_rewritten_issue():
                 "title": "  a rewritten title  ",
             }
         ),
-        config,
+        cfg,
     )
     assert result["issue"] == "a rewritten issue"
     assert result["title"] == "a rewritten title"
     assert "__interrupt__" in result
 
 
-def test_escalation_continue_returns_to_the_gate():
-    """Continue resumes the decision: the pipeline goes back to the gate
-    itself — the work stage is NOT re-run and rounds are unchanged."""
-    graph, config = _new_graph("esc-continue")
-    result = graph.invoke(_initial(), config)
-    assert result["round"] == 1
-    graph.invoke(Command(resume={"action": "escalate", "note": None}), config)
-    result = graph.invoke(Command(resume={"action": "continue"}), config)
-    assert "__interrupt__" in result
-    intr = result["__interrupt__"][0]
-    assert intr.value["kind"] == "gate1"  # back at the gate
-    assert result["round"] == 1  # no re-plan: the round is unchanged
-    assert result["status"] == "awaiting_gate"
-
-
 def test_escalation_cancel_terminates_as_cancelled():
-    graph, config = _new_graph("esc-cancel")
-    graph.invoke(_initial(), config)
-    graph.invoke(Command(resume={"action": "escalate", "note": None}), config)
-    result = graph.invoke(Command(resume={"action": "cancel"}), config)
+    graph, cfg, mock, gh = _new_graph("esc-cancel")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
     assert "__interrupt__" not in result
     assert result["status"] == "cancelled"
 
 
 def test_invalid_escalation_action_raises():
-    graph, config = _new_graph("esc-bad")
-    graph.invoke(_initial(), config)
-    graph.invoke(Command(resume={"action": "escalate", "note": None}), config)
-    try:
-        graph.invoke(Command(resume={"action": "give_up"}), config)
-        raised = False
-    except ValueError:
-        raised = True
-    assert raised
+    graph, cfg, mock, gh = _new_graph("esc-bad")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    with pytest.raises(ValueError, match="Invalid escalation action"):
+        graph.invoke(Command(resume={"action": "give_up"}), cfg)
 
 
-def test_reject_without_note_is_rejected():
-    graph, config = _new_graph("no-note")
-    graph.invoke(_initial(), config)
-    try:
-        graph.invoke(Command(resume={"action": "reject", "note": None}), config)
-        raised = False
-    except ValueError:
-        raised = True
-    assert raised, "reject without a note must raise (no 'no' without a note)"
+# --------------------------------------------------------------------------
+# Full pipeline: happy path, release gate, deploy
+# --------------------------------------------------------------------------
 
 
-def test_invalid_action_is_rejected():
-    graph, config = _new_graph("bad-action")
-    graph.invoke(_initial(), config)
-    try:
-        graph.invoke(Command(resume={"action": "maybe", "note": None}), config)
-        raised = False
-    except ValueError:
-        raised = True
-    assert raised
+def test_full_pipeline_happy_path_merge_only():
+    graph, cfg, mock, gh = _full_graph("full")
+    result = graph.invoke(_initial(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+
+    # approve gate1 -> implement -> verify (pass) -> review (clean) -> gate2
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["verify_status"] == "pass"
+    assert result["review_status"] == "clean"
+    assert result["attempts"] == {"plan": 1, "implement": 1, "verify": 1, "review": 1}
+
+    # approve gate2 -> test -> gate3
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert "localhost:8080" in result["test_output"]
+
+    # approve gate3 -> pr (PR found by branch) -> gate4 (release)
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "gate4"
+    assert intr["release"] is True
+    assert result["pr_number"] == 1
+    assert result["pr_url"] == "https://github.com/octo/repo/pull/1"
+
+    # merge (no deploy): merge node merges via the API, skips deploy, done.
+    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+    assert result.get("deploy_output") is None  # deploy never ran
+
+
+def test_full_pipeline_merge_and_deploy_runs_deploy():
+    graph, cfg, mock, gh = _full_graph("full-deploy")
+    graph.invoke(_initial(), cfg)
+    for _ in range(3):  # gate1, gate2, gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+
+    result = graph.invoke(Command(resume={"action": "merge_and_deploy", "note": None}), cfg)
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+    # The deploy command ran on the production server.
+    assert any("echo" in shell["command"] for shell in mock.shells.values())
+    assert result["deploy_output"] == "ok"
+
+
+def test_release_gate_rejects_plain_approve():
+    graph, cfg, mock, gh = _full_graph("full-bad")
+    graph.invoke(_initial(), cfg)
+    for _ in range(3):
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    with pytest.raises(ValueError, match="Invalid gate action"):
+        graph.invoke(Command(resume={"action": "approve", "note": None}), cfg)
+
+
+def test_pr_without_github_config_escalates():
+    graph, cfg, mock, gh = _full_graph("full-no-gh", github=False)
+    graph.invoke(_initial(), cfg)  # gate1
+    graph.invoke(_approve(), cfg)  # gate2
+    result = graph.invoke(_approve(), cfg)  # gate3
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    # The pr stage itself fails without the github config -> escalation.
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert intr["reason"] == "stage_error"
+    assert "github" in (intr.get("error") or "")
+
+
+# --------------------------------------------------------------------------
+# Automatic loops: CI red, review findings, merge conflicts
+# --------------------------------------------------------------------------
+
+
+def test_verify_failure_bounces_to_implement_then_caps():
+    """CI red bounces to implement (old session + error); at the round cap it
+    escalates, and Continue retries the triggering node once more."""
+    graph, cfg, mock, gh = _full_graph("verify-loop")
+    mock.shell_handler = (
+        lambda cmd, cwd: (1, "FAIL: tests failed") if "make test" in cmd else None
+    )
+
+    result = graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)  # implement -> verify -> ... -> capped
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "verify_failed"
+    assert result["verify_status"] == "fail_capped"
+    # implement ran 3 times (initial + 2 retries), verify matched.
+    assert result["attempts"]["implement"] == 3
+    assert result["attempts"]["verify"] == 3
+
+    # The implement session was resumed every round, with the CI error fed in.
+    implement_session = result["sessions"]["implement"]
+    prompts = mock.prompts_for(implement_session)
+    assert len(prompts) == 3
+    assert "CI failed" in prompts[1]
+
+    # Continue retries implement once more; it fails again -> re-escalate.
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["reason"] == "verify_failed"
+    assert result["attempts"]["implement"] == 4
+
+
+def test_review_findings_bounce_to_implement_then_clean():
+    graph, cfg, mock, gh = _full_graph("review-loop")
+    rounds = {"n": 0}
+
+    def respond(text, sid):
+        if "READ-ONLY code reviewer" in text:
+            rounds["n"] += 1
+            if rounds["n"] == 1:
+                return "VERDICT: findings\n- [correctness] off-by-one in the limiter"
+            return "VERDICT: clean"
+        return mock.default_respond(text, sid)
+
+    mock.respond = respond
+    result = graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)  # implement -> verify -> review(findings)
+    # -> implement -> verify -> review(clean) -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["attempts"]["implement"] == 2
+    assert result["review_status"] == "clean"
+    assert result["review_findings"] == []
+
+    # The findings reached the implement session as feedback.
+    implement_session = result["sessions"]["implement"]
+    prompts = mock.prompts_for(implement_session)
+    assert len(prompts) == 2
+    assert "off-by-one" in prompts[1]
+
+
+def test_merge_conflict_loops_pr_session_then_caps():
+    graph, cfg, mock, gh = _full_graph("conflict")
+    gh.pulls[1]["mergeable_state"] = "dirty"
+    gh.pulls[1]["mergeable"] = False
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(3):  # gate1..gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+
+    # merge -> dirty -> pr round 2 (resolve) -> merge -> dirty -> pr round 3
+    # -> merge -> capped -> escalate. One resume, no interrupts in between.
+    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert intr["reason"] == "merge_conflict"
+    assert result["merge_outcome"] == "conflict_capped"
+    assert result["attempts"]["pr"] == 3  # create + 2 resolutions
+
+    # The pr session was resumed with the conflict prompt (not a fresh PR).
+    pr_session = result["sessions"]["pr"]
+    prompts = mock.prompts_for(pr_session)
+    assert len(prompts) == 3
+    assert "merge conflicts" in prompts[1]
+    assert "merge conflicts" in prompts[2]
+
+    # Continue retries conflict resolution (the marker survives the cap).
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "escalation"
+    assert result["attempts"]["pr"] == 4
+    prompts = mock.prompts_for(pr_session)
+    assert "merge conflicts" in prompts[3]
+
+
+def test_merge_conflict_recovery_after_resolution():
+    """First merge check dirty (conflict -> pr resolves), then clean: the
+    merge succeeds and the pipeline is done."""
+    graph, cfg, mock, gh = _full_graph("conflict-ok")
+    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(3):
+        result = graph.invoke(_approve(), cfg)
+    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+    assert result["attempts"]["pr"] == 2  # create + 1 resolution
+    assert result["conflict"] is None
+
+
+# --------------------------------------------------------------------------
+# Hard failures + worktree/branch mechanics
+# --------------------------------------------------------------------------
+
+
+def test_stage_error_escalates_and_continue_retries():
+    graph, cfg, mock, gh = _full_graph("stage-error")
+    result = graph.invoke(_initial(), cfg)  # gate1
+    mock.fail_prompts_remaining = 1  # the implement agent explodes
+    result = graph.invoke(_approve(), cfg)
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "stage_error"
+    assert "agent exploded" in (intr.get("error") or "")
+
+    # Continue retries the failing node; it succeeds -> pipeline proceeds.
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["stage_error"] is None  # cleared on success
+
+
+def test_worktree_branch_naming_and_collision():
+    services, mock, gh = mock_services()
+    graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
+
+    result = graph.invoke(
+        {**_initial(), "title": "Add rate limiting"},
+        {"configurable": {"thread_id": "wt-1"}},
+    )
+    assert result["branch"] == "issue/add-rate-limiting"
+    assert result["worktree"] == "/wt/0"
+
+    # Second issue, same title: collision -> thread-id suffix.
+    result2 = graph.invoke(
+        {**_initial(), "title": "Add rate limiting"},
+        {"configurable": {"thread_id": "wt-2"}},
+    )
+    assert result2["branch"].startswith("issue/add-rate-limiting-")
+    assert result2["branch"] != "issue/add-rate-limiting"
+    assert result2["worktree"] == "/wt/1"
+
+
+def test_worktree_is_created_once_and_reused():
+    services, mock, gh = mock_services()
+    graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
+    cfg = {"configurable": {"thread_id": "reuse"}}
+    result = graph.invoke(_initial(), cfg)
+    # plan created the worktree; a reject loop must not create another.
+    graph.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    assert len(mock.worktrees) == 1
+    assert result["worktree"] == "/wt/0"

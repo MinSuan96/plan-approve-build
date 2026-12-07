@@ -9,7 +9,13 @@ Decisions: ``approve`` (continue), ``reject`` (loop back with the note —
 unlimited, never auto-escalating), ``escalate`` (hand the issue to the
 escalation decision point). ``state["gate_attempts"]`` keeps a per-gate
 reject tally for display; nothing enforces a cap on manual rejects —
-``round_cap`` is reserved for future autonomous (agent-driven) loops.
+``round_cap`` is reserved for future per-gate cap tuning.
+
+RELEASE gates (``gate.release``) are the ship-it gate (GATE 4): their approve
+actions are ``merge`` (merge the PR to the base branch) and
+``merge_and_deploy`` (the same, then run the deploy stage). Both route to the
+compiler-internal merge node, which merges via the GitHub API and bounces
+conflicts back to the pr stage.
 
 Side-effect free before the interrupt: resume replays the node from the top.
 """
@@ -22,6 +28,9 @@ from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.pipeline_schema import GateSettings
 from plan_approve_build.state import PipelineState
 
+NORMAL_ACTIONS = ("approve", "reject", "escalate")
+RELEASE_ACTIONS = ("merge", "merge_and_deploy", "reject", "escalate")
+
 
 def make_gate_node(
     stage_id: str,
@@ -30,12 +39,15 @@ def make_gate_node(
 ):
     """Build a gate executor bound to a stage id, its settings, and the stage
     it gates (the node before it — dashboards show that as the gate's subject)."""
+    release = bool(settings.release)
+    allowed = RELEASE_ACTIONS if release else NORMAL_ACTIONS
 
     def gate(state: PipelineState) -> dict:
         payload: dict = {
             "kind": stage_id,
             "round": state.get("round", 0),
             "plan": state.get("plan", ""),
+            "release": release,
         }
         if previous_stage:
             payload["after"] = previous_stage
@@ -47,10 +59,9 @@ def make_gate_node(
         action = decision.get("action")
         note = decision.get("note")
 
-        if action not in ("approve", "reject", "escalate"):
+        if action not in allowed:
             raise ValueError(
-                f"Invalid gate action: {action!r} "
-                "(expected 'approve', 'reject' or 'escalate')"
+                f"Invalid gate action: {action!r} (expected one of {', '.join(allowed)})"
             )
 
         if (
@@ -69,10 +80,10 @@ def make_gate_node(
             "gate": decision_value,
             "feedback": note if action == "reject" else None,
             "gate_attempts": attempts,
-            # Approve/reject keep the pipeline moving: mark it running NOW so
-            # dashboards never show a stale "waiting" while the next stage (or
-            # the reject loop's re-plan) executes. The next node overwrites
-            # with its own status when it completes.
+            # Approve/merge/reject keep the pipeline moving: mark it running
+            # NOW so dashboards never show a stale "waiting" while the next
+            # stage (or the reject loop's re-plan) executes. The next node
+            # overwrites with its own status when it completes.
             "status": "running",
             # After the interrupt: resume replays the node up to the
             # interrupt, so this append happens exactly once per decision.

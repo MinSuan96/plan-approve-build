@@ -1,0 +1,118 @@
+"""Minimal GitHub REST client for the release flow (gate 4).
+
+The pipeline merges PRs itself (deterministic, auditable); the AGENT only
+resolves merge conflicts when GitHub reports the PR dirty. Routes used:
+
+- ``GET  /repos/{o}/{r}/pulls/{n}``        — PR state (``mergeable_state``)
+- ``PUT  /repos/{o}/{r}/pulls/{n}/merge`` — merge (merge commit / squash / rebase)
+- ``GET  /repos/{o}/{r}/pulls``           — find the PR for a branch
+
+Auth: ``Authorization: Bearer <token>`` (token from the ``pipeline/github``
+store config). Errors raise :class:`GitHubApiError` with status + message.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import httpx
+
+API_ROOT = "https://api.github.com"
+
+
+class GitHubApiError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(f"github API error {status}: {message}")
+        self.status = status
+        self.message = message
+
+
+class MergeConflictError(GitHubApiError):
+    """The PR cannot be merged without conflicts (405/409 from the merge API)."""
+
+
+class GitHubClient:
+    def __init__(
+        self,
+        owner: str,
+        repo: str,
+        token: str,
+        *,
+        timeout: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
+    ):
+        self.owner = owner
+        self.repo = repo
+        self._http = httpx.Client(
+            base_url=API_ROOT,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            timeout=timeout,
+            transport=transport,
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _request(self, method: str, path: str, *, json: Any = None, params: dict | None = None) -> Any:
+        try:
+            response = self._http.request(method, path, json=json, params=params)
+        except httpx.HTTPError as exc:
+            raise GitHubApiError(0, f"{method} {path} failed: {exc}") from exc
+        if response.status_code >= 400:
+            try:
+                body = response.json()
+                message = body.get("message") or str(body)
+            except Exception:  # noqa: BLE001 - non-JSON error body
+                message = response.text[:300]
+            raise GitHubApiError(response.status_code, message)
+        if response.status_code == 204 or not response.content:
+            return None
+        return response.json()
+
+    # -- pulls ---------------------------------------------------------------
+
+    def get_pull(self, number: int) -> dict:
+        return self._request("GET", f"/repos/{self.owner}/{self.repo}/pulls/{number}")
+
+    def mergeable_state(self, number: int, *, settle_timeout: float = 60.0) -> str:
+        """``clean`` / ``dirty`` / ... — GitHub computes mergeability async;
+        ``mergeable`` is null until it settles. Poll until it does."""
+        deadline = time.monotonic() + settle_timeout
+        while True:
+            pull = self.get_pull(number)
+            if pull.get("mergeable") is not None:
+                return str(pull.get("mergeable_state") or ("clean" if pull["mergeable"] else "dirty"))
+            if time.monotonic() > deadline:
+                return "unknown"
+            time.sleep(2.0)
+
+    def merge_pull(self, number: int, *, method: str = "merge", commit_title: str | None = None) -> dict:
+        """Merge the PR. Raises :class:`MergeConflictError` when GitHub reports
+        the merge would conflict (405 with a conflict message, or 409)."""
+        body: dict[str, Any] = {"merge_method": method}
+        if commit_title:
+            body["commit_title"] = commit_title
+        try:
+            return self._request("PUT", f"/repos/{self.owner}/{self.repo}/pulls/{number}/merge", json=body)
+        except GitHubApiError as exc:
+            if exc.status in (405, 409) and any(
+                word in exc.message.lower() for word in ("conflict", "merge conflict", "clean merge")
+            ):
+                raise MergeConflictError(exc.status, exc.message) from exc
+            raise
+
+    def find_pull_by_branch(self, branch: str, *, state: str = "open") -> dict | None:
+        """The PR whose head branch is ``branch`` (None when there is none)."""
+        pulls = self._request(
+            "GET",
+            f"/repos/{self.owner}/{self.repo}/pulls",
+            params={"state": state, "head": f"{self.owner}:{branch}"},
+        )
+        if isinstance(pulls, list) and pulls:
+            return pulls[0]
+        return None

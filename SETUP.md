@@ -157,6 +157,8 @@ Store layout (namespace → key):
 | `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
 | `pipeline/meta` | `default` | `{"name": "<config>"}` pointer |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
+| `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "repo_directory", "base_branch"}` |
+| `pipeline/github` | `config` | `{"owner", "repo", "token"}` — the release flow (PR merge, conflict checks) |
 
 Legacy (version-number era) entries are still read: `pipeline/versions` (`v{n}`),
 `pipeline/meta.latest` (`{"version": n}`), and pins with a `version` field. The
@@ -166,24 +168,60 @@ repoint pins, set `default`); old pins keep resolving either way.
 Rules:
 
 - **Empty store → built-in default** (`DEFAULT_PIPELINE_CONFIG`, named
-  `default`: `test_plan → gate1 → test_run`). A fresh checkout behaves exactly
-  like the skeleton did before configs existed.
+  `default`: the full README pipeline — `plan → gate1 → implement → verify →
+  review → gate2 → test → gate3 → pr → gate4 (release) → deploy`).
 - **Config pinning**: each thread pins its resolved config (name + snapshot) on
   first access, so config edits never change an in-flight/paused thread's graph
   — checkpoints stay consistent across resumes. The new-issue page can pin a
   thread to a specific named config before its first run.
-- **Stage kinds** (fixed enum, near-linear topology): `plan` (stub executor),
-  `implement`/`verify`/`review`/`test` (placeholders until the engine/CI/review
-  phases), `gate` (interrupt + approve/reject-with-note/escalate — manual
-  rejects are unlimited; `round_cap` is reserved for future autonomous loops),
-  `escalated` (terminal). Escalation hands the issue to the built-in
-  decision point: continue (back to the gate, nothing re-run), restart
-  (full reset), restart with a rewritten issue, or cancel (`cancelled`
-  status, history kept). Config validation lives in `pipeline_schema.py`
-  (pydantic); invalid configs fail the run loudly.
+- **Stage kinds** (fixed enum, near-linear topology): `plan`, `implement`,
+  `review`, `test`, `pr` (OpenCode agent stages), `verify`, `deploy` (shell
+  command stages — CI and deployment, no agent), `gate` (interrupt +
+  approve/reject-with-note/escalate — manual rejects are unlimited), and
+  `escalated` (terminal). A gate with `release: true` is the ship-it gate:
+  its approve actions are `merge` / `merge_and_deploy`, it must be preceded by
+  a `pr` stage and followed by a `deploy` stage; only one per pipeline.
+  Automatic loops (CI red / review findings → implement, merge conflict → pr)
+  are capped at `MAX_ROUNDS` (3) and then escalate. Escalation hands the
+  issue to the built-in decision point: continue (retry the triggering
+  node/gate), restart (full reset), restart with a rewritten issue, or cancel
+  (`cancelled` status, history kept). Config validation lives in
+  `pipeline_schema.py` (pydantic); invalid configs fail the run loudly.
+- **Work settings**: work stages take an optional `work` object — `model`
+  (`"provider/model-id"`), `command` (verify/deploy/test), `cwd`, `timeout`,
+  `reviewers` (review), `server` (`testing`/`production`, deploy target),
+  `base` (pr). Only the fields valid for the stage's kind are allowed.
 - Configs are edited in place under their name (store API `PUT /store/items`,
   or the dashboard's `/pipeline` page). Deleting is guarded: the default config
   and configs pinned by live threads can't be deleted.
+
+## 5a. OpenCode integration
+
+Work stages run against **OpenCode servers** over their HTTP API (Basic auth
+with the server password). The stage kind fixes the server role:
+`plan`/`implement`/`verify`/`review`/`pr` → **dev**, `test` → **testing**,
+`deploy` → its configured target (`work.server`, default production).
+
+- **Worktrees**: the first dev stage creates the issue's branch
+  (`issue/<slug-from-title>`, thread-suffixed on collision) and its worktree
+  via the OpenCode worktree API; every dev stage reuses them. The branch is
+  pushed best-effort at creation so the testing server can fetch it.
+- **Sessions**: each stage creates a fresh OpenCode session on its first run
+  and resumes the SAME session on every retry (round 2+ appends the
+  feedback/error/findings as a new prompt). Session ids live in
+  `state.sessions`; per-stage attempt counters in `state.attempts` bound the
+  automatic loops.
+- **Permissions**: per-session rulesets — reviewers are read-only (edits and
+  shell denied), plan/test deny edits, `.env` reads denied for read-only
+  stages. The GitHub token reaches the PR agent via the session environment
+  (`PUT /api/session/{id}/environment`), never in prompt text.
+- **Release flow**: the pr stage's agent creates the PR (pipeline finds it
+  deterministically by branch); the compiler-internal merge node merges via
+  the GitHub API. A dirty PR (conflicts) routes back to the pr stage — its
+  session resolves the conflicts — round-capped, then escalating with reason
+  `merge_conflict`.
+- **Hard failures**: a stage that errors (agent crash, timeout, missing
+  config) escalates with `stage_error`; "continue" retries that node.
 
 ## 6. Dashboard
 

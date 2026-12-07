@@ -1,58 +1,76 @@
-"""PLAN stage — stub executor factory.
+"""PLAN stage — the agent reads the repo and writes the plan.
 
-Produces canned plan steps. No LLM call yet: the skeleton is purely about
-orchestration mechanics. The real engine adapter (OpenCode) slots in here in a
-later phase. The issue text is not echoed into the plan — dashboards show the
-issue title instead.
+Round 1 creates the stage's OpenCode session; gate rejects resume that SAME
+session with the note appended (README: "retries resume the old session").
+The session is read-only (no edits, no shell): planning reads code, it never
+changes it.
 """
 
 from __future__ import annotations
 
-import time
-
 from langchain_core.runnables import RunnableLambda
 
+from plan_approve_build.nodes.agents import (
+    bump_attempts,
+    ensure_worktree,
+    permissions_for,
+    run_stage_agent,
+    work_node,
+)
+from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.pipeline_schema import WorkSettings
 from plan_approve_build.state import PipelineState
 
-TEST_STAGE_DELAY_SECONDS = 10.0
 
+def make_plan_node(
+    stage_id: str,
+    services,
+    work: WorkSettings,
+    *,
+    next_is_gate: bool,
+) -> RunnableLambda:
+    """Build the plan-stage executor (wrapped so hard failures escalate)."""
 
-def make_plan_node(stage_id: str, *, next_is_gate: bool):
-    """Build the plan-stage executor.
+    def plan(state: PipelineState, config: dict) -> dict:
+        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        wt_updates = ensure_worktree(
+            state,
+            services,
+            thread_id=thread_id,
+            title=state.get("title", ""),
+            issue=state.get("issue", ""),
+        )
+        worktree = wt_updates.get("worktree", state.get("worktree"))
 
-    ``stage_id`` names this stage in the run-activity timeline;
-    ``next_is_gate`` is bound at compile time: the status written after the
-    plan completes reflects whether a gate interrupts next ("awaiting_gate")
-    or more work follows ("running").
-    """
+        prompt = prompts.PLAN.format(
+            issue=state.get("issue", ""),
+            feedback_section=prompts.feedback_section(
+                state.get("feedback"), "feedback from the previous round"
+            ),
+        )
+        text, _outcome, sess = run_stage_agent(
+            state,
+            services,
+            role="dev",
+            stage_id=stage_id,
+            prompt=prompt,
+            model=work.model,
+            directory=worktree,
+            permissions=permissions_for("plan"),
+        )
 
-    def plan(state: PipelineState) -> dict:
-        feedback = state.get("feedback")
         rnd = state.get("round", 0) + 1
-
-        time.sleep(TEST_STAGE_DELAY_SECONDS)
-
-        lines = [
-            "1. Read the issue and locate the affected code.",
-            "2. Make the smallest change that satisfies the issue.",
-            "3. Keep the branch disposable; CI is the source of truth.",
-        ]
-        if feedback:
-            lines.append(f"4. Address previous review feedback: {feedback}")
-
-        # status is checkpointed before the gate node pauses (when a gate
-        # follows), so a dashboard reading state mid-wait sees exactly where
-        # the issue is.
         status = "awaiting_gate" if next_is_gate else "running"
         return {
-            "plan": "\n".join(lines),
+            "plan": text,
             "round": rnd,
-            "status": status,
             "feedback": None,
-            "timeline": [timeline_event(stage_id, {"status": status})],
+            "status": status,
+            "attempts": bump_attempts(state, stage_id),
+            **wt_updates,
+            **sess,
+            "timeline": [timeline_event(stage_id, {"status": status, "round": rnd})],
         }
 
-    # Sync body inside a RunnableLambda: sync invokes block the caller; async
-    # invokes run it in a worker thread — the event loop never blocks.
-    return RunnableLambda(plan)
+    return work_node(stage_id, plan)

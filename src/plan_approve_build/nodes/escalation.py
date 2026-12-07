@@ -1,11 +1,12 @@
-"""ESCALATION decision point — what happens when a human escalates an issue.
+"""ESCALATION decision point — how the issue proceeds after an escalation.
 
-Instead of dead-ending (the old behavior: ``escalated`` was terminal and the
-user could do nothing but delete the thread), the pipeline pauses here and
-asks how to proceed. The decision arrives as ``Command(resume=...)``:
+Instead of dead-ending, the pipeline pauses here and asks how to proceed.
+The decision arrives as ``Command(resume=...)``:
 
-- ``continue`` — go BACK TO THE GATE itself: the decision is re-presented
-  without re-running the work stage (nothing is reset);
+- ``continue`` — retry the TRIGGERING node: automatic escalations carry
+  ``escalation.node`` (the stage to retry — implement for CI/findings caps,
+  pr for merge conflicts, the failed stage for hard errors); manual gate
+  escalations carry ``gate`` and go back to the gate itself. Nothing is reset;
 - ``restart`` — full pipeline restart from the first stage (rounds, plan,
   gate, feedback reset); optionally carries a rewritten ``issue`` and/or
   ``title`` (the dashboard's edit-issue page collects them);
@@ -13,7 +14,7 @@ asks how to proceed. The decision arrives as ``Command(resume=...)``:
   kept, excluded from needs-attention).
 
 The compiler's post-escalation router reads ``state["escalation_choice"]``
-(+ ``escalation.previous`` for continue) to pick the target.
+(+ ``escalation.node`` / ``gate`` / ``previous``) to pick the target.
 
 Side-effect free before the interrupt: resume replays the node from the top.
 """
@@ -39,6 +40,9 @@ def make_escalation_node(first_stage: str):
                 "kind": "escalation",
                 "gate": context.get("gate"),
                 "previous": context.get("previous"),
+                "node": context.get("node"),
+                "reason": context.get("reason"),
+                "error": context.get("error"),
                 "issue": state.get("issue", ""),
                 "round": state.get("round", 0),
             }

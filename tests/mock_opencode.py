@@ -1,0 +1,305 @@
+"""Mock OpenCode server + GitHub API for deterministic tests.
+
+httpx.MockTransport intercepts at the transport level: the real client code
+(URL building, auth headers, JSON envelopes) runs, but no real server or
+agent is needed. Script the behavior via the hooks:
+
+- ``mock.respond(prompt, session_id) -> str`` — agent replies (default:
+  sensible per-stage answers);
+- ``mock.shell_handler(command, cwd) -> (exit, output)`` — shell commands
+  (default: git-aware simulator);
+- ``mock.fail_prompts_remaining`` — next N prompts raise (hard-failure tests);
+- ``gh.merge_state_script(n, check_index) -> state`` — PR mergeability
+  scripting (``"dirty"``/``"clean"``/...) for conflict-loop tests.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+import httpx
+
+
+class MockOpenCode:
+    """Scriptable OpenCode server stand-in (one instance can serve all roles)."""
+
+    def __init__(self, project_dir: str = "/repo", project_id: str = "proj-1"):
+        self.project_dir = project_dir
+        self.project_id = project_id
+        self.sessions: dict[str, dict] = {}  # sid -> prompts/responses/env/directory
+        self.shells: dict[str, dict] = {}  # shid -> command/cwd/exit/output
+        self.worktrees: list[str] = []
+        self.worktree_branches: dict[str, str | None] = {}
+        self.branches: set[str] = set()  # existing refs/heads names
+        self.base_branches = {"main", "master"}
+        self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
+        self.respond = None  # callable(prompt_text, session_id) -> str | None
+        self.fail_prompts_remaining = 0
+        self._sid = 0
+        self._shid = 0
+
+    # -- default scripted behavior ------------------------------------------
+
+    def default_respond(self, text: str, session_id: str) -> str:
+        if "PLANNING stage" in text:
+            return "1. Read the code.\n2. Make the smallest change.\n3. Verify with make test."
+        if "IMPLEMENTATION stage" in text:
+            return "Implemented the change and pushed."
+        if "READ-ONLY code reviewer" in text:
+            return "VERDICT: clean"
+        if "TESTING stage" in text:
+            return "Booted at http://localhost:8080 — health endpoint responds."
+        if "PULL REQUEST stage" in text:
+            return "PR created."
+        if "merge conflicts" in text:
+            return "Resolved the conflicts, tests pass, pushed."
+        return "done"
+
+    def default_shell(self, command: str, cwd: str | None) -> tuple[int, str]:
+        cmd = (command or "").strip()
+        if cmd.startswith("git show-ref"):
+            ref = cmd.split("refs/heads/")[-1].strip()
+            return (0, "") if ref in self.branches else (1, "")
+        if cmd.startswith("git rev-parse"):
+            ref = cmd.split()[-1]
+            return (0, ref) if ref in self.base_branches else (1, "")
+        if cmd.startswith("git branch --show-current"):
+            return (0, self.worktree_branches.get(cwd) or "HEAD")
+        if cmd.startswith("git branch "):
+            parts = cmd.split()
+            if len(parts) >= 3:
+                self.branches.add(parts[2])
+            return (0, "")
+        if cmd.startswith(("git push", "git fetch", "git checkout", "git merge")):
+            return (0, "")
+        if cmd.startswith("git diff"):
+            return (0, "diff --git a/src/demoapp/app.py b/src/demoapp/app.py\n+rate limiting")
+        return (0, "ok")
+
+    # -- HTTP handling ---------------------------------------------------------
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        method = request.method
+        try:
+            body = json.loads(request.content) if request.content else {}
+        except json.JSONDecodeError:
+            body = {}
+
+        # sessions
+        if method == "POST" and path == "/api/session":
+            self._sid += 1
+            sid = f"ses_mock_{self._sid}"
+            location = body.get("location") or {}
+            self.sessions[sid] = {
+                "prompts": [],
+                "responses": [],
+                "env": {},
+                "directory": location.get("directory"),
+            }
+            return self._json({"data": {"id": sid, "projectID": self.project_id}})
+        m = re.fullmatch(r"/api/session/([^/]+)", path)
+        if m and method == "DELETE":
+            self.sessions.pop(m.group(1), None)
+            return self._json(None, 204)
+        m = re.fullmatch(r"/api/session/([^/]+)/prompt", path)
+        if m and method == "POST":
+            sid = m.group(1)
+            sess = self.sessions.setdefault(
+                sid, {"prompts": [], "responses": [], "env": {}}
+            )
+            if self.fail_prompts_remaining > 0:
+                self.fail_prompts_remaining -= 1
+                raise RuntimeError("agent exploded (mock failure)")
+            text = body.get("text", "")
+            sess["prompts"].append(text)
+            response = self.respond(text, sid) if self.respond else self.default_respond(text, sid)
+            sess["responses"].append(response)
+            return self._json(
+                {"data": {"id": f"msg_u{len(sess['prompts'])}", "type": "user", "payload": {"text": text}}}
+            )
+        m = re.fullmatch(r"/api/experimental/session/([^/]+)/wait", path)
+        if m and method == "POST":
+            return self._json({})
+        m = re.fullmatch(r"/api/session/([^/]+)/message", path)
+        if m and method == "GET":
+            sess = self.sessions.get(m.group(1), {"prompts": [], "responses": []})
+            messages = [{"id": "msg_idle", "type": "idle", "outcome": "succeeded"}]
+            if sess.get("responses"):
+                messages.append(
+                    {
+                        "id": "msg_a1",
+                        "type": "assistant",
+                        "content": [{"type": "text", "text": sess["responses"][-1]}],
+                    }
+                )
+            for i, prompt in enumerate(sess.get("prompts", [])):
+                messages.append({"id": f"msg_u{i}", "type": "user", "text": prompt})
+            return self._json({"data": messages})
+        m = re.fullmatch(r"/api/session/([^/]+)/environment", path)
+        if m and method == "PUT":
+            self.sessions.setdefault(
+                m.group(1), {"prompts": [], "responses": [], "env": {}}
+            )["env"] = body.get("variables", {})
+            return self._json({})
+
+        # shell
+        if method == "POST" and path == "/api/shell":
+            self._shid += 1
+            shid = f"sh_mock_{self._shid}"
+            command = body.get("command", "")
+            cwd = body.get("cwd")
+            result = self.shell_handler(command, cwd) if self.shell_handler else None
+            if result is None:
+                result = self.default_shell(command, cwd)
+            exit_code, output = result
+            self.shells[shid] = {
+                "command": command,
+                "cwd": cwd,
+                "exit": exit_code,
+                "output": output,
+            }
+            return self._json({"data": {"id": shid, "status": "exited", "exit": exit_code}})
+        m = re.fullmatch(r"/api/shell/([^/]+)/output", path)
+        if m and method == "GET":
+            return self._json({"data": {"output": self.shells.get(m.group(1), {}).get("output", "")}})
+        m = re.fullmatch(r"/api/shell/([^/]+)", path)
+        if m and method == "GET":
+            shell = self.shells.get(m.group(1), {})
+            return self._json(
+                {"data": {"id": m.group(1), "status": "exited", "exit": shell.get("exit", 0)}}
+            )
+
+        # projects
+        if method == "GET" and path == "/api/project":
+            return self._json({"data": [{"id": self.project_id, "canonical": self.project_dir}]})
+
+        # worktrees
+        if method == "GET" and path == "/api/worktree":
+            dirs = [self.project_dir] + self.worktrees
+            return self._json([{"directory": d} for d in dirs])
+        if method == "POST" and path == "/api/worktree":
+            wt_dir = f"/wt/{len(self.worktrees)}"
+            self.worktrees.append(wt_dir)
+            self.worktree_branches[wt_dir] = body.get("branch")
+            return self._json({"directory": wt_dir})
+        if method == "DELETE" and path == "/api/worktree":
+            self.worktrees = [d for d in self.worktrees if d != body.get("directory")]
+            return self._json(None, 204)
+
+        return self._json({"_tag": "NotFound", "message": f"unmocked route: {method} {path}"}, 404)
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+    # helpers for assertions -------------------------------------------------
+
+    def session(self, key_or_id: str) -> dict:
+        return self.sessions[key_or_id]
+
+    def prompts_for(self, session_id: str) -> list[str]:
+        return self.sessions.get(session_id, {}).get("prompts", [])
+
+    @staticmethod
+    def _json(payload, status: int = 200) -> httpx.Response:
+        if payload is None:
+            return httpx.Response(status)
+        return httpx.Response(status, json=payload)
+
+
+class MockGitHub:
+    """Scriptable GitHub API stand-in for the release flow (pr + merge nodes)."""
+
+    def __init__(self):
+        self.pulls: dict[int, dict] = {}
+        self.merged: list[int] = []
+        self.merge_state_script = None  # callable(n, check_index) -> state | None
+        self.merge_check_counts: dict[int, int] = {}
+
+    def add_pull(self, number: int, head: str, *, state: str = "clean") -> dict:
+        pull = {
+            "number": number,
+            "head": head,
+            "html_url": f"https://github.com/octo/repo/pull/{number}",
+            "mergeable": state == "clean",
+            "mergeable_state": state,
+        }
+        self.pulls[number] = pull
+        return pull
+
+    def _state(self, number: int, *, check: bool) -> str:
+        pull = self.pulls.get(number)
+        if self.merge_state_script:
+            if check:
+                self.merge_check_counts[number] = self.merge_check_counts.get(number, 0) + 1
+            return self.merge_state_script(number, self.merge_check_counts.get(number, 0))
+        if pull is None:
+            return "unknown"
+        return pull.get("mergeable_state", "unknown")
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        method = request.method
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls/(\d+)/merge", path)
+        if m and method == "PUT":
+            number = int(m.group(3))
+            state = self._state(number, check=False)
+            if state == "dirty":
+                return self._json({"message": "Merge conflict: the base branch has diverged"}, 405)
+            self.merged.append(number)
+            return self._json({"sha": f"merge{number}", "merged": True})
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls/(\d+)", path)
+        if m and method == "GET":
+            number = int(m.group(3))
+            pull = self.pulls.get(number)
+            if pull is None:
+                return self._json({"message": "Not found"}, 404)
+            state = self._state(number, check=True)
+            return self._json({**pull, "mergeable": state == "clean", "mergeable_state": state})
+        if method == "GET" and re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls", path):
+            head = request.url.params.get("head", "")
+            matches = [p for p in self.pulls.values() if p.get("head") == head]
+            return self._json(matches)
+        return self._json({"message": f"unmocked route: {method} {path}"}, 404)
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+    @staticmethod
+    def _json(payload, status: int = 200) -> httpx.Response:
+        return httpx.Response(status, json=payload)
+
+
+# -- services wiring -----------------------------------------------------------------
+
+
+def mock_services(project_dir: str = "/repo", github: bool = True):
+    """PipelineServices wired to mock transports (all roles -> one mock server).
+
+    Returns ``(services, mock, gh)``. The mock project is ``project_dir`` so
+    ``ensure_worktree`` finds it; seed ``gh`` with a pull whose head matches
+    the issue branch for PR/merge flows.
+    """
+    from plan_approve_build.opencode.client import OpenCodeClient
+    from plan_approve_build.opencode.github import GitHubClient
+    from plan_approve_build.opencode.servers import ServerInfo, ServerRegistry
+    from plan_approve_build.opencode.services import GitHubConfig, PipelineServices
+
+    mock = MockOpenCode(project_dir=project_dir)
+    gh = MockGitHub()
+    registry = ServerRegistry(
+        {
+            role: ServerInfo(role=role, url=f"http://mock-{role}", repo_directory=project_dir)
+            for role in ("dev", "test", "production")
+        }
+    )
+    services = PipelineServices(
+        registry=registry,
+        github=GitHubConfig("octo", "repo", "token") if github else None,
+        client_factory=lambda info: OpenCodeClient(info.url, None, transport=mock.transport()),
+        github_factory=lambda cfg: GitHubClient(
+            cfg.owner, cfg.repo, cfg.token, transport=gh.transport()
+        ),
+    )
+    return services, mock, gh
