@@ -53,7 +53,14 @@ interface CuratedModelSelectProps {
    * it never appears twice. Unset -> the default option reads "Keep current
    * config" and the curated list is shown as-is. */
   currentModel?: string;
+  /** Override the select's classes (e.g. the create-issue page matches its
+   * other fields: rounded-lg / bg-card / text-sm). Defaults to the compact
+   * card styling used by the gate/escalation pickers. */
+  selectClassName?: string;
 }
+
+const DEFAULT_SELECT_CLASS =
+  "w-full rounded border border-border-strong bg-background px-2.5 py-1.5 font-mono text-xs focus:border-accent focus:outline-none disabled:opacity-60";
 
 /**
  * Model picker: the model currently in effect (``currentModel``, value "")
@@ -68,6 +75,7 @@ export function CuratedModelSelect({
   onChange,
   disabled,
   currentModel,
+  selectClassName,
 }: CuratedModelSelectProps) {
   const { models, loaded } = useCuratedModels();
   const curated = currentModel ? models.filter((m) => m !== currentModel) : models;
@@ -78,7 +86,7 @@ export function CuratedModelSelect({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         disabled={disabled}
-        className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 font-mono text-xs focus:border-accent focus:outline-none disabled:opacity-60"
+        className={selectClassName ?? DEFAULT_SELECT_CLASS}
       >
         <option value="">
           {loaded

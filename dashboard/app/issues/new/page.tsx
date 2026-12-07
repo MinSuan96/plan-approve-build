@@ -436,6 +436,7 @@ export default function NewIssuePage() {
             value={modelChoice}
             onChange={setModelChoice}
             currentModel={currentModel ?? undefined}
+            selectClassName="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
           />
           <p className="mt-1 text-xs text-muted-foreground">
             Models curated in Settings → Issue model picker. The default is the
