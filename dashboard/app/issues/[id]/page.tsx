@@ -501,7 +501,13 @@ export default function ThreadDetailPage() {
               {stage.kind === "verify" &&
                 (values.verify_output ? (
                   <div className="space-y-1">
-                    <p className="text-xs text-muted-foreground">Latest CI output (tail):</p>
+                    <p className="text-xs text-muted-foreground">
+                      Latest CI output
+                      {(values.verify_output ?? "").startsWith("…")
+                        ? " (truncated — last 20,000 chars)"
+                        : " (complete)"}
+                      :
+                    </p>
                     <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
                       {values.verify_output}
                     </pre>
@@ -549,7 +555,13 @@ export default function ThreadDetailPage() {
               {stage.kind === "deploy" &&
                 (values.deploy_output ? (
                   <div className="space-y-1">
-                    <p className="text-xs text-muted-foreground">Deploy output (tail):</p>
+                    <p className="text-xs text-muted-foreground">
+                      Deploy output
+                      {(values.deploy_output ?? "").startsWith("…")
+                        ? " (truncated — last 20,000 chars)"
+                        : " (complete)"}
+                      :
+                    </p>
                     <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
                       {values.deploy_output}
                     </pre>
@@ -679,8 +691,10 @@ function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: s
     <div className="mt-2 space-y-1">
       <p className="flex items-center gap-2 text-xs text-muted-foreground">
         <span>
-          Full output — {item?.chars.toLocaleString()} chars
-          {item?.truncated ? " (capped at 2MB)" : ""}, exit {item?.exit}
+          {item?.command ? `${item.command} — ` : ""}
+          {item?.chars.toLocaleString()} chars
+          {item?.truncated ? " (capped at 2MB)" : ""}, exit {item?.exit} — everything
+          the command printed
         </span>
         <button
           type="button"
