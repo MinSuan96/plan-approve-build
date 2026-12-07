@@ -906,8 +906,8 @@ export default function PipelinePage() {
         onClose={() => setDeleteDialog(null)}
       >
         {deleteDialog && deleteDialog.live.length > 0 && (
-          <ul className="mt-3 max-h-56 space-y-1 overflow-y-auto">
-            {deleteDialog.live.slice(0, 8).map((t) => (
+          <ul className="mt-3 max-h-64 space-y-1 overflow-y-auto">
+            {deleteDialog.live.map((t) => (
               <li key={t.id}>
                 <button
                   type="button"
@@ -919,11 +919,6 @@ export default function PipelinePage() {
                 </button>
               </li>
             ))}
-            {deleteDialog.live.length > 8 && (
-              <li className="px-2.5 text-xs text-muted-foreground">
-                +{deleteDialog.live.length - 8} more
-              </li>
-            )}
           </ul>
         )}
       </ConfirmDialog>
