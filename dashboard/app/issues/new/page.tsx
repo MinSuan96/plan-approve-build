@@ -76,6 +76,26 @@ export default function NewIssuePage() {
     })();
   }, []);
 
+  // Duplicate mode (?duplicate=<thread_id>): pre-fill title/description/repo
+  // from an existing (typically cancelled) issue, but as a NEW issue — editId
+  // stays null, so submitting creates a fresh thread.
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("duplicate");
+    if (!id) return;
+    (async () => {
+      try {
+        const res = await fetch(`/api/aegra/threads/${id}/state`);
+        if (!res.ok) return;
+        const st = await res.json();
+        setTitle(st.values?.title ?? "");
+        setIssue(st.values?.issue ?? "");
+        setRepo(st.values?.repo ?? "");
+      } catch {
+        // Pre-fill is best-effort; the form stays usable.
+      }
+    })();
+  }, []);
+
   // Repo picker: the curated selection stored by the settings page
   // (pipeline/meta -> repos). This page makes NO repo API calls — whether a
   // picked repo is cloned in a workspace is checked at run time (missing
@@ -436,6 +456,7 @@ export default function NewIssuePage() {
             value={modelChoice}
             onChange={setModelChoice}
             currentModel={currentModel ?? undefined}
+            suffix="default"
             selectClassName="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
           />
           <p className="mt-1 text-xs text-muted-foreground">

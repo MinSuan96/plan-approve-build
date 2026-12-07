@@ -538,8 +538,11 @@ class FakeStore:
         self.items[(tuple(namespace), key)] = value
 
 
-def _runtime(store):
-    return SimpleNamespace(store=store)
+def _runtime(store, access_context="threads.create_run"):
+    # The real ServerRuntime always carries access_context; runs use
+    # "threads.create_run" (pins written), state reads "threads.read" (no
+    # pins — a read must never (re-)create a pin).
+    return SimpleNamespace(store=store, access_context=access_context)
 
 
 def _ns(relative):
@@ -788,6 +791,57 @@ def test_factory_legacy_default_pointer_fallback():
     runtime = _runtime(store)
     g = asyncio.run(graph({"configurable": {"thread_id": "thread-z"}}, runtime))
     assert {"plan", "build", "gate1"} <= set(g.nodes)
+
+
+def test_factory_state_read_does_not_write_pin():
+    """State reads (threads.read) resolve the config for topology but must not
+    write pins — the dashboard polls thread state every few seconds, so a pin
+    written on a read would resurrect pins that were just deleted."""
+    store = FakeStore(
+        {
+            (_ns(META_NS), "default"): {"name": "two"},
+            (_ns(CONFIGS_NS), "two"): _config_two(),
+        }
+    )
+    runtime = _runtime(store, access_context="threads.read")
+    g = asyncio.run(graph({"configurable": {"thread_id": "thread-r"}}, runtime))
+    assert {"plan", "build", "gate1"} <= set(g.nodes)
+    assert (_ns(PINS_NS), "thread-r") not in store.items
+
+
+def test_factory_state_update_does_not_write_pin():
+    """State updates (threads.update — e.g. the dashboard marking a thread
+    cancelled) also must not write pins."""
+    store = FakeStore(
+        {
+            (_ns(META_NS), "default"): {"name": "two"},
+            (_ns(CONFIGS_NS), "two"): _config_two(),
+        }
+    )
+    runtime = _runtime(store, access_context="threads.update")
+    asyncio.run(graph({"configurable": {"thread_id": "thread-u"}}, runtime))
+    assert (_ns(PINS_NS), "thread-u") not in store.items
+
+
+def test_factory_state_read_does_not_snapshot_name_pin():
+    """A name-only pin stays name-only on reads; the snapshot upgrade happens
+    on the next real run (threads.create_run)."""
+    store = FakeStore(
+        {
+            (_ns(META_NS), "default"): {"name": "two"},
+            (_ns(CONFIGS_NS), "two"): _config_two(),
+            (_ns(PINS_NS), "thread-n"): {"name": "two"},
+        }
+    )
+    runtime = _runtime(store, access_context="threads.read")
+    asyncio.run(graph({"configurable": {"thread_id": "thread-n"}}, runtime))
+    assert store.items[(_ns(PINS_NS), "thread-n")] == {"name": "two"}
+    # …and the next run does upgrade it.
+    run_runtime = _runtime(store, access_context="threads.create_run")
+    asyncio.run(graph({"configurable": {"thread_id": "thread-n"}}, run_runtime))
+    pin = store.items[(_ns(PINS_NS), "thread-n")]
+    assert pin["name"] == "two"
+    assert pin["config"] == _config_two()
 
 
 def test_factory_respects_auth_user_scoping():

@@ -8,8 +8,8 @@ import { StatusBadge } from "@/components/status-badge";
 import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { Spinner } from "@/components/spinner";
-import { IconAlertTriangle, IconCheckCircle, IconPause, IconX } from "@/components/icons";
-import { storePut, storeSearch } from "@/lib/store";
+import { IconAlertTriangle, IconCheckCircle, IconPause, IconTrash, IconX } from "@/components/icons";
+import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun } from "@/lib/sse";
 
@@ -46,6 +46,9 @@ const FALLBACK_STAGES: StageConfig[] = [{ id: "plan", kind: "plan" }];
 // merge/done are internal, none of them stoppable).
 const PINS_NS = ["pipeline", "pins"];
 const CONFIGS_NS = ["pipeline", "configs"];
+// Per-thread side items cleaned up when the issue is deleted.
+const SESSIONS_NS = ["pipeline", "sessions"];
+const OUTPUTS_NS = ["pipeline", "outputs"];
 const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
 const WORK_STAGE_KINDS = new Set([
   "plan",
@@ -73,6 +76,10 @@ export default function ThreadDetailPage() {
   // override, else the store default) — drives the gate/escalation model
   // pickers so they show the current model, not a generic label.
   const [currentModel, setCurrentModel] = useState<string | null>(null);
+  // Delete-issue flow: a two-step confirm, then the thread + its pin + side
+  // items are removed for good.
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actingRef = useRef(false);
 
@@ -335,6 +342,62 @@ export default function ThreadDetailPage() {
     }
   }
 
+  /** Delete the issue for good: cancel any active run, delete the thread, and
+   * remove its store side items (pin — so a finished/dead thread never stays
+   * pinned to a config — plus its session-tracking and full-output items).
+   * Then leave for the issues list. Best-effort on the side items: a failed
+   * cleanup never blocks the deletion itself. */
+  async function deleteIssue() {
+    setDeleting(true);
+    setError(null);
+    try {
+      // 1. cancel any active run so nothing keeps writing to the thread.
+      try {
+        const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
+        if (runsRes.ok) {
+          const runs = (await runsRes.json()) as { run_id: string; status: string }[];
+          const active = runs.find((r) => r.status === "running" || r.status === "pending");
+          if (active) {
+            await fetch(`/api/aegra/threads/${threadId}/runs/${active.run_id}/cancel`, {
+              method: "POST",
+            });
+          }
+        }
+      } catch {
+        // best effort — the thread deletion below is what matters
+      }
+      // 2. delete the thread (checkpoints included).
+      const res = await fetch(`/api/aegra/threads/${threadId}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 404) {
+        throw new Error(`thread delete failed: ${res.status} ${(await res.text()).slice(0, 120)}`);
+      }
+      // 3. remove the pin + per-thread side items (best effort).
+      const removeSideItems = async (ns: string[]) => {
+        try {
+          const items = await storeSearch(ns, 500);
+          for (const item of items) {
+            if (item.namespace.includes(threadId)) {
+              await storeDelete(item.namespace, item.key);
+            }
+          }
+        } catch {
+          // best effort
+        }
+      };
+      try {
+        await storeDelete(PINS_NS, threadId);
+      } catch {
+        // best effort
+      }
+      await removeSideItems(SESSIONS_NS);
+      await removeSideItems(OUTPUTS_NS);
+      router.push("/issues");
+    } catch (e) {
+      setError(String(e));
+      setDeleting(false);
+    }
+  }
+
   const values = state?.values ?? {};
   const interrupts = state?.interrupts ?? [];
   const interrupt = interrupts[0];
@@ -441,6 +504,46 @@ export default function ThreadDetailPage() {
             </span>
           )}
           {values.status && <StatusBadge status={values.status} />}
+          {values.status === "cancelled" && (
+            <button
+              type="button"
+              onClick={() => router.push(`/issues/new?duplicate=${threadId}`)}
+              className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+              title="Start a new issue pre-filled with this one's title, description, and repo"
+            >
+              Duplicate issue
+            </button>
+          )}
+          {confirmDelete ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                disabled={deleting}
+                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void deleteIssue()}
+                disabled={deleting}
+                className="rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground disabled:opacity-60"
+              >
+                {deleting ? "Deleting…" : "Confirm delete"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              className="flex items-center gap-1 rounded border border-danger/50 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10"
+              title="Delete this issue for good (thread, pin, and side items)"
+            >
+              <IconTrash size={13} />
+              Delete
+            </button>
+          )}
         </div>
       </div>
 

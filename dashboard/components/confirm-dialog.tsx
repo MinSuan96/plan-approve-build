@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -10,6 +10,9 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   /** Destructive actions get danger styling + Cancel autofocus. */
   destructive?: boolean;
+  /** Optional custom content between the description and the buttons (e.g.
+   * a list of affected threads). */
+  children?: ReactNode;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -26,6 +29,7 @@ export function ConfirmDialog({
   confirmLabel = "Confirm",
   cancelLabel = "Cancel",
   destructive = false,
+  children,
   onConfirm,
   onClose,
 }: ConfirmDialogProps) {
@@ -56,6 +60,7 @@ export function ConfirmDialog({
       {description && (
         <p className="mt-2 text-sm text-muted-foreground">{description}</p>
       )}
+      {children}
       <div className="mt-5 flex justify-end gap-2">
         {/* method="dialog" closes natively; value lands in returnValue. */}
         <form method="dialog" className="contents">

@@ -53,6 +53,9 @@ interface CuratedModelSelectProps {
    * it never appears twice. Unset -> the default option reads "Keep current
    * config" and the curated list is shown as-is. */
   currentModel?: string;
+  /** Suffix for the default option: "current" (thread pages — the model this
+   * issue runs on) or "default" (create-issue page — the store default). */
+  suffix?: "current" | "default";
   /** Override the select's classes (e.g. the create-issue page matches its
    * other fields: rounded-lg / bg-card / text-sm). Defaults to the compact
    * card styling used by the gate/escalation pickers. */
@@ -75,6 +78,7 @@ export function CuratedModelSelect({
   onChange,
   disabled,
   currentModel,
+  suffix = "current",
   selectClassName,
 }: CuratedModelSelectProps) {
   const { models, loaded } = useCuratedModels();
@@ -91,7 +95,7 @@ export function CuratedModelSelect({
         <option value="">
           {loaded
             ? currentModel
-              ? `${currentModel} (current)`
+              ? `${currentModel} (${suffix})`
               : "Keep current config"
             : "Loading…"}
         </option>

@@ -163,7 +163,7 @@ Store layout (namespace → key):
 | `pipeline/meta` | `models` | `{"models": ["provider/model-id", ...]}` — the models curated on Settings → Issue model picker; the gate + escalation cards' model pickers read only this list (the settings page is the only place that calls the model API) |
 | `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item; the graph state keeps only the truncated tail — the dashboard's "view full output" reads this back). OpenCode's shell-output API returns ~64KB pages; the client follows its `cursor` to collect the complete output (collection cap 4MB, store cap ~2MB with a `truncated` marker) |
 | `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` — the session id an agent stage created, recorded the moment it exists so the Stop button can interrupt a session whose run was cancelled before the id reached the graph state |
-| `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
+| `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first RUN (never on state reads/updates) |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` — the workspace is the folder repos live in; an issue picks its repo from it (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
 
@@ -178,9 +178,13 @@ Rules:
   the full README pipeline — `plan → gate1 → implement → verify → review →
   gate2 → test → gate3 → pr → gate4 (release) → deploy`).
 - **Config pinning**: each thread pins its resolved config (name + snapshot) on
-  first access, so config edits never change an in-flight/paused thread's graph
+  its first RUN, so config edits never change an in-flight/paused thread's graph
   — checkpoints stay consistent across resumes. The new-issue page can pin a
-  thread to a specific named config before its first run.
+  thread to a specific named config before its first run. The factory writes
+  pins ONLY for real runs (`threads.create_run`) — a state read/update
+  (`threads.read` / `threads.update`, which the dashboard polls) resolves the
+  config for topology but never (re-)creates a pin, so a pin removed by a
+  delete never springs back to the default.
 - **Stage kinds** (fixed enum, near-linear topology): `plan`, `implement`,
   `review`, `test`, `pr` (OpenCode agent stages), `verify`, `deploy` (shell
   command stages — CI and deployment, no agent), `gate` (interrupt +
@@ -229,7 +233,11 @@ Rules:
   works too). The config named `base` is a **read-only baseline** — the README
   pipeline: view-only topology and JSON, no edit/delete controls;
   **Duplicate** creates an editable copy to customize. Deleting is guarded:
-  the default config and configs pinned by live threads can't be deleted. The
+  the default config can't be deleted. When live threads are pinned to the
+  config, the delete popup lists them (click one to open its thread page) and
+  confirms that deleting **cancels** those threads (active run stopped, status
+  `cancelled`); every pinned thread is unpinned either way. Finished
+  (`done`/`cancelled`) pins are not listed — they're just unpinned. The
   new-issue page's config selector lists the named configs (the default
   marked) and pre-selects it — no placeholder option.
 

@@ -75,13 +75,19 @@ def build_graph(checkpointer=None, config: PipelineConfig | None = None, service
     )
 
 
-async def _resolve_config(store, thread_id: str | None, user_id: str) -> PipelineConfig:
+async def _resolve_config(
+    store, thread_id: str | None, user_id: str, *, pin_writes: bool = True
+) -> PipelineConfig:
     """The config this thread runs: pinned snapshot, pinned name, legacy pin,
     then the store's default, then the legacy default, then built-in.
 
     Whenever a config is resolved from the store for a thread that had no
     usable pin, the result is pinned as {name, config snapshot} — so later
     edits (and default switches) can never change a paused thread's graph.
+    ``pin_writes=False`` (state reads / updates, NOT real runs) resolves the
+    config without writing pins: a read must never (re-)create a pin — the
+    dashboard polls thread state every few seconds, and a force-deleted
+    thread's pin would otherwise spring back to the default instantly.
     Invalid stored configs propagate: a bad save must fail loudly on the next
     run, not silently swap in the built-in pipeline.
     """
@@ -101,21 +107,23 @@ async def _resolve_config(store, thread_id: str | None, user_id: str) -> Pipelin
                 if item is not None:
                     # Snapshot on first run: later edits can't change this
                     # thread's graph mid-flight.
-                    await store.aput(
-                        pins_ns,
-                        str(thread_id),
-                        {"name": value["name"], "config": item.value},
-                    )
+                    if pin_writes:
+                        await store.aput(
+                            pins_ns,
+                            str(thread_id),
+                            {"name": value["name"], "config": item.value},
+                        )
                     return PipelineConfig.model_validate(item.value)
             elif "version" in value:  # legacy pin from the version era
                 item = await store.aget(versions_ns, f"v{value['version']}")
                 if item is not None:
                     # Upgrade the legacy pin to the snapshot format.
-                    await store.aput(
-                        pins_ns,
-                        str(thread_id),
-                        {"name": f"v{value['version']}", "config": item.value},
-                    )
+                    if pin_writes:
+                        await store.aput(
+                            pins_ns,
+                            str(thread_id),
+                            {"name": f"v{value['version']}", "config": item.value},
+                        )
                     return PipelineConfig.model_validate(item.value)
 
         # No usable pin: resolve via the default pointer and pin the result.
@@ -125,11 +133,12 @@ async def _resolve_config(store, thread_id: str | None, user_id: str) -> Pipelin
             if name:
                 item = await store.aget(configs_ns, str(name))
                 if item is not None:
-                    await store.aput(
-                        pins_ns,
-                        str(thread_id),
-                        {"name": str(name), "config": item.value},
-                    )
+                    if pin_writes:
+                        await store.aput(
+                            pins_ns,
+                            str(thread_id),
+                            {"name": str(name), "config": item.value},
+                        )
                     return PipelineConfig.model_validate(item.value)
 
         # Legacy default pointer (version era).
@@ -139,11 +148,12 @@ async def _resolve_config(store, thread_id: str | None, user_id: str) -> Pipelin
             if version is not None:
                 item = await store.aget(versions_ns, f"v{version}")
                 if item is not None:
-                    await store.aput(
-                        pins_ns,
-                        str(thread_id),
-                        {"name": f"v{version}", "config": item.value},
-                    )
+                    if pin_writes:
+                        await store.aput(
+                            pins_ns,
+                            str(thread_id),
+                            {"name": f"v{version}", "config": item.value},
+                        )
                     return PipelineConfig.model_validate(item.value)
 
     return DEFAULT_PIPELINE_CONFIG
@@ -155,7 +165,15 @@ async def _load_config(runtime: ServerRuntime, config: dict) -> PipelineConfig:
         return DEFAULT_PIPELINE_CONFIG
 
     thread_id = ((config or {}).get("configurable") or {}).get("thread_id")
-    return await _resolve_config(store, thread_id, _user_id(config or {}, runtime))
+    # Only real runs (threads.create_run) write pins. The server also builds
+    # the graph for state reads/updates (threads.read / threads.update) — the
+    # dashboard polls thread state every few seconds — and a pin write there
+    # would resurrect pins that were just deleted (force-delete, issue delete).
+    # Unknown/missing access context defaults to pinning (conservative).
+    access_context = getattr(runtime, "access_context", "threads.create_run")
+    return await _resolve_config(
+        store, thread_id, _user_id(config or {}, runtime), pin_writes=access_context == "threads.create_run"
+    )
 
 
 async def _load_services(runtime: ServerRuntime, config: dict) -> PipelineServices | None:

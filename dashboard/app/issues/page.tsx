@@ -8,6 +8,7 @@ import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useToast } from "@/components/toast";
+import { storeDelete, storeSearch } from "@/lib/store";
 import { IconAlertTriangle, IconPause, IconPlus, IconTrash, IconX } from "@/components/icons";
 
 interface ThreadRow {
@@ -134,6 +135,26 @@ export default function IssuesPage() {
         method: "DELETE",
       });
       if (!res.ok) throw new Error(`delete failed: ${res.status}`);
+      // Remove the thread's store side items (pin — else it orphans and blocks
+      // config deletes — plus its session-tracking and full-output items).
+      // Best-effort: a failed cleanup never blocks the deletion itself.
+      try {
+        await storeDelete(["pipeline", "pins"], target.thread_id);
+      } catch {
+        /* best effort */
+      }
+      for (const ns of [["pipeline", "sessions"], ["pipeline", "outputs"]] as const) {
+        try {
+          const items = await storeSearch([...ns], 500);
+          for (const item of items) {
+            if (item.namespace.includes(target.thread_id)) {
+              await storeDelete([...ns], item.key);
+            }
+          }
+        } catch {
+          /* best effort */
+        }
+      }
       toast({
         variant: "success",
         title: "Issue deleted",

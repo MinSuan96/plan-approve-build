@@ -3,6 +3,7 @@
 import CodeMirror from "@uiw/react-codemirror";
 import { json } from "@codemirror/lang-json";
 import { useTheme } from "next-themes";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import {
   DEFAULT_PIPELINE_CONFIG,
@@ -13,6 +14,7 @@ import {
 } from "@/lib/pipeline";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { useToast } from "@/components/toast";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { PipelineTopology } from "@/components/pipeline-topology";
 import { NodeDrawer, type ModelOption } from "@/components/node-drawer";
 import { EmptyState } from "@/components/empty-state";
@@ -36,6 +38,7 @@ function nextNodeId(stages: StageConfig[]): string {
 
 export default function PipelinePage() {
   const { toast } = useToast();
+  const router = useRouter();
   const { resolvedTheme } = useTheme();
   const [configs, setConfigs] = useState<Record<string, PipelineConfig>>({});
   const [names, setNames] = useState<string[]>([]);
@@ -52,7 +55,15 @@ export default function PipelinePage() {
     null,
   );
   const [drawerIndex, setDrawerIndex] = useState<number | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // Delete-config dialog: the config to delete + the threads pinned to it.
+  // `live` threads (not done/cancelled) get cancelled on confirm and are
+  // listed in the popup (clickable -> thread page); finished pins are just
+  // unpinned and only counted.
+  const [deleteDialog, setDeleteDialog] = useState<{
+    name: string;
+    live: { id: string; title: string }[];
+    finishedCount: number;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   // Model list for the node drawer's model field (best-effort from the dev
@@ -91,7 +102,7 @@ export default function PipelinePage() {
         setJsonText(target ? JSON.stringify(cfgMap[target], null, 2) : "");
         setValidation(null);
         setDrawerIndex(null);
-        setConfirmDelete(false);
+        setDeleteDialog(null);
       } catch (e) {
         toast({
           variant: "error",
@@ -292,7 +303,7 @@ export default function PipelinePage() {
     setJsonText(JSON.stringify(configs[name], null, 2));
     setValidation(null);
     setDrawerIndex(null);
-    setConfirmDelete(false);
+    setDeleteDialog(null);
   }
 
   function startNewConfig() {
@@ -301,7 +312,7 @@ export default function PipelinePage() {
     setJsonText(JSON.stringify(NEW_CONFIG_TEMPLATE, null, 2));
     setValidation(null);
     setDrawerIndex(null);
-    setConfirmDelete(false);
+    setDeleteDialog(null);
   }
 
   async function setDefault(name: string) {
@@ -322,14 +333,13 @@ export default function PipelinePage() {
   }
 
   /**
-   * Permanently delete a named config. Guardrails:
-   * - the default config cannot be deleted (set another config as default
-   *   first);
-   * - configs pinned by live threads cannot be deleted (their resumes would
-   *   fall back to a different graph mid-flight). Legacy pins ({version: n})
-   *   match a config named v{n} from the migration.
+   * Open the delete-config popup for `name`. Collects the threads pinned to
+   * the config (pin value points at it; legacy {version: n} pins match a
+   * config named v{n} from the migration) and splits them into LIVE (not
+   * done/cancelled — these get cancelled on confirm and are listed in the
+   * popup) and finished (just unpinned, counted only).
    */
-  async function deleteConfig(name: string) {
+  async function openDeleteDialog(name: string) {
     if (name === defaultName) {
       toast({
         variant: "error",
@@ -340,34 +350,118 @@ export default function PipelinePage() {
     }
     try {
       const pins = await storeSearch(PINS_NS, 500);
-      const tRes = await fetch("/api/aegra/threads/search", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ metadata: { graph: "pipeline" }, limit: 200 }),
-      });
-      const threads: { thread_id: string }[] = tRes.ok ? await tRes.json() : [];
-      const liveIds = new Set(threads.map((t) => t.thread_id));
       const legacyN = /^v(\d+)$/.exec(name)?.[1];
-      const pinned = pins.filter((p) => {
-        if (!liveIds.has(String(p.key))) return false;
-        const v = p.value as { name?: string; version?: number } | undefined;
-        if (v?.name === name) return true;
-        return legacyN != null && v?.version === Number(legacyN);
-      });
-      if (pinned.length > 0) {
-        toast({
-          variant: "error",
-          title: `Cannot delete "${name}"`,
-          description: `${pinned.length} thread(s) are pinned to it — deleting would break their resumes.`,
-        });
-        return;
+      const pinnedIds = pins
+        .filter((p) => {
+          const v = p.value as { name?: string; version?: number } | undefined;
+          if (v?.name === name) return true;
+          return legacyN != null && v?.version === Number(legacyN);
+        })
+        .map((p) => String(p.key));
+      // Fetch each pinned thread's state to classify live vs finished and
+      // grab the title for the popup list (best effort, in parallel).
+      const states = await Promise.all(
+        pinnedIds.map(async (id) => {
+          try {
+            const res = await fetch(`/api/aegra/threads/${id}/state`);
+            if (!res.ok) return null;
+            const st = (await res.json()) as { values?: Record<string, unknown> };
+            const values = st.values ?? {};
+            const status = values.status as string | undefined;
+            const title =
+              (values.title as string)?.trim() ||
+              (values.issue as string)?.split("\n")[0]?.trim() ||
+              id.slice(0, 8);
+            return { id, status, title };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const live: { id: string; title: string }[] = [];
+      let finishedCount = 0;
+      for (const s of states) {
+        if (!s) {
+          // State unreadable (deleted thread?): treat as finished/unpin-only.
+          finishedCount += 1;
+          continue;
+        }
+        if (s.status === "done" || s.status === "cancelled") finishedCount += 1;
+        else live.push({ id: s.id, title: s.title });
+      }
+      setDeleteDialog({ name, live, finishedCount });
+    } catch (e) {
+      toast({ variant: "error", title: "Could not check pins", description: String(e) });
+    }
+  }
+
+  /**
+   * Confirm the delete: every LIVE thread pinned to the config is cancelled
+   * (active run stopped, status set to "cancelled"), ALL pinned threads are
+   * unpinned (a finished/cancelled issue should never stay pinned to a
+   * config), then the config is removed.
+   */
+  async function performDelete() {
+    const target = deleteDialog;
+    if (!target) return;
+    const { name, live } = target;
+    setDeleteDialog(null);
+    setBusy(true);
+    let cancelled = 0;
+    let unpinned = 0;
+    try {
+      // Re-collect ALL pinned ids (finished ones were not listed in the
+      // popup but still need unpinning).
+      const pins = await storeSearch(PINS_NS, 500);
+      const legacyN = /^v(\d+)$/.exec(name)?.[1];
+      const pinnedIds = pins
+        .filter((p) => {
+          const v = p.value as { name?: string; version?: number } | undefined;
+          if (v?.name === name) return true;
+          return legacyN != null && v?.version === Number(legacyN);
+        })
+        .map((p) => String(p.key));
+      const liveIds = new Set(live.map((t) => t.id));
+      for (const threadId of pinnedIds) {
+        try {
+          if (liveIds.has(threadId)) {
+            const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
+            if (runsRes.ok) {
+              const runs = (await runsRes.json()) as { run_id: string; status: string }[];
+              const active = runs.find((r) => r.status === "running" || r.status === "pending");
+              if (active) {
+                await fetch(`/api/aegra/threads/${threadId}/runs/${active.run_id}/cancel`, {
+                  method: "POST",
+                });
+              }
+            }
+            await fetch(`/api/aegra/threads/${threadId}/state`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ values: { status: "cancelled" } }),
+            });
+            cancelled += 1;
+          }
+          await storeDelete(PINS_NS, threadId);
+          unpinned += 1;
+        } catch {
+          // best effort per thread — keep going
+        }
       }
       await storeDelete(CONFIGS_NS, name);
-      toast({ variant: "success", title: `Deleted "${name}"` });
-      setConfirmDelete(false);
+      toast({
+        variant: "success",
+        title: `Deleted "${name}"`,
+        description:
+          unpinned > 0
+            ? `${cancelled} thread(s) cancelled, ${unpinned} unpinned.`
+            : undefined,
+      });
       await load();
     } catch (e) {
       toast({ variant: "error", title: "Delete failed", description: String(e) });
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -732,25 +826,6 @@ export default function PipelinePage() {
                   Duplicate
                 </button>
               </>
-            ) : confirmDelete && editingName !== null ? (
-              <>
-                <span className="text-sm text-danger">Delete {editingName} permanently?</span>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(false)}
-                  className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void deleteConfig(editingName)}
-                  disabled={busy}
-                  className="rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground disabled:opacity-60"
-                >
-                  {busy ? "Deleting…" : `Delete ${editingName}`}
-                </button>
-              </>
             ) : (
               <>
                 {editingName !== null && !isEditingDefault && (
@@ -766,8 +841,9 @@ export default function PipelinePage() {
                 {canDeleteEditing && (
                   <button
                     type="button"
-                    onClick={() => setConfirmDelete(true)}
-                    className="rounded border border-danger/50 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10"
+                    disabled={busy}
+                    onClick={() => void openDeleteDialog(editingName)}
+                    className="rounded border border-danger/50 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-60"
                   >
                     Delete
                   </button>
@@ -804,6 +880,53 @@ export default function PipelinePage() {
           onClose={() => setDrawerIndex(null)}
         />
       )}
+
+      {/* Delete-config confirmation: lists the LIVE threads pinned to the
+          config (these get cancelled); click one to open its thread page.
+          Finished/cancelled pins are not listed (nothing to cancel). */}
+      <ConfirmDialog
+        open={deleteDialog !== null}
+        destructive
+        title={deleteDialog ? `Delete "${deleteDialog.name}"?` : ""}
+        description={
+          deleteDialog
+            ? deleteDialog.live.length > 0
+              ? `Deleting this pipeline cancels the ${deleteDialog.live.length} thread(s) below (they are unpinned too).`
+              : deleteDialog.finishedCount > 0
+                ? `No active threads will be cancelled — ${deleteDialog.finishedCount} finished thread(s) pinned to it will just be unpinned.`
+                : "This config is not pinned by any threads."
+            : undefined
+        }
+        confirmLabel={
+          deleteDialog && deleteDialog.live.length > 0
+            ? `Delete and cancel ${deleteDialog.live.length}`
+            : "Delete"
+        }
+        onConfirm={() => void performDelete()}
+        onClose={() => setDeleteDialog(null)}
+      >
+        {deleteDialog && deleteDialog.live.length > 0 && (
+          <ul className="mt-3 max-h-56 space-y-1 overflow-y-auto">
+            {deleteDialog.live.slice(0, 8).map((t) => (
+              <li key={t.id}>
+                <button
+                  type="button"
+                  onClick={() => router.push(`/issues/${t.id}`)}
+                  className="block w-full truncate rounded border border-border-strong px-2.5 py-1.5 text-left text-sm hover:border-accent hover:text-foreground"
+                  title={t.id}
+                >
+                  {t.title}
+                </button>
+              </li>
+            ))}
+            {deleteDialog.live.length > 8 && (
+              <li className="px-2.5 text-xs text-muted-foreground">
+                +{deleteDialog.live.length - 8} more
+              </li>
+            )}
+          </ul>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }
