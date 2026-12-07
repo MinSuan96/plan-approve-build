@@ -189,7 +189,12 @@ Rules:
   are capped (3 rounds by default; override per config with `max_rounds`) and
   then escalate. Escalation hands the
   issue to the built-in decision point: continue (retry the triggering
-  node/gate), restart (full reset), restart with a rewritten issue, or cancel
+  node/gate with a FRESH bounce budget (the cap that triggered the escalation
+  never re-fires on the retry's first bounce), optionally a model override
+  (rewrites the thread's pinned config; reused sessions are recreated on the
+  new model — OpenCode pins a session's model at creation) and feedback
+  (written to state.feedback for the retry), restart (full reset), restart
+  with a rewritten issue, or cancel
   (`cancelled` status, history kept). Config validation lives in
   `pipeline_schema.py` (pydantic); invalid configs fail the run loudly.
 - **Work settings**: work stages take an optional `work` object — `model`

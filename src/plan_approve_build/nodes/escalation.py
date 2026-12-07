@@ -6,10 +6,13 @@ The decision arrives as ``Command(resume=...)``:
 - ``continue`` — retry the TRIGGERING node: automatic escalations carry
   ``escalation.node`` (the stage to retry — implement for CI/findings caps,
   pr for merge conflicts, the failed stage for hard errors); manual gate
-  escalations carry ``gate`` and go back to the gate itself. Nothing is reset;
+  escalations carry ``gate`` and go back to the gate itself. The retry gets a
+  FRESH bounce budget (attempts reset — the cap that triggered this escalation
+  must not re-fire immediately), and may carry ``feedback`` (written to
+  ``state.feedback`` for the retried node, like a gate-reject note);
 - ``restart`` — full pipeline restart from the first stage (rounds, plan,
-  gate, feedback reset); optionally carries a rewritten ``issue`` and/or
-  ``title`` (the dashboard's edit-issue page collects them);
+  gate, feedback, attempts reset); optionally carries a rewritten ``issue``
+  and/or ``title`` (the dashboard's edit-issue page collects them);
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
   kept, excluded from needs-attention).
 
@@ -70,12 +73,21 @@ def make_escalation_node(first_stage: str):
         # awaiting a decision (the gate node writes no status before its
         # interrupt — normally the work stage does that). Restart hands off
         # to the first stage, which sets its own status as it runs.
+        # BOTH get a fresh bounce budget: the retry cap that triggered this
+        # escalation must not re-fire on the first bounce of the retry.
         status = "awaiting_gate" if action == "continue" else "running"
         updates: dict = {
             "status": status,
             "escalation_choice": action,
+            "attempts": {},
             "timeline": [timeline_event("escalated", {"status": status})],
         }
+        if action == "continue":
+            # Optional feedback for the retried node (the implement stage
+            # consumes state.feedback like a gate-reject note).
+            new_feedback = decision.get("feedback")
+            if isinstance(new_feedback, str) and new_feedback.strip():
+                updates["feedback"] = new_feedback.strip()
         if action == "restart":
             updates.update(
                 {

@@ -37,6 +37,10 @@ class MockOpenCode:
         self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
         self.respond = None  # callable(prompt_text, session_id) -> str | None
         self.fail_prompts_remaining = 0
+        # What `git rev-list --count <base>..HEAD` reports (the implement
+        # artifact guard): default 1 (the agent committed); tests set 0 to
+        # simulate a stalled agent that made no changes.
+        self.commit_count = 1
         self._sid = 0
         self._shid = 0
 
@@ -93,6 +97,8 @@ class MockOpenCode:
             return (0, "")
         if cmd.startswith("git diff"):
             return (0, "diff --git a/src/demoapp/app.py b/src/demoapp/app.py\n+rate limiting")
+        if cmd.startswith("git rev-list --count"):
+            return (0, str(self.commit_count))
         return (0, "ok")
 
     # -- HTTP handling ---------------------------------------------------------
@@ -119,6 +125,15 @@ class MockOpenCode:
             }
             return self._json({"data": {"id": sid, "projectID": self.project_id}})
         m = re.fullmatch(r"/api/session/([^/]+)", path)
+        if m and method == "GET":
+            sess = self.sessions.get(m.group(1))
+            if sess is None:
+                return self._json({"error": "session not found"}, 404)
+            # The real API carries the model pinned at creation; the pipeline
+            # reconciles it against the resolved model before resuming.
+            return self._json(
+                {"data": {"id": m.group(1), "model": sess.get("model")}}
+            )
         if m and method == "DELETE":
             self.sessions.pop(m.group(1), None)
             return self._json(None, 204)

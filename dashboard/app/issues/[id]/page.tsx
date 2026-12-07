@@ -9,7 +9,7 @@ import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconPause, IconX } from "@/components/icons";
-import { storeSearch } from "@/lib/store";
+import { storePut, storeSearch } from "@/lib/store";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun } from "@/lib/sse";
 
@@ -39,6 +39,12 @@ interface ThreadState {
 
 // Shown when the pinned config can't be resolved (empty store, store down).
 const FALLBACK_STAGES: StageConfig[] = [{ id: "plan", kind: "plan" }];
+
+// Store namespaces (the server auto-scopes to the user) + the stage kinds an
+// escalation model override applies to (the agent stages).
+const PINS_NS = ["pipeline", "pins"];
+const CONFIGS_NS = ["pipeline", "configs"];
+const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
 
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
@@ -170,20 +176,34 @@ export default function ThreadDetailPage() {
   }, [threadId]);
 
   // One resume channel for both interrupt kinds: gate decisions
-  // ({action, note}) and escalation decisions ({action, issue?}).
-  async function decide(decision: { action: string; note?: string | null; issue?: string }) {
+  // ({action, note}) and escalation decisions ({action, issue?, feedback?}).
+  async function decide(decision: {
+    action: string;
+    note?: string | null;
+    issue?: string;
+    feedback?: string;
+    model?: string;
+  }) {
     setActing(true);
     actingRef.current = true;
     setError(null);
     const controller = new AbortController();
     try {
+      // Model override on escalation: rewrite this thread's pinned config
+      // snapshot (agent stages' work.model) BEFORE resuming — the factory
+      // reads the pin each run, and reused sessions reconcile to the new
+      // model. The decision itself carries no model (already applied).
+      const { model, ...resumeDecision } = decision;
+      if (model) {
+        await applyModelToPin(model);
+      }
       // Drain the resumed run's stream: liveness + early error surfacing.
       // Run activity itself comes from the checkpointed state timeline
       // (the poller refreshes while ``actingRef`` is set), so the history
       // survives reloads instead of living only in this browser session.
       for await (const _evt of streamRun(
         threadId,
-        { command: { resume: decision } },
+        { command: { resume: resumeDecision } },
         controller.signal,
       )) {
         // intentionally empty — state polling renders the activity
@@ -197,6 +217,33 @@ export default function ThreadDetailPage() {
       actingRef.current = false;
       await refresh();
     }
+  }
+
+  /** Escalation model override: rewrite the thread's pinned config snapshot
+   * (``work.model`` on every agent stage) so the retry — and later rounds —
+   * run on the chosen model. Falls back silently when no config is resolvable
+   * (the decision then proceeds on the current model). */
+  async function applyModelToPin(model: string) {
+    const pins = await storeSearch(PINS_NS, 300);
+    const pin = pins.find((i) => i.key === threadId);
+    const pinVal = (pin?.value ?? {}) as { name?: string; config?: PipelineConfig };
+    let cfg = pinVal.config;
+    if (!cfg && pinVal.name) {
+      const cfgs = await storeSearch(CONFIGS_NS, 300);
+      cfg = cfgs.find((i) => i.key === pinVal.name)?.value as
+        | PipelineConfig
+        | undefined;
+    }
+    if (!cfg?.stages) return;
+    const stages = cfg.stages.map((s) =>
+      AGENT_STAGE_KINDS.has(s.kind)
+        ? { ...s, work: { ...(s.work ?? {}), model } }
+        : s,
+    );
+    await storePut(PINS_NS, threadId, {
+      name: pinVal.name ?? cfg.name,
+      config: { ...cfg, stages },
+    });
   }
 
   const values = state?.values ?? {};
@@ -219,24 +266,38 @@ export default function ThreadDetailPage() {
       : -1;
   const pendingGateId = gateIdx >= 0 ? stageList[gateIdx].id : null;
   const pendingSubjectId = gateIdx > 0 ? stageList[gateIdx - 1].id : null;
+  // Escalation: the node the escalation came from (the stage "continue"
+  // retries; manual gate escalations point at the gate) gets the same
+  // warning highlight + auto-open as a pending gate's panels.
+  const escalationValue =
+    interruptKind === "escalation"
+      ? ((interrupt?.value ?? {}) as { node?: string; gate?: string })
+      : null;
+  const escalationId = escalationValue
+    ? escalationValue.node ?? escalationValue.gate ?? null
+    : null;
   const status = values.status ?? "";
   const runningId =
     interrupts.length === 0 && status !== "done" && status !== "cancelled"
       ? (state?.next?.[0] ?? null)
       : null;
 
-  // Auto-open the pending gate's panel AND its subject node's panel, so the
-  // decision context is visible without hunting through collapsed panels.
+  // Auto-open the panels a pause needs in view: a pending gate opens its own
+  // panel AND its subject node's; an escalation opens its source node's.
   // Keyed on the interrupt id: collapsing a panel afterwards is respected
   // (the effect only fires when a NEW interrupt arrives / stages load).
   useEffect(() => {
-    if (!pendingGateId) return;
-    for (const id of [pendingGateId, pendingSubjectId]) {
+    const ids = pendingGateId
+      ? [pendingGateId, pendingSubjectId]
+      : escalationId
+        ? [escalationId]
+        : [];
+    for (const id of ids) {
       if (!id) continue;
       const el = document.getElementById(`panel-${id}`) as HTMLDetailsElement | null;
       if (el) el.open = true;
     }
-  }, [interrupt?.id, pendingGateId, pendingSubjectId, stages]);
+  }, [interrupt?.id, pendingGateId, pendingSubjectId, escalationId, stages]);
 
   if (!state && !error) {
     return (
@@ -363,9 +424,10 @@ export default function ThreadDetailPage() {
       {(stages ?? FALLBACK_STAGES).map((stage) => {
         const pending = pendingGateId === stage.id;
         const isSubject = pendingGateId !== null && stage.id === pendingSubjectId;
+        const isEscalationSource = escalationId !== null && stage.id === escalationId;
         const isRunning = stage.id === runningId;
         const border =
-          pending || isSubject
+          pending || isSubject || isEscalationSource
             ? "border-warning/60"
             : isRunning
               ? "border-accent"
@@ -388,6 +450,11 @@ export default function ThreadDetailPage() {
               {isSubject && (
                 <span className="ms-2 text-xs font-medium text-warning">
                   up for review at {pendingGateId}
+                </span>
+              )}
+              {isEscalationSource && (
+                <span className="ms-2 text-xs font-medium text-warning">
+                  escalation source
                 </span>
               )}
               {isRunning && (

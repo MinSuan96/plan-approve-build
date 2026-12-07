@@ -164,6 +164,21 @@ def test_escalation_continue_returns_to_the_gate():
     assert result["status"] == "awaiting_gate"
 
 
+def test_escalation_continue_carries_feedback():
+    """Continue may carry feedback for the retried node: it lands in
+    state.feedback (the implement stage consumes it like a gate-reject note).
+    """
+    graph, cfg, mock, gh = _new_graph("esc-feedback")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(
+        Command(resume={"action": "continue", "feedback": "focus on the retry path"}),
+        cfg,
+    )
+    assert result["feedback"] == "focus on the retry path"
+    assert result["__interrupt__"][0].value["kind"] == "gate1"  # back at the gate
+
+
 def test_escalation_restart_resets_the_pipeline():
     graph, cfg, mock, gh = _new_graph("esc-restart")
     graph.invoke(_initial(), cfg)
@@ -336,12 +351,13 @@ def test_verify_failure_bounces_to_implement_then_caps():
     assert len(prompts) == 3
     assert "CI failed" in prompts[1]
 
-    # Continue retries implement once more; it fails again -> re-escalate.
+    # Continue gets a FRESH bounce budget: implement retries, the loop
+    # re-caps after max_rounds more rounds, then re-escalates.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["reason"] == "verify_failed"
-    assert result["attempts"]["implement"] == 4
+    assert result["attempts"]["implement"] == 3  # fresh budget, re-capped
 
 
 def test_review_findings_bounce_to_implement_then_clean():
@@ -399,10 +415,11 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert "merge conflicts" in prompts[1]
     assert "merge conflicts" in prompts[2]
 
-    # Continue retries conflict resolution (the marker survives the cap).
+    # Continue retries conflict resolution with a FRESH bounce budget: the
+    # loop re-caps after max_rounds more rounds (the marker survives).
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "escalation"
-    assert result["attempts"]["pr"] == 4
+    assert result["attempts"]["pr"] == 3  # fresh budget, re-capped
     prompts = mock.prompts_for(pr_session)
     assert "merge conflicts" in prompts[3]
 
@@ -466,6 +483,35 @@ def test_no_model_anywhere_sends_no_ref():
     result = g.invoke(_initial(), {"configurable": {"thread_id": "dm3"}})
     session = mock.sessions[result["sessions"]["plan"]]
     assert session["model"] is None  # server default
+
+
+def test_session_recreated_when_resolved_model_changes():
+    """OpenCode pins a session's model at creation and ignores model patches,
+    so when the resolved model changes (settings default / escalation dialog)
+    the retry recreates the session on the new model instead of resuming the
+    stale one. Same model -> resume as before."""
+    services, mock, gh = mock_services()
+    services.default_model = "opencode/model-a"
+    g = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "model-switch"}}
+    result = g.invoke(_initial(), cfg)
+    first = result["sessions"]["plan"]
+    assert mock.sessions[first]["model"] == {"providerID": "opencode", "id": "model-a"}
+
+    # Reject at gate1 -> the plan stage retries; with a different default the
+    # stale session is replaced on the new model.
+    services.default_model = "opencode/model-b"
+    result = g.invoke(Command(resume={"action": "reject", "note": "redo"}), cfg)
+    second = result["sessions"]["plan"]
+    assert second != first
+    assert mock.sessions[second]["model"] == {"providerID": "opencode", "id": "model-b"}
+
+    # Same model -> the session resumes (no churn).
+    result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    assert result["sessions"]["plan"] == second
+    assert mock.sessions[second]["model"]["id"] == "model-b"
 
 
 def test_prompt_override_replaces_the_template():
@@ -567,6 +613,54 @@ def test_stage_error_escalates_and_continue_retries():
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["stage_error"] is None  # cleared on success
+
+
+def test_implement_no_commits_escalates():
+    """The artifact guard: an agent that commits nothing (a stall that 'finishes'
+    with a sentence) fails the stage loudly instead of sailing through CI on an
+    empty diff and burning review rounds."""
+    services, mock, gh = mock_services()
+    mock.commit_count = 0  # the agent made no commits
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate"},
+                {"id": "impl", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "no-commits"}}
+    g.invoke(_initial(), cfg)
+    result = g.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "impl"
+    assert intr["reason"] == "stage_error"
+    assert "no commits" in (intr.get("error") or "")
+
+
+def test_implement_with_commits_proceeds():
+    """The guard passes when the agent committed (the default mock: 1)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate"},
+                {"id": "impl", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "has-commits"}}
+    g.invoke(_initial(), cfg)
+    result = g.invoke(_approve(), cfg)
+    assert "__interrupt__" not in result  # ran to completion (no gate after impl)
+    assert result["status"] == "done"
 
 
 def test_worktree_branch_naming_and_collision():

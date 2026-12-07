@@ -155,6 +155,12 @@ class OpenCodeClient:
         result = self._request("POST", "/api/session", json=body)
         return self._unwrap(result)["id"]
 
+    def get_session(self, session_id: str) -> dict:
+        """The session object (carries ``model`` — the model pinned at
+        creation; OpenCode ignores later model patches)."""
+        result = self._request("GET", f"/api/session/{session_id}")
+        return self._unwrap(result) or {}
+
     def delete_session(self, session_id: str) -> None:
         self._request("DELETE", f"/api/session/{session_id}")
 

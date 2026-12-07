@@ -12,8 +12,10 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     bump_attempts,
+    detect_base_branch,
     ensure_worktree,
     permissions_for,
+    repo_dir,
     run_stage_agent,
     work_node,
 )
@@ -62,6 +64,28 @@ def make_implement_node(
             permissions=permissions_for("implement"),
             timeout=work.timeout,
         )
+
+        # Artifact guard: the agent must have COMMITTED its work. A stalled
+        # agent can "finish" with a sentence and zero changes — that sails
+        # through CI and burns review rounds on an empty diff. Fail loudly
+        # instead (stage_error escalation: switch model + continue, or cancel).
+        client = services.client_for("dev")
+        base = detect_base_branch(client, repo_dir(services, "dev", state))
+        code, count_out = client.run_shell_command(
+            f"git rev-list --count {base}..HEAD", cwd=worktree
+        )
+        try:
+            commits = int((count_out or "").strip())
+        except ValueError:
+            commits = -1
+        if code != 0 or commits <= 0:
+            raise RuntimeError(
+                "implement produced no commits on "
+                f"{state.get('branch', '?')} (base {base}: "
+                f"{(count_out or '').strip()[:120]!r}) — the agent made no "
+                "changes; switch the model (Settings default, or the "
+                "escalation dialog) and continue"
+            )
 
         status = "awaiting_gate" if next_is_gate else "running"
         return {

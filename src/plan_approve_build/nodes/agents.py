@@ -23,6 +23,7 @@ from typing import Any, Callable
 from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.opencode.client import OpenCodeError, parse_model_ref
 from plan_approve_build.state import PipelineState
 
 DIFF_TRUNCATE_CHARS = 60_000
@@ -452,7 +453,9 @@ def run_stage_agent(
     """Run (or resume) the stage's agent session; returns (text, outcome, updates).
 
     Round 1 creates the session (with model/permissions/env); retries resume
-    the SAME session — README: "retries resume the old session". The model
+    the SAME session — README: "retries resume the old session" — UNLESS the
+    resolved model changed since creation (OpenCode pins a session's model and
+    ignores patches): the session is then recreated on the new model. The model
     resolves as: explicit ``model`` argument -> ``services.default_model`` ->
     the server's own default (unset model).
     """
@@ -464,6 +467,16 @@ def run_stage_agent(
         model = getattr(services, "default_model", None)
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
+    if session_id and not _session_model_matches(client, session_id, model):
+        # The resolved model changed since the session was created (settings
+        # default, pin edit). OpenCode pins a session's model at creation and
+        # ignores model patches, so resuming would keep the stale model —
+        # recreate the session on the new one instead.
+        try:
+            client.delete_session(session_id)
+        except Exception:  # noqa: BLE001 — best effort; creation below fixes state
+            pass
+        session_id = None
     if not session_id:
         session_id = client.create_session(
             title=stage_id,
@@ -481,6 +494,29 @@ def run_stage_agent(
     client.wait_until_idle(session_id, timeout=effective_timeout(timeout, services))
     text, outcome = client.get_final_text(session_id)
     return text, outcome, {"sessions": sessions}
+
+
+def _session_model_matches(client: Any, session_id: str, model: Any) -> bool:
+    """True when the existing session's pinned model equals the resolved model.
+
+    ``model`` unset (server default) always matches — there is nothing to
+    reconcile. Transient API errors count as a match (never churn on a flaky
+    server); a 404 means the session is gone, so recreate it.
+    """
+    want = parse_model_ref(model) if model else None
+    if want is None:
+        return True
+    try:
+        sess = client.get_session(session_id)
+    except OpenCodeError as exc:
+        return exc.status != 404
+    except Exception:  # noqa: BLE001 — be conservative on unknown failures
+        return True
+    cur = sess.get("model") or {}
+    return (
+        str(cur.get("providerID") or "") == str(want.get("providerID") or "")
+        and str(cur.get("id") or "") == str(want.get("id") or "")
+    )
 
 
 def run_parallel(
