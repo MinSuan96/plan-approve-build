@@ -639,13 +639,17 @@ def test_services_load_default_timeout():
 def test_verify_writes_full_output_side_item():
     """Shell stages write their FULL output to a store side item
     (pipeline/outputs/<thread_id> -> stage id); the graph state keeps only the
-    truncated tail — checkpoints stay small, the dashboard offers the rest."""
+    truncated tail — checkpoints stay small, the dashboard offers the rest.
+
+    The mock emulates OpenCode's ~64KB output pages + cursor, so this also
+    proves the client's cursor-pagination collects the WHOLE output (300KB =
+    5 pages), not just the first page."""
     services, mock, gh = mock_services()
     store = FakeStore()
     services.store = store
     services.outputs_ns = _ns(("pipeline", "outputs"))
-    big_output = "test line output\n" * 5_000  # ~90k chars: above the state
-    # tail cap (20k), well below the 2MB store cap.
+    big_output = "test line output\n" * 18_000  # ~306k chars: 5 API pages;
+    # above the state tail cap (20k), below the 2MB store cap.
     def handler(cmd, cwd):
         c = (cmd or "").strip()
         if c == "make test":

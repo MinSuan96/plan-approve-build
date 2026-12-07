@@ -182,7 +182,24 @@ class MockOpenCode:
             return self._json({"data": {"id": shid, "status": "exited", "exit": exit_code}})
         m = re.fullmatch(r"/api/shell/([^/]+)/output", path)
         if m and method == "GET":
-            return self._json({"data": {"output": self.shells.get(m.group(1), {}).get("output", "")}})
+            # Emulate the real API: ~64KB pages, cursor + size fields.
+            full = self.shells.get(m.group(1), {}).get("output", "")
+            try:
+                cursor = int(request.url.params.get("cursor", 0))
+            except ValueError:
+                cursor = 0
+            chunk = full[cursor : cursor + 65536]
+            nxt = cursor + len(chunk)
+            return self._json(
+                {
+                    "data": {
+                        "output": chunk,
+                        "cursor": nxt if nxt < len(full) else None,
+                        "size": len(full),
+                        "truncated": False,
+                    }
+                }
+            )
         m = re.fullmatch(r"/api/shell/([^/]+)", path)
         if m and method == "GET":
             shell = self.shells.get(m.group(1), {})

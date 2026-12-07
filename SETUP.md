@@ -159,7 +159,7 @@ Store layout (namespace → key):
 | `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
 | `pipeline/meta` | `default_timeout` | `{"seconds": n}` — default wait cap for agent stages whose `work.timeout` is unset |
 | `pipeline/meta` | `default_shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) whose `work.timeout` is unset |
-| `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item; the graph state keeps only the truncated tail — the dashboard's "view full output" reads this back; capped at ~2MB) |
+| `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item; the graph state keeps only the truncated tail — the dashboard's "view full output" reads this back). OpenCode's shell-output API returns ~64KB pages; the client follows its `cursor` to collect the complete output (collection cap 4MB, store cap ~2MB with a `truncated` marker) |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` — the workspace is the folder repos live in; an issue picks its repo from it (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
@@ -272,12 +272,11 @@ layer: issues list with a "needs your attention" section, markdown issue entry
 per-issue pipeline-config picker), thread detail with an issue section (the
 first panel, minimized) and the gate card (approve / reject-with-required-note
 — decision UI only; the gated stage's output renders in that stage's own
-panel) and live SSE run timeline. Node panels are headed by their id with a
-kind-colored dot; agent panels link to the stage's OpenCode session in the
-server's web UI (`<server-url>/session/<id>` — watch the agent work live),
-the implement panel links to the branch's GitHub commits, and the verify /
-deploy panels offer the FULL command output (a store side item under
-`pipeline/outputs`; the graph state keeps only the tail). A pending gate
+panel) and live SSE run timeline. Node panels are headed by their id (kind on
+hover), the implement panel links to the branch's GitHub commits, and the
+verify / deploy panels offer the FULL command output (a store side item under
+`pipeline/outputs`, collected across OpenCode's ~64KB output pages; the graph
+state keeps only the tail). A pending gate
 highlights its panel AND the node it reviews and auto-opens both; the
 running node gets an accent highlight; a pipeline
 page managing named configs (topology view of the node chain with a per-node

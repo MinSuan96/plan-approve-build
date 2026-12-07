@@ -26,8 +26,6 @@ interface ThreadState {
     pr_url?: string;
     deploy_output?: string;
     branch?: string;
-    /** OpenCode session ids per stage (review: reviewers are "review:0", …). */
-    sessions?: Record<string, string>;
     status?: string;
     round?: number;
     gate?: { action: string; note: string | null } | null;
@@ -52,8 +50,7 @@ export default function ThreadDetailPage() {
   const [acting, setActing] = useState(false);
   const [stages, setStages] = useState<StageConfig[] | null>(null);
   const [configName, setConfigName] = useState<string | null>(null);
-  // Server URLs per role (session links) + GitHub owner (commits link).
-  const [serverUrls, setServerUrls] = useState<Record<string, string>>({});
+  // GitHub owner (commits link on the implement panel).
   const [ghOwner, setGhOwner] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actingRef = useRef(false);
@@ -149,21 +146,15 @@ export default function ThreadDetailPage() {
           setConfigName(label);
         }
 
-        // Server URLs (for the session links) + GitHub owner (for the commits
-        // link) ride along on the same store read.
-        const urls: Record<string, string> = {};
+        // The GitHub owner (commits link) rides along on the same store read.
         let owner: string | null = null;
         for (const i of items) {
           const v = (i.value ?? {}) as Record<string, unknown>;
-          if (i.namespace.includes("servers") && typeof v.url === "string" && v.url) {
-            urls[String(i.key)] = v.url;
-          }
           if (i.namespace.includes("github") && i.key === "config" && typeof v.owner === "string") {
             owner = v.owner;
           }
         }
         if (!cancelled) {
-          setServerUrls(urls);
           setGhOwner(owner);
         }
       } catch {
@@ -386,14 +377,9 @@ export default function ThreadDetailPage() {
             className={`rounded-lg border bg-card p-4 ${border}`}
           >
             <summary className="cursor-pointer text-sm font-medium">
-              <span
-                className={`me-1.5 inline-block size-2 rounded-full align-middle ${
-                  KIND_DOT[stage.kind] ?? "bg-muted-foreground"
-                }`}
-                title={stage.kind}
-                aria-label={`${stage.kind} stage`}
-              />
-              <span className="font-mono text-xs text-accent">{stage.id}</span>
+              <span className="font-mono text-xs text-accent" title={stage.kind}>
+                {stage.id}
+              </span>
               {pending && (
                 <span className="ms-2 text-xs font-medium text-warning">
                   awaiting decision
@@ -526,36 +512,6 @@ export default function ThreadDetailPage() {
                 ) : (
                   <p className="text-sm text-muted-foreground">(no decision yet)</p>
                 ))}
-              {/* OpenCode web-UI link for this stage's session(s): watch the
-                  agent work live (the web UI asks for the server password). */}
-              {sessionsForStage(values.sessions, stage.id).length > 0 && (
-                <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                  <span className="text-muted-foreground">agent session:</span>
-                  {sessionsForStage(values.sessions, stage.id).map(([key, sid]) => {
-                    const base = serverUrls[roleForStage(stage)];
-                    return base ? (
-                      <a
-                        key={key}
-                        href={`${base.replace(/\/$/, "")}/session/${sid}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-accent underline"
-                        title="Opens in the OpenCode web UI (asks for the server password) — watch the agent work live"
-                      >
-                        {key === stage.id ? "Open session ↗" : `${key} ↗`}
-                      </a>
-                    ) : (
-                      <span
-                        key={key}
-                        className="font-mono text-muted-foreground"
-                        title="No server URL configured for this stage's role"
-                      >
-                        {sid}
-                      </span>
-                    );
-                  })}
-                </p>
-              )}
             </div>
           </details>
         );
@@ -577,44 +533,12 @@ function openNodePanel(id: string) {
   });
 }
 
-/** Kind -> dot color: the panel header shows the node id + this dot instead
- * of the redundant "(kind)" text (the kind stays discoverable via title). */
-const KIND_DOT: Record<string, string> = {
-  plan: "bg-accent",
-  implement: "bg-accent",
-  review: "bg-accent",
-  test: "bg-accent",
-  pr: "bg-accent",
-  verify: "bg-success",
-  deploy: "bg-success",
-  gate: "bg-warning",
-  escalated: "bg-danger",
-};
-
-/** The server role a stage runs on — mirrors the backend's fixed mapping
- * (agent/shell stages on dev, test on the testing server, deploy on its
- * configured target). */
-function roleForStage(stage: StageConfig): string {
-  if (stage.kind === "deploy") {
-    return stage.work?.server === "testing" ? "test" : "production";
-  }
-  return stage.kind === "test" ? "test" : "dev";
-}
-
 /** Repo basename for GitHub links (state.repo is a bare name or a legacy
  * relative path like "repo/x"). */
 function repoBasename(repo: string | undefined): string | null {
   if (!repo) return null;
   const parts = repo.replace(/\\/g, "/").split("/").filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : null;
-}
-
-/** This stage's OpenCode session ids (review fans out: "review:0", "review:1"). */
-function sessionsForStage(sessions: Record<string, string> | undefined, stageId: string): [string, string][] {
-  if (!sessions) return [];
-  return Object.entries(sessions).filter(
-    ([key]) => key === stageId || key.startsWith(`${stageId}:`),
-  );
 }
 
 interface FullOutputItem {

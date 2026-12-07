@@ -235,9 +235,56 @@ class OpenCodeClient:
         result = self._request("GET", f"/api/shell/{shell_id}")
         return self._unwrap(result) or {}
 
-    def shell_output(self, shell_id: str) -> str:
-        result = self._request("GET", f"/api/shell/{shell_id}/output")
-        return (self._unwrap(result) or {}).get("output", "")
+    def shell_output(
+        self, shell_id: str, *, cursor: int | None = None
+    ) -> tuple[str, int | None, int]:
+        """One page of a shell's output: ``(text, next_cursor, total_size)``.
+
+        The API returns at most ~64KB per call and keeps the FULL output in
+        the (exited) shell: ``next_cursor`` is the position to request next
+        (None when exhausted), ``total_size`` the complete output length.
+        Older/mock servers without pagination simply return no cursor.
+        """
+        path = f"/api/shell/{shell_id}/output"
+        if cursor is not None:
+            path += f"?cursor={cursor}"
+        result = self._request("GET", path)
+        data = self._unwrap(result) or {}
+        nxt = data.get("cursor")
+        return (
+            data.get("output", ""),
+            nxt if isinstance(nxt, int) else None,
+            int(data.get("size") or 0),
+        )
+
+    # Generous ceiling for output collection — above the store's side-item cap
+    # (2MB in nodes/agents.py) so the store's "truncated" marker stays the
+    # authoritative one for pathological logs.
+    SHELL_OUTPUT_COLLECT_CAP = 4_000_000
+
+    def shell_output_full(self, shell_id: str, cap: int = SHELL_OUTPUT_COLLECT_CAP) -> str:
+        """The shell's COMPLETE output, following cursor pages (~64KB each).
+
+        Stops at ``cap`` characters — bounded memory for runaway logs; the
+        store-side cap below then marks the overflow.
+        """
+        parts: list[str] = []
+        total = 0
+        cursor: int | None = None
+        while True:
+            text, nxt, size = self.shell_output(shell_id, cursor=cursor)
+            parts.append(text)
+            total += len(text)
+            if (
+                not text
+                or nxt is None
+                or nxt <= (cursor or 0)  # cursor not advancing: stop, never loop forever
+                or total >= size  # everything the shell holds is in
+                or total >= cap
+            ):
+                break
+            cursor = nxt
+        return "".join(parts)[:cap]
 
     def run_shell_command(
         self,
@@ -257,7 +304,9 @@ class OpenCodeClient:
         while True:
             status = self.shell_status(shell_id)
             if status.get("status") == "exited":
-                return int(status.get("exit", 0)), self.shell_output(shell_id)
+                # The API caps each output page at ~64KB — collect the full
+                # output via cursor pages (bounded by SHELL_OUTPUT_COLLECT_CAP).
+                return int(status.get("exit", 0)), self.shell_output_full(shell_id)
             if time.monotonic() > deadline:
                 self._request("DELETE", f"/api/shell/{shell_id}")
                 raise OpenCodeTimeout(f"shell command timed out after {timeout:g}s: {command}")
