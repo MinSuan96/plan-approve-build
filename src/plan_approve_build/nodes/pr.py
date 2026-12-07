@@ -137,4 +137,4 @@ def make_pr_node(
             ],
         }
 
-    return work_node(stage_id, pr)
+    return work_node(stage_id, pr, services)

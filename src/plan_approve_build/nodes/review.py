@@ -146,4 +146,4 @@ def make_review_node(
             }
         return updates_out
 
-    return work_node(stage_id, review)
+    return work_node(stage_id, review, services)

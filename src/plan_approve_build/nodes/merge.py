@@ -84,4 +84,4 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
             ],
         }
 
-    return work_node("merge", merge)
+    return work_node("merge", merge, services)

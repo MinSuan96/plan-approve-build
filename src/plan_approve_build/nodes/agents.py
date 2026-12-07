@@ -533,15 +533,70 @@ def run_parallel(
 # -- error wrapping -------------------------------------------------------------------
 
 
-def work_node(stage_id: str, fn: Callable[[PipelineState, dict], dict]) -> RunnableLambda:
+def _interrupt_stage_sessions(
+    services: Any, state: PipelineState, stage_id: str
+) -> None:
+    """Best-effort interrupt of a stopped stage's OpenCode session(s).
+
+    Cancelling the Aegra run kills the waiting coroutine, not the agent: the
+    session keeps generating (and may keep editing files). Stopping should
+    stop the work, so the stage's sessions — ``stage_id`` itself plus any
+    ``stage_id:<reviewer>`` parallel keys — get an interrupt. Shell stages
+    have no session; their command runs to completion or its timeout.
+    """
+    if services is None:
+        return
+    registry = getattr(services, "registry", None)
+    roles = list(getattr(registry, "keys", lambda: [])() or ["dev"])
+    sessions = state.get("sessions") or {}
+    for key, session_id in sessions.items():
+        if key != stage_id and not str(key).startswith(f"{stage_id}:"):
+            continue
+        if not session_id:
+            continue
+        # A session id lives on exactly one server — try each role until one
+        # answers (404 elsewhere, best-effort failures alike).
+        for role in roles:
+            try:
+                services.client_for(role).interrupt_session(session_id)
+                break
+            except Exception:  # noqa: BLE001 — best effort; the stop still escalates
+                continue
+
+
+def work_node(
+    stage_id: str,
+    fn: Callable[[PipelineState, dict], dict],
+    services: Any = None,
+) -> RunnableLambda:
     """Wrap a work-node body: hard failures become escalation state.
 
     A crashed agent (API error, timeout, missing config) must not kill the
     run — it lands at the escalation decision point with the triggering node
     recorded, so "continue" retries exactly that node.
+
+    A STOP request (``state.stop_request == stage_id``, set by the dashboard's
+    stop button on the follow-up run it starts after cancelling the running
+    one) bails before any work: the stage's sessions are interrupted and the
+    node escalates with reason "stopped" — the same decision point, so the
+    human gets continue (fresh budget) / restart / cancel as always. A flag
+    naming a DIFFERENT stage (a stop that raced past its node) is cleared so
+    it can never fire on an unrelated later run.
     """
 
     def node(state: PipelineState, config: dict) -> dict:
+        if state.get("stop_request") == stage_id:
+            _interrupt_stage_sessions(services, state, stage_id)
+            error = "stopped by user"
+            return {
+                "stage_error": {"node": stage_id, "error": error},
+                "escalation": {"node": stage_id, "reason": "stopped", "error": error},
+                "status": "escalated",
+                "stop_request": None,
+                "timeline": [
+                    timeline_event(stage_id, {"status": "escalated", "error": error})
+                ],
+            }
         try:
             result = fn(state, config) or {}
         except Exception as exc:  # noqa: BLE001 - any failure escalates, not crashes
@@ -550,12 +605,15 @@ def work_node(stage_id: str, fn: Callable[[PipelineState, dict], dict]) -> Runna
                 "stage_error": {"node": stage_id, "error": error},
                 "escalation": {"node": stage_id, "reason": "stage_error", "error": error},
                 "status": "escalated",
+                "stop_request": None,
                 "timeline": [
                     timeline_event(stage_id, {"status": "escalated", "error": tail(error, 300)})
                 ],
             }
-        # Clear any stale error from a previous failed attempt of this node.
+        # Clear any stale error from a previous failed attempt of this node,
+        # and any stop flag that raced past its target stage.
         result.setdefault("stage_error", None)
+        result.setdefault("stop_request", None)
         return result
 
     return RunnableLambda(node)

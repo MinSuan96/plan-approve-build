@@ -41,6 +41,8 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
       return "The merge conflict could not be resolved — the pr stage hit the retry cap.";
     case "stage_error":
       return payload.error ? `A stage failed: ${payload.error}` : "A stage failed.";
+    case "stopped":
+      return "You stopped this node — its agent session was interrupted.";
     default:
       return null; // manual gate escalation
   }
@@ -48,8 +50,9 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
 
 /**
  * ESCALATION card: the pipeline paused at the escalation decision point —
- * a human escalated at a gate, or an automatic loop hit its retry cap
- * (CI red / review findings / merge conflict), or a stage failed hard.
+ * a human escalated at a gate, an automatic loop hit its retry cap
+ * (CI red / review findings / merge conflict), a stage failed hard, or the
+ * human STOPPED the running node (same decision point, same options).
  * The card names the node the escalation came from. Ways out:
  * - continue: retry the triggering node (or return to the gate for manual
  *   escalations) with a FRESH bounce budget; optionally a model override

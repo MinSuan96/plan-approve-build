@@ -663,6 +663,139 @@ def test_implement_with_commits_proceeds():
     assert result["status"] == "done"
 
 
+# --------------------------------------------------------------------------
+# Stop button: a stop request bails the node into the escalation decision point
+# --------------------------------------------------------------------------
+
+
+def test_interrupt_stage_sessions_hits_only_the_stages_sessions():
+    """The stop cleanup interrupts the stopped stage's session(s) — the stage
+    key itself plus ``<stage>:<reviewer>`` parallel keys — and nothing else."""
+    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+
+    services, mock, gh = mock_services()
+    client = services.client_for("dev")
+    impl = client.create_session(title="impl")
+    reviewer = client.create_session(title="review:r1")
+    other = client.create_session(title="other")
+    state = {"sessions": {"impl": impl, "review:r1": reviewer, "other": other}}
+
+    _interrupt_stage_sessions(services, state, "impl")
+    assert mock.interrupts == [impl]
+
+    _interrupt_stage_sessions(services, state, "review")
+    assert reviewer in mock.interrupts
+    assert other not in mock.interrupts
+
+
+def _stop_via_update_state(graph, cfg, stage_id: str):
+    """Seed a stop flag the way the dashboard's stop run does: the cancelled
+    run left the thread parked at the stage (no pending interrupt) and the
+    follow-up run's input merges ``stop_request`` into the state. In a
+    synchronous test the equivalent is update_state on the parked checkpoint.
+    """
+    graph.update_state(cfg, {"stop_request": stage_id})
+
+
+def test_stop_request_bails_node_to_escalation_and_continue_retries():
+    """The stop flow end-to-end: a work node that runs with
+    ``stop_request: <its own id>`` bails BEFORE any work — a "stopped"
+    escalation at the same decision point as every other escalation —
+    consumes the flag, and "continue" retries the node (fresh budget) to
+    completion."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "stop",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "stop-1"}}
+    g.invoke(_initial(), cfg)  # plan runs -> gate1 interrupt
+    _stop_via_update_state(g, cfg, "implement")
+
+    result = g.invoke(_approve(), cfg)  # gate1 -> implement bails
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "stopped"
+    assert "stopped by user" in (intr.get("error") or "")
+    assert result["stop_request"] is None  # flag consumed
+    assert result["stage_error"]["error"] == "stopped by user"
+
+    # Continue retries the stopped node (fresh budget); it runs to done.
+    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["status"] == "done"
+    assert result["attempts"].get("implement") == 1
+
+
+def test_stop_interrupts_the_stages_existing_session():
+    """Stopping a stage that already ran (a retry in flight) interrupts its
+    OpenCode session — cancelling the Aegra run kills the waiting coroutine,
+    not the agent, so the stop must stop the work too."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "stop-session",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "stop-2"}}
+    g.invoke(_initial(), cfg)
+    result = g.invoke(_approve(), cfg)  # implement runs (session created) -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    impl_session = result["sessions"]["implement"]
+
+    # Stop the retry: gate2 reject would normally bounce to implement; with
+    # the stop flag set, implement bails instead — interrupting its session.
+    _stop_via_update_state(g, cfg, "implement")
+    result = g.invoke(_approve({"action": "reject", "note": "redo"}), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "stopped"
+    assert impl_session in mock.interrupts
+
+
+def test_stop_flag_on_another_stage_is_cleared_not_honored():
+    """A stop that raced past its target stage (the flag names a stage the
+    graph is no longer about to run) must not fire on an unrelated later
+    retry: the next work node that runs clears it."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "stop-race",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "stop-race-1"}}
+    g.invoke(_initial(), cfg)  # plan -> gate1 interrupt
+    # A stale flag naming a DIFFERENT stage (the stop raced past "verify"):
+    # implement runs normally and clears the flag.
+    _stop_via_update_state(g, cfg, "verify")
+
+    result = g.invoke(_approve(), cfg)
+    assert result["status"] == "done"  # implement ran to completion
+    assert result["stop_request"] is None  # cleared, never fires later
+    assert "stop" not in str(result.get("__interrupt__", ""))
+
+
 def test_worktree_branch_naming_and_collision():
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)

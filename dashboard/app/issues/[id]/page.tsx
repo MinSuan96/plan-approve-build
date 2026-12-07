@@ -41,10 +41,21 @@ interface ThreadState {
 const FALLBACK_STAGES: StageConfig[] = [{ id: "plan", kind: "plan" }];
 
 // Store namespaces (the server auto-scopes to the user) + the stage kinds an
-// escalation model override applies to (the agent stages).
+// escalation model override applies to (the agent stages) + the stage kinds a
+// STOP can target (the work stages — gates pause with an interrupt, and
+// merge/done are internal, none of them stoppable).
 const PINS_NS = ["pipeline", "pins"];
 const CONFIGS_NS = ["pipeline", "configs"];
 const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
+const WORK_STAGE_KINDS = new Set([
+  "plan",
+  "implement",
+  "verify",
+  "review",
+  "test",
+  "pr",
+  "deploy",
+]);
 
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
@@ -246,6 +257,63 @@ export default function ThreadDetailPage() {
     });
   }
 
+  /** Stop the running node: cancel the in-flight run, then start a follow-up
+   * run carrying ``stop_request`` for the stage. The resumed work node bails
+   * before any work (interrupting its OpenCode session) and escalates with
+   * reason "stopped" — the SAME decision point as every escalation, so the
+   * card below offers continue (fresh budget) / restart / cancel as always.
+   */
+  async function stopNode(stageId: string) {
+    setActing(true);
+    actingRef.current = true;
+    setError(null);
+    try {
+      // The run to cancel: the only active one on this thread.
+      const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
+      if (!runsRes.ok) throw new Error(`runs fetch failed: ${runsRes.status}`);
+      const runs = (await runsRes.json()) as { run_id: string; status: string }[];
+      const active = runs.find((r) => r.status === "running" || r.status === "pending");
+      if (active) {
+        const cancelRes = await fetch(
+          `/api/aegra/threads/${threadId}/runs/${active.run_id}/cancel`,
+          { method: "POST" },
+        );
+        if (!cancelRes.ok && cancelRes.status !== 404) {
+          throw new Error(`cancel failed: ${cancelRes.status}`);
+        }
+      }
+      // The stop run: a Command update carrying the flag for the stopped
+      // stage. A Command update RESUMES the run's pending task (the node the
+      // cancel just rolled back to) with the update applied — unlike plain
+      // input, which restarts from the first stage. The resumed work node
+      // sees the flag and bails into the escalation decision point.
+      // Aegra may still be finalizing the cancel — retry briefly on failure.
+      for (let attempt = 0; ; attempt++) {
+        const res = await fetch(`/api/aegra/threads/${threadId}/runs`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            assistant_id: "pipeline",
+            command: { update: { stop_request: stageId } },
+          }),
+        });
+        if (res.ok) break;
+        if (attempt >= 3) {
+          throw new Error(
+            `stop run failed: ${res.status} ${(await res.text()).slice(0, 120)}`,
+          );
+        }
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setActing(false);
+      actingRef.current = false;
+      await refresh();
+    }
+  }
+
   const values = state?.values ?? {};
   const interrupts = state?.interrupts ?? [];
   const interrupt = interrupts[0];
@@ -280,6 +348,12 @@ export default function ThreadDetailPage() {
   const runningId =
     interrupts.length === 0 && status !== "done" && status !== "cancelled"
       ? (state?.next?.[0] ?? null)
+      : null;
+  // Stoppable: a WORK stage is running (gates pause with an interrupt;
+  // merge/done/escalated are internal nodes, never targeted by the button).
+  const stopTarget =
+    runningId && stageList.some((s) => s.id === runningId && WORK_STAGE_KINDS.has(s.kind))
+      ? runningId
       : null;
 
   // Auto-open the panels a pause needs in view: a pending gate opens its own
@@ -369,6 +443,8 @@ export default function ThreadDetailPage() {
         next={state?.next ?? []}
         interrupts={interrupts}
         acting={acting}
+        stopTarget={stopTarget}
+        onStop={() => stopTarget && stopNode(stopTarget)}
       />
 
       {/* Escalation decision point: the pipeline paused waiting for the
@@ -703,20 +779,29 @@ function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: s
 
 /**
  * Current-stage banner: what the pipeline is doing right now, so the page
- * never needs to swap layouts or "jump" when the gate interrupts.
+ * never needs to swap layouts or "jump" when the gate interrupts. A running
+ * WORK stage carries the Stop button (two-step confirm — stopping interrupts
+ * the node's agent session and escalates to the decision point).
  */
 function StageIndicator({
   values,
   next,
   interrupts,
   acting,
+  stopTarget,
+  onStop,
 }: {
   values: ThreadState["values"];
   next: string[];
   interrupts: ThreadState["interrupts"];
   acting: boolean;
+  stopTarget: string | null;
+  onStop: () => void;
 }) {
   const stage = next?.[0];
+  const stopButton = stopTarget ? (
+    <StopButton target={stopTarget} onStop={onStop} />
+  ) : null;
 
   if (acting) {
     return (
@@ -731,6 +816,7 @@ function StageIndicator({
           )}
           Running…
         </span>
+        {stopButton}
       </div>
     );
   }
@@ -798,6 +884,42 @@ function StageIndicator({
         </span>{" "}
         — running…
       </span>
+      {stopButton}
     </div>
+  );
+}
+
+/**
+ * Stop button for the running banner: two-step confirm (stopping interrupts
+ * the node's agent session mid-work), then the stop flow cancels the run and
+ * escalates — the confirmation step disarms itself after a few seconds.
+ */
+function StopButton({ target, onStop }: { target: string; onStop: () => void }) {
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!confirm) return;
+    const t = setTimeout(() => setConfirm(false), 4_000);
+    return () => clearTimeout(t);
+  }, [confirm]);
+
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={() => {
+        if (!confirm) {
+          setConfirm(true);
+          return;
+        }
+        setBusy(true);
+        onStop();
+      }}
+      title={`Stop the ${target} node (interrupts its agent session)`}
+      className="ms-auto shrink-0 rounded border border-danger/60 px-2 py-0.5 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-60"
+    >
+      {busy ? "Stopping…" : confirm ? `Confirm stop ${target}?` : "Stop"}
+    </button>
   );
 }

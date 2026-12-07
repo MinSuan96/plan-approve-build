@@ -41,6 +41,9 @@ class MockOpenCode:
         # artifact guard): default 1 (the agent committed); tests set 0 to
         # simulate a stalled agent that made no changes.
         self.commit_count = 1
+        # Session ids the pipeline interrupted (the stop button's cleanup):
+        # tests assert the stopped stage's session(s) got the interrupt.
+        self.interrupts: list[str] = []
         self._sid = 0
         self._shid = 0
 
@@ -176,6 +179,10 @@ class MockOpenCode:
             self.sessions.setdefault(
                 m.group(1), {"prompts": [], "responses": [], "env": {}}
             )["env"] = body.get("variables", {})
+            return self._json({})
+        m = re.fullmatch(r"/api/session/([^/]+)/interrupt", path)
+        if m and method == "POST":
+            self.interrupts.append(m.group(1))
             return self._json({})
 
         # shell

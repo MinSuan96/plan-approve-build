@@ -80,9 +80,18 @@ class PipelineState(TypedDict, total=False):
     ]
     # Escalation decision point context: {gate, previous} for manual gate
     # escalations, {node, reason} for automatic ones (reason: verify_failed /
-    # review_findings / merge_conflict / stage_error). ``node`` is the stage
-    # "continue" retries; ``escalation_choice`` is the resume decision.
+    # review_findings / merge_conflict / stage_error / stopped). ``node`` is
+    # the stage "continue" retries; ``escalation_choice`` is the resume
+    # decision.
     escalation: dict | None
     escalation_choice: str | None
+    # Stop request: the stage id a "stop" button targeted. The dashboard
+    # cancels the running run, then starts a follow-up run carrying this flag
+    # as input; the resumed work node bails immediately (interrupting its
+    # OpenCode session) and escalates with reason "stopped" — the same
+    # decision point every escalation uses. Consumed by the node it names
+    # (or cleared by the next work node that runs, so a raced stop never
+    # fires on an unrelated later retry).
+    stop_request: str | None
     # Append-only run-activity history (the reducer merges node writes).
     timeline: Annotated[list[TimelineEvent], add]

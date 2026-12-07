@@ -195,7 +195,16 @@ Rules:
   new model — OpenCode pins a session's model at creation) and feedback
   (written to state.feedback for the retry), restart (full reset), restart
   with a rewritten issue, or cancel
-  (`cancelled` status, history kept). Config validation lives in
+  (`cancelled` status, history kept). A running WORK stage also carries a
+  **Stop** button (two-step confirm): it cancels the in-flight run, then
+  starts a `Command(update={stop_request: <stage>})` run — a Command update
+  RESUMES the run's pending task with the update applied (plain input would
+  restart from the first stage). The resumed node sees the flag and bails
+  before any work — interrupting its OpenCode session(s) — escalating with
+  reason `stopped` at the same decision point, so the human still chooses
+  continue / restart / cancel. A stop flag naming a different stage (a stop
+  that raced past its node) is cleared by the next work node, never firing on
+  an unrelated retry. Config validation lives in
   `pipeline_schema.py` (pydantic); invalid configs fail the run loudly.
 - **Work settings**: work stages take an optional `work` object — `model`
   (`"provider/model-id"`; unset = the default model, then the server default),
