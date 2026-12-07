@@ -157,7 +157,8 @@ Store layout (namespace → key):
 | `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
 | `pipeline/meta` | `default` | `{"name": "<config>"}` pointer |
 | `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
-| `pipeline/meta` | `default_timeout` | `{"seconds": n}` — used when a stage's `work.timeout` is unset |
+| `pipeline/meta` | `default_timeout` | `{"seconds": n}` — default wait cap for agent stages whose `work.timeout` is unset |
+| `pipeline/meta` | `default_shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) whose `work.timeout` is unset |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` — the workspace is the folder repos live in; an issue picks its repo from it (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
@@ -240,12 +241,14 @@ with the server password). The stage kind fixes the server role:
   feedback/error/findings as a new prompt). Session ids live in
   `state.sessions`; per-stage attempt counters in `state.attempts` bound the
   automatic loops.
-- **Default model & timeout**: agent stages resolve their model as
+- **Default model & timeouts**: agent stages resolve their model as
   `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
-  Settings page) → the server's own default, and timeouts as `work.timeout` →
-  `pipeline/meta` / `default_timeout` → the built-in caps (agent wait 1800s,
-  shell commands 600s). The stage's prompt comes from `work.prompt` if set,
-  otherwise the hardcoded template in `nodes/prompts.py`.
+  Settings page) → the server's own default. Timeouts resolve per kind:
+  agent stages `work.timeout` → `pipeline/meta` / `default_timeout` → the
+  client's 1800s cap; shell stages (verify/deploy) `work.timeout` →
+  `pipeline/meta` / `default_shell_timeout` → 600s. The stage's prompt comes
+  from `work.prompt` if set, otherwise the hardcoded template in
+  `nodes/prompts.py`.
 - **Permissions**: per-session rulesets — reviewers are read-only (edits and
   shell denied), plan/test deny edits, `.env` reads denied for read-only
   stages. The GitHub token reaches the PR agent via the session environment
@@ -265,15 +268,19 @@ with the server password). The stage kind fixes the server role:
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
 layer: issues list with a "needs your attention" section, markdown issue entry
 (with a repo picker fed by the settings page's curated selection + a
-per-issue pipeline-config picker), thread detail with the gate card
-(approve / reject-with-required-note) and live SSE run timeline, a pipeline
+per-issue pipeline-config picker), thread detail with an issue section (the
+first panel, minimized) and the gate card (approve / reject-with-required-note
+— decision UI only; the gated stage's output renders in that stage's own
+panel) and live SSE run timeline, a pipeline
 page managing named configs (topology view of the node chain with a per-node
 settings drawer — model, prompt override, timeout, commands — plus an
 "Edit JSON" mode, set default, guarded delete, legacy-version migration, and
 a config-level loop cap), and a settings page for the infrastructure config
 (OpenCode servers per role with workspace + test-connection, GitHub owner/token
-with test-connection, the curated repo selection for the issue picker, and the
-default model + default timeout with a "load models" list from the dev server).
+with test-connection, the curated repo selection for the issue picker (loaded
+with its own timeout — a slow GitHub never blocks the page), and the default
+model + node/shell default timeouts with a "load models" list from the dev
+server).
 
 The UI follows the Modern Web Guidance skill: native `<dialog>` confirmations
 (issue deletion), `popover`-based toasts with `ariaNotify()` announcements,

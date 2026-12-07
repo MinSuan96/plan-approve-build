@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { Markdown } from "./markdown";
 import { IconAlertTriangle } from "./icons";
 
 interface InterruptPayload {
@@ -9,7 +8,6 @@ interface InterruptPayload {
   /** Stage the gate reviews (the node compiled before it), e.g. "plan". */
   after?: string;
   round?: number;
-  plan?: string;
   /** Release gate (GATE 4): merge / merge-and-deploy instead of approve. */
   release?: boolean;
 }
@@ -28,9 +26,10 @@ interface GateCardProps {
 }
 
 /**
- * GATE card: renders the interrupt payload (plan markdown, round) and
- * collects the decision. Reject requires a note; escalate hands the issue
- * to the escalation decision point (no note required).
+ * GATE card: the decision UI only — the gated stage's own output (the plan,
+ * CI runs, …) renders in that stage's node panel, not duplicated here.
+ * Reject requires a note; escalate hands the issue to the escalation
+ * decision point (no note required).
  *
  * RELEASE gates (payload.release) are the ship-it gate: the approve action
  * becomes "Merge" (merge the PR to the base branch) plus "Merge & deploy"
@@ -73,17 +72,6 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
         {release ? "Release gate" : "Gate"}: {payload.after ?? payload.kind ?? "approval"} — round{" "}
         {payload.round ?? "?"}
       </h2>
-
-      <div className="mb-3">
-        <h3 className="mb-1 text-xs font-medium text-muted-foreground">Plan</h3>
-        <div className="rounded border border-border bg-muted px-3 py-2">
-          {payload.plan ? (
-            <Markdown content={payload.plan} />
-          ) : (
-            <p className="text-sm text-muted-foreground">(empty plan)</p>
-          )}
-        </div>
-      </div>
 
       <div className="space-y-2">
         <label htmlFor="gate-note" className="block text-xs font-medium text-muted-foreground">

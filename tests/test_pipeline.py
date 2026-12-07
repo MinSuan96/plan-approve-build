@@ -239,7 +239,7 @@ def test_gate_settings_defaults():
 
 
 def test_effective_timeout_resolution():
-    """work.timeout -> services.default_timeout -> fallback -> None."""
+    """Agent wait: work.timeout -> services.default_timeout -> fallback -> None."""
     from plan_approve_build.nodes.agents import effective_timeout
     from plan_approve_build.opencode.servers import ServerRegistry
 
@@ -249,6 +249,24 @@ def test_effective_timeout_resolution():
     assert effective_timeout(None, with_default, 600) == 900.0  # services default
     assert effective_timeout(None, without, 600) == 600.0  # fallback
     assert effective_timeout(None, without) is None  # client's own cap
+
+
+def test_effective_shell_timeout_resolution():
+    """Shell commands: work.timeout -> services.default_shell_timeout -> 600s.
+    Always a number (shell commands never run uncapped), and the node default
+    does NOT leak into shell stages."""
+    from plan_approve_build.nodes.agents import effective_shell_timeout
+    from plan_approve_build.opencode.servers import ServerRegistry
+
+    both = PipelineServices(
+        registry=ServerRegistry({}), default_timeout=900, default_shell_timeout=300
+    )
+    node_only = PipelineServices(registry=ServerRegistry({}), default_timeout=900)
+    without = PipelineServices(registry=ServerRegistry({}))
+    assert effective_shell_timeout(120, both) == 120.0  # stage wins
+    assert effective_shell_timeout(None, both) == 300.0  # shell default
+    assert effective_shell_timeout(None, node_only) == 600.0  # node default ignored
+    assert effective_shell_timeout(None, without) == 600.0  # built-in fallback
 
 
 # --------------------------------------------------------------------------
@@ -594,18 +612,22 @@ def test_services_load_default_model():
 
 
 def test_services_load_default_timeout():
-    """pipeline/meta -> default_timeout ({"seconds": n}) becomes the services'
-    default timeout; blank/absent/invalid entries stay unset."""
+    """pipeline/meta -> default_timeout / default_shell_timeout ({"seconds": n})
+    become the services' defaults; blank/absent/invalid entries stay unset."""
     store = FakeStore(
         {
             (_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 900},
+            (_ns(("pipeline", "meta")), "default_shell_timeout"): {"seconds": 120},
         }
     )
     services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
     assert services.default_timeout == 900
+    assert services.default_shell_timeout == 120
 
     bad = FakeStore({(_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 0}})
-    assert asyncio.run(PipelineServices.from_store(bad, "anonymous")).default_timeout is None
+    loaded = asyncio.run(PipelineServices.from_store(bad, "anonymous"))
+    assert loaded.default_timeout is None
+    assert loaded.default_shell_timeout is None
 
 
 # --------------------------------------------------------------------------

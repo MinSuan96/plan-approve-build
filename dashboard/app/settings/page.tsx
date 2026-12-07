@@ -179,6 +179,7 @@ export default function SettingsPage() {
   // Default model + default timeout
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultTimeout, setDefaultTimeout] = useState("");
+  const [defaultShellTimeout, setDefaultShellTimeout] = useState("");
   const [models, setModels] = useState<{ providerID: string; id: string; name?: string }[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -228,35 +229,12 @@ export default function SettingsPage() {
       });
       setGhConfigured(Boolean(ghv.owner && ghv.token));
 
-      // Saved picker selection + the full GitHub list (the only place the
-      // list API is called — the issue page reads the stored selection).
+      // Saved picker selection (a store read — fast). The full GitHub list
+      // loads SEPARATELY (loadRepoOptions) so a slow/unreachable GitHub can
+      // never block the rest of the settings page.
       const reposItem = metaItems.find((i) => i.key === "repos");
       const savedNames = (reposItem?.value as { names?: string[] } | undefined)?.names;
       setRepoSelection(Array.isArray(savedNames) ? savedNames : []);
-      if (typeof ghv.token === "string" && ghv.token) {
-        try {
-          const rres = await fetch("/api/github/repos", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ token: ghv.token }),
-          });
-          if (rres.ok) {
-            const rdata = (await rres.json()) as {
-              repos?: { name: string; private: boolean }[];
-            };
-            setRepoOptions(rdata.repos ?? []);
-            setRepoOptionsError(null);
-          } else {
-            setRepoOptionsError(
-              `repo list unavailable: ${(await rres.text()).slice(0, 120)}`,
-            );
-          }
-        } catch (e) {
-          setRepoOptionsError(String(e));
-        }
-      } else {
-        setRepoOptionsError("configure the GitHub token first");
-      }
 
       const metaItem = metaItems.find((i) => i.key === "default_model");
       const mv = metaItem?.value as { model?: string } | undefined;
@@ -265,6 +243,11 @@ export default function SettingsPage() {
       const tv = timeoutItem?.value as { seconds?: number } | undefined;
       setDefaultTimeout(
         typeof tv?.seconds === "number" && tv.seconds >= 1 ? String(tv.seconds) : "",
+      );
+      const shellTimeoutItem = metaItems.find((i) => i.key === "default_shell_timeout");
+      const stv = shellTimeoutItem?.value as { seconds?: number } | undefined;
+      setDefaultShellTimeout(
+        typeof stv?.seconds === "number" && stv.seconds >= 1 ? String(stv.seconds) : "",
       );
     } catch (e) {
       toast({
@@ -280,6 +263,57 @@ export default function SettingsPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // The GitHub repo list (the only repo-API call on this page) loads on its
+  // own: a 15s cap via AbortController, and failures only affect THIS section
+  // — the servers/GitHub/defaults cards render whether or not it succeeds.
+  const [repoOptionsLoading, setRepoOptionsLoading] = useState(false);
+
+  const loadRepoOptions = useCallback(async () => {
+    setRepoOptionsLoading(true);
+    setRepoOptionsError(null);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const ghItems = await storeSearch(GITHUB_NS, 5);
+      const token = ((ghItems.find((i) => i.key === "config")?.value ?? {}) as {
+        token?: string;
+      }).token;
+      if (typeof token !== "string" || !token) {
+        setRepoOptionsError("configure the GitHub token first");
+        return;
+      }
+      const rres = await fetch("/api/github/repos", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token }),
+        signal: controller.signal,
+      });
+      if (rres.ok) {
+        const rdata = (await rres.json()) as {
+          repos?: { name: string; private: boolean }[];
+        };
+        setRepoOptions(rdata.repos ?? []);
+      } else {
+        setRepoOptionsError(
+          `repo list unavailable: ${(await rres.text()).slice(0, 120)}`,
+        );
+      }
+    } catch (e) {
+      setRepoOptionsError(
+        e instanceof DOMException && e.name === "AbortError"
+          ? "repo list timed out after 15s — the rest of the settings are unaffected"
+          : String(e),
+      );
+    } finally {
+      clearTimeout(timer);
+      setRepoOptionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRepoOptions();
+  }, [loadRepoOptions]);
 
   // -- server actions -----------------------------------------------------
 
@@ -446,15 +480,27 @@ export default function SettingsPage() {
       // Store items must be dicts. Empty timeout -> {"seconds": null}
       // (cleared -> stages fall back to the built-in caps).
       await storePut(META_NS, "default_model", { model: defaultModel.trim() });
-      const seconds = Number(defaultTimeout);
+      const nodeSeconds = Number(defaultTimeout);
       await storePut(META_NS, "default_timeout", {
-        seconds: defaultTimeout.trim() !== "" && Number.isInteger(seconds) && seconds >= 1 ? seconds : null,
+        seconds:
+          defaultTimeout.trim() !== "" && Number.isInteger(nodeSeconds) && nodeSeconds >= 1
+            ? nodeSeconds
+            : null,
+      });
+      const shellSeconds = Number(defaultShellTimeout);
+      await storePut(META_NS, "default_shell_timeout", {
+        seconds:
+          defaultShellTimeout.trim() !== "" &&
+          Number.isInteger(shellSeconds) &&
+          shellSeconds >= 1
+            ? shellSeconds
+            : null,
       });
       toast({
         variant: "success",
         title: "Defaults saved",
-        description: defaultModel.trim() || defaultTimeout.trim()
-          ? `Model: ${defaultModel.trim() || "(server default)"} · Timeout: ${defaultTimeout.trim() || "(built-in)"}s`
+        description: defaultModel.trim() || defaultTimeout.trim() || defaultShellTimeout.trim()
+          ? `Model: ${defaultModel.trim() || "(server default)"} · Node: ${defaultTimeout.trim() || "(1800)"}s · Shell: ${defaultShellTimeout.trim() || "(600)"}s`
           : "Stages fall back to the server default model and built-in timeouts.",
       });
     } catch (e) {
@@ -508,10 +554,7 @@ export default function SettingsPage() {
             >
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-medium">
-                    {label}{" "}
-                    <span className="font-mono text-xs text-muted-foreground">({role})</span>
-                  </h3>
+                  <h3 className="text-sm font-medium">{label}</h3>
                   <p className="text-xs text-muted-foreground">used by: {stages}</p>
                 </div>
                 {!configured[role] && (
@@ -661,7 +704,12 @@ export default function SettingsPage() {
               {repoOptionsError}
             </p>
           )}
-          {repoOptions.length > 0 ? (
+          {repoOptionsLoading ? (
+            <p className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Spinner label="Loading repo list" size="0.875rem" />
+              Loading repo list from GitHub… (the rest of the settings work meanwhile)
+            </p>
+          ) : repoOptions.length > 0 ? (
             <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
               {repoOptions.map((repo) => (
                 <label
@@ -694,6 +742,14 @@ export default function SettingsPage() {
             >
               Save selection
             </button>
+            <button
+              type="button"
+              onClick={() => void loadRepoOptions()}
+              disabled={repoOptionsLoading}
+              className="rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-60"
+            >
+              Reload list
+            </button>
             <span className="text-xs text-muted-foreground">
               {repoSelection.length} selected
             </span>
@@ -709,10 +765,10 @@ export default function SettingsPage() {
         </h2>
         <p className="text-sm text-muted-foreground">
           Agent stages (plan / implement / review / test / pr) use the default model when
-          their pipeline config doesn&apos;t set <span className="font-mono">work.model</span>,
-          and every work stage uses the default timeout when it doesn&apos;t set{" "}
-          <span className="font-mono">work.timeout</span>. Per-stage overrides live in the
-          node drawer on the Pipeline page.
+          their pipeline config doesn&apos;t set <span className="font-mono">work.model</span>.
+          Timeouts resolve per stage: <span className="font-mono">work.timeout</span> first,
+          then the matching default below, then the built-in cap. Per-stage overrides live
+          in the node drawer on the Pipeline page.
         </p>
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -726,15 +782,28 @@ export default function SettingsPage() {
               />
             </Field>
             <Field
-              label="Default timeout (seconds)"
+              label="Default node timeout (seconds)"
               htmlFor="default-timeout"
-              hint="Empty = built-in caps (agent wait 1800s, shell commands 600s)"
+              hint="Wait cap for agent stages — empty = the client's 1800s cap"
             >
               <TextInput
                 id="default-timeout"
                 value={defaultTimeout}
                 onChange={setDefaultTimeout}
                 placeholder="e.g. 900"
+                mono
+              />
+            </Field>
+            <Field
+              label="Default shell timeout (seconds)"
+              htmlFor="default-shell-timeout"
+              hint="Timeout for shell commands (verify / deploy) — empty = 600s"
+            >
+              <TextInput
+                id="default-shell-timeout"
+                value={defaultShellTimeout}
+                onChange={setDefaultShellTimeout}
+                placeholder="e.g. 300"
                 mono
               />
             </Field>

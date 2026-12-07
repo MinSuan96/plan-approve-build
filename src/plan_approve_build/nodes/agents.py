@@ -51,15 +51,32 @@ def bump_attempts(state: PipelineState, stage_id: str) -> dict[str, int]:
 def effective_timeout(
     value: int | None, services: Any, fallback: float | None = None
 ) -> float | None:
-    """Timeout resolution: ``work.timeout`` -> the services' default timeout
-    (pipeline/meta -> default_timeout) -> ``fallback`` -> ``None`` (the
-    client's own cap, for agent waits)."""
+    """Timeout resolution for AGENT stages: ``work.timeout`` -> the services'
+    default timeout (pipeline/meta -> default_timeout) -> ``fallback`` ->
+    ``None`` (the client's own cap)."""
     if value:
         return float(value)
     default = getattr(services, "default_timeout", None) if services is not None else None
     if default:
         return float(default)
     return float(fallback) if fallback is not None else None
+
+
+def effective_shell_timeout(
+    value: int | None, services: Any, fallback: float = 600
+) -> float:
+    """Timeout resolution for SHELL command stages (verify/deploy):
+    ``work.timeout`` -> the services' default shell timeout (pipeline/meta ->
+    default_shell_timeout) -> ``fallback`` (600s). Always a number — shell
+    commands never run uncapped."""
+    if value:
+        return float(value)
+    default = (
+        getattr(services, "default_shell_timeout", None) if services is not None else None
+    )
+    if default:
+        return float(default)
+    return float(fallback)
 
 
 def parse_review(text: str) -> tuple[str, list[str]]:

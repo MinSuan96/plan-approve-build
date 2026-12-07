@@ -8,7 +8,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { Spinner } from "@/components/spinner";
-import { IconAlertTriangle, IconCheckCircle, IconPause } from "@/components/icons";
+import { IconAlertTriangle, IconCheckCircle, IconPause, IconX } from "@/components/icons";
 import { storeSearch } from "@/lib/store";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun } from "@/lib/sse";
@@ -281,6 +281,32 @@ export default function ThreadDetailPage() {
           />
         )}
 
+      {/* The issue itself — the first "node" panel (minimized by default,
+          like the pipeline nodes): title, description, repo. */}
+      <details id="panel-issue" className="rounded-lg border border-border bg-card p-4">
+        <summary className="cursor-pointer text-sm font-medium">
+          <span className="font-mono text-xs text-accent">issue</span>{" "}
+          <span className="text-xs font-normal text-muted-foreground">(description)</span>
+          {values.title?.trim() && (
+            <span className="ms-2 text-xs text-muted-foreground">
+              {values.title.trim()}
+            </span>
+          )}
+        </summary>
+        <div className="mt-2">
+          {values.issue ? (
+            <Markdown content={values.issue} />
+          ) : (
+            <p className="text-sm text-muted-foreground">(no description)</p>
+          )}
+          {values.repo && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              repo: <span className="font-mono">{values.repo}</span>
+            </p>
+          )}
+        </div>
+      </details>
+
       {/* One collapsed panel per pipeline node, labeled by node name; the run
           activity below stays expanded. Click a header to maximize. The gate
           decision UI lives inside the gate panel — the indicator's "Open gate"
@@ -389,7 +415,6 @@ export default function ThreadDetailPage() {
                       interrupt.value as {
                         kind?: string;
                         round?: number;
-                        plan?: string;
                         release?: boolean;
                       }
                     }
@@ -499,6 +524,15 @@ function StageIndicator({
       <div className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
         <IconAlertTriangle size={16} />
         <span>Escalated — this issue needs your decision (see the card below).</span>
+      </div>
+    );
+  }
+  if (values.status === "cancelled") {
+    // Terminal: no spinner — a cancelled issue is closed, not "running".
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+        <IconX size={16} />
+        <span>Issue cancelled — the pipeline is closed (history kept).</span>
       </div>
     );
   }

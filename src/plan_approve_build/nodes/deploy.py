@@ -11,7 +11,7 @@ from __future__ import annotations
 from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes.agents import (
-    effective_timeout,
+    effective_shell_timeout,
     ensure_checkout,
     tail,
     work_node,
@@ -40,7 +40,7 @@ def make_deploy_node(
         exit_code, output = client.run_shell_command(
             command,
             cwd=cwd,
-            timeout=effective_timeout(work.timeout, services, 600),
+            timeout=effective_shell_timeout(work.timeout, services),
         )
         if exit_code != 0:
             raise RuntimeError(

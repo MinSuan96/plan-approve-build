@@ -43,10 +43,13 @@ def make_gate_node(
     allowed = RELEASE_ACTIONS if release else NORMAL_ACTIONS
 
     def gate(state: PipelineState) -> dict:
+        # The payload carries the gate's subject (round, release flag, the
+        # stage it follows) — NOT the previous node's output: the plan (or
+        # whatever the gated stage produced) already renders in its own node
+        # panel on the dashboard, and duplicating it here bloats checkpoints.
         payload: dict = {
             "kind": stage_id,
             "round": state.get("round", 0),
-            "plan": state.get("plan", ""),
             "release": release,
         }
         if previous_stage:

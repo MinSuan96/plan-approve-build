@@ -83,8 +83,9 @@ def test_approve_path_reaches_done():
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"
     assert intr.value["round"] == 1
-    # The plan came from the agent (mock reply).
-    assert "Read the code" in intr.value["plan"]
+    # The payload carries the gate's subject — NOT the previous node's output
+    # (the plan renders in its own node panel; checkpoints stay small).
+    assert "plan" not in intr.value
 
     result = graph.invoke(_approve(), cfg)
     assert "__interrupt__" not in result
