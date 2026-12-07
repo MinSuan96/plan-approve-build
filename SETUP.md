@@ -203,12 +203,11 @@ Rules:
   (the node chain — add/remove/reorder, click a node for its settings drawer)
   plus an "Edit JSON" mode for everything else (store API `PUT /store/items`
   works too). The config named `base` is a **read-only baseline** — the README
-  pipeline: clicking a node pops up "Base config is not editable" (with a
-  Duplicate shortcut), no edit/delete controls otherwise; **Duplicate** creates
-  an editable copy to customize. Deleting is guarded: the default config and
-  configs pinned by live threads can't be deleted. The new-issue page's config
-  selector lists the named configs (the default marked) and pre-selects it —
-  no placeholder option.
+  pipeline: view-only topology and JSON, no edit/delete controls;
+  **Duplicate** creates an editable copy to customize. Deleting is guarded:
+  the default config and configs pinned by live threads can't be deleted. The
+  new-issue page's config selector lists the named configs (the default
+  marked) and pre-selects it — no placeholder option.
 
 ## 5a. OpenCode integration
 

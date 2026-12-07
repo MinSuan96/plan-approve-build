@@ -15,7 +15,6 @@ import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { useToast } from "@/components/toast";
 import { PipelineTopology } from "@/components/pipeline-topology";
 import { NodeDrawer, type ModelOption } from "@/components/node-drawer";
-import { ConfirmDialog } from "@/components/confirm-dialog";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconInfo } from "@/components/icons";
@@ -53,7 +52,6 @@ export default function PipelinePage() {
     null,
   );
   const [drawerIndex, setDrawerIndex] = useState<number | null>(null);
-  const [basePopup, setBasePopup] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -676,11 +674,6 @@ export default function PipelinePage() {
               config={draft}
               selectedId={drawerIndex != null ? draft.stages[drawerIndex]?.id ?? null : null}
               onSelect={(id) => {
-                if (readOnly) {
-                  // Trying to edit the read-only baseline: explain, offer duplicate.
-                  setBasePopup(true);
-                  return;
-                }
                 const idx = draft.stages.findIndex((s) => s.id === id);
                 setDrawerIndex(idx >= 0 ? idx : null);
               }}
@@ -809,22 +802,6 @@ export default function PipelinePage() {
           models={models}
           onSave={onDrawerSave}
           onClose={() => setDrawerIndex(null)}
-        />
-      )}
-
-      {/* Read-only baseline: edit attempt popup */}
-      {basePopup && (
-        <ConfirmDialog
-          open
-          title="Base config is not editable"
-          description="The base config is the read-only README baseline pipeline. Duplicate it to create an editable copy you can change."
-          confirmLabel="Duplicate"
-          cancelLabel="Close"
-          onConfirm={() => {
-            setBasePopup(false);
-            void duplicateConfig("base");
-          }}
-          onClose={() => setBasePopup(false)}
         />
       )}
     </div>
