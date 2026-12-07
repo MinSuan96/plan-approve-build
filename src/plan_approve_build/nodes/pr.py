@@ -69,7 +69,7 @@ def make_pr_node(
                 model=work.model,
                 directory=worktree,
                 permissions=permissions_for("pr"),
-                timeout=float(work.timeout or 600),
+                timeout=work.timeout,
             )
             return {
                 "pr_outcome": "resolved",
@@ -114,7 +114,7 @@ def make_pr_node(
             directory=worktree,
             permissions=permissions_for("pr"),
             env={"GITHUB_TOKEN": services.github.token},
-            timeout=float(work.timeout or 600),
+            timeout=work.timeout,
         )
 
         pull = gh.find_pull_by_branch(branch)

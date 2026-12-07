@@ -60,7 +60,7 @@ def make_plan_node(
             model=work.model,
             directory=worktree,
             permissions=permissions_for("plan"),
-            timeout=float(work.timeout) if work.timeout else None,
+            timeout=work.timeout,
         )
 
         rnd = state.get("round", 0) + 1

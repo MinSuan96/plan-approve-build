@@ -157,6 +157,7 @@ Store layout (namespace → key):
 | `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
 | `pipeline/meta` | `default` | `{"name": "<config>"}` pointer |
 | `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
+| `pipeline/meta` | `default_timeout` | `{"seconds": n}` — used when a stage's `work.timeout` is unset |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "repo_directory", "base_branch"}` |
 | `pipeline/github` | `config` | `{"owner", "repo", "token"}` — the release flow (PR merge, conflict checks) |
@@ -220,10 +221,12 @@ with the server password). The stage kind fixes the server role:
   feedback/error/findings as a new prompt). Session ids live in
   `state.sessions`; per-stage attempt counters in `state.attempts` bound the
   automatic loops.
-- **Default model**: agent stages resolve their model as
+- **Default model & timeout**: agent stages resolve their model as
   `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
-  Settings page) → the server's own default. The stage's prompt comes from
-  `work.prompt` if set, otherwise the hardcoded template in `nodes/prompts.py`.
+  Settings page) → the server's own default, and timeouts as `work.timeout` →
+  `pipeline/meta` / `default_timeout` → the built-in caps (agent wait 1800s,
+  shell commands 600s). The stage's prompt comes from `work.prompt` if set,
+  otherwise the hardcoded template in `nodes/prompts.py`.
 - **Permissions**: per-session rulesets — reviewers are read-only (edits and
   shell denied), plan/test deny edits, `.env` reads denied for read-only
   stages. The GitHub token reaches the PR agent via the session environment
@@ -247,8 +250,8 @@ settings drawer — model, prompt override, timeout, commands — plus an
 "Edit JSON" mode, set default, guarded delete, legacy-version migration, and
 a config-level loop cap), and a settings page for the infrastructure config
 (OpenCode servers per role with test-connection, GitHub owner/repo/token with
-test-connection, and the default model with a "load models" list from the dev
-server).
+test-connection, and the default model + default timeout with a "load models"
+list from the dev server).
 
 The UI follows the Modern Web Guidance skill: native `<dialog>` confirmations
 (issue deletion), `popover`-based toasts with `ariaNotify()` announcements,

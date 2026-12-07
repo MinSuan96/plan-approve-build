@@ -53,7 +53,7 @@ def make_test_node(
             model=work.model,
             directory=directory,
             permissions=permissions_for("test"),
-            timeout=float(work.timeout or 600),
+            timeout=work.timeout,
         )
 
         status = "awaiting_gate" if next_is_gate else "running"

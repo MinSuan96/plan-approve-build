@@ -85,7 +85,7 @@ def make_review_node(
                         directory=worktree,
                         permissions=permissions_for("review"),
                         session_key=key,
-                        timeout=float(work.timeout) if work.timeout else None,
+                        timeout=work.timeout,
                     )
 
                 return fn

@@ -225,7 +225,7 @@ export function NodeDrawer({ stage, models, onSave, onClose }: NodeDrawerProps) 
                   min={1}
                   value={timeout}
                   onChange={(e) => setTimeoutVal(e.target.value)}
-                  placeholder="empty = server default"
+                  placeholder="empty = default timeout (Settings)"
                   className={inputCls}
                 />
               </div>
@@ -273,7 +273,7 @@ export function NodeDrawer({ stage, models, onSave, onClose }: NodeDrawerProps) 
                   min={1}
                   value={timeout}
                   onChange={(e) => setTimeoutVal(e.target.value)}
-                  placeholder="empty = 600"
+                  placeholder="empty = default timeout (Settings), then 600"
                   className={inputCls}
                 />
               </div>

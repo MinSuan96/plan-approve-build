@@ -237,6 +237,19 @@ def test_gate_settings_defaults():
     assert config.stages[1].gate.release is False
 
 
+def test_effective_timeout_resolution():
+    """work.timeout -> services.default_timeout -> fallback -> None."""
+    from plan_approve_build.nodes.agents import effective_timeout
+    from plan_approve_build.opencode.servers import ServerRegistry
+
+    with_default = PipelineServices(registry=ServerRegistry({}), default_timeout=900)
+    without = PipelineServices(registry=ServerRegistry({}))
+    assert effective_timeout(120, with_default, 600) == 120.0  # stage wins
+    assert effective_timeout(None, with_default, 600) == 900.0  # services default
+    assert effective_timeout(None, without, 600) == 600.0  # fallback
+    assert effective_timeout(None, without) is None  # client's own cap
+
+
 # --------------------------------------------------------------------------
 # Compiler + execution (mocked OpenCode/GitHub)
 # --------------------------------------------------------------------------
@@ -436,6 +449,21 @@ def test_services_load_default_model():
 
     blank = FakeStore({(_ns(("pipeline", "meta")), "default_model"): {"model": "   "}})
     assert asyncio.run(PipelineServices.from_store(blank, "anonymous")).default_model is None
+
+
+def test_services_load_default_timeout():
+    """pipeline/meta -> default_timeout ({"seconds": n}) becomes the services'
+    default timeout; blank/absent/invalid entries stay unset."""
+    store = FakeStore(
+        {
+            (_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 900},
+        }
+    )
+    services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
+    assert services.default_timeout == 900
+
+    bad = FakeStore({(_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 0}})
+    assert asyncio.run(PipelineServices.from_store(bad, "anonymous")).default_timeout is None
 
 
 # --------------------------------------------------------------------------

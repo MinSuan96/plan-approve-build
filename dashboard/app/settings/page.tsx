@@ -172,8 +172,9 @@ export default function SettingsPage() {
   const [ghConfigured, setGhConfigured] = useState(false);
   const [ghTest, setGhTest] = useState<TestResult>(null);
 
-  // Default model
+  // Default model + default timeout
   const [defaultModel, setDefaultModel] = useState("");
+  const [defaultTimeout, setDefaultTimeout] = useState("");
   const [models, setModels] = useState<{ providerID: string; id: string; name?: string }[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
@@ -222,6 +223,11 @@ export default function SettingsPage() {
       const metaItem = metaItems.find((i) => i.key === "default_model");
       const mv = metaItem?.value as { model?: string } | undefined;
       setDefaultModel(typeof mv?.model === "string" ? mv.model : "");
+      const timeoutItem = metaItems.find((i) => i.key === "default_timeout");
+      const tv = timeoutItem?.value as { seconds?: number } | undefined;
+      setDefaultTimeout(
+        typeof tv?.seconds === "number" && tv.seconds >= 1 ? String(tv.seconds) : "",
+      );
     } catch (e) {
       toast({
         variant: "error",
@@ -369,20 +375,22 @@ export default function SettingsPage() {
     }
   }
 
-  async function saveDefaultModel() {
+  async function saveDefaults() {
     setBusy(true);
     try {
-      // Store items must be dicts: {"model": "provider/model-id"} (empty
-      // string = cleared -> stages fall back to the server default).
+      // Store items must be dicts. Empty timeout -> {"seconds": null}
+      // (cleared -> stages fall back to the built-in caps).
       await storePut(META_NS, "default_model", { model: defaultModel.trim() });
+      const seconds = Number(defaultTimeout);
+      await storePut(META_NS, "default_timeout", {
+        seconds: defaultTimeout.trim() !== "" && Number.isInteger(seconds) && seconds >= 1 ? seconds : null,
+      });
       toast({
         variant: "success",
-        title: defaultModel.trim()
-          ? `Default model: ${defaultModel.trim()}`
-          : "Default model cleared",
-        description: defaultModel.trim()
-          ? "Agent stages without their own work.model use it."
-          : "Agent stages fall back to the server default.",
+        title: "Defaults saved",
+        description: defaultModel.trim() || defaultTimeout.trim()
+          ? `Model: ${defaultModel.trim() || "(server default)"} · Timeout: ${defaultTimeout.trim() || "(built-in)"}s`
+          : "Stages fall back to the server default model and built-in timeouts.",
       });
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
@@ -589,25 +597,40 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* Section C — Default model */}
+      {/* Section C — Defaults (model + timeout) */}
       <section aria-labelledby="model-heading" className="space-y-3">
         <h2 id="model-heading" className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
           <IconInfo size={13} />
-          Default model
+          Defaults
         </h2>
         <p className="text-sm text-muted-foreground">
-          Agent stages (plan / implement / review / test / pr) use this when their pipeline
-          config doesn&apos;t set <span className="font-mono">work.model</span>. Per-stage
-          overrides live in the node drawer on the Pipeline page.
+          Agent stages (plan / implement / review / test / pr) use the default model when
+          their pipeline config doesn&apos;t set <span className="font-mono">work.model</span>,
+          and every work stage uses the default timeout when it doesn&apos;t set{" "}
+          <span className="font-mono">work.timeout</span>. Per-stage overrides live in the
+          node drawer on the Pipeline page.
         </p>
         <div className="rounded-lg border border-border bg-card p-4">
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Model ref" htmlFor="default-model" hint="Format: provider/model-id">
+            <Field label="Default model" htmlFor="default-model" hint="Format: provider/model-id — empty = the server's own default">
               <TextInput
                 id="default-model"
                 value={defaultModel}
                 onChange={setDefaultModel}
                 placeholder="opencode/hy4-flash-free"
+                mono
+              />
+            </Field>
+            <Field
+              label="Default timeout (seconds)"
+              htmlFor="default-timeout"
+              hint="Empty = built-in caps (agent wait 1800s, shell commands 600s)"
+            >
+              <TextInput
+                id="default-timeout"
+                value={defaultTimeout}
+                onChange={setDefaultTimeout}
+                placeholder="e.g. 900"
                 mono
               />
             </Field>
@@ -655,11 +678,11 @@ export default function SettingsPage() {
           <div className="mt-3">
             <button
               type="button"
-              onClick={() => void saveDefaultModel()}
+              onClick={() => void saveDefaults()}
               disabled={busy}
               className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
             >
-              Save default model
+              Save defaults
             </button>
           </div>
         </div>

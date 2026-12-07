@@ -12,6 +12,7 @@ from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes.agents import (
     bump_attempts,
+    effective_timeout,
     ensure_worktree,
     tail,
     work_node,
@@ -48,7 +49,9 @@ def make_verify_node(
         command = work.command or DEFAULT_VERIFY_COMMAND
         cwd = work.cwd or worktree
         exit_code, output = client.run_shell_command(
-            command, cwd=cwd, timeout=float(work.timeout or 600)
+            command,
+            cwd=cwd,
+            timeout=effective_timeout(work.timeout, services, 600),
         )
 
         attempts = bump_attempts(state, stage_id)

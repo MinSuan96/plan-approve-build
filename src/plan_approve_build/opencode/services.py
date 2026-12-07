@@ -11,6 +11,8 @@ Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
                           release merge (gate 4) and PR lookup
 - ``pipeline/meta``     — key ``default_model`` -> {"model": "provider/model-id"}
                           used when a stage's ``work.model`` is unset
+- ``pipeline/meta``     — key ``default_timeout`` -> {"seconds": n} used when
+                          a stage's ``work.timeout`` is unset
 
 ``client_factory`` / ``github_factory`` exist so tests can wire mock
 transports; production uses the defaults (real HTTP).
@@ -49,6 +51,10 @@ class PipelineServices:
     # Default model for agent stages whose ``work.model`` is unset
     # (pipeline/meta -> default_model). Unset = the server's own default.
     default_model: str | None = None
+    # Default timeout (seconds) for stages whose ``work.timeout`` is unset
+    # (pipeline/meta -> default_timeout). Unset = the built-in per-kind
+    # fallback (agent wait: the client's cap; shell: 600s).
+    default_timeout: int | None = None
     client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
     github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
     _clients: dict[str, OpenCodeClient] = field(default_factory=dict, repr=False)
@@ -95,4 +101,16 @@ class PipelineServices:
             candidate = value.get("model") if isinstance(value, dict) else value
             if isinstance(candidate, str) and candidate.strip():
                 default_model = candidate.strip()
-        return cls(registry=registry, github=github, default_model=default_model)
+        default_timeout: int | None = None
+        timeout_item = await store.aget(user_scoped(user_id, ("pipeline", "meta")), "default_timeout")
+        if timeout_item is not None and timeout_item.value:
+            value = timeout_item.value
+            candidate = value.get("seconds") if isinstance(value, dict) else value
+            if isinstance(candidate, int) and candidate >= 1:
+                default_timeout = candidate
+        return cls(
+            registry=registry,
+            github=github,
+            default_model=default_model,
+            default_timeout=default_timeout,
+        )

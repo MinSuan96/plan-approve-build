@@ -48,6 +48,20 @@ def bump_attempts(state: PipelineState, stage_id: str) -> dict[str, int]:
     return attempts
 
 
+def effective_timeout(
+    value: int | None, services: Any, fallback: float | None = None
+) -> float | None:
+    """Timeout resolution: ``work.timeout`` -> the services' default timeout
+    (pipeline/meta -> default_timeout) -> ``fallback`` -> ``None`` (the
+    client's own cap, for agent waits)."""
+    if value:
+        return float(value)
+    default = getattr(services, "default_timeout", None) if services is not None else None
+    if default:
+        return float(default)
+    return float(fallback) if fallback is not None else None
+
+
 def parse_review(text: str) -> tuple[str, list[str]]:
     """Reviewer output contract -> ("clean"|"findings", findings list).
 
@@ -229,7 +243,9 @@ def run_stage_agent(
         if env:
             client.set_session_environment(session_id, env)
     client.send_prompt(session_id, prompt)
-    client.wait_until_idle(session_id, timeout=timeout)
+    # Timeout resolution: work.timeout -> services.default_timeout -> the
+    # client's own cap (None).
+    client.wait_until_idle(session_id, timeout=effective_timeout(timeout, services))
     text, outcome = client.get_final_text(session_id)
     return text, outcome, {"sessions": sessions}
 

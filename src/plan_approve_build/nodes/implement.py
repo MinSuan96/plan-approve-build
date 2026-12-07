@@ -59,7 +59,7 @@ def make_implement_node(
             model=work.model,
             directory=worktree,
             permissions=permissions_for("implement"),
-            timeout=float(work.timeout) if work.timeout else None,
+            timeout=work.timeout,
         )
 
         status = "awaiting_gate" if next_is_gate else "running"
