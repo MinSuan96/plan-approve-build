@@ -17,6 +17,7 @@ interface ThreadState {
   values: {
     issue?: string;
     title?: string;
+    repo?: string;
     plan?: string;
     test_output?: string;
     verify_output?: string;
@@ -218,6 +219,14 @@ export default function ThreadDetailPage() {
           <p className="font-mono text-xs text-muted-foreground">{threadId}</p>
         </div>
         <div className="flex items-center gap-2">
+          {values.repo && (
+            <span
+              className="text-xs text-muted-foreground"
+              title="Repo this issue works on (workspace-relative)"
+            >
+              repo: <span className="font-mono">{values.repo}</span>
+            </span>
+          )}
           {configName && (
             <span
               className="text-xs text-muted-foreground"

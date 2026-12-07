@@ -28,15 +28,13 @@ const ROLES: { role: Role; label: string; stages: string }[] = [
 interface ServerForm {
   url: string;
   password: string;
-  repo_directory: string;
-  base_branch: string;
+  workspace: string;
 }
 
 const EMPTY_SERVER: ServerForm = {
   url: "",
   password: "",
-  repo_directory: "",
-  base_branch: "",
+  workspace: "",
 };
 
 type TestResult = { ok: true; text: string } | { ok: false; error: string } | null;
@@ -168,7 +166,7 @@ export default function SettingsPage() {
   });
 
   // GitHub
-  const [gh, setGh] = useState({ owner: "", repo: "", token: "" });
+  const [gh, setGh] = useState({ owner: "", token: "" });
   const [ghConfigured, setGhConfigured] = useState(false);
   const [ghTest, setGhTest] = useState<TestResult>(null);
 
@@ -203,8 +201,13 @@ export default function SettingsPage() {
         nextServers[role] = {
           url: typeof v.url === "string" ? v.url : "",
           password: typeof v.password === "string" ? v.password : "",
-          repo_directory: typeof v.repo_directory === "string" ? v.repo_directory : "",
-          base_branch: typeof v.base_branch === "string" ? v.base_branch : "",
+          // Legacy entries carry repo_directory — show it as the workspace.
+          workspace:
+            typeof v.workspace === "string" && v.workspace
+              ? v.workspace
+              : typeof v.repo_directory === "string"
+                ? v.repo_directory
+                : "",
         };
         nextConfigured[role] = Boolean(v.url);
       }
@@ -215,10 +218,9 @@ export default function SettingsPage() {
       const ghv = (ghItem?.value ?? {}) as Record<string, unknown>;
       setGh({
         owner: typeof ghv.owner === "string" ? ghv.owner : "",
-        repo: typeof ghv.repo === "string" ? ghv.repo : "",
         token: typeof ghv.token === "string" ? ghv.token : "",
       });
-      setGhConfigured(Boolean(ghv.owner && ghv.repo && ghv.token));
+      setGhConfigured(Boolean(ghv.owner && ghv.token));
 
       const metaItem = metaItems.find((i) => i.key === "default_model");
       const mv = metaItem?.value as { model?: string } | undefined;
@@ -259,8 +261,7 @@ export default function SettingsPage() {
     try {
       const value: Record<string, string> = { url: form.url.trim() };
       if (form.password) value.password = form.password;
-      if (form.repo_directory.trim()) value.repo_directory = form.repo_directory.trim();
-      if (form.base_branch.trim()) value.base_branch = form.base_branch.trim();
+      if (form.workspace.trim()) value.workspace = form.workspace.trim();
       await storePut(SERVERS_NS, role, value);
       setConfigured((c) => ({ ...c, [role]: true }));
       toast({ variant: "success", title: `Saved ${role} server` });
@@ -298,19 +299,19 @@ export default function SettingsPage() {
   // -- github actions --------------------------------------------------------
 
   async function saveGithub() {
-    if (!gh.owner.trim() || !gh.repo.trim() || !gh.token.trim()) {
+    if (!gh.owner.trim() || !gh.token.trim()) {
       toast({
         variant: "error",
         title: "GitHub config incomplete",
-        description: "owner, repo and token are all required for the release flow.",
+        description: "owner and token are both required for the release flow.",
       });
       return;
     }
     setBusy(true);
     try {
+      // The repo is an issue property (picked per issue) — not stored here.
       await storePut(GITHUB_NS, "config", {
         owner: gh.owner.trim(),
-        repo: gh.repo.trim(),
         token: gh.token.trim(),
       });
       setGhConfigured(true);
@@ -332,11 +333,17 @@ export default function SettingsPage() {
         body: JSON.stringify(gh),
       });
       const data = await res.json();
-      setGhTest(
-        data.ok
-          ? { ok: true, text: `${data.full_name}${data.private ? " (private)" : ""} — token works` }
-          : { ok: false, error: data.error ?? `failed (${res.status})` },
-      );
+      if (!data.ok) {
+        setGhTest({ ok: false, error: data.error ?? `failed (${res.status})` });
+      } else {
+        setGhTest({
+          ok: true,
+          text:
+            data.owner_matches === false
+              ? `token works for @${data.login} — but that account differs from the configured owner`
+              : `token works for @${data.login}`,
+        });
+      }
     } catch (e) {
       setGhTest({ ok: false, error: String(e) });
     } finally {
@@ -473,32 +480,17 @@ export default function SettingsPage() {
                   />
                 </Field>
                 <Field
-                  label="Repo directory"
-                  htmlFor={`${role}-repo`}
-                  hint="Optional — the repo checkout on that server (dev/test roles)"
+                  label="Workspace"
+                  htmlFor={`${role}-workspace`}
+                  hint="Folder the repos live in — issues pick their repo from it (new-issue page)"
                 >
                   <TextInput
-                    id={`${role}-repo`}
-                    value={form.repo_directory}
+                    id={`${role}-workspace`}
+                    value={form.workspace}
                     onChange={(v) =>
-                      setServers((s) => ({ ...s, [role]: { ...s[role], repo_directory: v } }))
+                      setServers((s) => ({ ...s, [role]: { ...s[role], workspace: v } }))
                     }
-                    placeholder="C:\repos\demo"
-                    mono
-                  />
-                </Field>
-                <Field
-                  label="Base branch"
-                  htmlFor={`${role}-base`}
-                  hint="Optional — default: auto-detect (main, then master)"
-                >
-                  <TextInput
-                    id={`${role}-base`}
-                    value={form.base_branch}
-                    onChange={(v) =>
-                      setServers((s) => ({ ...s, [role]: { ...s[role], base_branch: v } }))
-                    }
-                    placeholder="master"
+                    placeholder="C:\repos\work"
                     mono
                   />
                 </Field>
@@ -535,7 +527,9 @@ export default function SettingsPage() {
         </h2>
         <p className="text-sm text-muted-foreground">
           Used by the pr stage (the agent opens the PR with this token via its session
-          environment) and the pipeline&apos;s own merge (release gate).
+          environment) and the pipeline&apos;s own merge (release gate). The repo is
+          <em> not</em> configured here — each issue picks its repo, and the GitHub repo
+          name is its folder name.
         </p>
         <div
           className={`rounded-lg border p-4 ${
@@ -556,24 +550,14 @@ export default function SettingsPage() {
                 placeholder="MinSuan96"
               />
             </Field>
-            <Field label="Repo" htmlFor="gh-repo">
-              <TextInput
-                id="gh-repo"
-                value={gh.repo}
-                onChange={(v) => setGh((g) => ({ ...g, repo: v }))}
-                placeholder="plan-approve-build-demo"
+            <Field label="Token" htmlFor="gh-token" hint="A PAT with repo access. Stored in the store; never echoed back.">
+              <SecretInput
+                id="gh-token"
+                value={gh.token}
+                onChange={(v) => setGh((g) => ({ ...g, token: v }))}
+                placeholder="ghp_…"
               />
             </Field>
-            <div className="sm:col-span-2">
-              <Field label="Token" htmlFor="gh-token" hint="A PAT with repo access. Stored in the store; never echoed back.">
-                <SecretInput
-                  id="gh-token"
-                  value={gh.token}
-                  onChange={(v) => setGh((g) => ({ ...g, token: v }))}
-                  placeholder="ghp_…"
-                />
-              </Field>
-            </div>
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <button
@@ -587,7 +571,7 @@ export default function SettingsPage() {
             <button
               type="button"
               onClick={() => void testGithub()}
-              disabled={busy || !gh.owner.trim() || !gh.repo.trim() || !gh.token.trim()}
+              disabled={busy || !gh.owner.trim() || !gh.token.trim()}
               className="rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-60"
             >
               Test connection

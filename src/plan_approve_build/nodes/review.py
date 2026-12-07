@@ -20,6 +20,7 @@ from plan_approve_build.nodes.agents import (
     ensure_worktree,
     parse_review,
     permissions_for,
+    repo_dir,
     run_parallel,
     run_stage_agent,
     tail,
@@ -44,15 +45,15 @@ def make_review_node(
         wt_updates = ensure_worktree(
             state,
             services,
+            role="dev",
             thread_id=thread_id,
             title=state.get("title", ""),
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
 
-        dev_info = services.registry.get("dev")
         client = services.client_for("dev")
-        base = detect_base_branch(client, dev_info.repo_directory, dev_info.base_branch)
+        base = detect_base_branch(client, repo_dir(services, "dev", state))
         diff_code, diff = client.run_shell_command(f"git diff {base}...HEAD", cwd=worktree)
         if diff_code != 0:
             diff = f"(diff unavailable: {tail(diff, 500)})"

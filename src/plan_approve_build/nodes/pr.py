@@ -20,6 +20,8 @@ from plan_approve_build.nodes.agents import (
     detect_base_branch,
     ensure_worktree,
     permissions_for,
+    repo_dir,
+    repo_name,
     run_stage_agent,
     work_node,
 )
@@ -40,6 +42,7 @@ def make_pr_node(
         wt_updates = ensure_worktree(
             state,
             services,
+            role="dev",
             thread_id=thread_id,
             title=state.get("title", ""),
             issue=state.get("issue", ""),
@@ -47,11 +50,8 @@ def make_pr_node(
         worktree = wt_updates.get("worktree", state.get("worktree"))
         branch = wt_updates.get("branch") or state.get("branch", "")
 
-        dev_info = services.registry.get("dev")
         dev_client = services.client_for("dev")
-        base = work.base or detect_base_branch(
-            dev_client, dev_info.repo_directory, dev_info.base_branch
-        )
+        base = work.base or detect_base_branch(dev_client, repo_dir(services, "dev", state))
 
         if state.get("conflict"):
             # Round 2+: resolve the merge conflict in the SAME session.
@@ -99,7 +99,7 @@ def make_pr_node(
             branch=branch,
             base=base,
             owner=services.github.owner,
-            repo=services.github.repo,
+            repo=repo_name(state),
             verify_summary=verify_summary,
             review_summary=review_summary,
             test_summary=test_summary,
@@ -117,7 +117,7 @@ def make_pr_node(
             timeout=work.timeout,
         )
 
-        pull = gh.find_pull_by_branch(branch)
+        pull = gh.find_pull_by_branch(repo_name(state), branch)
         if pull is None:
             raise RuntimeError(
                 f"agent finished but no open PR found for branch {branch} — "

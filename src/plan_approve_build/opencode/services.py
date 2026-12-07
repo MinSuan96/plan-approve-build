@@ -7,8 +7,9 @@ object. Tests inject services backed by mock transports instead.
 Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
 
 - ``pipeline/servers``  — keys ``dev`` / ``test`` / ``production`` -> ServerInfo
-- ``pipeline/github``   — key ``config`` -> {owner, repo, token} for the
-                          release merge (gate 4) and PR lookup
+- ``pipeline/github``   — key ``config`` -> {owner, token} for the release
+                          flow (PR merge, conflict checks); the repo is an
+                          issue property (state.repo), passed per call
 - ``pipeline/meta``     — key ``default_model`` -> {"model": "provider/model-id"}
                           used when a stage's ``work.model`` is unset
 - ``pipeline/meta``     — key ``default_timeout`` -> {"seconds": n} used when
@@ -30,18 +31,19 @@ from plan_approve_build.opencode.servers import ServerInfo, ServerRegistry
 
 @dataclass(frozen=True)
 class GitHubConfig:
+    """Owner + token only — the repo is an issue property (state.repo), passed
+    per call. A stray ``repo`` key in older store entries is ignored."""
+
     owner: str
-    repo: str
     token: str
 
     @classmethod
     def from_value(cls, value: dict[str, Any]) -> "GitHubConfig":
         owner = value.get("owner")
-        repo = value.get("repo")
         token = value.get("token")
-        if not (owner and repo and token):
-            raise ValueError("github config needs owner, repo and token")
-        return cls(owner=str(owner), repo=str(repo), token=str(token))
+        if not (owner and token):
+            raise ValueError("github config needs owner and token")
+        return cls(owner=str(owner), token=str(token))
 
 
 @dataclass
@@ -73,15 +75,16 @@ class PipelineServices:
 
     def github_client(self) -> GitHubClient:
         """A GitHub client for the release flow. Raises when unconfigured —
-        the calling node turns that into an escalation, not a crash."""
+        the calling node turns that into an escalation, not a crash. The repo
+        is passed per call (state.repo), not here."""
         if self.github is None:
             raise RuntimeError(
-                "pipeline/github config missing (owner/repo/token) — "
+                "pipeline/github config missing (owner/token) — "
                 "the release flow needs it"
             )
         if self.github_factory is not None:
             return self.github_factory(self.github)
-        return GitHubClient(self.github.owner, self.github.repo, self.github.token)
+        return GitHubClient(self.github.owner, self.github.token)
 
     @classmethod
     async def from_store(cls, store: Any, user_id: str) -> "PipelineServices":

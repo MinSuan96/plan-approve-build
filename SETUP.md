@@ -159,8 +159,8 @@ Store layout (namespace → key):
 | `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
 | `pipeline/meta` | `default_timeout` | `{"seconds": n}` — used when a stage's `work.timeout` is unset |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first access |
-| `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "repo_directory", "base_branch"}` |
-| `pipeline/github` | `config` | `{"owner", "repo", "token"}` — the release flow (PR merge, conflict checks) |
+| `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` — the workspace is the folder repos live in; an issue picks its repo from it (legacy `repo_directory` still reads as the workspace) |
+| `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
 
 Legacy (version-number era) entries are still read: `pipeline/versions` (`v{n}`),
 `pipeline/meta.latest` (`{"version": n}`), and pins with a `version` field. The
@@ -212,10 +212,18 @@ with the server password). The stage kind fixes the server role:
 `plan`/`implement`/`verify`/`review`/`pr` → **dev**, `test` → **testing**,
 `deploy` → its configured target (`work.server`, default production).
 
+- **Repo per issue**: servers carry a **workspace** (folder of repos), not a
+  repo. The new-issue page's repo picker (the dev server's OpenCode projects
+  under the workspace) sets `state.repo`; every node resolves its repo dir as
+  `workspace + state.repo` for its role's server, and the GitHub repo name is
+  the repo path's basename. A run without a repo fails loudly at the first
+  work stage.
 - **Worktrees**: the first dev stage creates the issue's branch
   (`issue/<slug-from-title>`, thread-suffixed on collision) and its worktree
-  via the OpenCode worktree API; every dev stage reuses them. The branch is
-  pushed best-effort at creation so the testing server can fetch it.
+  on the dev server; every dev stage reuses them, and the branch is pushed
+  best-effort. The **test stage gets its own worktree on the testing server**
+  (fetched from origin, already on the issue branch) so two issues on the same
+  repo never share a checkout; the agent boots from it on a free port.
 - **Sessions**: each stage creates a fresh OpenCode session on its first run
   and resumes the SAME session on every retry (round 2+ appends the
   feedback/error/findings as a new prompt). Session ids live in
@@ -233,7 +241,9 @@ with the server password). The stage kind fixes the server role:
   (`PUT /api/session/{id}/environment`), never in prompt text.
 - **Release flow**: the pr stage's agent creates the PR (pipeline finds it
   deterministically by branch); the compiler-internal merge node merges via
-  the GitHub API. A dirty PR (conflicts) routes back to the pr stage — its
+  the GitHub API — both against the issue's repo (`GitHubClient` takes the
+  repo per call; the config stores owner + token only). A dirty PR (conflicts)
+  routes back to the pr stage — its
   session resolves the conflicts — round-capped, then escalating with reason
   `merge_conflict`.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
@@ -243,15 +253,15 @@ with the server password). The stage kind fixes the server role:
 
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
 layer: issues list with a "needs your attention" section, markdown issue entry
-(with a per-issue pipeline-config picker), thread detail with the gate card
+(with a repo picker + per-issue pipeline-config picker), thread detail with the gate card
 (approve / reject-with-required-note) and live SSE run timeline, a pipeline
 page managing named configs (topology view of the node chain with a per-node
 settings drawer — model, prompt override, timeout, commands — plus an
 "Edit JSON" mode, set default, guarded delete, legacy-version migration, and
 a config-level loop cap), and a settings page for the infrastructure config
-(OpenCode servers per role with test-connection, GitHub owner/repo/token with
-test-connection, and the default model + default timeout with a "load models"
-list from the dev server).
+(OpenCode servers per role with workspace + test-connection, GitHub owner/token
+with test-connection, and the default model + default timeout with a "load
+models" list from the dev server).
 
 The UI follows the Modern Web Guidance skill: native `<dialog>` confirmations
 (issue deletion), `popover`-based toasts with `ariaNotify()` announcements,

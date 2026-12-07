@@ -60,6 +60,7 @@ async def _start_thread(client) -> str:
         ASSISTANT,
         input={
             "issue": ISSUE,
+            "repo": os.environ.get("PAB_REPO", "repo/plan-approve-build-demo"),
             "plan": "",
             "gate": None,
             "feedback": None,

@@ -71,20 +71,22 @@ Report only findings that genuinely matter (bugs, security issues, plan
 violations) — no nitpicks. If the diff is fine, output VERDICT: clean."""
 
 TEST = """You are the TESTING stage of an autonomous coding pipeline.
-You are on the testing server; the implementation lives on branch {branch}.
+You are on the testing server. Your working directory is a git worktree that
+is ALREADY checked out to the issue branch {branch} — do not switch branches.
 
 ## Issue
 {issue}
 {command_section}
 ## Your task
-Boot the system and report how to reach it.
+Boot the system from this worktree and report how to reach it.
 
 Rules:
-- Check out branch {branch} first (git fetch origin if a remote is configured,
-  then git checkout {branch}).
 - Boot the system in the background so it keeps running after you finish.
+- Pick a FREE port (do not assume 8080 — check what is listening, or try
+  successive ports until one binds).
 - Verify it responds (curl the health endpoint or similar).
-- Report: the access URL, how you booted it, and any caveats.
+- Report: the access URL (including the port), how you booted it, and any
+  caveats.
 - Do NOT modify the code."""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.

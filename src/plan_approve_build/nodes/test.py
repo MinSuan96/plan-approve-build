@@ -1,9 +1,11 @@
 """TEST stage — an agent on the TESTING server boots the issue's branch.
 
-The agent checks out the branch, boots the system (``work.command`` or its
-own judgement from the repo), verifies it responds, and reports how to reach
-it. The report lands in ``test_output``; the gate after this stage is where
-the human tests it themselves. Smoke checks are a later phase.
+The agent works in the issue's OWN worktree on the testing server (created by
+``ensure_worktree(role="test")`` — fetched from origin, already on the issue
+branch), boots the system from it (``work.command`` or its own judgement),
+verifies it responds on a free port, and reports how to reach it. The report
+lands in ``test_output``; the gate after this stage is where the human tests
+it themselves. Smoke checks are a later phase.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     bump_attempts,
+    ensure_worktree,
     permissions_for,
     run_stage_agent,
     work_node,
@@ -30,8 +33,16 @@ def make_test_node(
     next_is_gate: bool,
 ) -> RunnableLambda:
     def test(state: PipelineState, config: dict) -> dict:
-        info = services.registry.get("test")
-        directory = info.repo_directory or None
+        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        wt_updates = ensure_worktree(
+            state,
+            services,
+            role="test",
+            thread_id=thread_id,
+            title=state.get("title", ""),
+            issue=state.get("issue", ""),
+        )
+        directory = wt_updates.get("test_worktree", state.get("test_worktree"))
 
         command_section = ""
         if work.command:
@@ -61,6 +72,7 @@ def make_test_node(
             "test_output": text,
             "status": status,
             "attempts": bump_attempts(state, stage_id),
+            **wt_updates,
             **sess,
             "timeline": [timeline_event(stage_id, {"status": status})],
         }

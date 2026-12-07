@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from langchain_core.runnables import RunnableLambda
 
-from plan_approve_build.nodes.agents import effective_timeout, tail, work_node
+from plan_approve_build.nodes.agents import effective_timeout, repo_dir, tail, work_node
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.nodes.prompts import DEPLOY_PLACEHOLDER
 from plan_approve_build.pipeline_schema import WorkSettings
@@ -28,15 +28,14 @@ def make_deploy_node(
 ) -> RunnableLambda:
     def deploy(state: PipelineState, config: dict) -> dict:
         role = "test" if work.server == "testing" else "production"
-        info = services.registry.get(role)
         client = services.client_for(role)
 
         command = work.command or DEPLOY_PLACEHOLDER
-        cwd = work.cwd or info.repo_directory or None
+        cwd = work.cwd or repo_dir(services, role, state)
         exit_code, output = client.run_shell_command(
             command,
             cwd=cwd,
-            timeout=effective_timeout(work.timeout, services, 600) or 600.0,
+            timeout=effective_timeout(work.timeout, services, 600),
         )
         if exit_code != 0:
             raise RuntimeError(

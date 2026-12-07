@@ -48,6 +48,7 @@ class TimelineEvent(TypedDict):
 class PipelineState(TypedDict, total=False):
     issue: str  # the issue text, set at thread start
     title: str  # human-readable title for lists/headers (optional; falls back to issue's first line)
+    repo: str | None  # the issue's repo: workspace-relative path, picked on the new-issue page
     plan: str  # plan-stage output (agent-written)
     test_output: str  # test-stage output: how to reach the booted system
     verify_output: str  # latest CI output (evidence for the PR)
@@ -67,6 +68,7 @@ class PipelineState(TypedDict, total=False):
     attempts: dict[str, int]
     branch: str | None  # the issue's branch (issue/<slug>) on the dev server
     worktree: str | None  # the issue's worktree directory on the dev server
+    test_worktree: str | None  # the issue's worktree directory on the TESTING server
     conflict: str | None  # merge-conflict context for pr retries (gate 4)
     pr_outcome: str | None  # "created" (-> gate) | "resolved" (-> merge node)
     verify_status: str | None  # "pass" | "fail" | "fail_capped" (verify stage)

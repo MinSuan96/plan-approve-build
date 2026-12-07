@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from langchain_core.runnables import RunnableLambda
 
-from plan_approve_build.nodes.agents import work_node
+from plan_approve_build.nodes.agents import repo_name, work_node
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.github import MergeConflictError
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
@@ -65,12 +65,12 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
                 "timeline": [timeline_event("merge", timeline_delta)],
             }
 
-        mergeable = gh.mergeable_state(pr_number)
+        mergeable = gh.mergeable_state(repo_name(state), pr_number)
         if mergeable == "dirty":
             return conflict_path()
 
         try:
-            gh.merge_pull(pr_number)
+            gh.merge_pull(repo_name(state), pr_number)
         except MergeConflictError:
             # Became dirty between the check and the merge — same path.
             return conflict_path()

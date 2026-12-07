@@ -113,9 +113,7 @@ def permissions_for(kind: str) -> list[dict] | None:
 # -- worktrees -------------------------------------------------------------------
 
 
-def detect_base_branch(client: Any, repo_dir: str, configured: str | None = None) -> str:
-    if configured:
-        return configured
+def detect_base_branch(client: Any, repo_dir: str) -> str:
     for candidate in ("main", "master"):
         code, _ = client.run_shell_command(
             f"git rev-parse --verify --quiet {candidate}", cwd=repo_dir
@@ -125,11 +123,58 @@ def detect_base_branch(client: Any, repo_dir: str, configured: str | None = None
     raise RuntimeError(f"no base branch found (tried main, master) in {repo_dir}")
 
 
-def _branch_exists(client: Any, repo_dir: str, branch: str) -> bool:
+def _ref_exists(client: Any, repo_dir: str, ref: str) -> bool:
+    """``ref`` is a git ref path without the ``refs/`` prefix
+    (``heads/issue/x`` or ``remotes/origin/issue/x``)."""
     code, _ = client.run_shell_command(
-        f"git show-ref --verify --quiet refs/heads/{branch}", cwd=repo_dir
+        f"git show-ref --verify --quiet refs/{ref}", cwd=repo_dir
     )
     return code == 0
+
+
+def _branch_exists(client: Any, repo_dir: str, branch: str) -> bool:
+    return _ref_exists(client, repo_dir, f"heads/{branch}")
+
+
+def _join_path(workspace: str, repo: str) -> str:
+    """workspace + repo (relative, slashes either way) -> one path. The
+    separator follows the workspace's own style (Windows vs POSIX)."""
+    ws = workspace.rstrip("\\/")
+    rel = repo.strip().strip("\\/").replace("\\", "/")
+    sep = "\\" if "\\" in workspace else "/"
+    return f"{ws}{sep}{rel.replace('/', sep)}"
+
+
+def repo_dir(services: Any, role: str, state: PipelineState) -> str:
+    """The issue's repo checkout directory on a server role: the role server's
+    workspace + the issue's repo (``state.repo``). Raises when either is
+    missing — a run without a repo fails loudly, never in a wrong directory."""
+    if services is None:
+        raise RuntimeError("OpenCode services not configured")
+    repo = (state.get("repo") or "").strip()
+    if not repo:
+        raise RuntimeError(
+            "issue has no repo — pick one when creating the issue (the "
+            "new-issue page repo picker sets state.repo)"
+        )
+    info = services.registry.get(role)
+    if not info.workspace:
+        raise RuntimeError(
+            f"{role} server has no workspace configured (pipeline/servers -> {role})"
+        )
+    return _join_path(info.workspace, repo)
+
+
+def repo_name(state: PipelineState) -> str:
+    """The GitHub repo name for this issue: the basename of the picked repo
+    path — the merge/PR target is the same identity the issue picked locally."""
+    repo = (state.get("repo") or "").strip().replace("\\", "/").rstrip("/")
+    if not repo:
+        raise RuntimeError(
+            "issue has no repo — pick one when creating the issue (the "
+            "new-issue page repo picker sets state.repo)"
+        )
+    return repo.split("/")[-1]
 
 
 def _issue_branch(client: Any, repo_dir: str, title: str, issue: str, thread_id: str) -> str:
@@ -161,42 +206,65 @@ def ensure_worktree(
     state: PipelineState,
     services: Any,
     *,
+    role: str,
     thread_id: str,
     title: str,
     issue: str,
 ) -> dict:
-    """The issue's branch + worktree on the dev server (idempotent).
+    """The issue's branch + worktree on a server role (idempotent).
 
-    Returns state updates ({branch, worktree}) — empty when already set up.
-    The branch is created from the repo's base branch and pushed best-effort
-    (so the testing server can fetch it; a missing remote is not an error —
-    the pr stage pushes for real).
+    - ``dev``: branch created from the repo's base branch and pushed
+      best-effort (so the testing server can fetch it); returns
+      ``{branch, worktree}``.
+    - ``test``: the branch must exist on origin (the dev stage pushed it);
+      fetched, materialized locally, and checked out in its own worktree;
+      returns ``{branch, test_worktree}``.
+
+    Empty when already set up. A missing repo/workspace/registration is an
+    actionable error, never a silent wrong-directory run.
     """
-    if state.get("branch") and state.get("worktree"):
+    dev = role == "dev"
+    if dev and state.get("branch") and state.get("worktree"):
+        return {}
+    if not dev and state.get("branch") and state.get("test_worktree"):
         return {}
     if services is None:
         raise RuntimeError("OpenCode services not configured — cannot set up the issue worktree")
-    info = services.registry.get("dev")
-    if not info.repo_directory:
-        raise RuntimeError(
-            "dev server has no repo_directory configured (pipeline/servers -> dev)"
-        )
-    client = services.client_for("dev")
-    project = client.find_project(info.repo_directory)
+    directory = repo_dir(services, role, state)
+    client = services.client_for(role)
+    project = client.find_project(directory)
     if project is None:
         raise RuntimeError(
-            f"repo '{info.repo_directory}' is not registered on the dev server "
+            f"repo '{directory}' is not registered on the {role} server "
             f"(run opencode in it once so the server picks it up)"
         )
-    base = detect_base_branch(client, info.repo_directory, info.base_branch)
-    branch = _issue_branch(client, info.repo_directory, title, issue, thread_id)
-    if not _branch_exists(client, info.repo_directory, branch):
-        client.run_shell_command(f"git branch {branch} {base}", cwd=info.repo_directory)
-        client.run_shell_command(f"git push -u origin {branch}", cwd=info.repo_directory)
-    worktree = _find_worktree(client, project["id"], info.repo_directory, branch)
+
+    branch = state.get("branch")
+    if dev:
+        if not branch:
+            branch = _issue_branch(client, directory, title, issue, thread_id)
+            if not _branch_exists(client, directory, branch):
+                base = detect_base_branch(client, directory)
+                client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
+                client.run_shell_command(f"git push -u origin {branch}", cwd=directory)
+    else:
+        if not branch:
+            raise RuntimeError(
+                "no issue branch in state — the dev stages create it before testing"
+            )
+        client.run_shell_command("git fetch origin", cwd=directory)
+        if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
+            raise RuntimeError(
+                f"origin/{branch} not found on the {role} server — the branch was "
+                f"never pushed (check the dev server's remote)"
+            )
+        if not _branch_exists(client, directory, branch):
+            client.run_shell_command(f"git branch {branch} origin/{branch}", cwd=directory)
+
+    worktree = _find_worktree(client, project["id"], directory, branch)
     if worktree is None:
         worktree = client.create_worktree(project["id"], branch=branch)
-    return {"branch": branch, "worktree": worktree}
+    return {"branch": branch, ("worktree" if dev else "test_worktree"): worktree}
 
 
 # -- agent runs ---------------------------------------------------------------------

@@ -34,6 +34,7 @@ def make_implement_node(
         wt_updates = ensure_worktree(
             state,
             services,
+            role="dev",
             thread_id=thread_id,
             title=state.get("title", ""),
             issue=state.get("issue", ""),

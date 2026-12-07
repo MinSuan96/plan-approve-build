@@ -26,6 +26,7 @@ PR_HEAD = f"octo:{BRANCH}"
 def _initial(issue: str = ISSUE) -> dict:
     return {
         "issue": issue,
+        "repo": "demo",  # workspace-relative; the mock workspace is /repo
         "plan": "",
         "gate": None,
         "feedback": None,
@@ -289,6 +290,18 @@ def test_pr_without_github_config_escalates():
     assert intr["node"] == "pr"
     assert intr["reason"] == "stage_error"
     assert "github" in (intr.get("error") or "")
+
+
+def test_github_calls_target_the_issue_repo():
+    """Every GitHub API call uses the issue's repo (basename of state.repo),
+    never a repo pinned in the github config (there is none anymore)."""
+    graph, cfg, mock, gh = _full_graph("gh-repo")
+    graph.invoke(_initial(), cfg)
+    for _ in range(3):  # gate1..gate3
+        graph.invoke(_approve(), cfg)
+    graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    assert gh.repo_calls, "no GitHub calls recorded"
+    assert set(gh.repo_calls) == {"demo"}
 
 
 # --------------------------------------------------------------------------

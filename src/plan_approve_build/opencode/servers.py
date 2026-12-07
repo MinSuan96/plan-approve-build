@@ -10,14 +10,14 @@ Three roles, fixed by stage kind (the compiler's mapping):
 Entries live in the ``pipeline/servers`` store namespace (user-scoped), one
 item per role key:
 
-    {"url": "http://host:4097", "password": "...",          # serve password
-     "repo_directory": "C:\\repos\\demo",                    # optional: the
-     "base_branch": "master"}                                 repo checkout on
-                                                              that server
+    {"url": "http://host:4097", "password": "...",   # serve password
+     "workspace": "C:\\repos\\work"}                 # folder the repos live in
 
-``repo_directory`` is where the issue repo is cloned on that server; the
-nodes use it to find the OpenCode project and create per-issue worktrees
-(dev role). ``base_branch`` defaults to auto-detection (main, then master).
+A server hosts a WORKSPACE (a folder containing many repos); which repo an
+issue works on is an issue property (``state.repo``, picked on the new-issue
+page), resolved as ``workspace + repo``. The legacy ``repo_directory`` field
+is still read as the workspace fallback; ``base_branch`` is gone (the base
+branch is auto-detected per repo).
 """
 
 from __future__ import annotations
@@ -33,20 +33,19 @@ class ServerInfo:
     role: str
     url: str
     password: str | None = None
-    repo_directory: str | None = None
-    base_branch: str | None = None
+    workspace: str | None = None
 
     @classmethod
     def from_value(cls, role: str, value: dict[str, Any]) -> "ServerInfo":
         url = value.get("url")
         if not url:
             raise ValueError(f"server '{role}' has no url")
+        workspace = value.get("workspace") or value.get("repo_directory")
         return cls(
             role=role,
             url=str(url),
             password=value.get("password"),
-            repo_directory=value.get("repo_directory"),
-            base_branch=value.get("base_branch"),
+            workspace=str(workspace) if workspace else None,
         )
 
 

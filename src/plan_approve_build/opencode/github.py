@@ -8,7 +8,9 @@ resolves merge conflicts when GitHub reports the PR dirty. Routes used:
 - ``GET  /repos/{o}/{r}/pulls``           — find the PR for a branch
 
 Auth: ``Authorization: Bearer <token>`` (token from the ``pipeline/github``
-store config). Errors raise :class:`GitHubApiError` with status + message.
+store config — owner + token only; the REPO is passed per call, since each
+issue picks its own repo). Errors raise :class:`GitHubApiError` with status +
+message.
 """
 
 from __future__ import annotations
@@ -36,14 +38,12 @@ class GitHubClient:
     def __init__(
         self,
         owner: str,
-        repo: str,
         token: str,
         *,
         timeout: float = 30.0,
         transport: httpx.BaseTransport | None = None,
     ):
         self.owner = owner
-        self.repo = repo
         self._http = httpx.Client(
             base_url=API_ROOT,
             headers={
@@ -76,29 +76,29 @@ class GitHubClient:
 
     # -- pulls ---------------------------------------------------------------
 
-    def get_pull(self, number: int) -> dict:
-        return self._request("GET", f"/repos/{self.owner}/{self.repo}/pulls/{number}")
+    def get_pull(self, repo: str, number: int) -> dict:
+        return self._request("GET", f"/repos/{self.owner}/{repo}/pulls/{number}")
 
-    def mergeable_state(self, number: int, *, settle_timeout: float = 60.0) -> str:
+    def mergeable_state(self, repo: str, number: int, *, settle_timeout: float = 60.0) -> str:
         """``clean`` / ``dirty`` / ... — GitHub computes mergeability async;
         ``mergeable`` is null until it settles. Poll until it does."""
         deadline = time.monotonic() + settle_timeout
         while True:
-            pull = self.get_pull(number)
+            pull = self.get_pull(repo, number)
             if pull.get("mergeable") is not None:
                 return str(pull.get("mergeable_state") or ("clean" if pull["mergeable"] else "dirty"))
             if time.monotonic() > deadline:
                 return "unknown"
             time.sleep(2.0)
 
-    def merge_pull(self, number: int, *, method: str = "merge", commit_title: str | None = None) -> dict:
+    def merge_pull(self, repo: str, number: int, *, method: str = "merge", commit_title: str | None = None) -> dict:
         """Merge the PR. Raises :class:`MergeConflictError` when GitHub reports
         the merge would conflict (405 with a conflict message, or 409)."""
         body: dict[str, Any] = {"merge_method": method}
         if commit_title:
             body["commit_title"] = commit_title
         try:
-            return self._request("PUT", f"/repos/{self.owner}/{self.repo}/pulls/{number}/merge", json=body)
+            return self._request("PUT", f"/repos/{self.owner}/{repo}/pulls/{number}/merge", json=body)
         except GitHubApiError as exc:
             if exc.status in (405, 409) and any(
                 word in exc.message.lower() for word in ("conflict", "merge conflict", "clean merge")
@@ -106,11 +106,11 @@ class GitHubClient:
                 raise MergeConflictError(exc.status, exc.message) from exc
             raise
 
-    def find_pull_by_branch(self, branch: str, *, state: str = "open") -> dict | None:
+    def find_pull_by_branch(self, repo: str, branch: str, *, state: str = "open") -> dict | None:
         """The PR whose head branch is ``branch`` (None when there is none)."""
         pulls = self._request(
             "GET",
-            f"/repos/{self.owner}/{self.repo}/pulls",
+            f"/repos/{self.owner}/{repo}/pulls",
             params={"state": state, "head": f"{self.owner}:{branch}"},
         )
         if isinstance(pulls, list) and pulls:

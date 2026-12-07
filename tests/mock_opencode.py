@@ -32,6 +32,7 @@ class MockOpenCode:
         self.worktrees: list[str] = []
         self.worktree_branches: dict[str, str | None] = {}
         self.branches: set[str] = set()  # existing refs/heads names
+        self.remote_branches: set[str] = set()  # refs/remotes/origin names
         self.base_branches = {"main", "master"}
         self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
         self.respond = None  # callable(prompt_text, session_id) -> str | None
@@ -59,8 +60,15 @@ class MockOpenCode:
     def default_shell(self, command: str, cwd: str | None) -> tuple[int, str]:
         cmd = (command or "").strip()
         if cmd.startswith("git show-ref"):
-            ref = cmd.split("refs/heads/")[-1].strip()
-            return (0, "") if ref in self.branches else (1, "")
+            ref = cmd.split("refs/")[-1].strip()
+            if ref.startswith("heads/"):
+                return (0, "") if ref[len("heads/"):] in self.branches else (1, "")
+            if ref.startswith("remotes/"):
+                name = ref[len("remotes/"):]
+                if name.startswith("origin/"):
+                    name = name[len("origin/"):]
+                return (0, "") if name in self.remote_branches else (1, "")
+            return (1, "")
         if cmd.startswith("git rev-parse"):
             ref = cmd.split()[-1]
             return (0, ref) if ref in self.base_branches else (1, "")
@@ -71,7 +79,15 @@ class MockOpenCode:
             if len(parts) >= 3:
                 self.branches.add(parts[2])
             return (0, "")
-        if cmd.startswith(("git push", "git fetch", "git checkout", "git merge")):
+        if cmd.startswith("git push"):
+            # record what landed on origin (the test stage fetches it back)
+            tokens = cmd.split()
+            if "origin" in tokens and "--delete" not in cmd:
+                idx = tokens.index("origin")
+                if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+                    self.remote_branches.add(tokens[idx + 1])
+            return (0, "")
+        if cmd.startswith(("git fetch", "git checkout", "git merge")):
             return (0, "")
         if cmd.startswith("git diff"):
             return (0, "diff --git a/src/demoapp/app.py b/src/demoapp/app.py\n+rate limiting")
@@ -217,6 +233,7 @@ class MockGitHub:
         self.merged: list[int] = []
         self.merge_state_script = None  # callable(n, check_index) -> state | None
         self.merge_check_counts: dict[int, int] = {}
+        self.repo_calls: list[str] = []  # repos hit by requests (per-call repo)
 
     def add_pull(self, number: int, head: str, *, state: str = "clean") -> dict:
         pull = {
@@ -242,6 +259,9 @@ class MockGitHub:
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         method = request.method
+        m_repo = re.match(r"/repos/([^/]+)/([^/]+)(/|$)", path)
+        if m_repo:
+            self.repo_calls.append(m_repo.group(2))
         m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls/(\d+)/merge", path)
         if m and method == "PUT":
             number = int(m.group(3))
@@ -275,10 +295,14 @@ class MockGitHub:
 # -- services wiring -----------------------------------------------------------------
 
 
-def mock_services(project_dir: str = "/repo", github: bool = True):
+def mock_services(
+    project_dir: str = "/repo/demo",
+    workspace: str = "/repo",
+    github: bool = True,
+):
     """PipelineServices wired to mock transports (all roles -> one mock server).
 
-    Returns ``(services, mock, gh)``. The mock project is ``project_dir`` so
+    The mock project is ``project_dir`` (inside ``workspace``) so
     ``ensure_worktree`` finds it; seed ``gh`` with a pull whose head matches
     the issue branch for PR/merge flows.
     """
@@ -291,16 +315,16 @@ def mock_services(project_dir: str = "/repo", github: bool = True):
     gh = MockGitHub()
     registry = ServerRegistry(
         {
-            role: ServerInfo(role=role, url=f"http://mock-{role}", repo_directory=project_dir)
+            role: ServerInfo(role=role, url=f"http://mock-{role}", workspace=workspace)
             for role in ("dev", "test", "production")
         }
     )
     services = PipelineServices(
         registry=registry,
-        github=GitHubConfig("octo", "repo", "token") if github else None,
+        github=GitHubConfig("octo", "token") if github else None,
         client_factory=lambda info: OpenCodeClient(info.url, None, transport=mock.transport()),
         github_factory=lambda cfg: GitHubClient(
-            cfg.owner, cfg.repo, cfg.token, transport=gh.transport()
+            cfg.owner, cfg.token, transport=gh.transport()
         ),
     )
     return services, mock, gh

@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 
 // Connection test for the GitHub config (settings page): verifies the token
-// and that the repo is reachable with it. The token stays server-side (this
-// route) and is never echoed back — only a success/failure + repo metadata.
+// is valid (GET /user). The repo is an issue property now, so there is no
+// repo to check here. The token stays server-side (this route) and is never
+// echoed back — only success/failure + the account login.
 
 export async function POST(req: NextRequest) {
-  let body: { owner?: unknown; repo?: unknown; token?: unknown };
+  let body: { owner?: unknown; token?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -13,53 +14,39 @@ export async function POST(req: NextRequest) {
   }
 
   const owner = typeof body.owner === "string" ? body.owner.trim() : "";
-  const repo = typeof body.repo === "string" ? body.repo.trim() : "";
   const token = typeof body.token === "string" ? body.token.trim() : "";
-  if (!owner || !repo || !token) {
+  if (!owner || !token) {
     return NextResponse.json(
-      { ok: false, error: "owner, repo and token are all required" },
+      { ok: false, error: "owner and token are both required" },
       { status: 400 },
     );
   }
 
   try {
-    const res = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-      {
-        headers: {
-          authorization: `Bearer ${token}`,
-          accept: "application/vnd.github+json",
-        },
-        cache: "no-store",
-        signal: AbortSignal.timeout(8000),
+    const res = await fetch("https://api.github.com/user", {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
       },
-    );
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
     if (res.status === 401) {
       return NextResponse.json({
         ok: false,
         error: "rejected (401) — bad or expired token",
       });
     }
-    if (res.status === 404) {
-      return NextResponse.json({
-        ok: false,
-        error: "repo not found (404) — wrong owner/repo, or the token lacks access",
-      });
-    }
     if (!res.ok) {
-      return NextResponse.json({
-        ok: false,
-        error: `GitHub answered ${res.status}`,
-      });
+      return NextResponse.json({ ok: false, error: `GitHub answered ${res.status}` });
     }
-    const data = (await res.json()) as {
-      full_name?: string;
-      private?: boolean;
-    };
+    const data = (await res.json()) as { login?: string };
     return NextResponse.json({
       ok: true,
-      full_name: data.full_name ?? `${owner}/${repo}`,
-      private: data.private ?? false,
+      login: data.login ?? owner,
+      // Warn (but don't fail) when the token's account differs from the
+      // configured owner — PRs would be opened under the wrong account.
+      owner_matches: (data.login ?? "").toLowerCase() === owner.toLowerCase(),
     });
   } catch (err) {
     return NextResponse.json({

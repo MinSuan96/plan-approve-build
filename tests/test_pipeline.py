@@ -32,6 +32,7 @@ ISSUE = "Add rate limiting to /api/build"
 def _initial(issue: str = ISSUE) -> dict:
     return {
         "issue": issue,
+        "repo": "demo",  # workspace-relative; the mock workspace is /repo
         "plan": "",
         "gate": None,
         "feedback": None,
@@ -358,18 +359,53 @@ def test_default_config_graph_nodes():
 
 
 def test_test_stage_reports_access_info():
-    """The test stage runs its agent on the testing server and reports."""
+    """The test stage runs its agent in the issue's OWN worktree on the testing
+    server (already on the issue branch) and reports."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
     )
     g = build_graph(config=config, services=services)  # no checkpointer: plain invoke
-    result = g.invoke(_initial())
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)  # the dev stage would have pushed it
+    result = g.invoke(
+        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "t1"}}
+    )
     assert "localhost:8080" in result["test_output"]
     assert result["status"] == "done"
-    # The session ran on the testing server's repo directory.
+    # The session ran in the test worktree, not the main checkout.
     session = mock.sessions[result["sessions"]["t"]]
-    assert session["directory"] == "/repo"
+    assert result["test_worktree"] == "/wt/0"
+    assert session["directory"] == "/wt/0"
+
+
+def test_test_stage_without_issue_branch_errors():
+    """A test stage with no branch in state (no dev stage ran) fails loudly."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "t2"}})
+    assert result["status"] == "escalated"
+    assert "no issue branch" in result["stage_error"]["error"]
+
+
+def test_stage_without_repo_errors_actionably():
+    """No repo on the issue -> the first work stage escalates with an
+    actionable message (never a silent wrong-directory run)."""
+    services, mock, gh = mock_services()
+    g = build_graph(
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}]}
+        ),
+        services=services,
+    )
+    result = g.invoke(
+        {**_initial(), "repo": ""}, {"configurable": {"thread_id": "t3"}}
+    )
+    assert result["status"] == "escalated"
+    assert "issue has no repo" in result["stage_error"]["error"]
 
 
 # --------------------------------------------------------------------------
@@ -410,24 +446,42 @@ def test_services_load_from_store():
             (_ns(("pipeline", "servers")), "dev"): {
                 "url": "http://dev:4097",
                 "password": "pw",
-                "repo_directory": "/repo",
+                "workspace": "/work",
             },
             (_ns(("pipeline", "servers")), "test"): {"url": "http://test:4097"},
             (_ns(("pipeline", "github")), "config"): {
                 "owner": "octo",
-                "repo": "demo",
                 "token": "tok",
             },
         }
     )
     services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
     assert services.registry.get("dev").url == "http://dev:4097"
-    assert services.registry.get("dev").repo_directory == "/repo"
+    assert services.registry.get("dev").workspace == "/work"
     assert services.registry.get("test").url == "http://test:4097"
     assert services.github.owner == "octo"
+    assert services.github.token == "tok"
     # Unconfigured role -> actionable error.
     with pytest.raises(LookupError, match="no OpenCode server configured"):
         services.registry.get("production")
+
+
+def test_server_workspace_legacy_fallback():
+    """Older entries carry repo_directory; it still resolves as the workspace."""
+    from plan_approve_build.opencode.servers import ServerInfo
+
+    info = ServerInfo.from_value("dev", {"url": "http://x", "repo_directory": "C:\\old"})
+    assert info.workspace == "C:\\old"
+    new = ServerInfo.from_value("dev", {"url": "http://x", "workspace": "C:\\new"})
+    assert new.workspace == "C:\\new"
+
+
+def test_github_config_ignores_repo_key():
+    """The repo is an issue property now; a stray repo key is ignored."""
+    from plan_approve_build.opencode.services import GitHubConfig
+
+    cfg = GitHubConfig.from_value({"owner": "o", "repo": "stale", "token": "t"})
+    assert (cfg.owner, cfg.token) == ("o", "t")
 
 
 def test_services_empty_store():

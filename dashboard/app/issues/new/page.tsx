@@ -11,6 +11,7 @@ type EditorMode = "write" | "preview";
 const CONFIGS_NS = ["pipeline", "configs"];
 const META_NS = ["pipeline", "meta"];
 const PINS_NS = ["pipeline", "pins"];
+const SERVERS_NS = ["pipeline", "servers"];
 
 export default function NewIssuePage() {
   const router = useRouter();
@@ -18,6 +19,11 @@ export default function NewIssuePage() {
   const [issue, setIssue] = useState("");
   const [mode, setMode] = useState<EditorMode>("write");
   const [error, setError] = useState<string | null>(null);
+  // Repo picker: workspace-relative paths from the dev server's OpenCode
+  // projects (the repos the pipeline can work on). "" = not picked yet.
+  const [repos, setRepos] = useState<string[]>([]);
+  const [repo, setRepo] = useState("");
+  const [reposError, setReposError] = useState<string | null>(null);
   // Edit mode (?edit=<thread_id>): prefilled from the thread's state;
   // submitting restarts the pipeline with the edited issue (the thread is
   // paused at an escalation decision point).
@@ -38,6 +44,7 @@ export default function NewIssuePage() {
         const st = await res.json();
         setTitle(st.values?.title ?? "");
         setIssue(st.values?.issue ?? "");
+        setRepo(st.values?.repo ?? "");
         // Pre-select the thread's current config (pin name, else default).
         // Best-effort: a stale name degrades gracefully (the factory falls
         // through to the store default when a pinned name is missing).
@@ -57,6 +64,35 @@ export default function NewIssuePage() {
         setEditLoaded(true);
       }
     })();
+  }, []);
+
+  // Repo options: the dev server's OpenCode projects under its workspace.
+  // Best-effort — an unreachable server just leaves an empty picker (the
+  // backend fails loudly at run time if a repo is missing).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const items = await storeSearch(SERVERS_NS, 10);
+        const dev = items.find((i) => i.key === "dev");
+        const v = (dev?.value ?? {}) as { url?: string; password?: string; workspace?: string; repo_directory?: string };
+        if (!v.url) return;
+        const workspace = v.workspace ?? v.repo_directory ?? "";
+        const res = await fetch("/api/servers/projects", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ url: v.url, password: v.password ?? "", workspace }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { repos?: string[] };
+        if (!cancelled) setRepos(data.repos ?? []);
+      } catch (e) {
+        if (!cancelled) setReposError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Pipeline config choice: "" = follow the store default at run time,
@@ -93,6 +129,10 @@ export default function NewIssuePage() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!issue.trim()) return; // `required` blocks empty natively; belt & braces
+    if (repos.length > 0 && !repo) {
+      setError("Pick a repo for this issue.");
+      return;
+    }
     if (submittingRef.current) return;
     submittingRef.current = true;
     setError(null);
@@ -129,6 +169,7 @@ export default function NewIssuePage() {
                   action: "restart",
                   issue: issue.trim(),
                   title: title.trim() || undefined,
+                  repo: repo || undefined,
                 },
               },
             }),
@@ -142,7 +183,11 @@ export default function NewIssuePage() {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
-              values: { issue: issue.trim(), title: title.trim() || undefined },
+              values: {
+                issue: issue.trim(),
+                title: title.trim() || undefined,
+                repo: repo || undefined,
+              },
             }),
           });
           if (!uRes.ok)
@@ -181,6 +226,7 @@ export default function NewIssuePage() {
           input: {
             title: title.trim(),
             issue: issue.trim(),
+            repo: repo || undefined,
             plan: "",
             gate: null,
             feedback: null,
@@ -262,6 +308,41 @@ export default function NewIssuePage() {
           required
           className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-base outline-none focus:border-accent"
         />
+      </div>
+
+      <div>
+        <label htmlFor="issue-repo" className="mb-1 block text-sm font-medium">
+          Repo{" "}
+          {repos.length > 0 && (
+            <span className="text-danger" aria-hidden="true">
+              *
+            </span>
+          )}
+        </label>
+        <select
+          id="issue-repo"
+          name="repo"
+          value={repo}
+          onChange={(e) => setRepo(e.target.value)}
+          className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+        >
+          <option value="">
+            {repos.length > 0 ? "Pick a repo…" : "No repos loaded"}
+          </option>
+          {repos.map((r) => (
+            <option key={r} value={r}>
+              {r}
+            </option>
+          ))}
+          {repo !== "" && !repos.includes(repo) && (
+            <option value={repo}>{repo}</option>
+          )}
+        </select>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Repos the dev server knows (OpenCode projects under its workspace). The
+          GitHub repo name is the folder name.
+          {reposError && <span className="text-danger"> · {reposError}</span>}
+        </p>
       </div>
 
       <div>
