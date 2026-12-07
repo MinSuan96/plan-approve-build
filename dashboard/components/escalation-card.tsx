@@ -20,6 +20,8 @@ interface EscalationCardProps {
     issue?: string;
     round?: number;
   };
+  /** The model currently in use — shown as the picker's default option. */
+  currentModel?: string;
   onDecide: (decision: {
     action: EscalationAction;
     issue?: string;
@@ -66,7 +68,7 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
  * thread page calls no model APIs), like the repo picker. Cancel gets its own
  * confirm step — no nested modals.
  */
-export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: EscalationCardProps) {
+export function EscalationCard({ interruptId, payload, currentModel, onDecide, onEditIssue }: EscalationCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -140,7 +142,13 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
           >
             Model for the retry
           </label>
-          <CuratedModelSelect id="esc-model" value={model} onChange={setModel} disabled={busy} />
+          <CuratedModelSelect
+            id="esc-model"
+            value={model}
+            onChange={setModel}
+            disabled={busy}
+            currentModel={currentModel}
+          />
           <p className="mt-1 text-xs text-muted-foreground">
             Applied to the agent stages of this issue&apos;s config (continue &amp;
             restart); the retried session is recreated on it.

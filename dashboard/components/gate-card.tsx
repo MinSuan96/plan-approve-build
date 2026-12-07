@@ -23,6 +23,8 @@ export type GateAction =
 interface GateCardProps {
   interruptId: string;
   payload: InterruptPayload;
+  /** The model currently in use — shown as the picker's default option. */
+  currentModel?: string;
   /** `model` (a curated provider/model-id) rewrites the issue's pinned config
    * before the decision resumes — the next agent stages run on it. */
   onDecide: (decision: {
@@ -44,7 +46,7 @@ interface GateCardProps {
  *
  * The heading names the stage the gate reviews (``after``), not the gate id.
  */
-export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
+export function GateCard({ interruptId, payload, currentModel, onDecide }: GateCardProps) {
   const [note, setNote] = useState("");
   const [model, setModel] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -115,7 +117,13 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
           <label htmlFor="gate-model" className="mb-1 block text-xs font-medium text-muted-foreground">
             Model for the next stages
           </label>
-          <CuratedModelSelect id="gate-model" value={model} onChange={setModel} disabled={busy} />
+          <CuratedModelSelect
+            id="gate-model"
+            value={model}
+            onChange={setModel}
+            disabled={busy}
+            currentModel={currentModel}
+          />
           <p className="mt-1 text-xs text-muted-foreground">
             Optional: rewrites this issue&apos;s config — the agent stages that
             run after this gate use it (sessions recreate on a new model).

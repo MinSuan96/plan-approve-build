@@ -435,9 +435,7 @@ export default function NewIssuePage() {
             id="model-choice"
             value={modelChoice}
             onChange={setModelChoice}
-            defaultLabel={
-              currentModel ? `${currentModel} (current)` : "Server default (current)"
-            }
+            currentModel={currentModel ?? undefined}
           />
           <p className="mt-1 text-xs text-muted-foreground">
             Models curated in Settings → Issue model picker. The default is the

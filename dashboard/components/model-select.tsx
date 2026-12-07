@@ -48,26 +48,29 @@ interface CuratedModelSelectProps {
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
-  /** Label for the empty ("no override") option. Defaults to "Keep current
-   * config" (thread pages); the create-issue page passes the model currently
-   * in use instead. */
-  defaultLabel?: string;
+  /** The model currently in use. Shown as the default option
+   * ("provider/model-id (current)") and filtered out of the curated list so
+   * it never appears twice. Unset -> the default option reads "Keep current
+   * config" and the curated list is shown as-is. */
+  currentModel?: string;
 }
 
 /**
- * Model picker: the model currently in effect (``defaultLabel``, value "")
- * plus the models curated in Settings (a plain store read — no API call). An
- * empty curated list offers only the default, with a hint to curate in
- * Settings.
+ * Model picker: the model currently in effect (``currentModel``, value "")
+ * plus the models curated in Settings (a plain store read — no API call). The
+ * current model is filtered out of the curated list (the default option already
+ * represents it). An empty curated list offers only the default, with a hint
+ * to curate in Settings.
  */
 export function CuratedModelSelect({
   id,
   value,
   onChange,
   disabled,
-  defaultLabel,
+  currentModel,
 }: CuratedModelSelectProps) {
   const { models, loaded } = useCuratedModels();
+  const curated = currentModel ? models.filter((m) => m !== currentModel) : models;
   return (
     <div>
       <select
@@ -77,16 +80,22 @@ export function CuratedModelSelect({
         disabled={disabled}
         className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 font-mono text-xs focus:border-accent focus:outline-none disabled:opacity-60"
       >
-        <option value="">{loaded ? (defaultLabel ?? "Keep current config") : "Loading…"}</option>
-        {models.map((m) => (
+        <option value="">
+          {loaded
+            ? currentModel
+              ? `${currentModel} (current)`
+              : "Keep current config"
+            : "Loading…"}
+        </option>
+        {curated.map((m) => (
           <option key={m} value={m}>
             {m}
           </option>
         ))}
       </select>
-      {loaded && models.length === 0 && (
+      {loaded && curated.length === 0 && (
         <p className="mt-1 text-xs text-muted-foreground">
-          No models curated yet — pick some in Settings → Issue model picker.
+          No other models curated — pick some in Settings → Issue model picker.
         </p>
       )}
     </div>

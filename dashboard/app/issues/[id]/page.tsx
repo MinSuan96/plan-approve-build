@@ -69,6 +69,10 @@ export default function ThreadDetailPage() {
   const [configName, setConfigName] = useState<string | null>(null);
   // GitHub owner (commits link on the implement panel).
   const [ghOwner, setGhOwner] = useState<string | null>(null);
+  // The model currently in use for this issue (the pinned config's agent-stage
+  // override, else the store default) — drives the gate/escalation model
+  // pickers so they show the current model, not a generic label.
+  const [currentModel, setCurrentModel] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actingRef = useRef(false);
 
@@ -161,6 +165,23 @@ export default function ThreadDetailPage() {
         if (!cancelled) {
           setStages(cfg?.stages ?? null);
           setConfigName(label);
+        }
+
+        // The model in use: the pinned config's agent-stage override, else the
+        // store default (pipeline/meta -> default_model). Same store read.
+        const pinModel = cfg?.stages
+          ?.find((s) => AGENT_STAGE_KINDS.has(s.kind) && s.work?.model)?.work?.model;
+        const storeDefault = (
+          items.find(
+            (i) => i.namespace.includes("meta") && i.key === "default_model",
+          )?.value as { model?: string } | undefined
+        )?.model;
+        if (!cancelled) {
+          setCurrentModel(
+            (typeof pinModel === "string" && pinModel.trim()) ||
+              (typeof storeDefault === "string" && storeDefault.trim()) ||
+              null,
+          );
         }
 
         // The GitHub owner (commits link) rides along on the same store read.
@@ -462,6 +483,7 @@ export default function ThreadDetailPage() {
               issue?: string;
               round?: number;
             }}
+            currentModel={currentModel ?? undefined}
             onDecide={decide}
             onEditIssue={() => router.push(`/issues/new?edit=${threadId}`)}
           />
@@ -657,6 +679,7 @@ export default function ThreadDetailPage() {
                         release?: boolean;
                       }
                     }
+                    currentModel={currentModel ?? undefined}
                     onDecide={decide}
                   />
                 ) : values.gate ? (
