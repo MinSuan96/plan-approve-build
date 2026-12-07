@@ -505,7 +505,7 @@ export default function ThreadDetailPage() {
                       Latest CI output
                       {(values.verify_output ?? "").startsWith("…")
                         ? " (truncated — last 20,000 chars)"
-                        : " (complete)"}
+                        : ""}
                       :
                     </p>
                     <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
@@ -559,7 +559,7 @@ export default function ThreadDetailPage() {
                       Deploy output
                       {(values.deploy_output ?? "").startsWith("…")
                         ? " (truncated — last 20,000 chars)"
-                        : " (complete)"}
+                        : ""}
                       :
                     </p>
                     <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
@@ -630,9 +630,11 @@ interface FullOutputItem {
 }
 
 /**
- * "View full output" for shell stages: the graph state only keeps the
- * truncated tail (checkpoints stay small); the FULL output lives in a store
- * side item the node wrote (pipeline/outputs/<thread_id> -> <stage_id>).
+ * Full command output for shell stages: a native disclosure (arrow-right
+ * collapsed / arrow-down expanded — same interaction as the node panels),
+ * lazy-loading the store side item on first expand. The graph state keeps
+ * only the truncated tail (checkpoints stay small); the FULL output lives in
+ * ``pipeline/outputs/<thread_id>`` -> ``<stage_id>``.
  */
 function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: string }) {
   const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
@@ -659,55 +661,43 @@ function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: s
     }
   }
 
-  if (status === "idle") {
-    return (
-      <button
-        type="button"
-        onClick={() => void load()}
-        className="mt-2 rounded border border-border-strong px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
-      >
-        View full output
-      </button>
-    );
-  }
-  if (status === "loading") {
-    return <p className="mt-2 text-xs text-muted-foreground">Loading full output…</p>;
-  }
-  if (status === "error") {
-    return (
-      <p role="alert" className="mt-2 text-xs text-danger">
-        {error}
-      </p>
-    );
-  }
-  if (status === "missing") {
-    return (
-      <p className="mt-2 text-xs text-muted-foreground">
-        Full output not available for this run.
-      </p>
-    );
-  }
   return (
-    <div className="mt-2 space-y-1">
-      <p className="flex items-center gap-2 text-xs text-muted-foreground">
-        <span>
-          {item?.command ? `${item.command} — ` : ""}
-          {item?.chars.toLocaleString()} chars
-          {item?.truncated ? " (capped at 2MB)" : ""}, exit {item?.exit} — everything
-          the command printed
-        </span>
-        <button
-          type="button"
-          onClick={() => setStatus("idle")}
-          className="text-accent underline underline-offset-2"
-        >
-          hide
-        </button>
-      </p>
-      <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted px-3 py-2 text-xs">
-        {item?.output}
-      </pre>
-    </div>
+    <details
+      className="mt-2"
+      onToggle={(e) => {
+        // Lazy-load on first expand; collapsing again keeps what we have.
+        if ((e.currentTarget as HTMLDetailsElement).open && status === "idle") {
+          void load();
+        }
+      }}
+    >
+      <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+        Full output
+        {item
+          ? ` — ${item.command ? `${item.command} — ` : ""}${item.chars.toLocaleString()} chars, exit ${item.exit}${item.truncated ? " (capped at 2MB)" : ""}`
+          : ""}
+      </summary>
+      <div className="mt-1">
+        {status === "loading" && (
+          <p className="text-xs text-muted-foreground">Loading full output…</p>
+        )}
+        {status === "error" && (
+          <p role="alert" className="text-xs text-danger">
+            {error}
+          </p>
+        )}
+        {status === "missing" && (
+          <p className="text-xs text-muted-foreground">
+            Full output not available for this run.
+          </p>
+        )}
+        {status === "loaded" && item && (
+          <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted px-3 py-2 text-xs">
+            {item.output}
+          </pre>
+        )}
+      </div>
+    </details>
   );
 }
 
