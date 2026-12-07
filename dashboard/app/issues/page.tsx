@@ -28,9 +28,9 @@ function IssueLabel({ values }: { values?: { title?: string; issue?: string } })
   return <>{text}</>;
 }
 
-// "Needs your attention" dismissals: per-browser, keyed by thread id with the
-// status at dismissal time. A dismissal auto-releases when the thread's status
-// changes (something happened with it since), so nothing stays hidden forever.
+// "Needs your attention" dismissals: per-browser, keyed by thread id. A
+// dismissed item is not shown in the attention section anymore (it stays
+// visible in the all-threads table below).
 const DISMISS_KEY = "pab_attention_dismissed";
 
 type DismissMap = Record<string, string>;
@@ -83,7 +83,6 @@ export default function IssuesPage() {
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
   const [dismissed, setDismissed] = useState<DismissMap>({});
-  const [showDismissed, setShowDismissed] = useState(false);
   // List filters: free-text title search + status. Live client-side (the
   // rows are already loaded) — no form submission involved.
   const [search, setSearch] = useState("");
@@ -100,19 +99,6 @@ export default function IssuesPage() {
         localStorage.setItem(DISMISS_KEY, JSON.stringify(next));
       } catch {
         /* storage blocked — dismissal stays in-memory for this session */
-      }
-      return next;
-    });
-  }
-
-  function undismiss(threadId: string) {
-    setDismissed((prev) => {
-      const next = { ...prev };
-      delete next[threadId];
-      try {
-        localStorage.setItem(DISMISS_KEY, JSON.stringify(next));
-      } catch {
-        /* storage blocked — in-memory only */
       }
       return next;
     });
@@ -160,18 +146,16 @@ export default function IssuesPage() {
     }
   }
 
+  // Needs attention: active (waiting / escalated / interrupted) and not
+  // dismissed. A dismissal is final — the item stays out of this section
+  // (it remains visible in the all-threads table below).
   const attention = (rows ?? []).filter((r) => {
     const st = rowStatus(r);
     const active = st === "awaiting_gate" || st === "escalated" || r.interrupted;
     if (!active) return false;
-    const dismissedAt = dismissed[r.thread_id];
-    if (dismissedAt === undefined) return true; // never dismissed
-    if (dismissedAt !== st) return true; // status changed since — show again
-    return showDismissed;
+    if (dismissed[r.thread_id] !== undefined) return false;
+    return true;
   });
-  const dismissedCount = (rows ?? []).filter(
-    (r) => dismissed[r.thread_id] !== undefined && dismissed[r.thread_id] === rowStatus(r),
-  ).length;
 
   const filterActive = search.trim() !== "" || statusFilter !== "all";
   const filtered = (rows ?? []).filter((r) => {
@@ -215,57 +199,35 @@ export default function IssuesPage() {
           <h2 id="attention-heading" className="text-sm font-semibold text-warning">
             Needs your attention ({attention.length})
           </h2>
-          {attention.map((r) => {
-            const st = rowStatus(r);
-            // Currently dismissed (and visible only because showDismissed is
-            // on)? Then the X restores it instead of re-dismissing — a no-op
-            // button here was the bug.
-            const isDismissed = dismissed[r.thread_id] === st;
-            return (
-              <div key={r.thread_id} className="entry-rise relative">
-                <Link
-                  href={`/issues/${r.thread_id}`}
-                  className="block rounded-lg border border-warning/40 bg-warning/5 px-4 py-3 hover:border-warning"
-                >
-                  <div className="flex items-center justify-between gap-3 pe-6">
-                    <span className="truncate font-mono text-xs text-muted-foreground">
-                      {r.thread_id}
-                    </span>
-                    <StatusBadge status={st} />
-                  </div>
-                  {r.values?.issue && (
-                    <p className="mt-1 truncate text-sm">
-                      <IssueLabel values={r.values} />
-                    </p>
-                  )}
-                </Link>
-                <button
-                  type="button"
-                  onClick={() =>
-                    isDismissed ? undismiss(r.thread_id) : dismiss(r.thread_id, st)
-                  }
-                  aria-label={
-                    isDismissed
-                      ? `Restore ${labelOf(r.values)} to needs-attention`
-                      : `Dismiss ${labelOf(r.values)} from needs-attention`
-                  }
-                  title={isDismissed ? "Restore to needs-attention" : "Dismiss from needs-attention"}
-                  className="absolute end-2 top-2 rounded p-1 text-muted-foreground hover:text-foreground"
-                >
-                  <IconX size={12} />
-                </button>
-              </div>
-            );
-          })}
-          {dismissedCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowDismissed((v) => !v)}
-              className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-            >
-              {showDismissed ? "Hide dismissed" : `Show dismissed (${dismissedCount})`}
-            </button>
-          )}
+          {attention.map((r) => (
+            <div key={r.thread_id} className="entry-rise relative">
+              <Link
+                href={`/issues/${r.thread_id}`}
+                className="block rounded-lg border border-warning/40 bg-warning/5 px-4 py-3 hover:border-warning"
+              >
+                <div className="flex items-center justify-between gap-3 pe-6">
+                  <span className="truncate font-mono text-xs text-muted-foreground">
+                    {r.thread_id}
+                  </span>
+                  <StatusBadge status={rowStatus(r)} />
+                </div>
+                {r.values?.issue && (
+                  <p className="mt-1 truncate text-sm">
+                    <IssueLabel values={r.values} />
+                  </p>
+                )}
+              </Link>
+              <button
+                type="button"
+                onClick={() => dismiss(r.thread_id, rowStatus(r))}
+                aria-label={`Dismiss ${labelOf(r.values)} from needs-attention`}
+                title="Dismiss from needs-attention"
+                className="absolute end-2 top-2 rounded p-1 text-muted-foreground hover:text-foreground"
+              >
+                <IconX size={12} />
+              </button>
+            </div>
+          ))}
         </section>
       )}
 
