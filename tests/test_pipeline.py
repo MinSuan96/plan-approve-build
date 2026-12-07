@@ -408,6 +408,66 @@ def test_stage_without_repo_errors_actionably():
     assert "issue has no repo" in result["stage_error"]["error"]
 
 
+def test_uncloned_repo_is_cloned_then_shell_worktree():
+    """A picked repo that isn't in the workspace yet gets cloned on the first
+    work stage; its worktree is a plain git worktree under <workspace>/.worktrees
+    (no OpenCode project registration needed for fresh clones)."""
+    services, mock, gh = mock_services()
+    existing = {"/repo/demo"}  # directories that "exist" on the server
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git rev-parse --is-inside-work-tree"):
+            if cwd not in existing:
+                raise RuntimeError("failed to spawn: directory missing")
+            return (0, "true")
+        if c.startswith("git clone"):
+            target = c.split('"')[-2]  # git clone "<url>" "<dir>"
+            existing.add(target)
+            return (0, "")
+        if c.startswith("git worktree list --porcelain"):
+            return (0, "")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    g = build_graph(
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}]}
+        ),
+        services=services,
+    )
+    result = g.invoke(
+        {**_initial(), "repo": "fresh"}, {"configurable": {"thread_id": "clone"}}
+    )
+    assert result["status"] == "awaiting_gate"
+    assert result["worktree"].startswith("/repo/.worktrees/fresh--issue-")
+    assert any("git clone" in s["command"] for s in mock.shells.values())
+
+
+def test_plain_folder_in_workspace_errors():
+    """A workspace entry that exists but isn't a git repo fails loudly."""
+    services, mock, gh = mock_services()
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git rev-parse --is-inside-work-tree"):
+            return (128, "fatal: not a git repository")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    g = build_graph(
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}]}
+        ),
+        services=services,
+    )
+    result = g.invoke(
+        {**_initial(), "repo": "fresh"}, {"configurable": {"thread_id": "plain"}}
+    )
+    assert result["status"] == "escalated"
+    assert "not a git repository" in result["stage_error"]["error"]
+
+
 # --------------------------------------------------------------------------
 # Services loading
 # --------------------------------------------------------------------------

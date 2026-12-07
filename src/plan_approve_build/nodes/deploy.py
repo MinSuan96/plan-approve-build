@@ -10,7 +10,12 @@ from __future__ import annotations
 
 from langchain_core.runnables import RunnableLambda
 
-from plan_approve_build.nodes.agents import effective_timeout, repo_dir, tail, work_node
+from plan_approve_build.nodes.agents import (
+    effective_timeout,
+    ensure_checkout,
+    tail,
+    work_node,
+)
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.nodes.prompts import DEPLOY_PLACEHOLDER
 from plan_approve_build.pipeline_schema import WorkSettings
@@ -31,7 +36,7 @@ def make_deploy_node(
         client = services.client_for(role)
 
         command = work.command or DEPLOY_PLACEHOLDER
-        cwd = work.cwd or repo_dir(services, role, state)
+        cwd = work.cwd or ensure_checkout(services, role, state)
         exit_code, output = client.run_shell_command(
             command,
             cwd=cwd,

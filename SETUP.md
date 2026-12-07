@@ -213,17 +213,24 @@ with the server password). The stage kind fixes the server role:
 `deploy` → its configured target (`work.server`, default production).
 
 - **Repo per issue**: servers carry a **workspace** (folder of repos), not a
-  repo. The new-issue page's repo picker (the dev server's OpenCode projects
-  under the workspace) sets `state.repo`; every node resolves its repo dir as
-  `workspace + state.repo` for its role's server, and the GitHub repo name is
-  the repo path's basename. A run without a repo fails loudly at the first
-  work stage.
+  repo. The new-issue page's repo picker lists **your GitHub repos**
+  (`GET /user/repos`) joined with the workspace's local checkouts (cloned ones
+  marked as such); picking a not-yet-cloned repo **clones it into the
+  workspace** (`workspace/<name>`) at the first work stage that needs it, using
+  the GitHub token from settings. `state.repo` is the workspace-relative path;
+  every node resolves its repo dir as `workspace + state.repo`, and the GitHub
+  repo name is the repo path's basename. A run without a repo fails loudly at
+  the first work stage.
 - **Worktrees**: the first dev stage creates the issue's branch
   (`issue/<slug-from-title>`, thread-suffixed on collision) and its worktree
   on the dev server; every dev stage reuses them, and the branch is pushed
   best-effort. The **test stage gets its own worktree on the testing server**
   (fetched from origin, already on the issue branch) so two issues on the same
   repo never share a checkout; the agent boots from it on a free port.
+  Fresh clones have no OpenCode project registration (there is no register
+  API), so their worktrees are plain `git worktree add` under
+  `<workspace>/.worktrees/` — sessions don't need registration, only the
+  worktree API does.
 - **Sessions**: each stage creates a fresh OpenCode session on its first run
   and resumes the SAME session on every retry (round 2+ appends the
   feedback/error/findings as a new prompt). Session ids live in

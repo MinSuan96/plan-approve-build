@@ -8,10 +8,21 @@ import { storePut, storeSearch } from "@/lib/store";
 
 type EditorMode = "write" | "preview";
 
+interface RepoEntry {
+  /** repo name (display) */
+  name: string;
+  /** workspace-relative path (the value; clone target for new repos) */
+  rel: string;
+  private: boolean;
+  /** already checked out in the workspace */
+  cloned: boolean;
+}
+
 const CONFIGS_NS = ["pipeline", "configs"];
 const META_NS = ["pipeline", "meta"];
 const PINS_NS = ["pipeline", "pins"];
 const SERVERS_NS = ["pipeline", "servers"];
+const GITHUB_NS = ["pipeline", "github"];
 
 export default function NewIssuePage() {
   const router = useRouter();
@@ -19,9 +30,10 @@ export default function NewIssuePage() {
   const [issue, setIssue] = useState("");
   const [mode, setMode] = useState<EditorMode>("write");
   const [error, setError] = useState<string | null>(null);
-  // Repo picker: workspace-relative paths from the dev server's OpenCode
-  // projects (the repos the pipeline can work on). "" = not picked yet.
-  const [repos, setRepos] = useState<string[]>([]);
+  // Repo picker: GitHub's "my repos" list (GET /user/repos) joined with the
+  // workspace's local OpenCode projects — entries are marked cloned or
+  // "not cloned — will clone on first run". Value = workspace-relative path.
+  const [repoEntries, setRepoEntries] = useState<RepoEntry[]>([]);
   const [repo, setRepo] = useState("");
   const [reposError, setReposError] = useState<string | null>(null);
   // Edit mode (?edit=<thread_id>): prefilled from the thread's state;
@@ -66,26 +78,78 @@ export default function NewIssuePage() {
     })();
   }, []);
 
-  // Repo options: the dev server's OpenCode projects under its workspace.
-  // Best-effort — an unreachable server just leaves an empty picker (the
-  // backend fails loudly at run time if a repo is missing).
+  // Repo options: GitHub's "my repos" list joined with the workspace's local
+  // OpenCode projects. Best-effort — an unreachable source just shrinks the
+  // picker (the backend fails loudly at run time if a repo is missing).
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const items = await storeSearch(SERVERS_NS, 10);
-        const dev = items.find((i) => i.key === "dev");
-        const v = (dev?.value ?? {}) as { url?: string; password?: string; workspace?: string; repo_directory?: string };
-        if (!v.url) return;
-        const workspace = v.workspace ?? v.repo_directory ?? "";
-        const res = await fetch("/api/servers/projects", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ url: v.url, password: v.password ?? "", workspace }),
-        });
-        if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { repos?: string[] };
-        if (!cancelled) setRepos(data.repos ?? []);
+        const [serverItems, ghItems] = await Promise.all([
+          storeSearch(SERVERS_NS, 10),
+          storeSearch(GITHUB_NS, 5),
+        ]);
+        if (cancelled) return;
+
+        // Local checkouts: dev server's OpenCode projects under the workspace.
+        const localRels: string[] = [];
+        const dev = serverItems.find((i) => i.key === "dev");
+        const v = (dev?.value ?? {}) as {
+          url?: string;
+          password?: string;
+          workspace?: string;
+          repo_directory?: string;
+        };
+        if (v.url) {
+          const workspace = v.workspace ?? v.repo_directory ?? "";
+          const res = await fetch("/api/servers/projects", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ url: v.url, password: v.password ?? "", workspace }),
+          });
+          if (res.ok && !cancelled) {
+            const data = (await res.json()) as { repos?: string[] };
+            localRels.push(...(data.repos ?? []));
+          }
+        }
+
+        // GitHub's repo list (all repos the token's account owns).
+        const token = ((ghItems.find((i) => i.key === "config")?.value ?? {}) as {
+          token?: string;
+        }).token;
+        const ghRepos: { name: string; private: boolean }[] = [];
+        if (token) {
+          const res = await fetch("/api/github/repos", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token }),
+          });
+          if (res.ok && !cancelled) {
+            const data = (await res.json()) as { repos?: { name: string; private: boolean }[] };
+            ghRepos.push(...(data.repos ?? []));
+          } else if (!cancelled) {
+            setReposError(`repo list unavailable: ${(await res.text()).slice(0, 120)}`);
+          }
+        }
+
+        // Merge: local checkouts keep their relative path; GitHub-only repos
+        // get their bare name as the clone target (workspace/<name>).
+        const byName = new Map<string, RepoEntry>();
+        const basename = (rel: string) => rel.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? rel;
+        for (const rel of localRels) {
+          byName.set(basename(rel), { name: basename(rel), rel, private: false, cloned: true });
+        }
+        for (const r of ghRepos) {
+          const existing = byName.get(r.name);
+          if (existing) {
+            existing.private = r.private;
+          } else {
+            byName.set(r.name, { name: r.name, rel: r.name, private: r.private, cloned: false });
+          }
+        }
+        if (!cancelled) {
+          setRepoEntries([...byName.values()].sort((a, b) => a.name.localeCompare(b.name)));
+        }
       } catch (e) {
         if (!cancelled) setReposError(String(e));
       }
@@ -129,7 +193,7 @@ export default function NewIssuePage() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!issue.trim()) return; // `required` blocks empty natively; belt & braces
-    if (repos.length > 0 && !repo) {
+    if (repoEntries.length > 0 && !repo) {
       setError("Pick a repo for this issue.");
       return;
     }
@@ -313,7 +377,7 @@ export default function NewIssuePage() {
       <div>
         <label htmlFor="issue-repo" className="mb-1 block text-sm font-medium">
           Repo{" "}
-          {repos.length > 0 && (
+          {repoEntries.length > 0 && (
             <span className="text-danger" aria-hidden="true">
               *
             </span>
@@ -327,20 +391,24 @@ export default function NewIssuePage() {
           className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
         >
           <option value="">
-            {repos.length > 0 ? "Pick a repo…" : "No repos loaded"}
+            {repoEntries.length > 0 ? "Pick a repo…" : "No repos loaded"}
           </option>
-          {repos.map((r) => (
-            <option key={r} value={r}>
-              {r}
+          {repoEntries.map((entry) => (
+            <option key={entry.rel} value={entry.rel}>
+              {entry.name}
+              {entry.private ? " · private" : ""}
+              {entry.cloned ? "" : " · not cloned — will clone on first run"}
             </option>
           ))}
-          {repo !== "" && !repos.includes(repo) && (
-            <option value={repo}>{repo}</option>
+          {repo !== "" && !repoEntries.some((e) => e.rel === repo) && (
+            <option value={repo}>
+              {repo.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? repo}
+            </option>
           )}
         </select>
         <p className="mt-1 text-xs text-muted-foreground">
-          Repos the dev server knows (OpenCode projects under its workspace). The
-          GitHub repo name is the folder name.
+          Your GitHub repos — cloned ones show their workspace path; others are
+          cloned into the workspace on the first run.
           {reposError && <span className="text-danger"> · {reposError}</span>}
         </p>
       </div>

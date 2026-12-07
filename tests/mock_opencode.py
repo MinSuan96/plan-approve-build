@@ -69,6 +69,8 @@ class MockOpenCode:
                     name = name[len("origin/"):]
                 return (0, "") if name in self.remote_branches else (1, "")
             return (1, "")
+        if cmd.startswith("git rev-parse --is-inside-work-tree"):
+            return (0, "true")
         if cmd.startswith("git rev-parse"):
             ref = cmd.split()[-1]
             return (0, ref) if ref in self.base_branches else (1, "")

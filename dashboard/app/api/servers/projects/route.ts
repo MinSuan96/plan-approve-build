@@ -53,7 +53,11 @@ export async function POST(req: NextRequest) {
     const repos: string[] = [];
     for (const item of items) {
       if (typeof item !== "object" || item === null) continue;
-      const canonical = (item as { canonical?: unknown }).canonical;
+      const rec = item as { canonical?: unknown; vcs?: unknown };
+      // Only git checkouts: the project list tags git repos with vcs:"git";
+      // plain folders (no vcs key) are not repos the pipeline can work on.
+      if (rec.vcs !== "git") continue;
+      const canonical = rec.canonical;
       if (typeof canonical !== "string" || !canonical.trim()) continue;
       if (!workspace) {
         // No workspace filter: offer the project path itself.

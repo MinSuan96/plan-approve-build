@@ -177,6 +177,85 @@ def repo_name(state: PipelineState) -> str:
     return repo.split("/")[-1]
 
 
+def _is_git_repo(client: Any, directory: str) -> bool | None:
+    """``True`` (git repo), ``False`` (exists, not a repo), ``None`` (the
+    directory is missing — spawning a shell there fails on the server)."""
+    try:
+        code, out = client.run_shell_command(
+            "git rev-parse --is-inside-work-tree", cwd=directory
+        )
+    except Exception:  # noqa: BLE001 - spawn failure == directory missing
+        return None
+    return code == 0 and (out or "").strip().lower() == "true"
+
+
+def ensure_checkout(services: Any, role: str, state: PipelineState) -> str:
+    """The issue's repo checkout on a server role's workspace — cloning it
+    from GitHub when it isn't there yet (token from ``pipeline/github``).
+
+    The picker lists GitHub repos; a picked repo may not exist on the server
+    yet, so the first stage that needs it clones it into ``workspace + repo``.
+    """
+    directory = repo_dir(services, role, state)
+    client = services.client_for(role)
+    present = _is_git_repo(client, directory)
+    if present is True:
+        return directory
+    if present is False:
+        raise RuntimeError(
+            f"'{directory}' exists but is not a git repository — pick a repo, "
+            f"not a plain folder"
+        )
+    if services.github is None:
+        raise RuntimeError(
+            f"repo '{(state.get('repo') or '').strip()}' is not in the {role} "
+            f"server's workspace and pipeline/github is not configured — "
+            f"clone it manually or configure the GitHub settings"
+        )
+    name = repo_name(state)
+    url = (
+        f"https://x-access-token:{services.github.token}"
+        f"@github.com/{services.github.owner}/{name}.git"
+    )
+    code, out = client.run_shell_command(f'git clone "{url}" "{directory}"')
+    if code != 0:
+        raise RuntimeError(f"git clone of {name} failed (exit {code}): {tail(out, 400)}")
+    if _is_git_repo(client, directory) is not True:
+        raise RuntimeError(
+            f"clone of {name} produced no usable git repo at {directory}"
+        )
+    return directory
+
+
+def _shell_worktree(client: Any, repo_dir: str, branch: str, workspace: str) -> str:
+    """Worktree for a checkout with no OpenCode project registration (a fresh
+    clone): plain ``git worktree add`` under ``<workspace>/.worktrees/``.
+    Sessions don't need project registration — only the worktree API does."""
+    # Reuse an existing worktree for this branch, if one is already there.
+    code, out = client.run_shell_command("git worktree list --porcelain", cwd=repo_dir)
+    if code == 0:
+        current: str | None = None
+        for line in (out or "").splitlines():
+            if line.startswith("worktree "):
+                current = line[len("worktree ") :].strip()
+            elif line.startswith("branch ") and current:
+                ref = line[len("branch ") :].strip()
+                if ref == f"refs/heads/{branch}":
+                    return current
+                current = None
+    name = repo_dir.replace("\\", "/").rstrip("/").split("/")[-1]
+    slug = branch.replace("/", "-")
+    target = _join_path(_join_path(workspace, ".worktrees"), f"{name}--{slug}")
+    code, out = client.run_shell_command(
+        f'git worktree add "{target}" "{branch}"', cwd=repo_dir
+    )
+    if code != 0:
+        raise RuntimeError(
+            f"git worktree add failed (exit {code}): {tail(out, 400)}"
+        )
+    return target
+
+
 def _issue_branch(client: Any, repo_dir: str, title: str, issue: str, thread_id: str) -> str:
     slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
     candidates = [f"issue/{slug}"]
@@ -230,14 +309,9 @@ def ensure_worktree(
         return {}
     if services is None:
         raise RuntimeError("OpenCode services not configured — cannot set up the issue worktree")
-    directory = repo_dir(services, role, state)
+    directory = ensure_checkout(services, role, state)
     client = services.client_for(role)
     project = client.find_project(directory)
-    if project is None:
-        raise RuntimeError(
-            f"repo '{directory}' is not registered on the {role} server "
-            f"(run opencode in it once so the server picks it up)"
-        )
 
     branch = state.get("branch")
     if dev:
@@ -261,10 +335,23 @@ def ensure_worktree(
         if not _branch_exists(client, directory, branch):
             client.run_shell_command(f"git branch {branch} origin/{branch}", cwd=directory)
 
-    worktree = _find_worktree(client, project["id"], directory, branch)
-    if worktree is None:
-        worktree = client.create_worktree(project["id"], branch=branch)
+    if project is not None:
+        worktree = _find_worktree(client, project["id"], directory, branch)
+        if worktree is None:
+            worktree = client.create_worktree(project["id"], branch=branch)
+    else:
+        # Fresh clone: no OpenCode project registration — plain git worktree.
+        worktree = _shell_worktree(client, directory, branch, _workspace_of(services, role))
     return {"branch": branch, ("worktree" if dev else "test_worktree"): worktree}
+
+
+def _workspace_of(services: Any, role: str) -> str:
+    info = services.registry.get(role)
+    if not info.workspace:
+        raise RuntimeError(
+            f"{role} server has no workspace configured (pipeline/servers -> {role})"
+        )
+    return info.workspace
 
 
 # -- agent runs ---------------------------------------------------------------------
