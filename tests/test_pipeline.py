@@ -520,7 +520,7 @@ def test_repo_name_resolves_to_nested_existing_checkout():
 
 
 class FakeStore:
-    """Minimal BaseStore stand-in: aget/aput over an in-memory dict."""
+    """Minimal BaseStore stand-in: aget/aput + sync put over an in-memory dict."""
 
     def __init__(self, items=None):
         self.items = items or {}
@@ -532,6 +532,9 @@ class FakeStore:
         return SimpleNamespace(value=value)
 
     async def aput(self, namespace, key, value):
+        self.items[(tuple(namespace), key)] = value
+
+    def put(self, namespace, key, value):
         self.items[(tuple(namespace), key)] = value
 
 
@@ -623,11 +626,55 @@ def test_services_load_default_timeout():
     services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
     assert services.default_timeout == 900
     assert services.default_shell_timeout == 120
+    # The outputs side-item namespace travels with the services (user-scoped).
+    assert services.store is store
+    assert services.outputs_ns == _ns(("pipeline", "outputs"))
 
     bad = FakeStore({(_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 0}})
     loaded = asyncio.run(PipelineServices.from_store(bad, "anonymous"))
     assert loaded.default_timeout is None
     assert loaded.default_shell_timeout is None
+
+
+def test_verify_writes_full_output_side_item():
+    """Shell stages write their FULL output to a store side item
+    (pipeline/outputs/<thread_id> -> stage id); the graph state keeps only the
+    truncated tail — checkpoints stay small, the dashboard offers the rest."""
+    services, mock, gh = mock_services()
+    store = FakeStore()
+    services.store = store
+    services.outputs_ns = _ns(("pipeline", "outputs"))
+    big_output = "test line output\n" * 5_000  # ~90k chars: above the state
+    # tail cap (20k), well below the 2MB store cap.
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c == "make test":
+            return (0, big_output)
+        return mock.default_shell(c, cwd)  # git plumbing keeps its real answers
+
+    mock.shell_handler = handler
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "v", "kind": "verify"}]}
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "tv"}}
+    )
+    assert result["status"] == "done"
+    item = store.items.get(
+        (("users", "anonymous", "pipeline", "outputs", "tv"), "v")
+    )
+    assert item is not None
+    assert item["stage"] == "v"
+    assert item["exit"] == 0
+    assert item["output"] == big_output  # the FULL text (under the cap)
+    assert item["truncated"] is False
+    assert item["chars"] == len(big_output)
+    # State carries the truncated tail (tail() prepends "…"), not the full text.
+    tail = result["verify_output"]
+    assert len(tail) <= 20_001
+    assert tail.startswith("…")
+    assert big_output.endswith(tail[1:])
 
 
 # --------------------------------------------------------------------------

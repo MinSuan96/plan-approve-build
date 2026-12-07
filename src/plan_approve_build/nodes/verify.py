@@ -14,6 +14,7 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     effective_shell_timeout,
     ensure_worktree,
+    store_full_output,
     tail,
     work_node,
 )
@@ -58,6 +59,10 @@ def make_verify_node(
         attempts = bump_attempts(state, stage_id)
         evidence = tail(output, OUTPUT_TRUNCATE_CHARS)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
+        # Full output goes to a store side item (best-effort); state keeps the tail.
+        store_full_output(
+            services, thread_id, stage_id, command=command, exit_code=exit_code, output=output
+        )
 
         if exit_code == 0:
             status = "awaiting_gate" if next_is_gate else "running"

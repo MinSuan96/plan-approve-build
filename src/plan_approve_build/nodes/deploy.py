@@ -13,6 +13,7 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes.agents import (
     effective_shell_timeout,
     ensure_checkout,
+    store_full_output,
     tail,
     work_node,
 )
@@ -32,6 +33,7 @@ def make_deploy_node(
     next_is_gate: bool,
 ) -> RunnableLambda:
     def deploy(state: PipelineState, config: dict) -> dict:
+        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
         role = "test" if work.server == "testing" else "production"
         client = services.client_for(role)
 
@@ -41,6 +43,11 @@ def make_deploy_node(
             command,
             cwd=cwd,
             timeout=effective_shell_timeout(work.timeout, services),
+        )
+        # Full output goes to a store side item (best-effort) — also on failure,
+        # where it's the evidence; state keeps only the truncated tail.
+        store_full_output(
+            services, thread_id, stage_id, command=command, exit_code=exit_code, output=output
         )
         if exit_code != 0:
             raise RuntimeError(

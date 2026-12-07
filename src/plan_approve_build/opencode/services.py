@@ -65,6 +65,12 @@ class PipelineServices:
     # ``work.timeout`` is unset (pipeline/meta -> default_shell_timeout).
     # Unset = the built-in 600s fallback.
     default_shell_timeout: int | None = None
+    # Optional Aegra store + pre-scoped outputs namespace: shell stages write
+    # their FULL command output here as side items (keyed by thread + stage)
+    # so the dashboard can offer it — the graph state keeps only the
+    # truncated tail. Tests leave these unset (writes are skipped).
+    store: Any = None
+    outputs_ns: tuple[str, ...] | None = None
     client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
     github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
     _clients: dict[str, OpenCodeClient] = field(default_factory=dict, repr=False)
@@ -134,4 +140,8 @@ class PipelineServices:
             default_model=default_model,
             default_timeout=default_timeout,
             default_shell_timeout=default_shell_timeout,
+            # Shell stages write their FULL output as side items under this
+            # (user-scoped) namespace; the dashboard reads them back.
+            store=store,
+            outputs_ns=user_scoped(user_id, ("pipeline", "outputs")),
         )

@@ -79,6 +79,50 @@ def effective_shell_timeout(
     return float(fallback)
 
 
+# Cap on the full-output side items the shell stages write to the store (~2MB:
+# a runaway CI log must not bloat the store; the item carries a "truncated"
+# marker when this cap bites).
+FULL_OUTPUT_STORE_CAP = 2_000_000
+
+
+def store_full_output(
+    services: Any,
+    thread_id: str,
+    stage_id: str,
+    *,
+    command: str | None,
+    exit_code: int,
+    output: str,
+) -> None:
+    """Best-effort side-item write of a shell stage's FULL command output.
+
+    The graph state keeps only the truncated tail (feedback + checkpoints stay
+    small); the dashboard's "view full output" reads this item back
+    (``pipeline/outputs/<thread_id>`` -> key ``<stage_id>``). A failed write
+    never fails the stage — the panel just won't offer the full text.
+    """
+    store = getattr(services, "store", None) if services is not None else None
+    ns = getattr(services, "outputs_ns", None) if services is not None else None
+    if store is None or not ns:
+        return
+    truncated = len(output) > FULL_OUTPUT_STORE_CAP
+    try:
+        store.put(
+            tuple(ns) + (str(thread_id),),
+            stage_id,
+            {
+                "stage": stage_id,
+                "command": command,
+                "exit": exit_code,
+                "output": output[:FULL_OUTPUT_STORE_CAP],
+                "truncated": truncated,
+                "chars": len(output),
+            },
+        )
+    except Exception:  # best-effort by contract
+        pass
+
+
 def parse_review(text: str) -> tuple[str, list[str]]:
     """Reviewer output contract -> ("clean"|"findings", findings list).
 

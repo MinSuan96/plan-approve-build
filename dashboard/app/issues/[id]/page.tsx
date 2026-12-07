@@ -26,6 +26,8 @@ interface ThreadState {
     pr_url?: string;
     deploy_output?: string;
     branch?: string;
+    /** OpenCode session ids per stage (review: reviewers are "review:0", …). */
+    sessions?: Record<string, string>;
     status?: string;
     round?: number;
     gate?: { action: string; note: string | null } | null;
@@ -50,6 +52,9 @@ export default function ThreadDetailPage() {
   const [acting, setActing] = useState(false);
   const [stages, setStages] = useState<StageConfig[] | null>(null);
   const [configName, setConfigName] = useState<string | null>(null);
+  // Server URLs per role (session links) + GitHub owner (commits link).
+  const [serverUrls, setServerUrls] = useState<Record<string, string>>({});
+  const [ghOwner, setGhOwner] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actingRef = useRef(false);
 
@@ -142,6 +147,24 @@ export default function ThreadDetailPage() {
         if (!cancelled) {
           setStages(cfg?.stages ?? null);
           setConfigName(label);
+        }
+
+        // Server URLs (for the session links) + GitHub owner (for the commits
+        // link) ride along on the same store read.
+        const urls: Record<string, string> = {};
+        let owner: string | null = null;
+        for (const i of items) {
+          const v = (i.value ?? {}) as Record<string, unknown>;
+          if (i.namespace.includes("servers") && typeof v.url === "string" && v.url) {
+            urls[String(i.key)] = v.url;
+          }
+          if (i.namespace.includes("github") && i.key === "config" && typeof v.owner === "string") {
+            owner = v.owner;
+          }
+        }
+        if (!cancelled) {
+          setServerUrls(urls);
+          setGhOwner(owner);
         }
       } catch {
         if (!cancelled) {
@@ -363,10 +386,14 @@ export default function ThreadDetailPage() {
             className={`rounded-lg border bg-card p-4 ${border}`}
           >
             <summary className="cursor-pointer text-sm font-medium">
-              <span className="font-mono text-xs text-accent">{stage.id}</span>{" "}
-              <span className="text-xs font-normal text-muted-foreground">
-                ({stage.kind})
-              </span>
+              <span
+                className={`me-1.5 inline-block size-2 rounded-full align-middle ${
+                  KIND_DOT[stage.kind] ?? "bg-muted-foreground"
+                }`}
+                title={stage.kind}
+                aria-label={`${stage.kind} stage`}
+              />
+              <span className="font-mono text-xs text-accent">{stage.id}</span>
               {pending && (
                 <span className="ms-2 text-xs font-medium text-warning">
                   awaiting decision
@@ -396,21 +423,36 @@ export default function ThreadDetailPage() {
                 ))}
               {stage.kind === "implement" &&
                 (values.branch ? (
-                  <p className="text-sm text-muted-foreground">
-                    Branch:{" "}
-                    <span className="font-mono text-xs text-foreground">{values.branch}</span>{" "}
-                    — implementation commits land here (see run activity).
-                  </p>
+                  <div className="space-y-1">
+                    <p className="text-sm text-muted-foreground">
+                      Branch:{" "}
+                      <span className="font-mono text-xs text-foreground">{values.branch}</span>{" "}
+                      — implementation commits land here (see run activity).
+                    </p>
+                    {ghOwner && repoBasename(values.repo) && (
+                      <p className="text-xs">
+                        <a
+                          href={`https://github.com/${ghOwner}/${repoBasename(values.repo)}/commits/${encodeURIComponent(values.branch)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-accent underline"
+                        >
+                          View commits on GitHub ↗
+                        </a>
+                      </p>
+                    )}
+                  </div>
                 ) : (
                   <p className="text-sm text-muted-foreground">(not started)</p>
                 ))}
               {stage.kind === "verify" &&
                 (values.verify_output ? (
                   <div className="space-y-1">
-                    <p className="text-xs text-muted-foreground">Latest CI output:</p>
+                    <p className="text-xs text-muted-foreground">Latest CI output (tail):</p>
                     <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
                       {values.verify_output}
                     </pre>
+                    <FullOutputSection threadId={threadId} stageId={stage.id} />
                   </div>
                 ) : (
                   <p className="text-sm text-muted-foreground">(no CI run yet)</p>
@@ -453,9 +495,13 @@ export default function ThreadDetailPage() {
                 ))}
               {stage.kind === "deploy" &&
                 (values.deploy_output ? (
-                  <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
-                    {values.deploy_output}
-                  </pre>
+                  <div className="space-y-1">
+                    <p className="text-xs text-muted-foreground">Deploy output (tail):</p>
+                    <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
+                      {values.deploy_output}
+                    </pre>
+                    <FullOutputSection threadId={threadId} stageId={stage.id} />
+                  </div>
                 ) : (
                   <p className="text-sm text-muted-foreground">(not deployed yet)</p>
                 ))}
@@ -480,6 +526,36 @@ export default function ThreadDetailPage() {
                 ) : (
                   <p className="text-sm text-muted-foreground">(no decision yet)</p>
                 ))}
+              {/* OpenCode web-UI link for this stage's session(s): watch the
+                  agent work live (the web UI asks for the server password). */}
+              {sessionsForStage(values.sessions, stage.id).length > 0 && (
+                <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                  <span className="text-muted-foreground">agent session:</span>
+                  {sessionsForStage(values.sessions, stage.id).map(([key, sid]) => {
+                    const base = serverUrls[roleForStage(stage)];
+                    return base ? (
+                      <a
+                        key={key}
+                        href={`${base.replace(/\/$/, "")}/session/${sid}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-accent underline"
+                        title="Opens in the OpenCode web UI (asks for the server password) — watch the agent work live"
+                      >
+                        {key === stage.id ? "Open session ↗" : `${key} ↗`}
+                      </a>
+                    ) : (
+                      <span
+                        key={key}
+                        className="font-mono text-muted-foreground"
+                        title="No server URL configured for this stage's role"
+                      >
+                        {sid}
+                      </span>
+                    );
+                  })}
+                </p>
+              )}
             </div>
           </details>
         );
@@ -499,6 +575,135 @@ function openNodePanel(id: string) {
     behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
     block: "center",
   });
+}
+
+/** Kind -> dot color: the panel header shows the node id + this dot instead
+ * of the redundant "(kind)" text (the kind stays discoverable via title). */
+const KIND_DOT: Record<string, string> = {
+  plan: "bg-accent",
+  implement: "bg-accent",
+  review: "bg-accent",
+  test: "bg-accent",
+  pr: "bg-accent",
+  verify: "bg-success",
+  deploy: "bg-success",
+  gate: "bg-warning",
+  escalated: "bg-danger",
+};
+
+/** The server role a stage runs on — mirrors the backend's fixed mapping
+ * (agent/shell stages on dev, test on the testing server, deploy on its
+ * configured target). */
+function roleForStage(stage: StageConfig): string {
+  if (stage.kind === "deploy") {
+    return stage.work?.server === "testing" ? "test" : "production";
+  }
+  return stage.kind === "test" ? "test" : "dev";
+}
+
+/** Repo basename for GitHub links (state.repo is a bare name or a legacy
+ * relative path like "repo/x"). */
+function repoBasename(repo: string | undefined): string | null {
+  if (!repo) return null;
+  const parts = repo.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : null;
+}
+
+/** This stage's OpenCode session ids (review fans out: "review:0", "review:1"). */
+function sessionsForStage(sessions: Record<string, string> | undefined, stageId: string): [string, string][] {
+  if (!sessions) return [];
+  return Object.entries(sessions).filter(
+    ([key]) => key === stageId || key.startsWith(`${stageId}:`),
+  );
+}
+
+interface FullOutputItem {
+  stage: string;
+  command?: string | null;
+  exit: number;
+  output: string;
+  truncated: boolean;
+  chars: number;
+}
+
+/**
+ * "View full output" for shell stages: the graph state only keeps the
+ * truncated tail (checkpoints stay small); the FULL output lives in a store
+ * side item the node wrote (pipeline/outputs/<thread_id> -> <stage_id>).
+ */
+function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: string }) {
+  const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
+  const [item, setItem] = useState<FullOutputItem | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    setStatus("loading");
+    setError(null);
+    try {
+      const items = await storeSearch(["pipeline", "outputs", threadId], 20);
+      const found = items.find((i) => i.key === stageId)?.value as
+        | FullOutputItem
+        | undefined;
+      if (!found || typeof found.output !== "string") {
+        setStatus("missing");
+        return;
+      }
+      setItem(found);
+      setStatus("loaded");
+    } catch (e) {
+      setError(String(e));
+      setStatus("error");
+    }
+  }
+
+  if (status === "idle") {
+    return (
+      <button
+        type="button"
+        onClick={() => void load()}
+        className="mt-2 rounded border border-border-strong px-2 py-1 text-xs text-muted-foreground hover:text-foreground"
+      >
+        View full output
+      </button>
+    );
+  }
+  if (status === "loading") {
+    return <p className="mt-2 text-xs text-muted-foreground">Loading full output…</p>;
+  }
+  if (status === "error") {
+    return (
+      <p role="alert" className="mt-2 text-xs text-danger">
+        {error}
+      </p>
+    );
+  }
+  if (status === "missing") {
+    return (
+      <p className="mt-2 text-xs text-muted-foreground">
+        Full output not available for this run.
+      </p>
+    );
+  }
+  return (
+    <div className="mt-2 space-y-1">
+      <p className="flex items-center gap-2 text-xs text-muted-foreground">
+        <span>
+          Full output — {item?.chars.toLocaleString()} chars
+          {item?.truncated ? " (capped at 2MB)" : ""}, exit {item?.exit}
+        </span>
+        <button
+          type="button"
+          onClick={() => setStatus("idle")}
+          className="text-accent underline underline-offset-2"
+        >
+          hide
+        </button>
+      </p>
+      <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted px-3 py-2 text-xs">
+        {item?.output}
+      </pre>
+    </div>
+  );
 }
 
 /**
