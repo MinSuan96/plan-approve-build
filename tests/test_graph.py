@@ -164,6 +164,39 @@ def test_escalation_continue_returns_to_the_gate():
     assert result["status"] == "awaiting_gate"
 
 
+def test_continue_after_work_node_escalation_marks_running():
+    """The status fix: continuing a WORK-node escalation (context carries
+    "node" — stop / stage_error / retry cap) retries that node, which executes
+    NOW. The escalation node marks the thread "running" (the gate's own
+    pattern) so the dashboard never shows a stale "waiting" while the agent
+    works. The timeline records the status it set (the retried node overwrites
+    the live status when it completes)."""
+    graph, cfg, mock, gh = _full_graph("esc-work-running")
+    graph.invoke(_initial(), cfg)  # gate1
+    mock.fail_prompts_remaining = 1  # the implement agent explodes -> stage_error
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"  # a work-node escalation
+
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    esc = [t for t in result["timeline"] if t["node"] == "escalated"]
+    assert esc[-1]["delta"]["status"] == "running"  # NOT the stale awaiting_gate
+
+
+def test_continue_after_gate_escalation_stays_awaiting_gate():
+    """A MANUAL gate escalation (context carries "gate", no "node") continues
+    back to the gate, which pauses again — the status stays "awaiting_gate"
+    (the work-node "running" fix must not leak into the gate path)."""
+    graph, cfg, mock, gh = _new_graph("esc-gate-status")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"  # back at the gate
+    esc = [t for t in result["timeline"] if t["node"] == "escalated"]
+    assert esc[-1]["delta"]["status"] == "awaiting_gate"
+
+
 def test_escalation_continue_carries_feedback():
     """Continue may carry feedback for the retried node: it lands in
     state.feedback (the implement stage consumes it like a gate-reject note).

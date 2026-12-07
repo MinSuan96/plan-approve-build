@@ -69,13 +69,21 @@ def make_escalation_node(first_stage: str):
                 "timeline": [timeline_event("escalated", {"status": "cancelled"})],
             }
 
-        # Continue goes back to the gate, which pauses again: mark the thread
-        # awaiting a decision (the gate node writes no status before its
-        # interrupt — normally the work stage does that). Restart hands off
-        # to the first stage, which sets its own status as it runs.
-        # BOTH get a fresh bounce budget: the retry cap that triggered this
-        # escalation must not re-fire on the first bounce of the retry.
-        status = "awaiting_gate" if action == "continue" else "running"
+        # Continue retries the triggering target with a FRESH bounce budget
+        # (the cap that triggered this escalation must not re-fire on the
+        # retry's first bounce). WHERE it lands decides the status:
+        # - a work-node escalation (context carries "node" — stop /
+        #   stage_error / verify / review / merge-conflict cap): continue runs
+        #   that node NOW, so mark it "running" — the gate's own pattern — or
+        #   the dashboard shows a stale "waiting" while the agent works (the
+        #   node overwrites the status when it completes);
+        # - a manual gate escalation (context carries "gate", no "node"):
+        #   continue returns to the gate, which pauses again — "awaiting_gate".
+        # Restart hands off to the first stage, which sets its own status.
+        if action == "continue":
+            status = "awaiting_gate" if not context.get("node") else "running"
+        else:
+            status = "running"
         updates: dict = {
             "status": status,
             "escalation_choice": action,
