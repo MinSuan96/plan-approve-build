@@ -8,16 +8,45 @@ export type EscalationAction = "continue" | "restart" | "cancel";
 
 interface EscalationCardProps {
   interruptId: string;
-  payload: { gate?: string; issue?: string; round?: number };
+  payload: {
+    gate?: string;
+    previous?: string;
+    /** Stage "continue" retries (automatic escalations). */
+    node?: string;
+    /** Why this escalated (automatic escalations). */
+    reason?: string;
+    error?: string;
+    issue?: string;
+    round?: number;
+  };
   onDecide: (decision: { action: EscalationAction; issue?: string }) => Promise<void>;
   /** Opens the issue editor (create page in edit mode) for rewrite & restart. */
   onEditIssue: () => void;
 }
 
+/** Human-readable escalation cause (automatic loops + hard failures). */
+function reasonText(payload: EscalationCardProps["payload"]): string | null {
+  switch (payload.reason) {
+    case "verify_failed":
+      return "CI kept failing — the implement stage hit the retry cap.";
+    case "review_findings":
+      return "Review findings kept bouncing — the implement stage hit the retry cap.";
+    case "merge_conflict":
+      return "The merge conflict could not be resolved — the pr stage hit the retry cap.";
+    case "stage_error":
+      return payload.error ? `A stage failed: ${payload.error}` : "A stage failed.";
+    default:
+      return null; // manual gate escalation
+  }
+}
+
 /**
- * ESCALATION card: the pipeline paused at the escalation decision point
- * (a human escalated at a gate). Four ways out:
- * - continue: one more round at the previous stage, rounds not reset;
+ * ESCALATION card: the pipeline paused at the escalation decision point —
+ * a human escalated at a gate, or an automatic loop hit its retry cap
+ * (CI red / review findings / merge conflict), or a stage failed hard.
+ * Four ways out:
+ * - continue: retry the stage that triggered this (automatic escalations)
+ *   or return to the gate (manual ones); nothing is reset;
  * - restart: full pipeline restart from the first stage;
  * - edit issue & restart: opens the issue editor (create page, edit mode);
  *   submitting there restarts the pipeline with the rewritten issue;
@@ -51,11 +80,14 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
         <IconAlertTriangle size={15} />
         Escalated — your call
       </h2>
-      <p className="mb-3 text-xs text-muted-foreground">
+      <p className="mb-1 text-xs text-muted-foreground">
         {payload.gate ? `Escalated at gate ${payload.gate}` : "Escalated"}
         {typeof payload.round === "number" ? `, after round ${payload.round}` : ""}.
         The pipeline is paused until you choose.
       </p>
+      {reasonText(payload) && (
+        <p className="mb-3 text-xs font-medium text-danger">{reasonText(payload)}</p>
+      )}
 
       {payload.issue && (
         <div className="mb-3">
@@ -102,7 +134,7 @@ export function EscalationCard({ interruptId, payload, onDecide, onEditIssue }: 
             type="button"
             disabled={busy}
             onClick={() => void decide("continue")}
-            title="Go back to the gate — decide again; nothing is re-run"
+            title="Retry the stage that triggered this escalation (manual escalations return to the gate)"
             className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
           >
             Continue

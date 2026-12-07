@@ -19,6 +19,12 @@ interface ThreadState {
     title?: string;
     plan?: string;
     test_output?: string;
+    verify_output?: string;
+    review_findings?: string[];
+    pr_number?: number;
+    pr_url?: string;
+    deploy_output?: string;
+    branch?: string;
     status?: string;
     round?: number;
     gate?: { action: string; note: string | null } | null;
@@ -252,7 +258,15 @@ export default function ThreadDetailPage() {
         (interrupt.value as { kind?: string }).kind === "escalation" && (
           <EscalationCard
             interruptId={interrupt.id}
-            payload={interrupt.value as { gate?: string; issue?: string; round?: number }}
+            payload={interrupt.value as {
+              gate?: string;
+              previous?: string;
+              node?: string;
+              reason?: string;
+              error?: string;
+              issue?: string;
+              round?: number;
+            }}
             onDecide={decide}
             onEditIssue={() => router.push(`/issues/new?edit=${threadId}`)}
           />
@@ -293,18 +307,82 @@ export default function ThreadDetailPage() {
                 ) : (
                   <p className="text-sm text-muted-foreground">(no plan yet)</p>
                 ))}
+              {stage.kind === "implement" &&
+                (values.branch ? (
+                  <p className="text-sm text-muted-foreground">
+                    Branch:{" "}
+                    <span className="font-mono text-xs text-foreground">{values.branch}</span>{" "}
+                    — implementation commits land here (see run activity).
+                  </p>
+                ) : (
+                  <p className="text-sm text-muted-foreground">(not started)</p>
+                ))}
+              {stage.kind === "verify" &&
+                (values.verify_output ? (
+                  <div className="space-y-1">
+                    <p className="text-xs text-muted-foreground">Latest CI output:</p>
+                    <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
+                      {values.verify_output}
+                    </pre>
+                  </div>
+                ) : (
+                  <p className="text-sm text-muted-foreground">(no CI run yet)</p>
+                ))}
+              {stage.kind === "review" &&
+                (values.review_findings === undefined ? (
+                  <p className="text-sm text-muted-foreground">(not reviewed yet)</p>
+                ) : values.review_findings.length === 0 ? (
+                  <p className="text-sm text-success">Clean review — no findings.</p>
+                ) : (
+                  <ul className="space-y-1">
+                    {values.review_findings.map((finding, i) => (
+                      <li key={i} className="text-sm text-muted-foreground">
+                        • {finding}
+                      </li>
+                    ))}
+                  </ul>
+                ))}
               {stage.kind === "test" &&
                 (values.test_output ? (
                   <Markdown content={values.test_output} />
                 ) : (
                   <p className="text-sm text-muted-foreground">(no output yet)</p>
                 ))}
+              {stage.kind === "pr" &&
+                (values.pr_url ? (
+                  <p className="text-sm">
+                    PR:{" "}
+                    <a
+                      href={values.pr_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-accent underline"
+                    >
+                      {values.pr_url}
+                    </a>
+                  </p>
+                ) : (
+                  <p className="text-sm text-muted-foreground">(no PR yet)</p>
+                ))}
+              {stage.kind === "deploy" &&
+                (values.deploy_output ? (
+                  <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
+                    {values.deploy_output}
+                  </pre>
+                ) : (
+                  <p className="text-sm text-muted-foreground">(not deployed yet)</p>
+                ))}
               {stage.kind === "gate" &&
                 (pending && interrupt ? (
                   <GateCard
                     interruptId={interrupt.id}
                     payload={
-                      interrupt.value as { kind?: string; round?: number; plan?: string }
+                      interrupt.value as {
+                        kind?: string;
+                        round?: number;
+                        plan?: string;
+                        release?: boolean;
+                      }
                     }
                     onDecide={decide}
                   />
@@ -316,11 +394,6 @@ export default function ThreadDetailPage() {
                 ) : (
                   <p className="text-sm text-muted-foreground">(no decision yet)</p>
                 ))}
-              {!["plan", "test", "gate"].includes(stage.kind) && (
-                <p className="text-sm text-muted-foreground">
-                  (placeholder stage — no output yet)
-                </p>
-              )}
             </div>
           </details>
         );
@@ -416,8 +489,7 @@ function StageIndicator({
     return (
       <div className="flex items-center gap-2 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
         <IconAlertTriangle size={16} />
-        Escalated: the round cap was hit without approval. This issue needs human
-        intervention.
+        <span>Escalated — this issue needs your decision (see the card below).</span>
       </div>
     );
   }

@@ -1,19 +1,21 @@
 import { IconArrowRight } from "./icons";
-import { PLACEHOLDER_KINDS, type PipelineConfig } from "@/lib/pipeline";
+import type { PipelineConfig } from "@/lib/pipeline";
 
 const KIND_STYLES: Record<string, string> = {
   plan: "bg-accent/15 text-accent",
-  implement: "bg-muted text-muted-foreground",
-  verify: "bg-muted text-muted-foreground",
-  review: "bg-muted text-muted-foreground",
-  test: "bg-muted text-muted-foreground",
+  implement: "bg-accent/15 text-accent",
+  verify: "bg-success/15 text-success",
+  review: "bg-accent/15 text-accent",
+  test: "bg-accent/15 text-accent",
+  pr: "bg-accent/15 text-accent",
+  deploy: "bg-success/15 text-success",
   gate: "bg-warning/15 text-warning",
   escalated: "bg-danger/15 text-danger",
 };
 
 /**
  * Read-only compiled view of a pipeline config: stage chips with kind
- * styling, gate caps, and arrows between stages.
+ * styling, gate settings, and arrows between stages.
  */
 export function StageFlow({ config }: { config: PipelineConfig }) {
   return (
@@ -27,12 +29,17 @@ export function StageFlow({ config }: { config: PipelineConfig }) {
               className={`rounded-full px-2 py-0.5 text-xs font-medium ${KIND_STYLES[stage.kind] ?? ""}`}
             >
               {stage.kind}
-              {PLACEHOLDER_KINDS.includes(stage.kind) && " (placeholder)"}
             </span>
             {stage.gate && (
               <span className="text-xs text-muted-foreground">
-                cap {stage.gate.round_cap ?? 3}
-                {stage.gate.note_required === false && ", note optional"}
+                {stage.gate.release ? (
+                  <span className="font-medium text-success">release</span>
+                ) : (
+                  <>
+                    cap {stage.gate.round_cap ?? 3}
+                    {stage.gate.note_required === false && ", note optional"}
+                  </>
+                )}
               </span>
             )}
           </span>

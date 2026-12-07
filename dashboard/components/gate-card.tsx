@@ -10,9 +10,16 @@ interface InterruptPayload {
   after?: string;
   round?: number;
   plan?: string;
+  /** Release gate (GATE 4): merge / merge-and-deploy instead of approve. */
+  release?: boolean;
 }
 
-export type GateAction = "approve" | "reject" | "escalate";
+export type GateAction =
+  | "approve"
+  | "reject"
+  | "escalate"
+  | "merge"
+  | "merge_and_deploy";
 
 interface GateCardProps {
   interruptId: string;
@@ -25,12 +32,17 @@ interface GateCardProps {
  * collects the decision. Reject requires a note; escalate hands the issue
  * to the escalation decision point (no note required).
  *
+ * RELEASE gates (payload.release) are the ship-it gate: the approve action
+ * becomes "Merge" (merge the PR to the base branch) plus "Merge & deploy"
+ * (also run the deploy stage).
+ *
  * The heading names the stage the gate reviews (``after``), not the gate id.
  */
 export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
   const [note, setNote] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const release = payload.release === true;
 
   async function decide(action: GateAction) {
     if (action === "reject" && !note.trim()) {
@@ -58,7 +70,7 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
       data-interrupt-id={interruptId}
     >
       <h2 className="mb-3 text-sm font-semibold text-warning">
-        Gate: {payload.after ?? payload.kind ?? "approval"} — round{" "}
+        {release ? "Release gate" : "Gate"}: {payload.after ?? payload.kind ?? "approval"} — round{" "}
         {payload.round ?? "?"}
       </h2>
 
@@ -97,14 +109,37 @@ export function GateCard({ interruptId, payload, onDecide }: GateCardProps) {
           </p>
         )}
         <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => decide("approve")}
-            disabled={busy}
-            className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
-          >
-            {busy ? "Working…" : "Approve"}
-          </button>
+          {release ? (
+            <>
+              <button
+                type="button"
+                onClick={() => decide("merge")}
+                disabled={busy}
+                title="Merge the PR into the base branch — no deployment"
+                className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
+              >
+                {busy ? "Working…" : "Merge"}
+              </button>
+              <button
+                type="button"
+                onClick={() => decide("merge_and_deploy")}
+                disabled={busy}
+                title="Merge the PR, then run the deploy command on the target server"
+                className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
+              >
+                {busy ? "Working…" : "Merge & deploy"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => decide("approve")}
+              disabled={busy}
+              className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
+            >
+              {busy ? "Working…" : "Approve"}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => decide("reject")}

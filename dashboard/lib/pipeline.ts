@@ -8,18 +8,41 @@ export type StageKind =
   | "verify"
   | "review"
   | "test"
+  | "pr"
+  | "deploy"
   | "gate"
   | "escalated";
 
 export interface GateSettings {
   round_cap?: number;
   note_required?: boolean;
+  /** Release gate (GATE 4): merge / merge_and_deploy actions; must sit
+   * between a pr stage and a deploy stage; only one per pipeline. */
+  release?: boolean;
+}
+
+export interface WorkSettings {
+  /** "provider/model-id" — agent stages only. */
+  model?: string | { providerID?: string; id?: string };
+  /** verify: CI command; deploy: deploy command; test: boot command. */
+  command?: string;
+  /** verify/deploy: working directory. */
+  cwd?: string;
+  /** verify/deploy/test: seconds. */
+  timeout?: number;
+  /** review: parallel reviewer count. */
+  reviewers?: number;
+  /** deploy: target server role. */
+  server?: "testing" | "production";
+  /** pr: base branch. */
+  base?: string;
 }
 
 export interface StageConfig {
   id: string;
   kind: StageKind;
   gate?: GateSettings | null;
+  work?: WorkSettings | null;
 }
 
 export interface PipelineConfig {
@@ -27,7 +50,7 @@ export interface PipelineConfig {
   stages: StageConfig[];
 }
 
-export const RESERVED_IDS = ["done", "escalated"];
+export const RESERVED_IDS = ["done", "escalated", "merge"];
 const STAGE_ID_PATTERN = /^[a-z][a-z0-9_]*$/;
 // Config names: lowercase, start with a letter, dashes/underscores allowed.
 const CONFIG_NAME_PATTERN = /^[a-z][a-z0-9_-]*$/;
@@ -37,9 +60,22 @@ const STAGE_KINDS: StageKind[] = [
   "verify",
   "review",
   "test",
+  "pr",
+  "deploy",
   "gate",
   "escalated",
 ];
+
+// Which work-setting fields each kind may set (mirrors the Python validator).
+const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
+  plan: ["model"],
+  implement: ["model"],
+  verify: ["command", "cwd", "timeout"],
+  review: ["model", "reviewers"],
+  test: ["model", "command", "timeout"],
+  pr: ["model", "base"],
+  deploy: ["command", "cwd", "timeout", "server"],
+};
 
 export interface ValidationResult {
   ok: boolean;
@@ -69,6 +105,7 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
   }
 
   const ids = new Set<string>();
+  let releaseGateSeen = false;
   stages.forEach((stage, i) => {
     if (typeof stage !== "object" || stage === null) {
       errors.push(`stages[${i}]: must be an object`);
@@ -105,9 +142,40 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
         if (g.round_cap !== undefined && (typeof g.round_cap !== "number" || g.round_cap < 1)) {
           errors.push(`stages[${i}]: gate.round_cap must be an integer >= 1`);
         }
+        if (g.release === true) {
+          if (releaseGateSeen) {
+            errors.push(`stages[${i}]: only one release gate per pipeline`);
+          }
+          releaseGateSeen = true;
+          const next = stages[i + 1] as Record<string, unknown> | undefined;
+          if (!next || next.kind !== "deploy") {
+            errors.push(`stages[${i}]: a release gate must be followed by a 'deploy' stage`);
+          }
+          if (!stages.slice(0, i).some((p) => (p as Record<string, unknown>).kind === "pr")) {
+            errors.push(`stages[${i}]: a release gate must be preceded by a 'pr' stage`);
+          }
+        }
       }
     } else if (s.gate !== undefined && s.gate !== null) {
       errors.push(`stages[${i}]: only gate stages can carry gate settings`);
+    }
+
+    if (s.work !== undefined && s.work !== null) {
+      const allowed = WORK_FIELDS_BY_KIND[kind as string];
+      if (!allowed) {
+        errors.push(
+          `stages[${i}]: only work stages can carry work settings`,
+        );
+      } else {
+        const w = s.work as Record<string, unknown>;
+        const set = Object.keys(w).filter((k) => w[k] !== undefined && w[k] !== null);
+        const disallowed = set.filter((k) => !allowed.includes(k));
+        if (disallowed.length > 0) {
+          errors.push(
+            `stages[${i}] (kind=${kind}): cannot set work settings ${disallowed.join(", ")} (allowed: ${allowed.join(", ")})`,
+          );
+        }
+      }
     }
 
     if (kind === "escalated" && i !== stages.length - 1) {
@@ -118,23 +186,22 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
   return { ok: errors.length === 0, errors };
 }
 
-// Stage kinds that run real work today vs placeholders (engine/CI/review phases).
-export const PLACEHOLDER_KINDS: StageKind[] = [
-  "implement",
-  "verify",
-  "review",
-  "test",
-];
-
-// Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG (plan -> human gate
-// -> simulated test run). Used when the store is empty and to seed the
-// "default" config.
+// Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG — the full README
+// pipeline. Used when the store is empty and to seed the "default" config.
 export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
   name: "default",
   stages: [
-    { id: "test_plan", kind: "plan" },
+    { id: "plan", kind: "plan" },
     { id: "gate1", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "test_run", kind: "test" },
+    { id: "implement", kind: "implement" },
+    { id: "verify", kind: "verify", work: { command: "make test" } },
+    { id: "review", kind: "review", work: { reviewers: 1 } },
+    { id: "gate2", kind: "gate", gate: { round_cap: 3, note_required: true } },
+    { id: "test", kind: "test" },
+    { id: "gate3", kind: "gate", gate: { round_cap: 3, note_required: true } },
+    { id: "pr", kind: "pr" },
+    { id: "gate4", kind: "gate", gate: { round_cap: 3, note_required: true, release: true } },
+    { id: "deploy", kind: "deploy" },
   ],
 };
 
