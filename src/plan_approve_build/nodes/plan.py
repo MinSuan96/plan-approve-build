@@ -62,6 +62,7 @@ def make_plan_node(
             directory=worktree,
             permissions=permissions_for("plan"),
             timeout=work.timeout,
+            thread_id=thread_id,
         )
 
         rnd = state.get("round", 0) + 1

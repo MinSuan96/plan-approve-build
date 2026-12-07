@@ -63,6 +63,7 @@ def make_implement_node(
             directory=worktree,
             permissions=permissions_for("implement"),
             timeout=work.timeout,
+            thread_id=thread_id,
         )
 
         # Artifact guard: the agent must have COMMITTED its work. A stalled

@@ -71,6 +71,12 @@ class PipelineServices:
     # truncated tail. Tests leave these unset (writes are skipped).
     store: Any = None
     outputs_ns: tuple[str, ...] | None = None
+    # Pre-scoped session-tracking namespace: agent stages record each
+    # session id here the moment it is created (``pipeline/sessions/
+    # <thread_id>`` -> ``<stage_key>``), so a run cancelled mid-stage still
+    # leaves an interruptible trail for the Stop button (the graph state only
+    # commits on node return). Unset in tests (tracking skipped).
+    sessions_ns: tuple[str, ...] | None = None
     client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
     github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
     _clients: dict[str, OpenCodeClient] = field(default_factory=dict, repr=False)
@@ -144,4 +150,8 @@ class PipelineServices:
             # (user-scoped) namespace; the dashboard reads them back.
             store=store,
             outputs_ns=user_scoped(user_id, ("pipeline", "outputs")),
+            # Agent stages track their session ids here (per thread + stage)
+            # so Stop can interrupt a session whose run was cancelled before
+            # the id reached the graph state.
+            sessions_ns=user_scoped(user_id, ("pipeline", "sessions")),
         )

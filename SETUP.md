@@ -202,9 +202,14 @@ Rules:
   restart from the first stage). The resumed node sees the flag and bails
   before any work — interrupting its OpenCode session(s) — escalating with
   reason `stopped` at the same decision point, so the human still chooses
-  continue / restart / cancel. A stop flag naming a different stage (a stop
-  that raced past its node) is cleared by the next work node, never firing on
-  an unrelated retry. Config validation lives in
+  continue / restart / cancel. Because cancelling a run kills the waiting
+  coroutine before the node can commit its session id to the graph state,
+  every agent stage ALSO records its session id in the store the moment it
+  is created (`pipeline/sessions/<thread_id>` -> `<stage_key>`); the stop
+  reads both, so a session orphaned by a mid-run cancel is still interrupted
+  (the agent stops working, it does not keep editing files). A stop flag
+  naming a different stage (a stop that raced past its node) is cleared by
+  the next work node, never firing on an unrelated retry. Config validation lives in
   `pipeline_schema.py` (pydantic); invalid configs fail the run loudly.
 - **Work settings**: work stages take an optional `work` object — `model`
   (`"provider/model-id"`; unset = the default model, then the server default),

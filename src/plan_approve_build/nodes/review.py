@@ -87,6 +87,7 @@ def make_review_node(
                         permissions=permissions_for("review"),
                         session_key=key,
                         timeout=work.timeout,
+                        thread_id=thread_id,
                     )
 
                 return fn

@@ -436,6 +436,36 @@ def _workspace_of(services: Any, role: str) -> str:
 # -- agent runs ---------------------------------------------------------------------
 
 
+def _track_session(
+    services: Any,
+    thread_id: str | None,
+    stage_key: str,
+    session_id: str,
+    role: str,
+) -> None:
+    """Record a stage's session id in the store the moment it exists.
+
+    Graph state only commits when a node RETURNS — a run cancelled mid-stage
+    loses the session id, and the stop path (which reads ``state.sessions``)
+    then could not interrupt the orphan: the agent kept working after Stop.
+    The store copy (``pipeline/sessions/<thread_id>`` -> ``<stage_key>``) is
+    written here, before the wait, so Stop can always find the session.
+    Best-effort: a store failure never breaks the agent run.
+    """
+    store = getattr(services, "store", None)
+    ns = getattr(services, "sessions_ns", None)
+    if store is None or ns is None or not thread_id:
+        return
+    try:
+        store.put(
+            tuple(ns) + (str(thread_id),),
+            stage_key,
+            {"session": session_id, "role": role},
+        )
+    except Exception:  # noqa: BLE001 — best effort
+        pass
+
+
 def run_stage_agent(
     state: PipelineState,
     services: Any,
@@ -449,6 +479,7 @@ def run_stage_agent(
     env: dict[str, str] | None = None,
     session_key: str | None = None,
     timeout: float | None = None,
+    thread_id: str | None = None,
 ) -> tuple[str, str | None, dict]:
     """Run (or resume) the stage's agent session; returns (text, outcome, updates).
 
@@ -458,6 +489,9 @@ def run_stage_agent(
     ignores patches): the session is then recreated on the new model. The model
     resolves as: explicit ``model`` argument -> ``services.default_model`` ->
     the server's own default (unset model).
+
+    ``thread_id`` enables the store-side session tracking (see
+    :func:`_track_session`) so a cancelled run's session stays interruptible.
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
@@ -483,11 +517,14 @@ def run_stage_agent(
             directory=directory,
             model=model,
             permissions=permissions,
-            metadata={"pipeline_stage": stage_id},
+            metadata={"pipeline_stage": stage_id, "thread_id": thread_id},
         )
         sessions[key] = session_id
         if env:
             client.set_session_environment(session_id, env)
+    # Track the session BEFORE the wait: a cancel during the wait would
+    # otherwise leave it untracked and unstoppable.
+    _track_session(services, thread_id, key, session_id, role)
     client.send_prompt(session_id, prompt)
     # Timeout resolution: work.timeout -> services.default_timeout -> the
     # client's own cap (None).
@@ -534,7 +571,10 @@ def run_parallel(
 
 
 def _interrupt_stage_sessions(
-    services: Any, state: PipelineState, stage_id: str
+    services: Any,
+    state: PipelineState,
+    stage_id: str,
+    thread_id: str | None = None,
 ) -> None:
     """Best-effort interrupt of a stopped stage's OpenCode session(s).
 
@@ -543,19 +583,42 @@ def _interrupt_stage_sessions(
     stop the work, so the stage's sessions — ``stage_id`` itself plus any
     ``stage_id:<reviewer>`` parallel keys — get an interrupt. Shell stages
     have no session; their command runs to completion or its timeout.
+
+    Candidates come from BOTH ``state.sessions`` and the store-side tracking
+    (``pipeline/sessions/<thread_id>``): a run cancelled mid-stage never
+    committed its session id to state, so the store copy is what makes that
+    orphan interruptible (the orphan-stop bug).
     """
     if services is None:
         return
     registry = getattr(services, "registry", None)
     roles = list(getattr(registry, "keys", lambda: [])() or ["dev"])
-    sessions = state.get("sessions") or {}
-    for key, session_id in sessions.items():
-        if key != stage_id and not str(key).startswith(f"{stage_id}:"):
-            continue
-        if not session_id:
-            continue
-        # A session id lives on exactly one server — try each role until one
-        # answers (404 elsewhere, best-effort failures alike).
+
+    def _belongs(key: str) -> bool:
+        return key == stage_id or str(key).startswith(f"{stage_id}:")
+
+    candidates: list[str] = []
+    for key, session_id in (state.get("sessions") or {}).items():
+        if session_id and _belongs(key) and session_id not in candidates:
+            candidates.append(session_id)
+
+    store = getattr(services, "store", None)
+    ns = getattr(services, "sessions_ns", None)
+    if store is not None and ns is not None and thread_id:
+        try:
+            for item in store.search(tuple(ns) + (str(thread_id),), limit=50):
+                if not _belongs(item.key or ""):
+                    continue
+                value = item.value or {}
+                session_id = value.get("session") if isinstance(value, dict) else None
+                if session_id and session_id not in candidates:
+                    candidates.append(session_id)
+        except Exception:  # noqa: BLE001 — best effort; state copy still applies
+            pass
+
+    # A session id lives on exactly one server — try each role until one
+    # answers (404 elsewhere, best-effort failures alike).
+    for session_id in candidates:
         for role in roles:
             try:
                 services.client_for(role).interrupt_session(session_id)
@@ -586,7 +649,8 @@ def work_node(
 
     def node(state: PipelineState, config: dict) -> dict:
         if state.get("stop_request") == stage_id:
-            _interrupt_stage_sessions(services, state, stage_id)
+            thread_id = (config or {}).get("configurable", {}).get("thread_id")
+            _interrupt_stage_sessions(services, state, stage_id, thread_id)
             error = "stopped by user"
             return {
                 "stage_error": {"node": stage_id, "error": error},

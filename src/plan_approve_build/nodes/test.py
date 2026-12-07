@@ -65,6 +65,7 @@ def make_test_node(
             directory=directory,
             permissions=permissions_for("test"),
             timeout=work.timeout,
+            thread_id=thread_id,
         )
 
         status = "awaiting_gate" if next_is_gate else "running"

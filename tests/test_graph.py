@@ -796,6 +796,97 @@ def test_stop_flag_on_another_stage_is_cleared_not_honored():
     assert "stop" not in str(result.get("__interrupt__", ""))
 
 
+class _FakeStore:
+    """Minimal stand-in for the Aegra store: ``put(ns, key, value)`` +
+    ``search(prefix, limit=...)`` -> items with ``.key`` / ``.value``."""
+
+    def __init__(self):
+        self.items: dict[tuple[tuple[str, ...], str], object] = {}
+
+    def put(self, namespace, key, value):
+        self.items[(tuple(namespace), key)] = value
+
+    def search(self, namespace_prefix, limit=10, **_kwargs):
+        prefix = tuple(namespace_prefix)
+        out = [
+            type("Item", (), {"key": key, "value": value})()
+            for (ns, key), value in self.items.items()
+            if ns[: len(prefix)] == prefix
+        ]
+        return out[:limit]
+
+
+SESSIONS_NS = ("users", "anonymous", "pipeline", "sessions")
+
+
+def test_track_session_writes_the_store_at_creation():
+    """run_stage_agent records the session id in the store the moment it is
+    created — BEFORE the wait — so a cancel during the wait leaves an
+    interruptible trail even though the id never reached the graph state."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+
+    state = {"sessions": {}}
+    _text, _outcome, updates = run_stage_agent(
+        state, services, role="dev", stage_id="pr", prompt="push and open the PR",
+        thread_id="tid-track",
+    )
+    item = store.items.get((SESSIONS_NS + ("tid-track",), "pr"))
+    assert item is not None
+    assert item["session"] == updates["sessions"]["pr"]
+    assert item["role"] == "dev"
+
+
+def test_stop_interrupts_a_session_only_tracked_in_the_store():
+    """The orphan-stop fix: a session created by a run CANCELLED mid-stage
+    never committed its id to state.sessions — the store tracking written at
+    creation is what lets Stop interrupt it (the agent no longer keeps
+    working after the thread escalates)."""
+    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    pr_session = client.create_session(title="pr")
+
+    # Tracked in the store ONLY (state.sessions empty — the cancel lost it).
+    store.put(
+        SESSIONS_NS + ("tid-orphan",),
+        "pr",
+        {"session": pr_session, "role": "dev"},
+    )
+    state = {"sessions": {}}
+
+    _interrupt_stage_sessions(services, state, "pr", "tid-orphan")
+    assert pr_session in mock.interrupts
+
+
+def test_store_tracking_does_not_interrupt_other_stages():
+    """The store fallback is stage-scoped: stopping "pr" must not interrupt a
+    different stage's session tracked under the same thread."""
+    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    pr_session = client.create_session(title="pr")
+    impl_session = client.create_session(title="implement")
+    store.put(SESSIONS_NS + ("tid-x",), "pr", {"session": pr_session, "role": "dev"})
+    store.put(SESSIONS_NS + ("tid-x",), "implement", {"session": impl_session, "role": "dev"})
+
+    _interrupt_stage_sessions(services, {"sessions": {}}, "pr", "tid-x")
+    assert pr_session in mock.interrupts
+    assert impl_session not in mock.interrupts
+
+
 def test_worktree_branch_naming_and_collision():
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
