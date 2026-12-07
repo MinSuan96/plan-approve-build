@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import { IconAlertTriangle } from "@/components/icons";
+import { CuratedModelSelect } from "@/components/model-select";
 import { storePut, storeSearch } from "@/lib/store";
 
 type EditorMode = "write" | "preview";
@@ -11,6 +12,8 @@ type EditorMode = "write" | "preview";
 const CONFIGS_NS = ["pipeline", "configs"];
 const META_NS = ["pipeline", "meta"];
 const PINS_NS = ["pipeline", "pins"];
+// The stage kinds an issue's model override applies to (the agent stages).
+const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
 
 export default function NewIssuePage() {
   const router = useRouter();
@@ -39,16 +42,29 @@ export default function NewIssuePage() {
         setTitle(st.values?.title ?? "");
         setIssue(st.values?.issue ?? "");
         setRepo(st.values?.repo ?? "");
-        // Pre-select the thread's current config (pin name, else default).
-        // Best-effort: a stale name degrades gracefully (the factory falls
-        // through to the store default when a pinned name is missing).
+        // Pre-select the thread's current config (pin name, else default) and
+        // its model override (the pinned snapshot's agent-stage work.model),
+        // so resubmitting preserves both. Best-effort: a stale name degrades
+        // gracefully (the factory falls through to the store default).
         try {
           const pins = await storeSearch(PINS_NS, 500);
           const pin = pins.find((p) => p.key === id)?.value as
-            | { name?: string; config?: { name?: string } }
+            | {
+                name?: string;
+                config?: {
+                  name?: string;
+                  stages?: { kind?: string; work?: { model?: string } }[];
+                };
+              }
             | undefined;
           const current = pin?.name ?? pin?.config?.name ?? null;
           if (current) setConfigChoice(current);
+          const stages = pin?.config?.stages ?? [];
+          const agentStage = stages.find((s) => AGENT_STAGE_KINDS.has(String(s.kind)));
+          const override = agentStage?.work?.model;
+          if (typeof override === "string" && override.trim()) {
+            setModelChoice(override.trim());
+          }
         } catch {
           // Pre-selection is best-effort; "" (Default) stays.
         }
@@ -93,6 +109,12 @@ export default function NewIssuePage() {
   const [defaultName, setDefaultName] = useState<string | null>(null);
   const [configChoice, setConfigChoice] = useState("");
 
+  // Model choice: "" = the model currently in use (the store default); a
+  // curated provider/model-id overrides the issue's agent stages (applied to
+  // the pinned config on submit). The default option shows the current model.
+  const [modelChoice, setModelChoice] = useState("");
+  const [currentModel, setCurrentModel] = useState<string | null>(null);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -108,6 +130,10 @@ export default function NewIssuePage() {
             | { name?: string }
             | undefined)?.name ?? null,
         );
+        const dm = (metaItems.find((i) => i.key === "default_model")?.value as
+          | { model?: string }
+          | undefined)?.model;
+        setCurrentModel(typeof dm === "string" && dm.trim() ? dm.trim() : null);
       } catch {
         // Store unreachable: the selector just offers "Default".
       }
@@ -129,6 +155,34 @@ export default function NewIssuePage() {
       setConfigChoice(target);
     }
   }, [configNames, defaultName, configChoice]);
+
+  // Pin the issue's config, applying the model override to the agent stages.
+  // "" model = pin by name (follow the config + the store default); a model
+  // pins a snapshot with work.model set on every agent stage, so the factory
+  // runs this issue's plan/implement/review/test/pr on it.
+  async function pinIssueConfig(threadId: string, configName: string, model: string) {
+    if (!configName) return;
+    if (!model) {
+      await storePut(PINS_NS, threadId, { name: configName });
+      return;
+    }
+    const cfgs = await storeSearch(CONFIGS_NS, 300);
+    const cfg = cfgs.find((c) => c.key === configName)?.value as
+      | { name?: string; stages?: Record<string, unknown>[] }
+      | undefined;
+    if (!cfg?.stages) {
+      // Config missing — fall back to the name pin (the factory degrades to
+      // the store default rather than failing the issue).
+      await storePut(PINS_NS, threadId, { name: configName });
+      return;
+    }
+    const stages = cfg.stages.map((s) =>
+      AGENT_STAGE_KINDS.has(String(s.kind))
+        ? { ...s, work: { ...((s.work as Record<string, unknown>) ?? {}), model } }
+        : s,
+    );
+    await storePut(PINS_NS, threadId, { name: configName, config: { ...cfg, stages } });
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -156,13 +210,12 @@ export default function NewIssuePage() {
           (i: { value?: { kind?: string } }) => i.value?.kind === "escalation",
         );
         if (hasEscalation) {
-          // Apply the config selection BEFORE the restart resumes: re-pin
-          // the thread (no snapshot — the factory re-resolves and snapshots
-          // the chosen config when the restarted run begins). "" = follow
-          // the store default.
+          // Apply the config + model selection BEFORE the restart resumes:
+          // re-pin the thread so the restarted run uses them. "" model =
+          // follow the config + store default.
           const target = configChoice || defaultName;
           if (target) {
-            await storePut(PINS_NS, editId, { name: target });
+            await pinIssueConfig(editId, target, modelChoice);
           }
           const rRes = await fetch(`/api/aegra/threads/${editId}/runs/stream`, {
             method: "POST",
@@ -216,11 +269,12 @@ export default function NewIssuePage() {
       if (!tRes.ok) throw new Error(`thread create failed: ${tRes.status}`);
       const thread = await tRes.json();
 
-      // 2. pin the chosen config BEFORE the run starts, so the factory
-      //    snapshots exactly this config for the thread's whole life.
-      //    "" = no pin: follow whatever the store default is at run time.
+      // 2. pin the chosen config + model BEFORE the run starts, so the
+      //    factory snapshots exactly this config (with the model override on
+      //    the agent stages) for the thread's whole life.
+      //    "" config = no pin: follow whatever the store default is at run time.
       if (configChoice) {
-        await storePut(PINS_NS, thread.thread_id, { name: configChoice });
+        await pinIssueConfig(thread.thread_id, configChoice, modelChoice);
       }
 
       // 3. start the run in the background and navigate immediately — the
@@ -353,24 +407,44 @@ export default function NewIssuePage() {
         </p>
       </div>
 
-      <div>
-        <label htmlFor="config-choice" className="mb-1 block text-sm font-medium">
-          Pipeline config
-        </label>
-        <select
-          id="config-choice"
-          name="config"
-          value={configChoice}
-          onChange={(e) => setConfigChoice(e.target.value)}
-          className="rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
-        >
-          {configNames.map((name) => (
-            <option key={name} value={name}>
-              {name}
-              {name === defaultName ? " (default)" : ""}
-            </option>
-          ))}
-        </select>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label htmlFor="config-choice" className="mb-1 block text-sm font-medium">
+            Pipeline config
+          </label>
+          <select
+            id="config-choice"
+            name="config"
+            value={configChoice}
+            onChange={(e) => setConfigChoice(e.target.value)}
+            className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+          >
+            {configNames.map((name) => (
+              <option key={name} value={name}>
+                {name}
+                {name === defaultName ? " (default)" : ""}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label htmlFor="model-choice" className="mb-1 block text-sm font-medium">
+            Model
+          </label>
+          <CuratedModelSelect
+            id="model-choice"
+            value={modelChoice}
+            onChange={setModelChoice}
+            defaultLabel={
+              currentModel ? `${currentModel} (current)` : "Server default (current)"
+            }
+          />
+          <p className="mt-1 text-xs text-muted-foreground">
+            Models curated in Settings → Issue model picker. The default is the
+            model in use now; picking one overrides this issue&apos;s agent
+            stages.
+          </p>
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col">

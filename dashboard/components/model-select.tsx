@@ -48,18 +48,24 @@ interface CuratedModelSelectProps {
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
+  /** Label for the empty ("no override") option. Defaults to "Keep current
+   * config" (thread pages); the create-issue page passes the model currently
+   * in use instead. */
+  defaultLabel?: string;
 }
 
 /**
- * Model picker for the thread pages: "Keep current config" plus the models
- * curated in Settings (a plain store read — no API call). An empty curated
- * list offers only the default, with a hint to curate in Settings.
+ * Model picker: the model currently in effect (``defaultLabel``, value "")
+ * plus the models curated in Settings (a plain store read — no API call). An
+ * empty curated list offers only the default, with a hint to curate in
+ * Settings.
  */
 export function CuratedModelSelect({
   id,
   value,
   onChange,
   disabled,
+  defaultLabel,
 }: CuratedModelSelectProps) {
   const { models, loaded } = useCuratedModels();
   return (
@@ -71,7 +77,7 @@ export function CuratedModelSelect({
         disabled={disabled}
         className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 font-mono text-xs focus:border-accent focus:outline-none disabled:opacity-60"
       >
-        <option value="">{loaded ? "Keep current config" : "Loading…"}</option>
+        <option value="">{loaded ? (defaultLabel ?? "Keep current config") : "Loading…"}</option>
         {models.map((m) => (
           <option key={m} value={m}>
             {m}
