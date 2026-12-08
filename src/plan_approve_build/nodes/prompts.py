@@ -50,7 +50,8 @@ Implement the plan in this worktree.
 Rules:
 - Smallest change that satisfies the issue and follows the plan.
 - Run the test suite (make test) before finishing; fix failures.
-- Commit your work with a descriptive message, then push (git push).
+- Commit your work with a descriptive message. Do NOT push — the pipeline
+  pushes your commits.
 - Do NOT create a pull request.
 - End with a short summary of what you changed."""
 
@@ -124,7 +125,8 @@ Rules:
 - Do NOT modify the code."""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
-You work in a git worktree; branch {branch}, base {base}.
+Draft the pull request body — the pipeline creates the PR itself. You never
+call the GitHub API, never push, and never modify files.
 
 <issue>
 {issue}
@@ -134,6 +136,14 @@ You work in a git worktree; branch {branch}, base {base}.
 {plan}
 </plan>
 
+<implement_summary>
+{implement_summary}
+</implement_summary>
+
+<diffstat>
+{diffstat}
+</diffstat>
+
 <evidence>
 CI: {verify_summary}
 Review: {review_summary}
@@ -141,30 +151,26 @@ Testing: {test_summary}
 </evidence>
 
 ## Your task
-1. Ensure the branch is pushed to origin (git push).
-2. Create a pull request from {branch} to {base} via the GitHub API.
-   The token is in the environment variable GITHUB_TOKEN. Example:
-   curl -s -X POST "https://api.github.com/repos/{owner}/{repo}/pulls" \\
-     -H "Authorization: Bearer $GITHUB_TOKEN" \\
-     -H "Accept: application/vnd.github+json" \\
-     -d '{{"title": "<issue title>", "head": "{branch}", "base": "{base}", "body": "<markdown body>"}}'
-3. The PR body must contain: a summary of the plan, a summary of the diff,
-   and the evidence above (CI result, review verdict, testing report).
-4. End with a short message containing the PR URL."""
+Output ONLY the pull request body as markdown — the pipeline posts it
+verbatim. It must contain:
+1. a summary of the plan,
+2. a summary of the diff (what it touches, per the diffstat and the
+   implement summary),
+3. the evidence above (CI result, review verdict, testing report)."""
 
 CONFLICT = """The pull request for branch {branch} cannot merge: the base
-branch ({base}) has diverged and GitHub reports merge conflicts.
+branch ({base}) has diverged and GitHub reports merge conflicts. The base has
+already been fetched into this worktree.
 
 <issue>
 {issue}
 </issue>
 
 ## Your task
-1. Fetch the base branch (git fetch origin) and merge it into this branch
-   (git merge origin/{base}).
+1. Merge the base branch into this branch (git merge origin/{base}).
 2. Resolve EVERY conflict — keep the intent of both sides, then re-run the
    test suite (make test) and fix anything it catches.
-3. Commit the merge resolution and push (git push).
+3. Commit the merge resolution. Do NOT push — the pipeline pushes.
 4. End with a short summary of what you resolved."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"

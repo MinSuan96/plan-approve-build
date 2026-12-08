@@ -18,6 +18,7 @@ from plan_approve_build.nodes.agents import (
     ensure_worktree,
     permissions_for,
     run_stage_agent,
+    sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
@@ -43,6 +44,11 @@ def make_test_node(
             issue=state.get("issue", ""),
         )
         directory = wt_updates.get("test_worktree", state.get("test_worktree"))
+        # Boot fresh code: a human may have pushed to the issue branch since
+        # this worktree was checked out (PAB fetches; the agent never pulls).
+        sync_worktree(
+            services, "test", state, directory, state.get("branch", "")
+        )
 
         command_section = ""
         if work.command:

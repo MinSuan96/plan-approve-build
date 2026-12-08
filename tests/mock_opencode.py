@@ -53,7 +53,7 @@ class MockOpenCode:
         if "PLANNING stage" in text:
             return "1. Read the code.\n2. Make the smallest change.\n3. Verify with make test."
         if "IMPLEMENTATION stage" in text:
-            return "Implemented the change and pushed."
+            return "Implemented the change and committed."
         if "READ-ONLY code reviewer" in text:
             return (
                 "VERDICT: clean\n\n"
@@ -66,7 +66,12 @@ class MockOpenCode:
         if "TESTING stage" in text:
             return "Booted at http://localhost:8080 — health endpoint responds."
         if "PULL REQUEST stage" in text:
-            return "PR created."
+            # The node posts this verbatim as the PR body.
+            return (
+                "## Plan\n- Add rate limiting to the build endpoint\n\n"
+                "## Changes\n- limiter middleware, config flag\n\n"
+                "## Evidence\n- CI: passed\n- Review: clean\n- Testing: verified"
+            )
         if "merge conflicts" in text:
             return "Resolved the conflicts, tests pass, pushed."
         return "done"
@@ -96,12 +101,20 @@ class MockOpenCode:
                 self.branches.add(parts[2])
             return (0, "")
         if cmd.startswith("git push"):
-            # record what landed on origin (the test stage fetches it back)
-            tokens = cmd.split()
-            if "origin" in tokens and "--delete" not in cmd:
-                idx = tokens.index("origin")
-                if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
-                    self.remote_branches.add(tokens[idx + 1])
+            # record what landed on origin (the test stage fetches it back):
+            # one-shot URL pushes carry HEAD:refs/heads/<branch>; the legacy
+            # `git push -u origin <branch>` form is handled too.
+            if "--delete" not in cmd:
+                tokens = cmd.split()
+                for tok in tokens:
+                    if "refs/heads/" in tok:
+                        self.remote_branches.add(tok.split("refs/heads/")[-1])
+                        break
+                else:
+                    if "origin" in tokens:
+                        idx = tokens.index("origin")
+                        if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+                            self.remote_branches.add(tokens[idx + 1])
             return (0, "")
         if cmd.startswith(("git fetch", "git checkout", "git merge")):
             return (0, "")
@@ -319,6 +332,21 @@ class MockGitHub:
                 return self._json({"message": "Merge conflict: the base branch has diverged"}, 405)
             self.merged.append(number)
             return self._json({"sha": f"merge{number}", "merged": True})
+        m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls", path)
+        if m and method == "POST":
+            owner, repo = m.groups()
+            req_body = json.loads(request.content) if request.content else {}
+            number = max(self.pulls, default=0) + 1
+            pull = {
+                "number": number,
+                "head": f"{owner}:{req_body.get('head', '')}",
+                "html_url": f"https://github.com/{owner}/{repo}/pull/{number}",
+                "body": req_body.get("body", ""),
+                "mergeable": True,
+                "mergeable_state": "clean",
+            }
+            self.pulls[number] = pull
+            return self._json(pull)
         m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls/(\d+)", path)
         if m and method == "GET":
             number = int(m.group(3))

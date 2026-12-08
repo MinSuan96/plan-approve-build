@@ -242,19 +242,30 @@ with the server password). The stage kind fixes the server role:
   Each gate panel shows its OWN decision (read from the timeline), so a later
   gate never echoes an earlier gate's. While the pr stage resolves a merge
   conflict, `conflict` is set and the pr panel shows a warning.
-- **Permissions**: per-session rulesets — reviewers are read-only (edits and
-  shell denied), plan/test deny edits, `.env` reads denied for read-only
-  stages. The GitHub token reaches the PR agent via the session environment
-  (`PUT /api/session/{id}/environment`), never in prompt text.
-- **Release flow**: the pr stage's agent creates the PR (pipeline finds it
-  deterministically by branch); the compiler-internal merge node merges via
-  the GitHub API — both against the issue's repo (`GitHubClient` takes the
-  repo per call; the config stores owner + token only). A dirty PR (conflicts)
-  routes back to the pr stage — its
-  session resolves the conflicts — round-capped, then escalating with reason
-  `merge_conflict`. A resolved conflict is **not** auto-merged: it returns to
-  the release gate and is re-approved there (merge / merge & deploy) before
-  the merge retries. The issue branch is created from the freshly fetched
+- **Permissions**: per-session rulesets — plan denies edits and shell;
+  review/test deny edits (shell allowed — reviewers run `git diff`, the test
+  stage boots things); `.env` reads denied for read-only stages. **No session
+  ever receives the GitHub token**: PAB alone does network git (one-shot
+  authenticated URLs for clone/fetch/push — never persisted in `.git/config`
+  or the session env) and creates the PR itself. Trade-off: those one-shot
+  commands carry the token in their text, so it appears in the OpenCode
+  servers' shell-command logs (your own infrastructure — accepted for the
+  sloppy-agent model; a server-side credential helper is the hardening path,
+  see [§7](ARCHITECTURE.md#7-git--workspace-lifecycle)).
+- **Sync**: every work node fetches origin and fast-forwards the worktree to
+  `origin/<issue-branch>` (`--ff-only`) before running — commits a human
+  pushed between nodes are picked up automatically; a diverged or dirty
+  worktree fails loudly (escalation), never a silent merge.
+- **Release flow**: the pr stage's agent drafts the PR body; the NODE creates
+  the PR (number/url straight from the GitHub API response); the compiler-
+  internal merge node merges via the GitHub API — both against the issue's
+  repo (`GitHubClient` takes the repo per call; the config stores owner +
+  token only). A dirty PR (conflicts) routes back to the pr stage — its
+  session resolves the conflicts LOCALLY (PAB fetched; PAB pushes) — round-
+  capped, then escalating with reason `merge_conflict`. A resolved conflict is
+  **not** auto-merged: it returns to the release gate and is re-approved there
+  (merge / merge & deploy) before the merge retries. The issue branch is
+  created from the freshly fetched
   `origin/<base>` ref, so it never starts from a stale local base.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
   config) escalates with `stage_error`; "continue" retries that node.

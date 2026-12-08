@@ -1,12 +1,16 @@
-"""PR stage — the agent creates the pull request; the pipeline merges it.
+"""PR stage — the agent drafts the PR body; the pipeline opens the PR.
 
-Round 1: the agent pushes the branch and opens the PR via the GitHub API
-(token injected into the session environment — never in prompt text). The
-node then finds the PR deterministically by branch (no parsing the agent's
-prose). On gate-4 merge conflicts the SAME session is resumed to resolve
-them (round 2+): merge the base in, fix conflicts, re-run tests, push.
+Round 1: the agent (draft-only — no GitHub API, no push, no token) writes the
+PR body from the issue/plan/implement summary/diffstat/evidence in its prompt;
+the NODE creates the PR via the GitHub API (deterministic, auditable — the PR
+number/url come straight from the response). Round 2+ (gate-4 merge
+conflicts): the SAME session is resumed to resolve them — PAB has fetched, the
+agent merges and resolves LOCALLY (tests included), and the node pushes.
 
-``work.prompt`` overrides the PR-CREATION prompt only — conflict resolution
+Agents never hold git credentials: every network git operation (clone/fetch/
+push) runs through PAB's one-shot authenticated URLs (nodes/agents.py).
+
+``work.prompt`` overrides the PR-DRAFTING prompt only — conflict resolution
 keeps the built-in CONFLICT template (it's an internal recovery prompt).
 """
 
@@ -20,9 +24,11 @@ from plan_approve_build.nodes.agents import (
     detect_base_branch,
     ensure_worktree,
     permissions_for,
+    push_branch,
     repo_dir,
     repo_name,
     run_stage_agent,
+    sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
@@ -53,8 +59,13 @@ def make_pr_node(
         dev_client = services.client_for("dev")
         base = work.base or detect_base_branch(dev_client, repo_dir(services, "dev", state))
 
+        # Fresh code first (a human may have pushed between nodes); on the
+        # conflict path this is also the fetch the agent's merge builds on.
+        sync_worktree(services, "dev", state, worktree, branch)
+
         if state.get("conflict"):
-            # Round 2+: resolve the merge conflict in the SAME session.
+            # Round 2+: resolve the merge conflict in the SAME session —
+            # locally (the base is already fetched); PAB pushes after.
             prompt = prompts.CONFLICT.format(
                 issue=state.get("issue", ""),
                 branch=branch,
@@ -72,6 +83,7 @@ def make_pr_node(
                 timeout=work.timeout,
                 thread_id=thread_id,
             )
+            push_branch(services, "dev", state, branch, worktree)
             return {
                 "pr_outcome": "resolved",
                 "conflict": None,
@@ -82,8 +94,20 @@ def make_pr_node(
                 "timeline": [timeline_event(stage_id, {"status": "running", "resolved": True})],
             }
 
-        # Round 1: create the PR.
-        gh = services.github_client()  # raises when unconfigured -> escalation
+        # Round 1: draft the body (agent) — the node opens the PR. The github
+        # client is resolved FIRST: without the config the stage fails loudly
+        # (escalation) before anything else runs.
+        gh = services.github_client()
+
+        # Defensive push (normally a no-op: implement pushed, sync ff-only'd)
+        # so the head branch exists on origin when the PR is created.
+        push_branch(services, "dev", state, branch, worktree)
+
+        diffstat_code, diffstat = dev_client.run_shell_command(
+            f"git diff --stat {base}...HEAD", cwd=worktree
+        )
+        if diffstat_code != 0:
+            diffstat = f"(diffstat unavailable: exit {diffstat_code})"
 
         verify_summary = (
             "CI passed" if state.get("verify_status") == "pass" else "see CI output"
@@ -97,15 +121,13 @@ def make_pr_node(
             prompts.PR,
             issue=state.get("issue", ""),
             plan=state.get("plan", ""),
-            branch=branch,
-            base=base,
-            owner=services.github.owner,
-            repo=repo_name(state),
+            implement_summary=state.get("implement_summary") or "(no implement summary)",
+            diffstat=diffstat,
             verify_summary=verify_summary,
             review_summary=review_summary,
             test_summary=test_summary,
         )
-        _text, _outcome, sess = run_stage_agent(
+        body, _outcome, sess = run_stage_agent(
             state,
             services,
             role="dev",
@@ -114,25 +136,31 @@ def make_pr_node(
             model=work.model,
             directory=worktree,
             permissions=permissions_for("pr"),
-            env={"GITHUB_TOKEN": services.github.token},
             timeout=work.timeout,
             thread_id=thread_id,
         )
 
-        pull = gh.find_pull_by_branch(repo_name(state), branch)
-        if pull is None:
+        title = (
+            state.get("title")
+            or (state.get("issue") or "").split("\n")[0].strip()
+            or f"Issue {branch}"
+        )
+        pull = gh.create_pull(
+            repo_name(state), title=title, head=branch, base=base, body=body or ""
+        )
+        pr_number = pull.get("number")
+        if not pr_number:
             raise RuntimeError(
-                f"agent finished but no open PR found for branch {branch} — "
-                f"did it create one?"
+                f"GitHub accepted the PR creation but returned no number for "
+                f"{branch} — response: {str(pull)[:200]!r}"
             )
         status = "awaiting_gate" if next_is_gate else "running"
         return {
-            "pr_number": pull["number"],
+            "pr_number": pr_number,
             "pr_url": pull.get("html_url"),
-            # The PR's body as created on GitHub (the agent wrote it) — the
-            # panel renders it so the description is visible without opening
-            # the PR.
-            "pr_description": pull.get("body"),
+            # The body the agent drafted (what GitHub shows) — the panel
+            # renders it so the description is visible without opening the PR.
+            "pr_description": pull.get("body") or body,
             "pr_outcome": "created",
             "status": status,
             "attempts": bump_attempts(state, stage_id),

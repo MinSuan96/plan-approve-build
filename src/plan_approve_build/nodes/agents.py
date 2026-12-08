@@ -230,6 +230,11 @@ def permissions_for(kind: str) -> list[dict] | None:
     review prompt says read-only). ``.env`` reads are allowed for the stages
     that need them (implement/pr run in the sandbox worktree) and denied for
     the read-only ones (plan/review/test never see secrets).
+
+    The pr session's shell/edit access serves the merge-conflict resolution
+    path (round 2+: local merge, ``make test``, commit); its drafting round
+    uses neither. No session EVER receives the GitHub token — PAB owns all
+    network git (clone/fetch/push) and creates the PR itself.
     """
     deny_env = [
         {"action": "read", "resource": "*.env", "effect": "deny"},
@@ -253,6 +258,96 @@ def permissions_for(kind: str) -> list[dict] | None:
     if kind in ("implement", "pr"):
         return [*allow_env, *no_questions]
     return None  # default policy
+
+
+# -- git credentials (PAB-only) --------------------------------------------------
+#
+# Agents NEVER hold git credentials: the token appears only inside one-shot
+# command texts PAB builds (clone/fetch/push), never persisted in .git/config,
+# session env, or prompts. Trade-off (sloppy-agent threat model): the token is
+# visible in the OpenCode server's shell-command log while those commands run.
+
+
+def _github_url(services: Any, state: PipelineState, *, auth: bool) -> str | None:
+    """The issue repo's clone URL — tokenized when ``auth`` and GitHub is
+    configured, neutral otherwise (None when there is no GitHub config)."""
+    gh = getattr(services, "github", None) if services is not None else None
+    if gh is None:
+        return None
+    name = repo_name(state)
+    if auth:
+        return f"https://x-access-token:{gh.token}@github.com/{gh.owner}/{name}.git"
+    return f"https://github.com/{gh.owner}/{name}.git"
+
+
+def _scrub(text: str | None, services: Any) -> str:
+    """Strip the token from command output before it reaches state/logs (git
+    error messages echo the URL they were given)."""
+    text = text or ""
+    gh = getattr(services, "github", None)
+    if gh is not None and getattr(gh, "token", None):
+        text = text.replace(gh.token, "***")
+    return text
+
+
+def _fetch_origin(client: Any, services: Any, state: PipelineState, directory: str) -> None:
+    """Fetch origin's branches into ``refs/remotes/origin/*`` (fresh remote
+    refs for branch creation / sync). One-shot authenticated URL when GitHub
+    is configured; the plain neutral origin otherwise (public repos)."""
+    url = _github_url(services, state, auth=True)
+    if url:
+        code, out = client.run_shell_command(
+            f'git fetch "{url}" "+refs/heads/*:refs/remotes/origin/*"', cwd=directory
+        )
+    else:
+        code, out = client.run_shell_command("git fetch origin", cwd=directory)
+    if code != 0:
+        raise RuntimeError(f"git fetch failed (exit {code}): {tail(_scrub(out, services), 400)}")
+
+
+def sync_worktree(
+    services: Any, role: str, state: PipelineState, directory: str, branch: str
+) -> None:
+    """Fetch origin and fast-forward the checkout to ``origin/<branch>``.
+
+    Runs at the START of every work node: between nodes a human may push
+    commits to the issue branch (fixups, web-UI edits) that the worktree has
+    not seen. The fetch is one-shot-authenticated (nothing persisted); the
+    fast-forward is ``--ff-only`` — a diverged or dirty worktree fails loudly
+    (stage escalation) instead of silently merging human history.
+    """
+    client = services.client_for(role)
+    _fetch_origin(client, services, state, directory)
+    if not branch:
+        return
+    if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
+        return  # the branch is not on origin (yet) — nothing to sync
+    code, out = client.run_shell_command(
+        f"git merge --ff-only origin/{branch}", cwd=directory
+    )
+    if code != 0:
+        raise RuntimeError(
+            f"worktree at {directory} is diverged from or dirty against "
+            f"origin/{branch} — resolve it manually (git fetch && git status "
+            f"in the worktree): {tail(_scrub(out, services), 400)}"
+        )
+
+
+def push_branch(
+    services: Any, role: str, state: PipelineState, branch: str, directory: str
+) -> None:
+    """Push HEAD to ``origin/<branch>`` — PAB-only credential use (one-shot
+    authenticated URL; the neutral origin when GitHub is unconfigured, which
+    fails loudly for private repos)."""
+    client = services.client_for(role)
+    url = _github_url(services, state, auth=True) or "origin"
+    code, out = client.run_shell_command(
+        f'git push "{url}" HEAD:refs/heads/{branch}', cwd=directory
+    )
+    if code != 0:
+        raise RuntimeError(
+            f"push of {branch} failed (exit {code}): {tail(_scrub(out, services), 400)}"
+        )
 
 
 # -- worktrees -------------------------------------------------------------------
@@ -381,11 +476,20 @@ def ensure_checkout(services: Any, role: str, state: PipelineState) -> str:
     )
     code, out = client.run_shell_command(f'git clone "{url}" "{directory}"')
     if code != 0:
-        raise RuntimeError(f"git clone of {name} failed (exit {code}): {tail(out, 400)}")
+        raise RuntimeError(
+            f"git clone of {name} failed (exit {code}): {tail(_scrub(out, services), 400)}"
+        )
     if _is_git_repo(client, directory) is not True:
         raise RuntimeError(
             f"clone of {name} produced no usable git repo at {directory}"
         )
+    # Neutralize origin: the token must NOT persist in .git/config — every
+    # shell-capable stage could read it there. Network git runs through PAB's
+    # one-shot URLs instead (see _fetch_origin / push_branch).
+    client.run_shell_command(
+        f'git remote set-url origin "https://github.com/{services.github.owner}/{name}.git"',
+        cwd=directory,
+    )
     return directory
 
 
@@ -484,7 +588,7 @@ def ensure_worktree(
                 # Fetch first and branch from the FRESH remote ref: a stale
                 # local base ref would branch from an old commit, diverge from
                 # the base, and conflict on merge (the README-rewrite bug).
-                client.run_shell_command("git fetch origin", cwd=directory)
+                _fetch_origin(client, services, state, directory)
                 code, _ = client.run_shell_command(
                     f"git branch {branch} origin/{base}", cwd=directory
                 )
@@ -492,13 +596,16 @@ def ensure_worktree(
                     # No remote-tracking ref (fetch failed / detached): fall
                     # back to the local base rather than failing the stage.
                     client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
-                client.run_shell_command(f"git push -u origin {branch}", cwd=directory)
+                try:
+                    push_branch(services, "dev", state, branch, directory)
+                except RuntimeError:
+                    pass  # best-effort (the pr stage fails loudly if it's needed)
     else:
         if not branch:
             raise RuntimeError(
                 "no issue branch in state — the dev stages create it before testing"
             )
-        client.run_shell_command("git fetch origin", cwd=directory)
+        _fetch_origin(client, services, state, directory)
         if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
             raise RuntimeError(
                 f"origin/{branch} not found on the {role} server — the branch was "

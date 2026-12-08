@@ -1,8 +1,11 @@
 """Minimal GitHub REST client for the release flow (gate 4).
 
-The pipeline merges PRs itself (deterministic, auditable); the AGENT only
-resolves merge conflicts when GitHub reports the PR dirty. Routes used:
+The pipeline merges PRs itself (deterministic, auditable) and CREATES them
+from the pr stage agent's drafted body — agents never see the token. The
+AGENT only resolves merge conflicts when GitHub reports the PR dirty. Routes
+used:
 
+- ``POST /repos/{o}/{r}/pulls``           — create the PR (from the drafted body)
 - ``GET  /repos/{o}/{r}/pulls/{n}``        — PR state (``mergeable_state``)
 - ``PUT  /repos/{o}/{r}/pulls/{n}/merge`` — merge (merge commit / squash / rebase)
 - ``GET  /repos/{o}/{r}/pulls``           — find the PR for a branch
@@ -75,6 +78,15 @@ class GitHubClient:
         return response.json()
 
     # -- pulls ---------------------------------------------------------------
+
+    def create_pull(self, repo: str, title: str, head: str, base: str, body: str) -> dict:
+        """Open a PR — the pipeline creates it (the pr-stage agent only drafts
+        the body). The response carries the PR number/url directly."""
+        return self._request(
+            "POST",
+            f"/repos/{self.owner}/{repo}/pulls",
+            json={"title": title, "head": head, "base": base, "body": body},
+        )
 
     def get_pull(self, repo: str, number: int) -> dict:
         return self._request("GET", f"/repos/{self.owner}/{repo}/pulls/{number}")

@@ -23,6 +23,7 @@ from plan_approve_build.nodes.agents import (
     repo_dir,
     run_parallel,
     run_stage_agent,
+    sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
@@ -50,6 +51,15 @@ def make_review_node(
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
+        # Fresh code first: the reviewer diffs what origin now has (a human
+        # may have pushed between nodes).
+        sync_worktree(
+            services,
+            "dev",
+            state,
+            worktree,
+            wt_updates.get("branch") or state.get("branch", ""),
+        )
 
         client = services.client_for("dev")
         base = detect_base_branch(client, repo_dir(services, "dev", state))

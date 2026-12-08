@@ -15,6 +15,7 @@ from plan_approve_build.nodes.agents import (
     ensure_worktree,
     permissions_for,
     run_stage_agent,
+    sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes import prompts
@@ -43,6 +44,15 @@ def make_plan_node(
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
+        # Fresh code first: a human may have pushed to the issue branch
+        # between nodes (PAB fetches; the agent never touches the network).
+        sync_worktree(
+            services,
+            "dev",
+            state,
+            worktree,
+            wt_updates.get("branch") or state.get("branch", ""),
+        )
 
         prompt = prompts.render(
             work.prompt,

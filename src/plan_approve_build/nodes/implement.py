@@ -15,8 +15,10 @@ from plan_approve_build.nodes.agents import (
     detect_base_branch,
     ensure_worktree,
     permissions_for,
+    push_branch,
     repo_dir,
     run_stage_agent,
+    sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
@@ -42,13 +44,17 @@ def make_implement_node(
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
+        branch = wt_updates.get("branch") or state.get("branch", "")
+        # Fresh code first: a human may have pushed to the issue branch
+        # between nodes (PAB fetches; the agent never touches the network).
+        sync_worktree(services, "dev", state, worktree, branch)
 
         prompt = prompts.render(
             work.prompt,
             prompts.IMPLEMENT,
             issue=state.get("issue", ""),
             plan=state.get("plan", ""),
-            branch=state.get("branch", ""),
+            branch=branch,
             feedback_section=prompts.feedback_section(
                 state.get("feedback"), "feedback to address"
             ),
@@ -87,6 +93,10 @@ def make_implement_node(
                 "changes; switch the model (Settings default, or the "
                 "escalation dialog) and continue"
             )
+
+        # PAB pushes the agent's commits (the agent never holds git
+        # credentials — a failed push escalates like any hard failure).
+        push_branch(services, "dev", state, branch, worktree)
 
         status = "awaiting_gate" if next_is_gate else "running"
         return {

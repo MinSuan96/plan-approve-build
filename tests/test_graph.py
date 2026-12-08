@@ -20,7 +20,6 @@ from plan_approve_build.pipeline_schema import PipelineConfig
 
 ISSUE = "Add rate limiting to /api/build"
 BRANCH = "issue/add-rate-limiting-to-api-build"
-PR_HEAD = f"octo:{BRANCH}"
 
 
 def _initial(issue: str = ISSUE) -> dict:
@@ -59,7 +58,8 @@ def _new_graph(thread_id: str, config=None):
 
 def _full_graph(thread_id: str, github: bool = True):
     services, mock, gh = mock_services(github=github)
-    gh.add_pull(1, PR_HEAD)
+    # No seeded pull: the pr NODE creates the PR via the GitHub API (the
+    # agent only drafts the body) — the mock's POST /pulls route handles it.
     graph = build_graph(checkpointer=MemorySaver(), services=services)
     cfg = {"configurable": {"thread_id": thread_id}}
     return graph, cfg, mock, gh
@@ -443,7 +443,7 @@ def test_full_pipeline_happy_path_merge_only():
     assert result["attempts"] == {"plan": 1, "implement": 1, "verify": 1, "review": 1}
     # Stage outputs the panels render: implement's summary, the CI command,
     # and the reviewer's summary prose.
-    assert result["implement_summary"] == "Implemented the change and pushed."
+    assert result["implement_summary"] == "Implemented the change and committed."
     assert result["verify_command"] == "make test"
     assert "small and follows the plan" in result["review_summary"]
 
@@ -452,15 +452,17 @@ def test_full_pipeline_happy_path_merge_only():
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert "localhost:8080" in result["test_output"]
 
-    # approve gate3 -> pr (PR found by branch) -> gate4 (release)
+    # approve gate3 -> pr (agent drafts the body, the NODE creates the PR)
+    # -> gate4 (release)
     result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "gate4"
     assert intr["release"] is True
     assert result["pr_number"] == 1
-    assert result["pr_url"] == "https://github.com/octo/repo/pull/1"
-    # The PR's description (body) is stored for the panel, not just the link.
-    assert "PR 1 description" in result["pr_description"]
+    assert result["pr_url"] == "https://github.com/octo/demo/pull/1"
+    # The PR's description (the agent's drafted body, posted verbatim) is
+    # stored for the panel, not just the link.
+    assert "## Evidence" in result["pr_description"]
 
     # merge (no deploy): merge node merges via the API, skips deploy, done.
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
@@ -525,6 +527,60 @@ def test_github_calls_target_the_issue_repo():
     graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
     assert gh.repo_calls, "no GitHub calls recorded"
     assert set(gh.repo_calls) == {"demo"}
+
+
+# --------------------------------------------------------------------------
+# PAB-only git: agents never hold credentials; the pipeline fetches/pushes/
+# creates PRs; every work node syncs with origin first.
+# --------------------------------------------------------------------------
+
+
+def test_agents_never_see_the_github_token():
+    """No agent session receives GITHUB_TOKEN; the pr agent drafts the body
+    and the NODE creates the PR (the drafted body is posted verbatim)."""
+    graph, cfg, mock, gh = _full_graph("no-token")
+    graph.invoke(_initial(), cfg)
+    for _ in range(3):
+        result = graph.invoke(_approve(), cfg)
+    pr_session = result["sessions"]["pr"]
+    assert mock.sessions[pr_session]["env"] == {}
+    prompts = mock.prompts_for(pr_session)
+    assert "ONLY the pull request body" in prompts[0]
+    assert "GITHUB_TOKEN" not in prompts[0]
+    # GitHub received exactly what the agent drafted.
+    assert gh.pulls[result["pr_number"]]["body"] == mock.sessions[pr_session]["responses"][-1]
+
+
+def test_implement_node_pushes_and_work_nodes_sync():
+    """The implement node pushes the branch server-side (the agent's prompt
+    says don't push); work nodes fetch origin before running."""
+    graph, cfg, mock, gh = _full_graph("push-sync")
+    graph.invoke(_initial(), cfg)  # plan
+    result = graph.invoke(_approve(), cfg)  # implement -> verify -> review -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    commands = [s["command"] for s in mock.shells.values()]
+    assert any(
+        c.startswith("git push") and f"HEAD:refs/heads/{BRANCH}" in c for c in commands
+    )
+    assert any(c.startswith("git fetch") for c in commands)
+    implement_session = result["sessions"]["implement"]
+    assert "Do NOT push" in mock.prompts_for(implement_session)[0]
+
+
+def test_diverged_worktree_escalates():
+    """A worktree that cannot fast-forward to origin/<branch> fails loudly —
+    no silent merge of human history."""
+    graph, cfg, mock, gh = _full_graph("diverged")
+    mock.shell_handler = (
+        lambda cmd, cwd: (1, "fatal: Not possible to fast-forward")
+        if "merge --ff-only" in cmd
+        else None
+    )
+    result = graph.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert "diverged" in (intr.get("error") or "")
 
 
 # --------------------------------------------------------------------------
@@ -606,8 +662,8 @@ def test_review_findings_bounce_to_implement_then_clean():
 
 def test_merge_conflict_loops_pr_session_then_caps():
     graph, cfg, mock, gh = _full_graph("conflict")
-    gh.pulls[1]["mergeable_state"] = "dirty"
-    gh.pulls[1]["mergeable"] = False
+    # Every merge check reports dirty (the PR the node creates starts clean).
+    gh.merge_state_script = lambda n, i: "dirty"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(3):  # gate1..gate3

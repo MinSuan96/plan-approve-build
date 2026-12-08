@@ -15,6 +15,7 @@ from plan_approve_build.nodes.agents import (
     effective_shell_timeout,
     ensure_worktree,
     store_full_output,
+    sync_worktree,
     tail,
     work_node,
 )
@@ -46,6 +47,14 @@ def make_verify_node(
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
+        # CI must run on fresh code (a human may have pushed between nodes).
+        sync_worktree(
+            services,
+            "dev",
+            state,
+            worktree,
+            wt_updates.get("branch") or state.get("branch", ""),
+        )
 
         client = services.client_for("dev")
         command = work.command or DEFAULT_VERIFY_COMMAND

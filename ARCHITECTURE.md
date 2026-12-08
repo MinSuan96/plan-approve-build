@@ -440,7 +440,11 @@ fn, services, kind=...)`, which turns a plain state→updates function into a
 ### Per-kind executors
 
 All live in `src/plan_approve_build/nodes/`; each `make_*_node(...)` returns a
-`work_node`-wrapped executor.
+`work_node`-wrapped executor. Every work node that runs against a worktree
+starts with `sync_worktree` (fetch origin + `--ff-only` to `origin/<issue-
+branch>`): a human may push commits to the branch between nodes, and the
+fetch is PAB's (agents never touch the network). A diverged or dirty
+worktree fails loudly (stage escalation) — never a silent merge.
 
 - **plan** (`plan.py:make_plan_node`) — ensures the dev worktree
   ([§7](#7-git--workspace-lifecycle)), renders the `PLAN` prompt (issue +
@@ -450,8 +454,10 @@ All live in `src/plan_approve_build/nodes/`; each `make_*_node(...)` returns a
   pattern (issue, plan, branch, feedback). Then an **artifact guard**:
   `git rev-list --count <base>..HEAD` must be > 0 — a stalled agent that
   "finishes" with zero changes fails loudly (stage_error escalation) instead
-  of burning CI/review rounds on an empty diff. Output:
-  `implement_summary` (the agent's final message), `feedback` cleared.
+  of burning CI/review rounds on an empty diff. Then **PAB pushes** the
+  agent's commits (`push_branch` — the agent never pushes; it holds no
+  credentials). Output: `implement_summary` (the agent's final message),
+  `feedback` cleared.
 - **verify** (`verify.py:make_verify_node`) — plain CI, **no agent**: a shell
   command (`work.command`, default `make test`) in the worktree via
   `run_shell_command` with the shell-timeout resolution. Exit 0 →
@@ -472,19 +478,22 @@ All live in `src/plan_approve_build/nodes/`; each `make_*_node(...)` returns a
   its OWN worktree (`ensure_worktree(role="test")`): boots the system from
   the branch, picks a free port, verifies it responds, reports how to reach
   it (`test_output`). Edits denied by its ruleset.
-- **pr** (`pr.py:make_pr_node`) — round 1: the agent pushes the branch and
-  creates the PR via the GitHub API (token injected into the **session
-  environment** — never prompt text); the node then finds the PR
-  deterministically by branch (`find_pull_by_branch` — no parsing the agent's
-  prose; missing PR → hard failure). Output: `pr_number`, `pr_url`,
-  `pr_description`, `pr_outcome: "created"`. Round 2+ (merge conflict): the
-  SAME session is resumed with the built-in `CONFLICT` prompt (not
-  overridable — it's an internal recovery prompt): merge the base in, resolve,
-  re-run tests, push → `pr_outcome: "resolved"`, `conflict` cleared.
+- **pr** (`pr.py:make_pr_node`) — round 1: the agent **drafts the PR body
+  only** (prompt: issue, plan, implement summary, diffstat, evidence;
+  contract: output ONLY the body markdown — no API calls, no push, no edits);
+  the NODE creates the PR via `GitHubClient.create_pull` (deterministic —
+  the number/url come straight from the response; the token never reaches
+  the session). Output: `pr_number`, `pr_url`, `pr_description`,
+  `pr_outcome: "created"`. Round 2+ (merge conflict): the SAME session is
+  resumed with the built-in `CONFLICT` prompt (not overridable — it's an
+  internal recovery prompt): sync fetched the base, the agent merges/
+  resolves/re-tests LOCALLY, and the node pushes → `pr_outcome: "resolved"`,
+  `conflict` cleared.
 - **deploy** (`deploy.py:make_deploy_node`) — shell command on the target
   server (`work.server`: testing/production, default production), cwd default
-  the server's repo checkout. Non-zero exit → hard failure (escalation);
-  output kept as evidence (tail in state, full in the store side item).
+  the server's repo checkout (NOT synced first — see the §7 trade-offs).
+  Non-zero exit → hard failure (escalation); output kept as evidence (tail in
+  state, full in the store side item).
 - **gate** (`gate.py:make_gate_node`) — the human approval gate. Interrupts
   with a payload carrying the gate's subject and identity — `{kind: stage_id,
   round (this gate's pass number), release, after? (the gated stage), skip?
@@ -575,8 +584,13 @@ as `workspace + repo`.
 
 The first stage that needs a repo clones it if it isn't there:
 `git clone https://x-access-token:<token>@github.com/<owner>/<name>.git`
-(token from `pipeline/github`). An existing non-git folder is an error ("pick
-a repo, not a plain folder"); no GitHub config + no checkout is an error.
+(token from `pipeline/github`), then **immediately neutralizes `origin`**
+(`git remote set-url origin https://github.com/<owner>/<name>.git`) — the
+token must NOT persist in `.git/config`, where every shell-capable stage
+could read it. Network git runs through PAB's one-shot authenticated URLs
+instead (`_fetch_origin` / `push_branch`). An existing non-git folder is an
+error ("pick a repo, not a plain folder"); no GitHub config + no checkout is
+an error.
 
 ### Worktrees (`ensure_worktree`)
 
@@ -585,10 +599,11 @@ Idempotent; returns state updates (`branch` + `worktree` / `test_worktree`).
 - **dev role**: the issue's branch `issue/<slug>` — slug from the title (or
   the issue's first line), lowercased, ≤ 60 chars; on collision a
   thread-suffixed candidate `issue/<slug>-<8 chars>` is tried. The branch is
-  created from the **freshly fetched** `origin/<base>` ref (`git fetch origin`
+  created from the **freshly fetched** `origin/<base>` ref (`_fetch_origin`
   first — a stale local base would diverge and conflict on merge; fallback:
   the local base ref), base auto-detected (`main`, then `master`), and pushed
-  best-effort (`git push -u`) so the testing server can fetch it.
+  best-effort (`push_branch` — PAB's one-shot authenticated URL) so the
+  testing server can fetch it.
 - **test role**: the branch must exist on origin (the dev stages pushed it);
   fetched, materialized locally, and checked out in its **own** worktree on
   the testing server — two issues on the same repo never share a checkout.
@@ -613,9 +628,48 @@ Applied on top of the agent's own rules at session creation:
 
 Headless pipeline: questions are denied everywhere (nobody can answer them);
 only the orchestrator would ever answer permission requests, and the
-pipeline's rulesets pre-empt them. The GitHub token reaches the PR agent via
-the session **environment** (`PUT /api/session/{id}/environment`), never in
-prompt text.
+pipeline's rulesets pre-empt them. **No session ever receives the GitHub
+token**: PAB owns all network git (clone/fetch/push through one-shot
+authenticated URLs — never persisted in `.git/config`, session env, or prompt
+text) and creates the PR itself from the pr agent's drafted body. The pr
+session's shell/edit access serves the merge-conflict resolution path (round
+2+); its drafting round uses neither.
+
+### Security posture & trade-offs
+
+The credential boundary is structural: **no agent session holds a git
+credential** — the token lives only inside PAB's one-shot command texts
+(`_fetch_origin` / `push_branch` / the clone in `ensure_checkout`), never in
+`.git/config` (origin is neutralized right after the clone), session env, or
+prompt text. Agents do local git only (commit, diff, conflict resolution);
+every network operation is a PAB action with a clear audit point. Known
+trade-offs, in order of weight:
+
+- **The token is visible in the OpenCode servers' shell-command logs.** PAB
+  reaches git only through OpenCode's shell API, which takes the command text
+  but no per-command environment — so authentication rides in the URL, and
+  anything that records command text (server logs, `ps` while it runs, shell
+  session records) records the token too. Accepted under the pipeline's
+  **sloppy-agent** threat model (the logs live on your own infrastructure; a
+  sloppy agent won't read them) — but an *adversarial* agent sharing the
+  machine could read them back. Hardening, in order: a credential
+  helper/askpass on each OpenCode server (moves the secret from logs to a
+  restricted file), running network git from PAB's own host, or a real git
+  proxy.
+- **Unrestricted shell ≠ containment.** A shell-capable agent (implement,
+  review, test, pr-conflict) can exfiltrate the working tree with `curl` or
+  web tools regardless of git policy. If code exfiltration matters, contain
+  it at the network level (egress rules on the servers) — no git-side design
+  fixes that.
+- **No agent-initiated pushes.** Pushes happen at node boundaries (after
+  implement's commit guard, after conflict resolution) — the staged pipeline
+  defines when work ships, and agents cannot push mid-task. A side effect:
+  divergence between the worktree and `origin/<branch>` (a human force-push,
+  a failed earlier push) fails loudly at the next sync instead of auto-
+  merging; resolving it is a human decision by design.
+- **Deploy is not synced.** `deploy` runs its command on the target server's
+  repo checkout as-is; which commit a deploy should check out is a separate
+  design question (the checkout may trail the just-merged PR).
 
 ## 8. OpenCode integration layer
 
@@ -674,12 +728,13 @@ clients through it:
 ### `GitHubClient` (`opencode/github.py`)
 
 Minimal REST client for the release flow — Bearer-token auth, **repo passed
-per call** (each issue picks its own repo). Routes: `GET
-/repos/{o}/{r}/pulls/{n}` (PR state), `PUT /repos/{o}/{r}/pulls/{n}/merge`
-(merge commit/squash/rebase; 405/409 with a conflict message →
-`MergeConflictError`), `GET /repos/{o}/{r}/pulls` (find by head branch).
-`mergeable_state` polls until GitHub's async mergeability computation settles
-(≤ 60s; `"unknown"` past that).
+per call** (each issue picks its own repo). Routes: `POST
+/repos/{o}/{r}/pulls` (create the PR — the node does it from the agent's
+drafted body), `GET /repos/{o}/{r}/pulls/{n}` (PR state), `PUT
+/repos/{o}/{r}/pulls/{n}/merge` (merge commit/squash/rebase; 405/409 with a
+conflict message → `MergeConflictError`), `GET /repos/{o}/{r}/pulls` (find by
+head branch). `mergeable_state` polls until GitHub's async mergeability
+computation settles (≤ 60s; `"unknown"` past that).
 
 ### Prompts (`nodes/prompts.py`)
 
@@ -701,8 +756,8 @@ contracts (``## Reviewed`` / ``## Conclusion``) stay plain markdown. The
 review diff is NOT injected — the reviewer runs ``git diff`` itself. The
 `REVIEW` template also states the
 verdict contract ([§6](#6-stage-execution)); the pr stage's `work.prompt`
-overrides the PR-CREATION prompt only — conflict resolution keeps the built-in
-`CONFLICT` template.
+overrides the PR-BODY-DRAFTING prompt only — conflict resolution keeps the
+built-in `CONFLICT` template.
 
 ## 9. Store layout
 
@@ -847,10 +902,10 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget), the automatic loops (verify red, review findings, merge conflict — bounce then cap), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, worktree branch naming/collision/reuse, and every `parse_review` variant |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget), the automatic loops (verify red, review findings, merge conflict — bounce then cap), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, worktree branch naming/collision/reuse, PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated`, timeline accumulation, test-stage behavior, repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
-| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
+| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
 
 Behavior worth knowing before changing code: the loop caps, the two note
 channels, the pin rules, and the store-side session tracking are each pinned
