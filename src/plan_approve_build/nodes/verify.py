@@ -103,4 +103,4 @@ def make_verify_node(
             }
         return updates
 
-    return work_node(stage_id, verify, services)
+    return work_node(stage_id, verify, services, kind="verify")

@@ -74,6 +74,20 @@ const WORK_STAGE_KINDS = new Set([
   "deploy",
 ]);
 
+// The live state field each work stage's CURRENT output lands in — used to
+// drop a history entry that duplicates the live output (threads checkpointed
+// under the older snapshot-on-completion model kept the current run as their
+// last history entry; the archive-on-rerun model does not).
+const STAGE_OUTPUT_FIELD: Record<string, string> = {
+  plan: "plan",
+  implement: "implement_summary",
+  verify: "verify_output",
+  review: "review_summary",
+  test: "test_output",
+  pr: "pr_description",
+  deploy: "deploy_output",
+};
+
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -645,6 +659,16 @@ export default function ThreadDetailPage() {
         // global values.gate — so gate 3 / gate 4 don't echo an earlier gate.
         const gateDecision =
           stage.kind === "gate" ? latestGateDecision(values.timeline, stage.id) : null;
+        // Archived output exists for this stage (a rerun superseded it). While
+        // the live field is empty, the panel shows a "rerunning" note instead
+        // of a bare "(no output yet)" — the old output is collapsed below.
+        const hasPrevRuns = (values.stage_history?.[stage.id] ?? []).length > 0;
+        // The stage's CURRENT live output (if any) — StageHistory drops a
+        // trailing history entry that duplicates it (old-model checkpoints).
+        const outputField = STAGE_OUTPUT_FIELD[stage.kind];
+        const liveOutput = outputField
+          ? ((values as Record<string, unknown>)[outputField] as string | undefined)
+          : undefined;
         const border =
           pending || isSubject || isEscalationSource
             ? "border-warning/60"
@@ -691,7 +715,7 @@ export default function ThreadDetailPage() {
                 (values.plan ? (
                   <Markdown content={values.plan} />
                 ) : (
-                  <p className="text-sm text-muted-foreground">(no plan yet)</p>
+                  <StageEmpty message="(no plan yet)" hasPrev={hasPrevRuns} />
                 ))}
               {stage.kind === "implement" &&
                 (values.implement_summary || values.branch ? (
@@ -719,7 +743,7 @@ export default function ThreadDetailPage() {
                     {values.implement_summary ? (
                       <Markdown content={values.implement_summary} />
                     ) : (
-                      <p className="text-sm text-muted-foreground">(no summary yet)</p>
+                      <StageEmpty message="(no summary yet)" hasPrev={hasPrevRuns} />
                     )}
                   </div>
                 ) : (
@@ -746,11 +770,11 @@ export default function ThreadDetailPage() {
                     <FullOutputSection threadId={threadId} stageId={stage.id} />
                   </div>
                 ) : (
-                  <p className="text-sm text-muted-foreground">(no CI run yet)</p>
+                  <StageEmpty message="(no CI run yet)" hasPrev={hasPrevRuns} />
                 ))}
               {stage.kind === "review" &&
-                (values.review_findings === undefined ? (
-                  <p className="text-sm text-muted-foreground">(not reviewed yet)</p>
+                (values.review_findings == null ? (
+                  <StageEmpty message="(not reviewed yet)" hasPrev={hasPrevRuns} />
                 ) : (
                   <div className="space-y-2">
                     {values.review_summary && (
@@ -773,7 +797,7 @@ export default function ThreadDetailPage() {
                 (values.test_output ? (
                   <Markdown content={values.test_output} />
                 ) : (
-                  <p className="text-sm text-muted-foreground">(no output yet)</p>
+                  <StageEmpty message="(no output yet)" hasPrev={hasPrevRuns} />
                 ))}
               {stage.kind === "pr" &&
                 (values.pr_url ? (
@@ -836,7 +860,7 @@ export default function ThreadDetailPage() {
                     <FullOutputSection threadId={threadId} stageId={stage.id} />
                   </div>
                 ) : (
-                  <p className="text-sm text-muted-foreground">(not deployed yet)</p>
+                  <StageEmpty message="(not deployed yet)" hasPrev={hasPrevRuns} />
                 ))}
               {stage.kind === "gate" &&
                 (pending && interrupt ? (
@@ -861,10 +885,15 @@ export default function ThreadDetailPage() {
                 ) : (
                   <p className="text-sm text-muted-foreground">(no decision yet)</p>
                 ))}
-              {/* Previous runs (collapsed) — a rerun keeps the OLD outputs here
-                  instead of losing them; the live field above is the latest. */}
+              {/* Previous runs (collapsed) — a rerun archives the OLD output
+                  here instead of losing it; the live field above is the
+                  current run. A trailing entry duplicating the live output
+                  (old-model checkpoints) is dropped. */}
               {WORK_STAGE_KINDS.has(stage.kind) && (
-                <StageHistory entries={values.stage_history?.[stage.id] ?? []} />
+                <StageHistory
+                  entries={values.stage_history?.[stage.id] ?? []}
+                  liveOutput={liveOutput}
+                />
               )}
             </div>
           </details>
@@ -916,26 +945,50 @@ function latestGateDecision(
   return null;
 }
 
+/** Empty-state line for a work stage: a bare "(no output yet)" — or, while a
+ * rerun is in flight (the old output was archived), a "rerunning" note. */
+function StageEmpty({ message, hasPrev }: { message: string; hasPrev: boolean }) {
+  return (
+    <p className="text-sm text-muted-foreground">
+      {hasPrev ? "(rerunning — previous output collapsed below)" : message}
+    </p>
+  );
+}
+
 /**
- * Previous runs of a stage, kept when a node reruns: the live field shows the
- * LATEST output, and each older run stays collapsed here (expand to view)
- * instead of being lost. The newest history entry IS the live run, so it is
- * excluded — only genuinely older runs are listed.
+ * Previous runs of a stage, kept when a node reruns: a rerun archives the
+ * stage's CURRENT output into ``stage_history`` the moment it starts (and
+ * clears the live field), so every entry here is a SUPERSEDED run — the live
+ * field shows the current one. Each old run stays collapsed (expand to view)
+ * instead of being lost or lingering as the live output.
  */
 function StageHistory({
   entries,
+  liveOutput,
 }: {
   entries: { at?: string; output: string }[];
+  liveOutput?: string;
 }) {
-  const previous = entries.length > 1 ? entries.slice(0, -1) : [];
-  if (previous.length === 0) return null;
+  // Drop a trailing entry that duplicates the LIVE output: threads
+  // checkpointed under the older snapshot-on-completion model kept the current
+  // run as their last history entry (the archive-on-rerun model does not).
+  // Archived entries are truncated, so match it as a prefix of the live output.
+  let visible = entries;
+  if (
+    liveOutput &&
+    entries.length > 0 &&
+    liveOutput.startsWith(entries[entries.length - 1].output)
+  ) {
+    visible = entries.slice(0, -1);
+  }
+  if (visible.length === 0) return null;
   return (
     <details className="mt-2 rounded border border-border bg-muted/40 px-3 py-2">
       <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-        Previous runs ({previous.length})
+        Previous runs ({visible.length})
       </summary>
       <div className="mt-2 space-y-2">
-        {previous.map((entry, i) => (
+        {visible.map((entry, i) => (
           <details
             key={i}
             className="rounded border border-border bg-background px-2 py-1"

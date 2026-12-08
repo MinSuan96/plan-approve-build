@@ -92,10 +92,13 @@ def make_escalation_node(first_stage: str):
         }
         if action == "continue":
             # Optional feedback for the retried node (the implement stage
-            # consumes state.feedback like a gate-reject note).
+            # consumes state.feedback like a gate-reject note). It ALSO rides
+            # the gate_note channel so the review stage sees the human's
+            # guidance when it runs.
             new_feedback = decision.get("feedback")
             if isinstance(new_feedback, str) and new_feedback.strip():
                 updates["feedback"] = new_feedback.strip()
+                updates["gate_note"] = new_feedback.strip()
         if action == "restart":
             updates.update(
                 {
@@ -103,6 +106,7 @@ def make_escalation_node(first_stage: str):
                     "plan": "",
                     "gate": None,
                     "feedback": None,
+                    "gate_note": None,
                     "gate_attempts": {},
                 }
             )

@@ -247,7 +247,21 @@ def _executor_for(
         # names it so the dashboard can label the button).
         next_stage = stages[index + 1] if index + 1 < len(stages) else None
         skip_stage = next_stage.id if (next_stage and next_stage.optional) else None
-        return make_gate_node(stage.id, stage.gate, previous, skip_stage=skip_stage)
+        # The stage a reject loops back to (configured target, else the
+        # automatic bounce). The gate archives its output AT the reject, so the
+        # node card is minimized before the rerun node starts.
+        reject_target = (
+            stage.gate.reject_target if stage.gate else None
+        ) or _bounce_target(stages, index)
+        target_stage = next((s for s in stages if s.id == reject_target), None)
+        return make_gate_node(
+            stage.id,
+            stage.gate,
+            previous,
+            skip_stage=skip_stage,
+            reject_target=reject_target,
+            reject_target_kind=target_stage.kind if target_stage else None,
+        )
     if stage.kind == "escalated":
         return escalated
     raise ValueError(f"unhandled stage kind: {stage.kind}")  # pragma: no cover

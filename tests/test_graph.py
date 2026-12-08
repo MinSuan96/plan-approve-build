@@ -163,6 +163,39 @@ def test_gate2_reject_loops_to_implement_not_review():
     implement_prompts = mock.prompts_for(result["sessions"]["implement"])
     assert len(implement_prompts) == 2
     assert "cleanup pass" in implement_prompts[1]
+    # The SAME note also reaches the REVIEW stage (on the gate_note channel —
+    # implement consumes/clears ``feedback`` first), so the reviewers check the
+    # human's concern is addressed in the diff, not just the plan.
+    review_prompts = mock.prompts_for(result["sessions"]["review:0"])
+    assert len(review_prompts) == 2
+    assert "cleanup pass" in review_prompts[1]
+    assert "Human gate feedback" in review_prompts[1]
+
+
+def test_gate_note_cleared_on_approval_no_leak():
+    """gate_note persists until the gate is re-approved, then clears. A
+    plan-level (gate 1) reject note therefore never leaks into the code review
+    that follows the approval — only a reject of the gate that reviews the code
+    (gate 2) reaches the reviewers (see the gate2-reject test)."""
+    graph, cfg, mock, gh = _full_graph("gate-note-clear")
+    first = graph.invoke(_initial(), cfg)  # plan -> gate1
+    assert first.get("gate_note") is None
+
+    result = graph.invoke(
+        Command(resume={"action": "reject", "note": "rethink the approach"}), cfg
+    )
+    # plan re-ran -> gate1; the note is held on gate_note meanwhile.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["gate_note"] == "rethink the approach"
+
+    # Approve -> gate_note cleared; the pipeline works forward to gate2.
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result.get("gate_note") is None
+    # The plan-level note did NOT leak into any review prompt.
+    review_prompts = mock.prompts_for(result["sessions"]["review:0"])
+    assert review_prompts
+    assert all("rethink the approach" not in p for p in review_prompts)
 
 
 def test_release_gate_reject_loops_to_implement():
@@ -235,19 +268,30 @@ def test_gate_reject_target_override():
     assert result["attempts"]["implement"] == 1  # implement did NOT
 
 
-def test_stage_history_accumulates_on_rerun():
-    """A rerun refreshes the live output but keeps the old runs in
-    stage_history (the node card shows them collapsed instead of lost)."""
+def test_rerun_archives_previous_output():
+    """A rerun ARCHIVES the stage's current output into stage_history (the node
+    card minimizes it the moment the rerun starts) and refreshes the live field
+    — the old output never lingers as the live output until the new run lands.
+    The archive happens at the reject (the gate archives the target), NOT on
+    completion, so the first run leaves no history of its own."""
     graph, cfg, mock, gh = _new_graph("history")  # plan -> gate1
-    graph.invoke(_initial(), cfg)  # plan runs (round 1) -> gate1
+    first = graph.invoke(_initial(), cfg)  # plan runs (round 1) -> gate1
+    first_plan = first["plan"]
+    assert first_plan  # the first run produced output
+    # No history yet: a plain run does NOT snapshot itself (the archive is for
+    # SUPERSEDED runs, created when a rerun starts).
+    assert not (first.get("stage_history") or {}).get("plan")
+
     result = graph.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
     # plan re-ran (round 2) -> gate1.
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     history = result["stage_history"]["plan"]
-    assert len(history) == 2  # both plan runs snapshotted
-    assert all("at" in e and "output" in e for e in history)
-    # The live plan field is the LATEST run.
-    assert result["plan"] == history[-1]["output"]
+    # The FIRST run's output was archived (superseded) — exactly one entry.
+    assert len(history) == 1
+    assert history[0]["output"] == first_plan
+    assert "at" in history[0]
+    # The live plan field holds the rerun's (fresh) output.
+    assert result["plan"]
 
 
 # --------------------------------------------------------------------------

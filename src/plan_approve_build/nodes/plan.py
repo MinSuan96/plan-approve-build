@@ -78,4 +78,4 @@ def make_plan_node(
             "timeline": [timeline_event(stage_id, {"status": status, "round": rnd})],
         }
 
-    return work_node(stage_id, plan, services)
+    return work_node(stage_id, plan, services, kind="plan")

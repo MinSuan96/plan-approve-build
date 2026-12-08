@@ -78,4 +78,4 @@ def make_test_node(
             "timeline": [timeline_event(stage_id, {"status": status})],
         }
 
-    return work_node(stage_id, test, services)
+    return work_node(stage_id, test, services, kind="test")

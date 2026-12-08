@@ -67,6 +67,13 @@ def make_review_node(
             branch=state.get("branch", ""),
             base=base,
             diff=diff,
+            # The latest human gate-reject note (own channel — implement
+            # consumes/clears ``feedback`` before review runs): the reviewers
+            # check the concern is addressed in the diff, not just the plan.
+            gate_feedback_section=prompts.feedback_section(
+                state.get("gate_note"),
+                "Human gate feedback — verify it is addressed",
+            ),
         )
 
         count = work.reviewers or 1
@@ -155,4 +162,4 @@ def make_review_node(
             }
         return updates_out
 
-    return work_node(stage_id, review, services)
+    return work_node(stage_id, review, services, kind="review")

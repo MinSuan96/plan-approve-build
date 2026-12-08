@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from langgraph.types import interrupt
 
+from plan_approve_build.nodes.agents import _archive_stage_output, stage_output_fields
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.pipeline_schema import GateSettings
 from plan_approve_build.state import PipelineState
@@ -39,16 +40,26 @@ def make_gate_node(
     settings: GateSettings,
     previous_stage: str | None = None,
     skip_stage: str | None = None,
+    reject_target: str | None = None,
+    reject_target_kind: str | None = None,
 ):
     """Build a gate executor bound to a stage id, its settings, the stage it
     gates (the node before it — dashboards show that as the gate's subject),
-    and — when the NEXT stage is optional — the stage a "skip" would jump past
+    — when the NEXT stage is optional — the stage a "skip" would jump past
     (the gate then offers skip: the compiler routes it past that stage and its
-    gate to the next work stage)."""
+    gate to the next work stage), and — the stage a REJECT loops back to.
+
+    The reject target matters for two things at the reject: its current output
+    is archived (so the node card minimizes it the MOMENT of the reject, before
+    the rerun node starts), and the note rides to the review stage on the
+    ``gate_note`` channel (implement consumes/clears ``feedback`` first)."""
     release = bool(settings.release)
     allowed = RELEASE_ACTIONS if release else NORMAL_ACTIONS
     if skip_stage:
         allowed = allowed + (SKIP_ACTION,)
+    archive_fields, clear_fields = (
+        stage_output_fields(reject_target_kind) if reject_target_kind else ((), ())
+    )
 
     def gate(state: PipelineState) -> dict:
         # The payload carries the gate's subject (the stage it follows, the
@@ -108,6 +119,27 @@ def make_gate_node(
             # interrupt, so this append happens exactly once per decision.
             "timeline": [timeline_event(stage_id, {"gate": decision_value})],
         }
+        if action == "reject":
+            # The note ALSO rides to the REVIEW stage on its own channel:
+            # implement consumes/clears ``feedback`` before review runs, so
+            # review reads ``gate_note`` to check the human's concern is
+            # addressed. It persists until the next gate approval (below).
+            updates["gate_note"] = note
+            # Archive the reject target's current output so its node card is
+            # minimized the MOMENT of the reject — committed now, before the
+            # rerun node even starts (the rerun's own work_node archive is then
+            # a no-op, the field already cleared).
+            if reject_target:
+                updates.update(
+                    _archive_stage_output(
+                        state, reject_target, archive_fields, clear_fields
+                    )
+                )
+        elif action != "escalate":
+            # approve / merge / merge_and_deploy: the note has done its job
+            # (review has seen it); clear it so it never leaks into later
+            # stages. Escalate KEEPS it — the loop is not re-approved yet.
+            updates["gate_note"] = None
         if action == "escalate":
             # Hand over to the escalation decision point: record where we
             # came from (its router loops back here for "continue").

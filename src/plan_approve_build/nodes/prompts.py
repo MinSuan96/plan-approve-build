@@ -50,7 +50,7 @@ Your session is denied file edits — you review, you never change code.
 
 ## Approved plan
 {plan}
-
+{gate_feedback_section}
 ## Diff (branch {branch} vs base {base})
 {diff}
 

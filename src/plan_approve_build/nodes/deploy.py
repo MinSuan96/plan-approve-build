@@ -65,7 +65,7 @@ def make_deploy_node(
             ],
         }
 
-    return work_node(stage_id, deploy, services)
+    return work_node(stage_id, deploy, services, kind="deploy")
 
 
 def _bump(state: PipelineState, stage_id: str) -> dict[str, int]:

@@ -128,48 +128,75 @@ def store_full_output(
 # -- stage output history -------------------------------------------------------
 
 # Per-entry output cap + per-stage entry cap: a node card shows the latest run
-# live and the OLD runs collapsed, so history is bounded (checkpoints stay lean).
+# live and the SUPERSEDED runs collapsed, so history is bounded (checkpoints
+# stay lean).
 HISTORY_OUTPUT_CAP = 4_000
 HISTORY_KEEP = 6
 
-# The state field each work stage's output lands in (first match wins). Used to
-# snapshot a stage's output into ``stage_history`` on every successful run.
-_STAGE_OUTPUT_KEYS = (
-    "implement_summary",
-    "review_summary",
-    "test_output",
-    "verify_output",
-    "pr_description",
-    "deploy_output",
-    "plan",
-)
 
-
-def _snapshot_stage_history(
-    state: PipelineState, stage_id: str, result: dict
+def _archive_stage_output(
+    state: PipelineState,
+    stage_id: str,
+    archive_fields: tuple[str, ...],
+    clear_fields: tuple[str, ...],
 ) -> dict:
-    """Append this run's output to ``stage_history[stage_id]`` (newest last,
-    bounded). A rerun refreshes the live output field, but the node card can
-    still show the PREVIOUS runs collapsed instead of losing them. No-op when
-    the result carries no stage output (e.g. the internal merge node)."""
+    """Archive a stage's CURRENT output before it reruns, so the node card
+    minimizes the old output the MOMENT a rerun is in flight — not when the
+    new output lands.
+
+    The live fields named in ``archive_fields`` (the stage's output text,
+    first non-empty wins) are pushed into ``stage_history[stage_id]`` and
+    cleared; ``clear_fields`` are cleared without archiving (e.g. review's
+    findings list). Dedup guard: a thread checkpointed under the older
+    snapshot-on-completion model may already hold this exact output as its
+    last history entry — skip the append then (the fields still clear)."""
+    updates: dict = {}
     output = None
-    for key in _STAGE_OUTPUT_KEYS:
-        value = result.get(key)
+    for key in archive_fields:
+        value = state.get(key)
         if isinstance(value, str) and value.strip():
             output = value
             break
-    if output is None:
-        return result
-    history = {k: list(v) for k, v in (state.get("stage_history") or {}).items()}
-    entries = history.setdefault(stage_id, [])
-    entries.append(
-        {
-            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "output": output[:HISTORY_OUTPUT_CAP],
-        }
-    )
-    del entries[:-HISTORY_KEEP]  # keep the newest HISTORY_KEEP
-    return {**result, "stage_history": history}
+    if output is not None:
+        history = {k: list(v) for k, v in (state.get("stage_history") or {}).items()}
+        entries = history.setdefault(stage_id, [])
+        archived = output[:HISTORY_OUTPUT_CAP]
+        if not (entries and entries[-1].get("output") == archived):
+            entries.append(
+                {
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "output": archived,
+                }
+            )
+            del entries[:-HISTORY_KEEP]  # keep the newest HISTORY_KEEP
+        updates["stage_history"] = history
+    for key in (*archive_fields, *clear_fields):
+        if state.get(key) is not None:
+            updates[key] = None
+    return updates
+
+
+# Which state fields hold each work stage's output — the single source of truth
+# for archiving. ``archive_fields``: the output text (archived into history +
+# cleared on a rerun). ``clear_fields``: cleared without archiving (review's
+# findings list). The pr stage archives NOTHING: its description is PR metadata
+# (re-fetched from GitHub on the create path, untouched on conflict resolution),
+# not a per-run output. The internal merge node has no stage output either.
+_STAGE_OUTPUT_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "plan": (("plan",), ()),
+    "implement": (("implement_summary",), ()),
+    "verify": (("verify_output",), ()),
+    "review": (("review_summary",), ("review_findings",)),
+    "test": (("test_output",), ()),
+    "pr": ((), ()),
+    "deploy": (("deploy_output",), ()),
+}
+
+
+def stage_output_fields(kind: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(archive_fields, clear_fields) for a stage kind — empty for kinds with
+    no per-run output (pr, gate, merge, escalated, ...)."""
+    return _STAGE_OUTPUT_FIELDS.get(kind, ((), ()))
 
 
 def parse_review(text: str) -> tuple[str, list[str], str]:
@@ -695,12 +722,21 @@ def work_node(
     stage_id: str,
     fn: Callable[[PipelineState, dict], dict],
     services: Any = None,
+    *,
+    kind: str | None = None,
 ) -> RunnableLambda:
     """Wrap a work-node body: hard failures become escalation state.
 
     A crashed agent (API error, timeout, missing config) must not kill the
     run — it lands at the escalation decision point with the triggering node
     recorded, so "continue" retries exactly that node.
+
+    A RERUN archives the stage's CURRENT output first (``kind`` names its
+    output fields): the old output collapses into ``stage_history`` and the
+    live field clears, so the node card minimizes it the moment the rerun is
+    in flight — not when the new output lands. (A gate reject ALSO archives
+    the target up front, so the collapse is committed before the target even
+    starts; this is the catch-all for the other rerun paths.)
 
     A STOP request (``state.stop_request == stage_id``, set by the dashboard's
     stop button on the follow-up run it starts after cancelling the running
@@ -710,6 +746,7 @@ def work_node(
     naming a DIFFERENT stage (a stop that raced past its node) is cleared so
     it can never fire on an unrelated later run.
     """
+    archive_fields, clear_fields = stage_output_fields(kind) if kind else ((), ())
 
     def node(state: PipelineState, config: dict) -> dict:
         if state.get("stop_request") == stage_id:
@@ -725,6 +762,11 @@ def work_node(
                     timeline_event(stage_id, {"status": "escalated", "error": error})
                 ],
             }
+        # A rerun supersedes the current output: archive it NOW (the node card
+        # minimizes it while the new run is in flight). The body still runs on
+        # the full original state; the fresh result overwrites the cleared
+        # fields when it returns.
+        archived = _archive_stage_output(state, stage_id, archive_fields, clear_fields)
         try:
             result = fn(state, config) or {}
         except Exception as exc:  # noqa: BLE001 - any failure escalates, not crashes
@@ -737,13 +779,16 @@ def work_node(
                 "timeline": [
                     timeline_event(stage_id, {"status": "escalated", "error": tail(error, 300)})
                 ],
+                # The rerun failed: keep the superseded output archived rather
+                # than resurrecting it as the live output.
+                **archived,
             }
         # Clear any stale error from a previous failed attempt of this node,
         # and any stop flag that raced past its target stage.
         result.setdefault("stage_error", None)
         result.setdefault("stop_request", None)
-        # Snapshot this run's output into stage_history (the node card shows
-        # the latest live + the previous runs collapsed).
-        return _snapshot_stage_history(state, stage_id, result)
+        # The archived (superseded) output stays archived; this run's fresh
+        # output wins on the fields it produced.
+        return {**archived, **result}
 
     return RunnableLambda(node)

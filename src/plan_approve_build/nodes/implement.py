@@ -101,4 +101,4 @@ def make_implement_node(
             "timeline": [timeline_event(stage_id, {"status": status})],
         }
 
-    return work_node(stage_id, implement, services)
+    return work_node(stage_id, implement, services, kind="implement")

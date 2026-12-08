@@ -62,13 +62,20 @@ class PipelineState(TypedDict, total=False):
     deploy_output: str | None  # deploy-stage command output
     deploy_command: str | None  # the deploy command that ran (panel evidence)
     # Per-stage output history: stage_id -> [{"at": iso, "output": str}, ...]
-    # (newest last). Every successful work-stage run snapshots its output here,
-    # so a rerun REFRESHES the live field but the node card can still show the
-    # OLD runs (collapsed "previous runs") instead of losing them. Bounded per
-    # entry (truncated) and per stage (capped) so checkpoints stay lean.
+    # (newest last). A RERUN archives the stage's CURRENT output here (and
+    # clears the live field) the moment the rerun starts, so the node card
+    # minimizes the old output immediately — it never lingers as the live
+    # output until the new run lands. Bounded per entry (truncated) and per
+    # stage (capped) so checkpoints stay lean.
     stage_history: dict[str, list[dict]]
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # note/error/findings fed into the next work stage
+    # The latest human gate-REJECT note, on its own channel: ``feedback`` is
+    # consumed (and cleared) by the implement stage before review runs, so the
+    # REVIEW stage reads THIS to check the human's concern is addressed. Set on
+    # any gate reject; cleared on the next gate approve/merge (kept on
+    # escalate), so it never leaks stale into later stages.
+    gate_note: str | None
     round: int  # plan-stage pass counter (informational; manual loops are uncapped)
     gate_attempts: dict[str, int]  # per-gate reject tally, keyed by stage id (informational)
     # OpenCode session per stage: created on the stage's first run, resumed on

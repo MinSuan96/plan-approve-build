@@ -194,7 +194,12 @@ Rules:
   `gate.reject_target` stage; unset, it falls back to the nearest preceding
   **implement** stage — the fix belongs in the code, so gate 2 re-runs
   implement → CI → review → gate 2, not review; a gate with no implement
-  before it, like gate 1, re-plans. Work stages can be marked
+  before it, like gate 1, re-plans. The reject note rides on two channels: it
+  feeds the bounced stage (implement) AND — on a separate `gate_note` field,
+  because implement consumes and clears `feedback` first — the **review**
+  stage, so the reviewers check the human's concern is addressed in the diff.
+  The note persists until the gate is re-approved (every review round of the
+  loop sees it), then clears. Work stages can be marked
   `optional: true`: the gate directly before such a stage offers a `skip`
   action that jumps past the stage **and** the gate that reviews it, on to the
   next work stage (gate 2 → skip test → straight to pr). A gate with
@@ -295,10 +300,13 @@ with the server password). The stage kind fixes the server role:
   contract also asks for a short summary after the verdict line), pr keeps
   the PR's GitHub body (`pr_description`, shown under the link), and
   verify/deploy keep the command that ran (`verify_command` /
-  `deploy_command`, shown as `$ <command>` above the output). Every successful
-  work-stage run also snapshots its output into `stage_history`, so a rerun
-  keeps the previous runs collapsed ("previous runs") instead of losing them;
-  each gate panel shows its OWN decision (read from the timeline), so a later
+  `deploy_command`, shown as `$ <command>` above the output). A RERUN archives
+  the stage's current output into `stage_history` the moment it starts (and
+  clears the live field), so the old output is minimized immediately — it never
+  lingers as the live output until the new run lands; the node card lists the
+  superseded runs collapsed under "previous runs". (The pr stage archives
+  nothing: its description is PR metadata, re-fetched on the create path.)
+  Each gate panel shows its OWN decision (read from the timeline), so a later
   gate never echoes an earlier gate's. While the pr stage resolves a merge
   conflict, `conflict` is set and the pr panel shows a warning.
 - **Permissions**: per-session rulesets — reviewers are read-only (edits and
