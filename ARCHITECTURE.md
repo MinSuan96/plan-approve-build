@@ -459,8 +459,10 @@ All live in `src/plan_approve_build/nodes/`; each `make_*_node(...)` returns a
   `attempts[bounce_target] >= max_rounds` → `"fail_capped"` + escalation. The
   FULL output goes to a store side item (`store_full_output`, best-effort);
   state keeps a 20k tail.
-- **review** (`review.py:make_review_node`) — `git diff <base>...HEAD` (tail
-  60k) goes into **N parallel read-only reviewer sessions**
+- **review** (`review.py:make_review_node`) — the diff is NOT pasted into the
+  prompt: the prompt tells each reviewer to run `git diff <base>...HEAD` in
+  the worktree itself (the node only detects the base branch), so reviewer
+  sessions allow shell but deny edits. **N parallel reviewer sessions**
   (`work.reviewers`, default 1; `run_parallel`; session keys
   `<stage>:<i>`). The prompt includes the human `gate_note` channel. Each
   answer goes through `parse_review` (below); findings are aggregated and
@@ -603,7 +605,8 @@ Applied on top of the agent's own rules at session creation:
 
 | Kind | Rules |
 | --- | --- |
-| `plan`, `review` | deny edit, deny shell, deny `.env` reads, deny questions |
+| `plan` | deny edit, deny shell, deny `.env` reads, deny questions |
+| `review` | deny edit, deny `.env` reads, deny questions (shell allowed — the reviewer runs `git diff` itself) |
 | `test` | deny edit, deny `.env` reads, deny questions (shell allowed — it boots things) |
 | `implement`, `pr` | allow `.env` reads (sandbox worktree), deny questions |
 | `verify`, `deploy` | default policy (shell stages; no session) |
@@ -687,15 +690,16 @@ default, **variables)`: variables interpolate when the template contains them
 (unused variables are fine); an override with stray braces (e.g. a JSON
 example) that would crash `str.format` is used **verbatim** instead, so a
 misconfigured prompt degrades rather than fails the stage. Dropping a
-**contract** variable (e.g. `{diff}` or the verdict contract in review)
+**contract** variable (e.g. `{branch}` or the verdict contract in review)
 changes what the agent sees — review answers without the verdict contract fail
 safe to "findings". `feedback_section` renders the feedback block when
-present (empty string otherwise). Injected content (issue, plan, diff,
-feedback, evidence) is wrapped in XML tags (``<issue>``, ``<plan>``,
-``<diff>``, ``<feedback>``, …) so markdown headings inside the content can't
-be confused with the prompt's own structure; the templates' own sections
-(``## Your task``) and output contracts (``## Reviewed`` / ``## Conclusion``)
-stay plain markdown. The `REVIEW` template also states the
+present (empty string otherwise). Injected content (issue, plan, feedback,
+evidence) is wrapped in XML tags (``<issue>``, ``<plan>``, ``<feedback>``, …)
+so markdown headings inside the content can't be confused with the prompt's
+own structure; the templates' own sections (``## Your task``) and output
+contracts (``## Reviewed`` / ``## Conclusion``) stay plain markdown. The
+review diff is NOT injected — the reviewer runs ``git diff`` itself. The
+`REVIEW` template also states the
 verdict contract ([§6](#6-stage-execution)); the pr stage's `work.prompt`
 overrides the PR-CREATION prompt only — conflict resolution keeps the built-in
 `CONFLICT` template.
