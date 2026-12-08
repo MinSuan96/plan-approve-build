@@ -916,16 +916,41 @@ export default function SettingsPage() {
           in the node drawer on the Pipeline page.
         </p>
         <div className="rounded-lg border border-border bg-card p-4">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Default model" htmlFor="default-model" hint="Format: provider/model-id — empty = the server's own default">
-              <TextInput
-                id="default-model"
+          <Field
+            label="Default model"
+            htmlFor="model-list"
+            hint="Empty = the server's own default. Picked from the dev server's model list."
+          >
+            <div className="flex gap-2">
+              <select
+                id="model-list"
                 value={defaultModel}
-                onChange={setDefaultModel}
-                placeholder="opencode/hy4-flash-free"
-                mono
-              />
-            </Field>
+                disabled={modelsLoading}
+                onChange={(e) => setDefaultModel(e.target.value)}
+                className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-sm focus:border-accent focus:outline-none disabled:opacity-60"
+              >
+                <option value="">(server default)</option>
+                {defaultModel &&
+                  !models.some((m) => `${m.providerID}/${m.id}` === defaultModel) && (
+                    <option value={defaultModel}>{defaultModel} (current)</option>
+                  )}
+                {models.map((m) => (
+                  <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
+                    {m.name ? `${m.name} — ${m.providerID}/${m.id}` : `${m.providerID}/${m.id}`}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => void loadModels()}
+                disabled={modelsLoading}
+                className="shrink-0 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-60"
+              >
+                Load models
+              </button>
+            </div>
+          </Field>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
             <Field
               label="Default node timeout (seconds)"
               htmlFor="default-timeout"
@@ -951,40 +976,6 @@ export default function SettingsPage() {
                 placeholder="e.g. 300"
                 mono
               />
-            </Field>
-            <Field label="From the dev server" htmlFor="model-list">
-              <div className="flex gap-2">
-                <select
-                  id="model-list"
-                  value=""
-                  disabled={modelsLoading || models.length === 0}
-                  onChange={(e) => {
-                    if (e.target.value) setDefaultModel(e.target.value);
-                  }}
-                  className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-sm focus:border-accent focus:outline-none disabled:opacity-60"
-                >
-                  <option value="">
-                    {modelsLoading
-                      ? "Loading models…"
-                      : models.length > 0
-                        ? "Pick a model…"
-                        : "No list loaded"}
-                  </option>
-                  {models.map((m) => (
-                    <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
-                      {m.name ? `${m.name} — ${m.providerID}/${m.id}` : `${m.providerID}/${m.id}`}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void loadModels()}
-                  disabled={modelsLoading}
-                  className="shrink-0 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-60"
-                >
-                  Load models
-                </button>
-              </div>
             </Field>
           </div>
           {modelsError && (
