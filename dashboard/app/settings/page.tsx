@@ -178,7 +178,8 @@ export default function SettingsPage() {
 
   // Issue-model-picker curation: the checked subset of the dev server's model
   // list (stored in pipeline/meta -> models). The gate + escalation cards on
-  // the thread pages read ONLY this subset — no model API calls there.
+  // the thread pages and the Default model picker below read ONLY this subset —
+  // no model API calls on the thread pages.
   const [modelSelection, setModelSelection] = useState<string[]>([]);
 
   // Default model + default timeout
@@ -498,7 +499,7 @@ export default function SettingsPage() {
       toast({
         variant: "success",
         title: "Model picker saved",
-        description: `${modelSelection.length} model(s) will show up on the gate and escalation cards.`,
+        description: `${modelSelection.length} model(s) will show up on the gate and escalation cards and in the default model picker.`,
       });
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
@@ -832,10 +833,11 @@ export default function SettingsPage() {
         </h2>
         <p className="text-sm text-muted-foreground">
           Which models the thread pages offer when changing the model at a gate
-          or retrying an escalation. The thread pages read this selection and
-          call no model APIs — this page loads the dev server&apos;s list once
-          (the only model-API call in the dashboard). A curated model the server
-          no longer offers is dropped automatically; pick a replacement.
+          or retrying an escalation, and which the Default model picker below
+          offers. The thread pages read this selection and call no model APIs —
+          this page loads the dev server&apos;s list once (the only model-API
+          call in the dashboard). A curated model the server no longer offers is
+          dropped automatically; pick a replacement.
         </p>
         <div className="rounded-lg border border-border bg-card p-4">
           {modelsError && (
@@ -919,36 +921,34 @@ export default function SettingsPage() {
           <Field
             label="Default model"
             htmlFor="model-list"
-            hint="Empty = the server's own default. Picked from the dev server's model list."
+            hint="Empty = the server's own default. Picked from the models selected in the Issue model picker above."
           >
-            <div className="flex gap-2">
-              <select
-                id="model-list"
-                value={defaultModel}
-                disabled={modelsLoading}
-                onChange={(e) => setDefaultModel(e.target.value)}
-                className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-sm focus:border-accent focus:outline-none disabled:opacity-60"
-              >
-                <option value="">(server default)</option>
-                {defaultModel &&
-                  !models.some((m) => `${m.providerID}/${m.id}` === defaultModel) && (
-                    <option value={defaultModel}>{defaultModel} (current)</option>
-                  )}
-                {models.map((m) => (
-                  <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
-                    {m.name ? `${m.name} — ${m.providerID}/${m.id}` : `${m.providerID}/${m.id}`}
+            <select
+              id="model-list"
+              value={defaultModel}
+              disabled={modelsLoading}
+              onChange={(e) => setDefaultModel(e.target.value)}
+              className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-sm focus:border-accent focus:outline-none disabled:opacity-60"
+            >
+              <option value="">(server default)</option>
+              {defaultModel && !modelSelection.includes(defaultModel) && (
+                <option value={defaultModel}>{defaultModel} (current)</option>
+              )}
+              {modelSelection.map((id) => {
+                const m = models.find((mm) => `${mm.providerID}/${mm.id}` === id);
+                return (
+                  <option key={id} value={id}>
+                    {m?.name ? `${m.name} — ${id}` : id}
                   </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() => void loadModels()}
-                disabled={modelsLoading}
-                className="shrink-0 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-60"
-              >
-                Load models
-              </button>
-            </div>
+                );
+              })}
+            </select>
+            {modelSelection.length === 0 && (
+              <p className="text-xs text-muted-foreground">
+                No models selected in the Issue model picker above — select some there to make
+                them available here.
+              </p>
+            )}
           </Field>
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
             <Field
