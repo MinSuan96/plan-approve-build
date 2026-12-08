@@ -787,6 +787,36 @@ def test_prompt_override_with_stray_braces_is_used_verbatim():
     assert prompts[0] == raw  # verbatim, no interpolation, no crash
 
 
+def test_injected_content_is_tag_encapsulated():
+    """Issue text with markdown headings of its own stays inside <issue> —
+    it can't be confused with the prompt's own sections."""
+    services, mock, gh = mock_services()
+    issue = "# Section\n\nSome body text\n\n## Subsection\nmore text"
+    config = PipelineConfig.model_validate(
+        {
+            "name": "tags",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(_initial(issue), {"configurable": {"thread_id": "tags"}})
+    prompt = mock.prompts_for(result["sessions"]["plan"])[0]
+    assert f"<issue>\n{issue}\n</issue>" in prompt
+    assert "## Issue" not in prompt  # the old heading wrapper is gone
+
+
+def test_feedback_section_wraps_content_in_tags():
+    from plan_approve_build.nodes import prompts
+
+    section = prompts.feedback_section("  fix the off-by-one  ", "feedback to address")
+    assert section == "\nFeedback to address:\n<feedback>\nfix the off-by-one\n</feedback>\n"
+    assert prompts.feedback_section(None) == ""
+    assert prompts.feedback_section("   ") == ""
+
+
 def test_max_rounds_config_caps_the_verify_loop():
     """Config-level max_rounds replaces the built-in 3-round cap: with 1, the
     first verify failure escalates (implement ran exactly once)."""

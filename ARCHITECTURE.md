@@ -690,7 +690,12 @@ misconfigured prompt degrades rather than fails the stage. Dropping a
 **contract** variable (e.g. `{diff}` or the verdict contract in review)
 changes what the agent sees — review answers without the verdict contract fail
 safe to "findings". `feedback_section` renders the feedback block when
-present (empty string otherwise). The `REVIEW` template also states the
+present (empty string otherwise). Injected content (issue, plan, diff,
+feedback, evidence) is wrapped in XML tags (``<issue>``, ``<plan>``,
+``<diff>``, ``<feedback>``, …) so markdown headings inside the content can't
+be confused with the prompt's own structure; the templates' own sections
+(``## Your task``) and output contracts (``## Reviewed`` / ``## Conclusion``)
+stay plain markdown. The `REVIEW` template also states the
 verdict contract ([§6](#6-stage-execution)); the pr stage's `work.prompt`
 overrides the PR-CREATION prompt only — conflict resolution keeps the built-in
 `CONFLICT` template.
@@ -712,7 +717,7 @@ reference for where everything lives.
 | `pipeline/meta` | `repos` | `{"names": [...]}` — the repos curated on Settings → issue picker repos (read by the dashboard's new-issue page only; the graph never reads it) |
 | `pipeline/meta` | `models` | `{"models": [...]}` — the models curated on Settings → model picker (read by the dashboard's gate + escalation cards only) |
 | `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item — the graph state keeps only the truncated tail; collection cap 4MB, store cap ~2MB with a `truncated` marker) |
-| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` — the session id an agent stage created, recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state |
+| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` — the session id an agent stage created, recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state (and so the issue page can link the stage's session in the OpenCode web UI) |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, written by the factory on a thread's first RUN (never on state reads/updates); the new-issue page can pre-pin a thread before its first run |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
@@ -754,6 +759,15 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
 - **Store helpers** (`lib/store.ts`): search/put/delete over
   `/api/aegra/store/items` (the HTTP API auto user-scopes; search requires
   `namespace_prefix`).
+- **Session links** (`lib/session-links.ts`,
+  `components/stage-sessions.tsx`): every agent-stage panel carries a deep
+  link that opens its OpenCode session in the server's web UI
+  (`<origin>/server/<base64url(origin)>/session/<id>` — the server key is
+  computed from the origin the link is opened with, matching how the web app
+  registers itself) plus a Copy-password button for the UI's sign-in panel.
+  Machine-local configured hosts (loopback, Docker's `host.docker.internal`
+  alias) are rewritten to the dashboard's own page hostname before the key is
+  computed, so links work from any machine the dashboard is reachable from.
 
 Pages and the store namespaces they edit:
 
@@ -761,7 +775,7 @@ Pages and the store namespaces they edit:
 | --- | --- | --- |
 | `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes a thread's pins + checkpoints on issue delete |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
-| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / cancel), Stop button, full shell output, live SSE timeline | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
+| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every agent-stage panel carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / cancel), Stop button, full shell output, live SSE timeline | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
 | `/pipeline` | named configs: topology view (node chain, per-node settings drawer, reorder/add/remove), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta` |
 

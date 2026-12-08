@@ -267,7 +267,9 @@ export default function PipelinePage() {
       });
       return;
     }
-    if (config.name === "base" && editingName !== "base") {
+    const oldName = editingName; // null = new config (unsaved draft)
+    const newName = config.name;
+    if (newName === "base" && oldName !== "base") {
       toast({
         variant: "error",
         title: 'Cannot rename into "base"',
@@ -275,21 +277,53 @@ export default function PipelinePage() {
       });
       return;
     }
+    // The name is the config's identity: an edited name renames the config
+    // in place (below). Renaming into — or creating over — an existing
+    // name is refused instead of clobbering the other config.
+    if (newName !== oldName && newName in configs) {
+      toast({
+        variant: "error",
+        title: `A config named "${newName}" already exists`,
+        description: "Pick a different name, or delete that config first.",
+      });
+      return;
+    }
     setBusy(true);
     try {
-      const isNew = !(config.name in configs);
-      // Saving writes under the config's name: existing name overwrites in
-      // place, a different name creates a new config (the old one stays).
-      await storePut(CONFIGS_NS, config.name, config);
+      const isRename = oldName !== null && oldName !== newName;
+      await storePut(CONFIGS_NS, newName, config);
+      if (isRename) {
+        await storeDelete(CONFIGS_NS, oldName);
+        // The default pointer is a name: follow the rename, or the server
+        // would fall back to the built-in pipeline for new issues.
+        if (defaultName === oldName) {
+          await storePut(META_NS, "default", { name: newName });
+        }
+        // Pins follow too — label only. Each pin keeps its embedded config
+        // snapshot, so running threads are unaffected; the delete dialog
+        // finds them under the new name.
+        const pins = await storeSearch(PINS_NS, 500);
+        for (const pin of pins) {
+          const v = pin.value as { name?: string; config?: PipelineConfig } | undefined;
+          if (v?.name === oldName) {
+            await storePut(PINS_NS, String(pin.key), { ...v, name: newName });
+          }
+        }
+      }
       toast({
         variant: "success",
-        title: isNew ? `Created "${config.name}"` : `Saved "${config.name}"`,
-        description: isNew
-          ? "Pick it on the new-issue page, or make it the default."
-          : "Threads already running keep their pinned snapshot.",
+        title: isRename
+          ? `Renamed "${oldName}" to "${newName}"`
+          : oldName === null
+            ? `Created "${newName}"`
+            : `Saved "${newName}"`,
+        description:
+          oldName === null
+            ? "Pick it on the new-issue page, or make it the default."
+            : "Threads already running keep their pinned snapshot.",
       });
       setValidation(null);
-      await load(config.name);
+      await load(newName);
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
     } finally {

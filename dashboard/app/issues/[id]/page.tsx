@@ -10,6 +10,7 @@ import { Markdown } from "@/components/markdown";
 import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconPause, IconTrash, IconX } from "@/components/icons";
+import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun } from "@/lib/sse";
@@ -119,6 +120,17 @@ export default function ThreadDetailPage() {
   // the new one; the auto-maximize effect only acts when these match, so it
   // never seeds the outgoing thread's timeline under the incoming thread.
   const stateThreadRef = useRef<string | null>(null);
+  // OpenCode session links for the agent stages: per-thread store tracking
+  // (session ids + role servers) and the LAN IP for loopback rewrites. Kept
+  // fresh while a run is in flight so a stage's link appears the moment its
+  // session is created.
+  const runActive =
+    state !== null &&
+    state.next.length > 0 &&
+    state.interrupts.length === 0 &&
+    (state.values?.status ?? "") !== "done" &&
+    (state.values?.status ?? "") !== "cancelled";
+  const sessionData = useThreadSessions(threadId, runActive);
 
   const refresh = useCallback(async () => {
     try {
@@ -766,6 +778,12 @@ export default function ThreadDetailPage() {
               )}
             </summary>
             <div className="mt-2">
+              {/* Agent stages: the OpenCode web-UI session link(s) + the server
+                  password copy button (the UI's sign-in needs it). Shell stages
+                  (verify/deploy), gates and the issue panel have no session. */}
+              {AGENT_STAGE_KINDS.has(stage.kind) && (
+                <StageSessionLinks stageId={stage.id} data={sessionData} />
+              )}
               {stage.kind === "plan" &&
                 (values.plan ? (
                   <Markdown content={values.plan} />

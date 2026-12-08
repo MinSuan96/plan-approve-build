@@ -207,7 +207,16 @@ with the server password). The stage kind fixes the server role:
   and resumes the SAME session on every retry (round 2+ appends the
   feedback/error/findings as a new prompt). Session ids live in
   `state.sessions`; per-stage attempt counters in `state.attempts` bound the
-  automatic loops.
+  automatic loops. The issue page links every agent stage's session in the
+  OpenCode **web UI** (a deep link row at the top of the stage's panel —
+  `<origin>/server/<base64url(origin)>/session/<id>`, with a Copy-password
+  button for the UI's sign-in panel). The link's host is the URL you opened
+  the dashboard with (Tailscale IP, LAN IP, or a DNS name — the OpenCode
+  server shares the machine, and the web app keys the link on the origin it
+  is opened with); `localhost` stays `localhost`. Reaching the dashboard —
+  and so the session links — from other machines requires the OpenCode server
+  to listen beyond loopback (`opencode serve --hostname 0.0.0.0`) with its
+  port allowed through the firewall.
 - **Default model & timeouts**: agent stages resolve their model as
   `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
   Settings page) → the server's own default. Timeouts resolve per kind:
@@ -269,7 +278,10 @@ reject-with-required-note
 panel; its "round N" badge counts THIS gate's passes — 1 on first appearance,
 +1 per reject of that gate) and live SSE run timeline. Node panels are headed
 by their id (kind on
-hover), the implement and pr panels each show the branch with a "View commits /
+hover), every agent-stage panel carries a link row that opens its OpenCode
+session in the server's web UI (plus a Copy-password button for the web UI's
+sign-in; the link's host is the URL the dashboard was opened with, so it
+works from the machine you reach the dashboard from), the implement and pr panels each show the branch with a "View commits /
 View PR on GitHub ↗" link (the pr panel also warns while a merge conflict is
 being resolved), node panels keep a rerun's previous outputs collapsed under
 "previous runs", and the
