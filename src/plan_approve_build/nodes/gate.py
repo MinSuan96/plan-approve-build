@@ -43,13 +43,17 @@ def make_gate_node(
     allowed = RELEASE_ACTIONS if release else NORMAL_ACTIONS
 
     def gate(state: PipelineState) -> dict:
-        # The payload carries the gate's subject (round, release flag, the
-        # stage it follows) — NOT the previous node's output: the plan (or
-        # whatever the gated stage produced) already renders in its own node
+        # The payload carries the gate's subject (the stage it follows, the
+        # release flag) and THIS GATE'S pass number — NOT the previous node's
+        # output: the gated stage's result already renders in its own node
         # panel on the dashboard, and duplicating it here bloats checkpoints.
+        # The pass number is the per-gate reject tally + 1 (first pause -> 1,
+        # after one reject -> 2); state.round is the PLAN pass counter and
+        # would sit at 1 forever through non-plan reject loops.
+        attempts = state.get("gate_attempts") or {}
         payload: dict = {
             "kind": stage_id,
-            "round": state.get("round", 0),
+            "round": attempts.get(stage_id, 0) + 1,
             "release": release,
         }
         if previous_stage:

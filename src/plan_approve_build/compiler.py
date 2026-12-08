@@ -45,8 +45,10 @@ from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
 
 def _bounce_target(stages: list[StageConfig], index: int) -> str:
-    """Where verify/review failures bounce: the nearest preceding implement
-    stage, else the previous stage, else the first."""
+    """Where a failure or a gate reject bounces: the nearest preceding
+    implement stage, else the previous stage, else the first. Used by the
+    verify/review automatic loops AND the gate reject routing (README: the
+    fix belongs in the code — re-reviewing unchanged code changes nothing)."""
     for i in range(index - 1, -1, -1):
         if stages[i].kind == "implement":
             return stages[i].id
@@ -63,9 +65,13 @@ def _find_pr_stage(stages: list[StageConfig], index: int) -> str:
     raise ValueError("a release gate must be preceded by a 'pr' stage")
 
 
-def _gate_router(previous_id: str, next_id: str):
+def _gate_router(reject_target: str, next_id: str):
     """Normal gate: approve -> next, escalate -> decision point,
-    reject -> previous (unlimited)."""
+    reject -> the bounce target (unlimited). The target is the nearest
+    preceding IMPLEMENT stage (README: "disapproving at gate 2 goes back to
+    implementation, not review" — re-reviewing unchanged code changes
+    nothing); the compiler falls back to the previous stage when no implement
+    precedes the gate (e.g. gate 1 -> re-plan)."""
 
     def route(state: PipelineState) -> str:
         decision = state.get("gate")
@@ -75,14 +81,16 @@ def _gate_router(previous_id: str, next_id: str):
                 return next_id
             if action == "escalate":
                 return "escalated"
-        return previous_id
+        return reject_target
 
     return route
 
 
-def _release_gate_router(previous_id: str):
+def _release_gate_router(reject_target: str):
     """Release gate: merge / merge_and_deploy -> the merge node, escalate ->
-    decision point, reject -> previous."""
+    decision point, reject -> the bounce target (nearest preceding implement —
+    the fix-and-reship loop; the old target, the pr stage, just re-found the
+    existing PR and returned straight here)."""
 
     def route(state: PipelineState) -> str:
         decision = state.get("gate") or {}
@@ -91,7 +99,7 @@ def _release_gate_router(previous_id: str):
             return "merge"
         if action == "escalate":
             return "escalated"
-        return previous_id
+        return reject_target
 
     return route
 
@@ -256,14 +264,18 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
         next_id = next_stage.id if next_stage is not None else "done"
 
         if stage.kind == "gate":
-            previous_id = stages[index - 1].id
+            # Reject bounces to the nearest preceding implement stage (the
+            # fix belongs in the code — README), else the previous stage
+            # (gate 1 -> re-plan). The schema forbids a gate as the first
+            # stage, so a backward target always exists.
+            reject_target = _bounce_target(stages, index)
             if stage.gate and stage.gate.release:
-                router = _release_gate_router(previous_id)
-                targets = {previous_id: previous_id, "merge": "merge", "escalated": "escalated"}
+                router = _release_gate_router(reject_target)
+                targets = {reject_target: reject_target, "merge": "merge", "escalated": "escalated"}
             else:
-                router = _gate_router(previous_id, next_id)
+                router = _gate_router(reject_target, next_id)
                 targets = {
-                    previous_id: previous_id,
+                    reject_target: reject_target,
                     next_id: next_id,
                     "escalated": "escalated",
                 }

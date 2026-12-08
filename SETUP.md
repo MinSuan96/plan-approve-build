@@ -188,7 +188,10 @@ Rules:
 - **Stage kinds** (fixed enum, near-linear topology): `plan`, `implement`,
   `review`, `test`, `pr` (OpenCode agent stages), `verify`, `deploy` (shell
   command stages — CI and deployment, no agent), `gate` (interrupt +
-  approve/reject-with-note/escalate — manual rejects are unlimited), and
+  approve/reject-with-note/escalate — manual rejects are unlimited, and a
+  reject bounces to the nearest preceding **implement** stage — the fix
+  belongs in the code, so gate 2 re-runs implement → CI → review → gate 2,
+  not review; a gate with no implement before it, like gate 1, re-plans), and
   `escalated` (terminal). A gate with `release: true` is the ship-it gate:
   its approve actions are `merge` / `merge_and_deploy`, it must be preceded by
   a `pr` stage and followed by a `deploy` stage; only one per pipeline.
@@ -309,7 +312,9 @@ layer: issues list with a "needs your attention" section, markdown issue entry
 per-issue pipeline-config picker), thread detail with an issue section (the
 first panel, minimized) and the gate card (approve / reject-with-required-note
 — decision UI only; the gated stage's output renders in that stage's own
-panel) and live SSE run timeline. Node panels are headed by their id (kind on
+panel; its "round N" badge counts THIS gate's passes — 1 on first appearance,
++1 per reject of that gate) and live SSE run timeline. Node panels are headed
+by their id (kind on
 hover), the implement panel links to the branch's GitHub commits, and the
 verify / deploy panels offer the FULL command output (a store side item under
 `pipeline/outputs`, collected across OpenCode's ~64KB output pages; the graph

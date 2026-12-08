@@ -133,6 +133,57 @@ def test_invalid_action_is_rejected():
 
 
 # --------------------------------------------------------------------------
+# Gate reject routing: the fix belongs in the code (README), not re-review
+# --------------------------------------------------------------------------
+
+
+def test_gate2_reject_loops_to_implement_not_review():
+    """README: "disapproving at gate 2 goes back to implementation, not
+    review" — the reject bounces to the nearest preceding implement stage,
+    the loop runs implement -> CI -> review -> gate 2 again, and the gate
+    card's round counts THIS GATE's passes (2 after one reject)."""
+    graph, cfg, mock, gh = _full_graph("gate2-reject")
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> review -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["__interrupt__"][0].value["round"] == 1  # gate 2's first pass
+
+    result = graph.invoke(
+        Command(resume={"action": "reject", "note": "the limiter needs a cleanup pass"}), cfg
+    )
+    # The reject landed on IMPLEMENT (not review): implement re-ran, and so
+    # did verify + review on the way back to the gate.
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["attempts"]["implement"] == 2
+    assert result["attempts"]["review"] == 2
+    # The gate card shows the SECOND pass of gate 2 (the round follows the
+    # gate's own rejects, not the plan counter).
+    assert result["__interrupt__"][0].value["round"] == 2
+    # The reject note reached the implement session as feedback.
+    implement_prompts = mock.prompts_for(result["sessions"]["implement"])
+    assert len(implement_prompts) == 2
+    assert "cleanup pass" in implement_prompts[1]
+
+
+def test_release_gate_reject_loops_to_implement():
+    """The release gate's reject takes the same fix-and-reship route: the
+    nearest preceding implement stage. The old target (the pr stage) just
+    re-found the existing PR and returned straight to the gate."""
+    graph, cfg, mock, gh = _full_graph("gate4-reject")
+    graph.invoke(_initial(), cfg)
+    for _ in range(3):  # gate1, gate2, gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+
+    result = graph.invoke(
+        Command(resume={"action": "reject", "note": "not ready to ship"}), cfg
+    )
+    # implement re-ran; the pipeline works back to the next gate (gate2).
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["attempts"]["implement"] == 2
+
+
+# --------------------------------------------------------------------------
 # Escalation decision point (manual gate escalation)
 # --------------------------------------------------------------------------
 
