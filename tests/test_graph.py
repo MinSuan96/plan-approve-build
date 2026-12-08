@@ -230,6 +230,9 @@ def test_gate_skip_optional_stage_goes_to_pr():
     # Skip: past test + gate3 -> pr -> gate4 (release).
     result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate4"
+    # The decision records WHICH stage was skipped (a skip is an approval that
+    # jumps past it) — the dashboard renders "approve and skip test", not "skip".
+    assert result["gate"] == {"action": "skip", "note": None, "skip": "test"}
     # test never ran.
     assert "test" not in result.get("attempts", {})
     assert result.get("test_output") is None

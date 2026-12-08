@@ -706,6 +706,14 @@ export default function ThreadDetailPage() {
         // global values.gate — so gate 3 / gate 4 don't echo an earlier gate.
         const gateDecision =
           stage.kind === "gate" ? latestGateDecision(values.timeline, stage.id) : null;
+        // A skip decision IS an approval that jumps past an optional stage:
+        // name the stage (recorded in the decision; older decisions predate
+        // that field, so fall back to the gate's next stage when optional).
+        const gateNext = stageList[stageList.indexOf(stage) + 1];
+        const skippedStage =
+          gateDecision?.action === "skip"
+            ? (gateDecision.skip ?? (gateNext?.optional ? gateNext.id : null))
+            : null;
         // Archived output exists for this stage (a rerun superseded it). While
         // the live field is empty, the panel shows a "rerunning" note instead
         // of a bare "(no output yet)" — the old output is collapsed below.
@@ -931,7 +939,15 @@ export default function ThreadDetailPage() {
                   />
                 ) : gateDecision ? (
                   <p className="text-sm">
-                    decision: <strong>{gateDecision.action}</strong>
+                    decision:{" "}
+                    {gateDecision.action === "skip" ? (
+                      <>
+                        <strong>approve</strong> and skip{" "}
+                        <strong>{skippedStage ?? "the optional stage"}</strong>
+                      </>
+                    ) : (
+                      <strong>{gateDecision.action}</strong>
+                    )}
                     {gateDecision.note ? ` — “${gateDecision.note}”` : ""}
                   </p>
                 ) : (
@@ -984,14 +1000,14 @@ function repoBasename(repo: string | undefined): string | null {
 function latestGateDecision(
   timeline: { node: string; delta: Record<string, unknown> }[] | undefined,
   gateId: string,
-): { action: string; note: string | null } | null {
+): { action: string; note: string | null; skip?: string } | null {
   if (!timeline) return null;
   for (let i = timeline.length - 1; i >= 0; i--) {
     const ev = timeline[i];
     if (ev.node !== gateId) continue;
     const gate = ev.delta?.gate;
     if (gate && typeof gate === "object") {
-      return gate as { action: string; note: string | null };
+      return gate as { action: string; note: string | null; skip?: string };
     }
   }
   return null;

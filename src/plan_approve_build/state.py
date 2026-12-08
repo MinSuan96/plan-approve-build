@@ -14,7 +14,7 @@ outcome, merge outcome, stage errors).
 from __future__ import annotations
 
 from operator import add
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 # Hard cap on automatic retry rounds before escalation (README: loops capped
 # at 3): a work stage runs at most MAX_ROUNDS times (initial run + retries);
@@ -31,8 +31,14 @@ class GateDecision(TypedDict):
     ``approve``: both merge the PR; only ``merge_and_deploy`` continues to the
     deploy stage."""
 
-    action: Literal["approve", "reject", "escalate", "merge", "merge_and_deploy"]
+    action: Literal[
+        "approve", "reject", "escalate", "merge", "merge_and_deploy", "skip"
+    ]
     note: str | None
+    # For a "skip" decision: the id of the optional stage that was skipped
+    # (the dashboard renders it as "approve and skip <stage>" — a skip IS an
+    # approval that jumps past the optional stage and its gate).
+    skip: NotRequired[str]
 
 
 class TimelineEvent(TypedDict):

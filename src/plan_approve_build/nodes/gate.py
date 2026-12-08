@@ -106,6 +106,12 @@ def make_gate_node(
             attempts[stage_id] = attempts.get(stage_id, 0) + 1
 
         decision_value = {"action": action, "note": note}
+        if action == "skip" and skip_stage:
+            # Record WHICH optional stage was skipped: a skip IS an approval
+            # that jumps past the optional stage (and its gate), so the
+            # dashboard renders it as "approve and skip <stage>" instead of a
+            # bare "skip".
+            decision_value["skip"] = skip_stage
         updates: dict = {
             "gate": decision_value,
             "feedback": note if action == "reject" else None,

@@ -21,7 +21,9 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
       <ol className="space-y-1.5">
         {entries.map((entry, i) => {
           const status = entry.delta.status;
-          const gate = entry.delta.gate as { action?: string; note?: string | null } | undefined;
+          const gate = entry.delta.gate as
+            | { action?: string; note?: string | null; skip?: string }
+            | undefined;
           return (
             <li key={i} className="entry-rise flex items-baseline gap-2 text-sm">
               <span className="font-mono text-xs text-accent">{entry.node}</span>
@@ -30,7 +32,11 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
               )}
               {gate?.action && (
                 <span className="text-xs text-muted-foreground">
-                  gate: {gate.action}
+                  {gate.action === "skip" ? (
+                    <>gate: approve and skip {gate.skip ?? "the optional stage"}</>
+                  ) : (
+                    <>gate: {gate.action}</>
+                  )}
                   {gate.note ? ` (“${gate.note}”)` : ""}
                 </span>
               )}
