@@ -62,7 +62,22 @@ def make_review_node(
         )
 
         client = services.client_for("dev")
-        base = detect_base_branch(client, repo_dir(services, "dev", state))
+        # Review diffs against the PR TARGET — what the merge brings in (the
+        # PR diff GitHub shows is target...HEAD); auto-detect when the issue
+        # didn't pick one.
+        target = (state.get("target_branch") or "").strip()
+        if target:
+            base = f"origin/{target}"
+            code, _ = client.run_shell_command(
+                f"git rev-parse --verify --quiet {base}", cwd=worktree
+            )
+            if code != 0:
+                raise RuntimeError(
+                    f"target branch '{target}' not found on origin — check the "
+                    "issue's target branch selection"
+                )
+        else:
+            base = detect_base_branch(client, repo_dir(services, "dev", state))
 
         prompt = prompts.render(
             work.prompt,

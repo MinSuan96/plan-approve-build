@@ -42,6 +42,8 @@ export default function NewIssuePage() {
         setTitle(st.values?.title ?? "");
         setIssue(st.values?.issue ?? "");
         setRepo(st.values?.repo ?? "");
+        setBaseBranch(st.values?.base_branch ?? "");
+        setTargetBranch(st.values?.target_branch ?? "");
         // Pre-select the thread's current config (pin name, else default) and
         // its model override (the pinned snapshot's agent-stage work.model),
         // so resubmitting preserves both. Best-effort: a stale name degrades
@@ -90,6 +92,8 @@ export default function NewIssuePage() {
         setTitle(st.values?.title ?? "");
         setIssue(st.values?.issue ?? "");
         setRepo(st.values?.repo ?? "");
+        setBaseBranch(st.values?.base_branch ?? "");
+        setTargetBranch(st.values?.target_branch ?? "");
       } catch {
         // Pre-fill is best-effort; the form stays usable.
       }
@@ -103,6 +107,13 @@ export default function NewIssuePage() {
   const [repoNames, setRepoNames] = useState<string[]>([]);
   const [repo, setRepo] = useState("");
   const [reposError, setReposError] = useState<string | null>(null);
+
+  // Branch selections: empty = auto-detect the repo's main/master. The base
+  // branch is where the issue branch is cut from; the target is what the PR
+  // merges into (review diffs against it). Typos fail loudly at the first
+  // work stage (the ref must exist on origin).
+  const [baseBranch, setBaseBranch] = useState("");
+  const [targetBranch, setTargetBranch] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -251,6 +262,8 @@ export default function NewIssuePage() {
                   issue: issue.trim(),
                   title: title.trim() || undefined,
                   repo: repo || undefined,
+                  base_branch: baseBranch.trim(),
+                  target_branch: targetBranch.trim(),
                 },
               },
             }),
@@ -268,6 +281,8 @@ export default function NewIssuePage() {
                 issue: issue.trim(),
                 title: title.trim() || undefined,
                 repo: repo || undefined,
+                base_branch: baseBranch.trim(),
+                target_branch: targetBranch.trim(),
               },
             }),
           });
@@ -309,6 +324,8 @@ export default function NewIssuePage() {
             title: title.trim(),
             issue: issue.trim(),
             repo: repo || undefined,
+            base_branch: baseBranch.trim() || undefined,
+            target_branch: targetBranch.trim() || undefined,
             plan: "",
             gate: null,
             feedback: null,
@@ -425,6 +442,43 @@ export default function NewIssuePage() {
           cloned into the workspace on the first run.
           {reposError && <span className="text-danger"> · {reposError}</span>}
         </p>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label htmlFor="base-branch" className="mb-1 block text-sm font-medium">
+            Base branch
+          </label>
+          <input
+            id="base-branch"
+            name="base_branch"
+            value={baseBranch}
+            onChange={(e) => setBaseBranch(e.target.value)}
+            placeholder="Auto (main/master)"
+            spellCheck={false}
+            className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+          />
+          <p className="mt-1 text-xs text-muted-foreground">
+            Where the issue branch is cut from.
+          </p>
+        </div>
+        <div>
+          <label htmlFor="target-branch" className="mb-1 block text-sm font-medium">
+            Target branch
+          </label>
+          <input
+            id="target-branch"
+            name="target_branch"
+            value={targetBranch}
+            onChange={(e) => setTargetBranch(e.target.value)}
+            placeholder="Auto (main/master)"
+            spellCheck={false}
+            className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+          />
+          <p className="mt-1 text-xs text-muted-foreground">
+            What the PR merges into — review diffs against it. Empty = auto.
+          </p>
+        </div>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2">

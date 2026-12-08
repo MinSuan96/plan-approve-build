@@ -92,6 +92,10 @@ class MockOpenCode:
             return (0, "true")
         if cmd.startswith("git rev-parse"):
             ref = cmd.split()[-1]
+            if ref.startswith("origin/"):
+                name = ref[len("origin/") :]
+                known = name in self.base_branches or name in self.remote_branches
+                return (0, ref) if known else (1, "")
             return (0, ref) if ref in self.base_branches else (1, "")
         if cmd.startswith("git branch --show-current"):
             return (0, self.worktree_branches.get(cwd) or "HEAD")
@@ -308,6 +312,7 @@ class MockGitHub:
         self.merge_state_script = None  # callable(n, check_index) -> state | None
         self.merge_check_counts: dict[int, int] = {}
         self.repo_calls: list[str] = []  # repos hit by requests (per-call repo)
+        self.create_calls: list[dict] = []  # bodies of POST /pulls (create assertions)
 
     def add_pull(self, number: int, head: str, *, state: str = "clean") -> dict:
         pull = {
@@ -349,6 +354,7 @@ class MockGitHub:
         if m and method == "POST":
             owner, repo = m.groups()
             req_body = json.loads(request.content) if request.content else {}
+            self.create_calls.append(req_body)
             number = max(self.pulls, default=0) + 1
             pull = {
                 "number": number,

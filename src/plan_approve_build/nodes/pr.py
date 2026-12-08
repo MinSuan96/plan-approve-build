@@ -57,11 +57,28 @@ def make_pr_node(
         branch = wt_updates.get("branch") or state.get("branch", "")
 
         dev_client = services.client_for("dev")
-        base = work.base or detect_base_branch(dev_client, repo_dir(services, "dev", state))
+        # Target resolution: the issue's explicit selection wins, then the
+        # stage config (work.base), then auto-detection (main/master).
+        base = (
+            (state.get("target_branch") or "").strip()
+            or work.base
+            or detect_base_branch(dev_client, repo_dir(services, "dev", state))
+        )
 
         # Fresh code first (a human may have pushed between nodes); on the
         # conflict path this is also the fetch the agent's merge builds on.
         sync_worktree(services, "dev", state, worktree, branch)
+
+        # The target must exist on origin before anything depends on it — a
+        # typo fails loudly here, not as a GitHub 422 at PR creation.
+        code, _ = dev_client.run_shell_command(
+            f"git rev-parse --verify --quiet origin/{base}", cwd=worktree
+        )
+        if code != 0:
+            raise RuntimeError(
+                f"target branch '{base}' not found on origin — check the "
+                "issue's target branch selection / the pr stage's work.base"
+            )
 
         if state.get("conflict"):
             # Round 2+: resolve the merge conflict in the SAME session —
@@ -106,6 +123,12 @@ def make_pr_node(
         diffstat_code, diffstat = dev_client.run_shell_command(
             f"git diff --stat {base}...HEAD", cwd=worktree
         )
+        if diffstat_code != 0 and not base.startswith("origin/"):
+            # The bare ref may not exist locally (an explicit target/base is
+            # only guaranteed as origin/<ref> after the sync fetch).
+            diffstat_code, diffstat = dev_client.run_shell_command(
+                f"git diff --stat origin/{base}...HEAD", cwd=worktree
+            )
         if diffstat_code != 0:
             diffstat = f"(diffstat unavailable: exit {diffstat_code})"
 

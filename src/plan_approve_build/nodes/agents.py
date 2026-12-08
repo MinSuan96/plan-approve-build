@@ -617,17 +617,34 @@ def ensure_worktree(
         if not branch:
             branch = _issue_branch(client, directory, title, issue, thread_id)
             if not _branch_exists(client, directory, branch):
-                base = detect_base_branch(client, directory)
                 # Fetch first and branch from the FRESH remote ref: a stale
                 # local base ref would branch from an old commit, diverge from
                 # the base, and conflict on merge (the README-rewrite bug).
                 _fetch_origin(client, services, state, directory)
+                explicit_base = (state.get("base_branch") or "").strip()
+                if explicit_base:
+                    # Explicit issue selection: STRICT — the ref must exist on
+                    # origin (a typo fails loudly, never a silent fallback).
+                    code, _ = client.run_shell_command(
+                        f"git rev-parse --verify --quiet origin/{explicit_base}",
+                        cwd=directory,
+                    )
+                    if code != 0:
+                        raise RuntimeError(
+                            f"base branch '{explicit_base}' not found on origin — "
+                            "check the issue's base branch selection"
+                        )
+                    start = f"origin/{explicit_base}"
+                else:
+                    base = detect_base_branch(client, directory)
+                    start = f"origin/{base}"
                 code, _ = client.run_shell_command(
-                    f"git branch {branch} origin/{base}", cwd=directory
+                    f"git branch {branch} {start}", cwd=directory
                 )
-                if code != 0:
+                if code != 0 and not explicit_base:
                     # No remote-tracking ref (fetch failed / detached): fall
                     # back to the local base rather than failing the stage.
+                    base = detect_base_branch(client, directory)
                     client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
                 try:
                     push_branch(services, "dev", state, branch, directory)

@@ -628,6 +628,130 @@ def test_unrepairable_worktree_escalates_loudly():
 
 
 # --------------------------------------------------------------------------
+# Base/target branch selection (new-issue page): base = where the issue
+# branch is cut from; target = PR merge target + review diff base.
+# --------------------------------------------------------------------------
+
+
+def test_explicit_base_branch_cuts_the_issue_branch():
+    services, mock, gh = mock_services()
+    mock.base_branches.add("develop")
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "base-explicit"}}
+    result = graph.invoke({**_initial(), "base_branch": "develop"}, cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    commands = [s["command"] for s in mock.shells.values()]
+    assert any(f"git branch {BRANCH} origin/develop" in c for c in commands)
+
+
+def test_missing_explicit_base_escalates():
+    """An explicit base that doesn't exist on origin fails loudly — no
+    silent fallback to the detected base."""
+    services, mock, gh = mock_services()
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "base-missing"}}
+    result = graph.invoke({**_initial(), "base_branch": "nope"}, cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert "base branch 'nope' not found on origin" in (intr.get("error") or "")
+
+
+def test_issue_target_branch_drives_review_and_pr():
+    """The issue's target: review diffs against origin/<target> (exactly the
+    PR diff) and the PR is created with it as base."""
+    services, mock, gh = mock_services()
+    mock.base_branches.add("release/1.x")
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "target"}}
+    result = graph.invoke({**_initial(), "target_branch": "release/1.x"}, cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    for _ in range(3):  # gate1, gate2, gate3 -> pr -> gate4
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    review_prompts = mock.prompts_for(result["sessions"]["review:0"])
+    assert "git diff origin/release/1.x...HEAD" in review_prompts[0]
+    assert gh.create_calls[-1]["base"] == "release/1.x"
+    assert result["pr_number"] == 1
+
+
+def _branch_selection_config():
+    """plan..g2 -> pr (work.base=cfg-base) -> g3: the precedence playground."""
+    return PipelineConfig.model_validate(
+        {
+            "name": "branch-sel",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "verify", "kind": "verify"},
+                {"id": "review", "kind": "review"},
+                {"id": "g2", "kind": "gate"},
+                {"id": "pr", "kind": "pr", "work": {"base": "cfg-base"}},
+                {"id": "g3", "kind": "gate"},
+            ],
+        }
+    )
+
+
+def test_issue_target_beats_pr_work_base():
+    services, mock, gh = mock_services()
+    mock.base_branches.update({"release/1.x", "cfg-base"})
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_branch_selection_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "prio"}}
+    graph.invoke({**_initial(), "target_branch": "release/1.x"}, cfg)
+    graph.invoke(_approve(), cfg)  # -> g2
+    result = graph.invoke(_approve(), cfg)  # -> pr -> g3
+    assert result["__interrupt__"][0].value["kind"] == "g3"
+    assert gh.create_calls[-1]["base"] == "release/1.x"
+
+
+def test_pr_work_base_applies_without_issue_target():
+    services, mock, gh = mock_services()
+    mock.base_branches.add("cfg-base")
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_branch_selection_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "prio-fallback"}}
+    graph.invoke(_initial(), cfg)
+    graph.invoke(_approve(), cfg)  # -> g2
+    result = graph.invoke(_approve(), cfg)  # -> pr -> g3
+    assert result["__interrupt__"][0].value["kind"] == "g3"
+    assert gh.create_calls[-1]["base"] == "cfg-base"
+
+
+def test_restart_carries_repo_and_branch_selections():
+    """The edit-issue restart payload carries repo (the pre-existing drop
+    bug) plus the base/target selections."""
+    graph, cfg, mock, gh = _full_graph("restart-carry")
+    mock.commit_count = 0  # the implement artifact guard fails -> escalation
+    graph.invoke(_initial(), cfg)  # gate1
+    result = graph.invoke(_approve(), cfg)  # implement -> escalation
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    result = graph.invoke(
+        Command(
+            resume={
+                "action": "restart",
+                "repo": "other-repo",
+                "base_branch": "develop",
+                "target_branch": "release/1.x",
+            }
+        ),
+        cfg,
+    )
+    assert result["repo"] == "other-repo"
+    assert result["base_branch"] == "develop"
+    assert result["target_branch"] == "release/1.x"
+
+
+# --------------------------------------------------------------------------
 # Automatic loops: CI red, review findings, merge conflicts
 # --------------------------------------------------------------------------
 

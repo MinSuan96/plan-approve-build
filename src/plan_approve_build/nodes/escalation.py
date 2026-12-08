@@ -12,7 +12,8 @@ The decision arrives as ``Command(resume=...)``:
   ``state.feedback`` for the retried node, like a gate-reject note);
 - ``restart`` — full pipeline restart from the first stage (rounds, plan,
   gate, feedback, attempts reset); optionally carries a rewritten ``issue``
-  and/or ``title`` (the dashboard's edit-issue page collects them);
+  and/or ``title``, the ``repo``, and the base/target branch selections (the
+  dashboard's edit-issue page collects them);
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
   kept, excluded from needs-attention).
 
@@ -116,6 +117,15 @@ def make_escalation_node(first_stage: str):
             new_title = decision.get("title")
             if isinstance(new_title, str) and new_title.strip():
                 updates["title"] = new_title.strip()
+            new_repo = decision.get("repo")
+            if isinstance(new_repo, str) and new_repo.strip():
+                updates["repo"] = new_repo.strip()
+            # Branch selections ride the restart too; an empty value clears
+            # back to auto-detect (main/master).
+            for field in ("base_branch", "target_branch"):
+                value = decision.get(field)
+                if isinstance(value, str):
+                    updates[field] = value.strip() or None
         return updates
 
     return escalation

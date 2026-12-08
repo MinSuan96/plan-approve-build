@@ -91,6 +91,13 @@ class PipelineState(TypedDict, total=False):
     # runs at most MAX_ROUNDS times before its failure escalates.
     attempts: dict[str, int]
     branch: str | None  # the issue's branch (issue/<slug>) on the dev server
+    # Branch selections from the new-issue page (empty = auto-detect the
+    # repo's main/master): base_branch is where the issue branch is CUT from;
+    # target_branch is what the PR MERGES into — and what review diffs
+    # against (the PR diff is target...HEAD). Resolved in ensure_worktree /
+    # review / pr; work.base (pr stage config) is the fallback for target.
+    base_branch: str | None
+    target_branch: str | None
     worktree: str | None  # the issue's worktree directory on the dev server
     test_worktree: str | None  # the issue's worktree directory on the TESTING server
     conflict: str | None  # merge-conflict context for pr retries (gate 4)

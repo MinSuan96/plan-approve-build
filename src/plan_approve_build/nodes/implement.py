@@ -77,7 +77,15 @@ def make_implement_node(
         # through CI and burns review rounds on an empty diff. Fail loudly
         # instead (stage_error escalation: switch model + continue, or cancel).
         client = services.client_for("dev")
-        base = detect_base_branch(client, repo_dir(services, "dev", state))
+        # The guard counts the agent's commits on top of the branch point:
+        # the issue's explicit base (origin ref, validated at branch creation)
+        # when set, else the auto-detected base.
+        explicit_base = (state.get("base_branch") or "").strip()
+        base = (
+            f"origin/{explicit_base}"
+            if explicit_base
+            else detect_base_branch(client, repo_dir(services, "dev", state))
+        )
         code, count_out = client.run_shell_command(
             f"git rev-list --count {base}..HEAD", cwd=worktree
         )

@@ -281,7 +281,9 @@ rulesets — is in [ARCHITECTURE.md](ARCHITECTURE.md):
 
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
 layer: issues list with a "needs your attention" section, markdown issue entry
-(with a repo picker fed by the settings page's curated selection + a
+(with a repo picker fed by the settings page's curated selection, base/target
+branch inputs — empty = auto-detect main/master, the target is what the PR
+merges into and what review diffs against — and a
 per-issue pipeline-config picker), thread detail with an issue section (the
 first panel, minimized) and the gate card (approve / skip-optional-stage /
 reject-with-required-note

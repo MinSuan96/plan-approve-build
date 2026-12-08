@@ -186,8 +186,10 @@ template — contract variables still interpolate; see
 `make test`; deploy: the deploy command; test: the boot command), `cwd`,
 `timeout` (agent stages: the wait-for-idle cap; shell stages: the command
 timeout), `reviewers` (parallel read-only reviewers, default 1), `server`
-(deploy target: `testing`/`production`, default production), `base` (pr: base
-branch, default the repo's detected base).
+(deploy target: `testing`/`production`, default production), `base` (pr: the
+merge target for issues that don't pick one on the new-issue page — the
+issue's `target_branch` wins when set; auto-detect main/master when neither
+is set).
 
 ### Pipeline-level validation (`PipelineConfig._validate`)
 
@@ -285,7 +287,9 @@ automatic ones — reasons `verify_failed`, `review_findings`, `merge_conflict`,
   may carry `feedback`, written to `state.feedback` (and the `gate_note`
   channel) for the retried node.
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
-  attempts); may carry a rewritten `issue` and/or `title`.
+  attempts); may carry a rewritten `issue` and/or `title`, the `repo`, and the
+  `base_branch`/`target_branch` selections (an empty value clears back to
+  auto-detect).
 - **`cancel`** — terminal `cancelled` status; history kept.
 
 ### The `base` pipeline
@@ -325,6 +329,8 @@ carries its own payload.
 | `issue` | `str` | the issue text, set at thread start |
 | `title` | `str` | human-readable title (falls back to the issue's first line) |
 | `repo` | `str \| None` | the issue's repo (workspace-relative), picked on the new-issue page |
+| `base_branch` | `str \| None` | where the issue branch is cut from (new-issue page; empty = auto-detect main/master) |
+| `target_branch` | `str \| None` | what the PR merges into — and what review diffs against (empty = auto; `work.base` is the pr-stage fallback) |
 
 **Stage outputs (panel evidence)**
 
@@ -454,10 +460,11 @@ worktree fails loudly (stage escalation) — never a silent merge.
   pattern (issue, plan, branch, feedback). Then an **artifact guard**:
   `git rev-list --count <base>..HEAD` must be > 0 — a stalled agent that
   "finishes" with zero changes fails loudly (stage_error escalation) instead
-  of burning CI/review rounds on an empty diff. Then **PAB pushes** the
-  agent's commits (`push_branch` — the agent never pushes; it holds no
-  credentials). Output: `implement_summary` (the agent's final message),
-  `feedback` cleared.
+  of burning CI/review rounds on an empty diff. The guard's reference is the
+  branch point: `origin/<base_branch>` when the issue picked one, else the
+  detected base. Then **PAB pushes** the agent's commits (`push_branch` — the
+  agent never pushes; it holds no credentials). Output:
+  `implement_summary` (the agent's final message), `feedback` cleared.
 - **verify** (`verify.py:make_verify_node`) — plain CI, **no agent**: a shell
   command (`work.command`, default `make test`) in the worktree via
   `run_shell_command` with the shell-timeout resolution. Exit 0 →
@@ -467,18 +474,23 @@ worktree fails loudly (stage escalation) — never a silent merge.
   state keeps a 20k tail.
 - **review** (`review.py:make_review_node`) — the diff is NOT pasted into the
   prompt: the prompt tells each reviewer to run `git diff <base>...HEAD` in
-  the worktree itself (the node only detects the base branch), so reviewer
-  sessions allow shell but deny edits. **N parallel reviewer sessions**
-  (`work.reviewers`, default 1; `run_parallel`; session keys
-  `<stage>:<i>`). The prompt includes the human `gate_note` channel. Each
-  answer goes through `parse_review` (below); findings are aggregated and
-  tagged `[reviewer N]`. Clean → next; findings → bounce (capped →
-  escalation, reason `review_findings`).
+  the worktree itself (the node only resolves the base), so reviewer sessions
+  allow shell but deny edits. The diff base is the issue's **target** branch
+  (`origin/<target_branch>`, validated — when base ≠ target the reviewers see
+  exactly the PR diff, `target...HEAD`); auto-detected when unset. **N
+  parallel reviewer sessions** (`work.reviewers`, default 1; `run_parallel`;
+  session keys `<stage>:<i>`). The prompt includes the human `gate_note`
+  channel. Each answer goes through `parse_review` (below); findings are
+  aggregated and tagged `[reviewer N]`. Clean → next; findings → bounce
+  (capped → escalation, reason `review_findings`).
 - **test** (`test.py:make_test_node`) — an agent on the **testing** server in
   its OWN worktree (`ensure_worktree(role="test")`): boots the system from
   the branch, picks a free port, verifies it responds, reports how to reach
   it (`test_output`). Edits denied by its ruleset.
-- **pr** (`pr.py:make_pr_node`) — round 1: the agent **drafts the PR body
+- **pr** (`pr.py:make_pr_node`) — the merge target resolves as
+  `state.target_branch` → `work.base` → auto-detect (main/master), and is
+  validated against origin before anything depends on it (a typo fails loudly
+  here, not as a GitHub 422). Round 1: the agent **drafts the PR body
   only** (prompt: issue, plan, implement summary, diffstat, evidence;
   contract: output ONLY the body markdown — no API calls, no push, no edits);
   the NODE creates the PR via `GitHubClient.create_pull` (deterministic —
@@ -601,9 +613,20 @@ Idempotent; returns state updates (`branch` + `worktree` / `test_worktree`).
   thread-suffixed candidate `issue/<slug>-<8 chars>` is tried. The branch is
   created from the **freshly fetched** `origin/<base>` ref (`_fetch_origin`
   first — a stale local base would diverge and conflict on merge; fallback:
-  the local base ref), base auto-detected (`main`, then `master`), and pushed
-  best-effort (`push_branch` — PAB's one-shot authenticated URL) so the
-  testing server can fetch it.
+  the local base ref). The base resolves as the issue's explicit
+  `base_branch` — STRICT: `origin/<base_branch>` must exist (a typo fails
+  loudly, never a silent fallback) — else auto-detect (`main`, then
+  `master`); pushed best-effort (`push_branch` — PAB's one-shot
+  authenticated URL) so the testing server can fetch it.
+- **Checkout postcondition** (`_ensure_checkout_branch`): after materializing
+  or reusing a worktree, it must actually be checked out ON the branch —
+  OpenCode's worktree API can land a DETACHED HEAD when the branch can't be
+  applied (e.g. already checked out in another worktree), and the agent would
+  commit into the detachment. Verify (`git branch --show-current`), repair
+  (`git checkout <branch>`), re-verify; unrepairable → loud escalation with
+  `git worktree list` (shows who holds the branch). `sync_worktree` repeats
+  the check at every work node (retries skip `ensure_worktree`'s early
+  return; detachments can happen mid-run).
 - **test role**: the branch must exist on origin (the dev stages pushed it);
   fetched, materialized locally, and checked out in its **own** worktree on
   the testing server — two issues on the same repo never share a checkout.
