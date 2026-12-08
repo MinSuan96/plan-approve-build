@@ -150,110 +150,32 @@ The pipeline is **data, not code**. `src/plan_approve_build/graph.py` is an
 Aegra *factory graph*: per request it loads a `PipelineConfig` (JSON) from the
 Aegra store, compiles it with `compiler.py`, and runs it.
 
-Store layout (namespace → key):
+Everything technical about this lives in [ARCHITECTURE.md](ARCHITECTURE.md):
+the [store layout](ARCHITECTURE.md#9-store-layout) (where configs, pins,
+server settings, and run side-items live), [config resolution and per-thread
+pinning](ARCHITECTURE.md#2-entry-point--config-resolution), the
+[config schema and its validation rules](ARCHITECTURE.md#3-pipeline-config-schema),
+and the [compiler's routing](ARCHITECTURE.md#4-the-compiler--routing) (reject
+targets, skip actions, loop caps, escalation).
 
-| Namespace | Key | Content |
-| --- | --- | --- |
-| `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
-| `pipeline/meta` | `default` | `{"name": "<config>"}` pointer |
-| `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
-| `pipeline/meta` | `default_timeout` | `{"seconds": n}` — default wait cap for agent stages whose `work.timeout` is unset |
-| `pipeline/meta` | `default_shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) whose `work.timeout` is unset |
-| `pipeline/meta` | `repos` | `{"names": [...]}` — the repos curated on Settings → Issue picker repos; the new-issue page reads only this selection (no repo APIs there) |
-| `pipeline/meta` | `models` | `{"models": ["provider/model-id", ...]}` — the models curated on Settings → Issue model picker; the gate + escalation cards' model pickers read only this list (the settings page is the only place that calls the model API) |
-| `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item; the graph state keeps only the truncated tail — the dashboard's "view full output" reads this back). OpenCode's shell-output API returns ~64KB pages; the client follows its `cursor` to collect the complete output (collection cap 4MB, store cap ~2MB with a `truncated` marker) |
-| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` — the session id an agent stage created, recorded the moment it exists so the Stop button can interrupt a session whose run was cancelled before the id reached the graph state |
-| `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, pinned on a thread's first RUN (never on state reads/updates) |
-| `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` — the workspace is the folder repos live in; an issue picks its repo from it (legacy `repo_directory` still reads as the workspace) |
-| `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
+For running the pipeline you only need three things:
 
-Legacy (version-number era) entries are still read: `pipeline/versions` (`v{n}`),
-`pipeline/meta.latest` (`{"version": n}`), and pins with a `version` field. The
-dashboard offers a one-shot migration (copy each `v{n}` to a named config,
-repoint pins, set `default`); old pins keep resolving either way.
+- **Configs live in the store** — `pipeline/configs`, one item per config
+  name; `pipeline/meta` → `default` names the config new runs use.
+- **Empty store → the built-in baseline**: `DEFAULT_PIPELINE_CONFIG`, named
+  `base` — the full README pipeline (`plan → gate1 → implement → verify →
+  review → gate2 → test → gate3 → pr → gate4 (release) → deploy`, with `test`
+  marked optional — gate 2 can skip it and its gate, straight to pr). The
+  `base` config on the dashboard is a read-only baseline; **Duplicate** it to
+  customize.
+- **Pinning**: each thread pins its resolved config (name + snapshot) on its
+  first run, so config edits never disturb in-flight issues. The factory
+  writes pins only for real runs — a state read never (re-)creates a pin.
 
-Rules:
-
-- **Empty store → built-in baseline** (`DEFAULT_PIPELINE_CONFIG`, named `base`:
-  the full README pipeline — `plan → gate1 → implement → verify → review →
-  gate2 → test → gate3 → pr → gate4 (release) → deploy`, with `test` marked
-  optional — gate 2 can skip it, and its gate, straight to pr).
-- **Config pinning**: each thread pins its resolved config (name + snapshot) on
-  its first RUN, so config edits never change an in-flight/paused thread's graph
-  — checkpoints stay consistent across resumes. The new-issue page can pin a
-  thread to a specific named config before its first run. The factory writes
-  pins ONLY for real runs (`threads.create_run`) — a state read/update
-  (`threads.read` / `threads.update`, which the dashboard polls) resolves the
-  config for topology but never (re-)creates a pin, so a pin removed by a
-  delete never springs back to the default.
-- **Stage kinds** (fixed enum, near-linear topology): `plan`, `implement`,
-  `review`, `test`, `pr` (OpenCode agent stages), `verify`, `deploy` (shell
-  command stages — CI and deployment, no agent), `gate` (interrupt +
-  approve/reject-with-note/escalate — manual rejects are unlimited), and
-  `escalated` (terminal). A gate's reject bounces to the configured
-  `gate.reject_target` stage; unset, it falls back to the nearest preceding
-  **implement** stage — the fix belongs in the code, so gate 2 re-runs
-  implement → CI → review → gate 2, not review; a gate with no implement
-  before it, like gate 1, re-plans. The reject note rides on two channels: it
-  feeds the bounced stage (implement) AND — on a separate `gate_note` field,
-  because implement consumes and clears `feedback` first — the **review**
-  stage, so the reviewers check the human's concern is addressed in the diff.
-  The note persists until the gate is re-approved (every review round of the
-  loop sees it), then clears. Work stages can be marked
-  `optional: true`: the gate directly before such a stage offers a `skip`
-  action that jumps past the stage **and** the gate that reviews it, on to the
-  next work stage (gate 2 → skip test → straight to pr). A gate with
-  `release: true` is the ship-it gate: its approve actions are
-  `merge` / `merge_and_deploy`, it must be preceded by a `pr` stage and
-  followed by a `deploy` stage; only one per pipeline.
-  Automatic loops (CI red / review findings → implement, merge conflict → pr)
-  are capped (3 rounds by default; override per config with `max_rounds`) and
-  then escalate. Escalation hands the
-  issue to the built-in decision point: continue (retry the triggering
-  node/gate with a FRESH bounce budget (the cap that triggered the escalation
-  never re-fires on the retry's first bounce), optionally a model override
-  (rewrites the thread's pinned config; reused sessions are recreated on the
-  new model — OpenCode pins a session's model at creation) and feedback
-  (written to state.feedback for the retry), restart (full reset), restart
-  with a rewritten issue, or cancel
-  (`cancelled` status, history kept). A running WORK stage also carries a
-  **Stop** button (two-step confirm): it cancels the in-flight run, then
-  starts a `Command(update={stop_request: <stage>})` run — a Command update
-  RESUMES the run's pending task with the update applied (plain input would
-  restart from the first stage). The resumed node sees the flag and bails
-  before any work — interrupting its OpenCode session(s) — escalating with
-  reason `stopped` at the same decision point, so the human still chooses
-  continue / restart / cancel. Because cancelling a run kills the waiting
-  coroutine before the node can commit its session id to the graph state,
-  every agent stage ALSO records its session id in the store the moment it
-  is created (`pipeline/sessions/<thread_id>` -> `<stage_key>`); the stop
-  reads both, so a session orphaned by a mid-run cancel is still interrupted
-  (the agent stops working, it does not keep editing files). A stop flag
-  naming a different stage (a stop that raced past its node) is cleared by
-  the next work node, never firing on an unrelated retry. Config validation lives in
-  `pipeline_schema.py` (pydantic); invalid configs fail the run loudly.
-- **Work settings**: work stages take an optional `work` object — `model`
-  (`"provider/model-id"`; unset = the default model, then the server default),
-  `prompt` (agent stages: override the hardcoded prompt template — variables
-  like `{issue}`/`{diff}` still interpolate; dropping a contract variable
-  changes what the agent sees), `command` (verify/deploy/test), `cwd`,
-  `timeout` (all work stages — agent wait cap / shell command timeout),
-  `reviewers` (review), `server` (`testing`/`production`, deploy target),
-  `base` (pr). Only the fields valid for the stage's kind are allowed.
-  Config-level `max_rounds` overrides the 3-round cap on the automatic loops.
-- Configs are edited on the dashboard's `/pipeline` page: a **topology view**
-  (the node chain — add/remove/reorder, click a node for its settings drawer)
-  plus an "Edit JSON" mode for everything else (store API `PUT /store/items`
-  works too). The config named `base` is a **read-only baseline** — the README
-  pipeline: view-only topology and JSON, no edit/delete controls;
-  **Duplicate** creates an editable copy to customize. Deleting is guarded:
-  the default config can't be deleted. When live threads are pinned to the
-  config, the delete popup lists them (click one to open its thread page) and
-  confirms that deleting **cancels** those threads (active run stopped, status
-  `cancelled`); every pinned thread is unpinned either way. Finished
-  (`done`/`cancelled`) pins are not listed — they're just unpinned. The
-  new-issue page's config selector lists the named configs (the default
-  marked) and pre-selects it — no placeholder option.
+Configs are edited on the dashboard's `/pipeline` page — a topology view (the
+node chain, add/remove/reorder, a per-node settings drawer) plus an "Edit
+JSON" mode (the store API `PUT /store/items` works too); see
+[§6](#6-dashboard) below.
 
 ## 5a. OpenCode integration
 
@@ -328,6 +250,13 @@ with the server password). The stage kind fixes the server role:
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
   config) escalates with `stage_error`; "continue" retries that node.
 
+The technical detail — the OpenCode client's routes and envelope handling, the
+session model, the git/worktree lifecycle, and the per-session permission
+rulesets — is in [ARCHITECTURE.md](ARCHITECTURE.md):
+[#6 stage execution](ARCHITECTURE.md#6-stage-execution),
+[#7 git & workspace lifecycle](ARCHITECTURE.md#7-git--workspace-lifecycle),
+[#8 OpenCode integration layer](ARCHITECTURE.md#8-opencode-integration-layer).
+
 ## 6. Dashboard
 
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
@@ -370,6 +299,10 @@ responsive tables, markdown-rendered plans (sanitized with DOMPurify),
 system-aware dark mode via `color-scheme` (scrollbars and form controls theme
 with the page), and opt-in view transitions / entry animations that respect
 reduced motion.
+
+The dashboard's technical detail — the auth proxy, the Aegra streaming proxy,
+the SSE client, and the page↔store mapping — is in
+[ARCHITECTURE.md](ARCHITECTURE.md#10-dashboard).
 
 ### Run it (development)
 
