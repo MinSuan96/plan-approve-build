@@ -44,35 +44,11 @@ function loadDismissed(): DismissMap {
   }
 }
 
-async function fetchRows(): Promise<ThreadRow[]> {
-  const res = await fetch("/api/aegra/threads/search", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ metadata: { graph: "pipeline" }, limit: 50 }),
-  });
-  if (!res.ok) throw new Error(`search failed: ${res.status}`);
-  const threads: { thread_id: string; created_at: string }[] = await res.json();
-
-  // Values aren't in the search payload — fetch state per thread (capped).
-  return Promise.all(
-    threads.slice(0, 50).map(async (t) => {
-      try {
-        const sres = await fetch(`/api/aegra/threads/${t.thread_id}/state`);
-        if (!sres.ok) throw new Error(String(sres.status));
-        const state = await sres.json();
-        const interrupts = state.interrupts ?? [];
-        return {
-          thread_id: t.thread_id,
-          created_at: t.created_at,
-          values: state.values ?? {},
-          interrupted: interrupts.length > 0,
-        } satisfies ThreadRow;
-      } catch {
-        return { thread_id: t.thread_id, created_at: t.created_at } satisfies ThreadRow;
-      }
-    }),
-  );
-}
+// Issues per page. The list paginates SERVER-SIDE: the /api/issues batch
+// endpoint fetches only the requested page's thread states (no N+1 fan-out in
+// the browser), so a page load is one request and switching pages loads just
+// that page.
+const PAGE_SIZE = 20;
 
 function rowStatus(r: ThreadRow): string {
   return r.values?.status ?? (r.interrupted ? "awaiting_gate" : "error");
@@ -82,6 +58,14 @@ export default function IssuesPage() {
   const { toast } = useToast();
   const [rows, setRows] = useState<ThreadRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Server-side pagination: the current page (0-based) + the total thread count
+  // (from the batch endpoint) driving the page controls.
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
+  // Global "needs attention" list from the batch endpoint — covers threads on
+  // EVERY page (the endpoint finds paused ones via the search payload's thread
+  // status), not just the current page's rows.
+  const [attentionRows, setAttentionRows] = useState<ThreadRow[]>([]);
   const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
   const [dismissed, setDismissed] = useState<DismissMap>({});
   // List filters: free-text title search + status. Live client-side (the
@@ -112,12 +96,23 @@ export default function IssuesPage() {
 
   const refresh = useCallback(async () => {
     try {
-      setRows(await fetchRows());
+      const res = await fetch(
+        `/api/issues?offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`,
+      );
+      if (!res.ok) throw new Error(`issues fetch failed: ${res.status}`);
+      const data = (await res.json()) as {
+        rows: ThreadRow[];
+        total: number;
+        attention?: ThreadRow[];
+      };
+      setRows(data.rows);
+      setTotal(data.total);
+      setAttentionRows(data.attention ?? []);
       setError(null);
     } catch (e) {
       setError(String(e));
     }
-  }, []);
+  }, [page]);
 
   useEffect(() => {
     refresh();
@@ -129,6 +124,13 @@ export default function IssuesPage() {
       window.removeEventListener("focus", onFocus);
     };
   }, [refresh]);
+
+  // Clamp to the last page when the total shrinks (deletes) so we never sit on
+  // a now-empty page. `pageCount` also drives the pagination controls below.
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  useEffect(() => {
+    if (page > pageCount - 1) setPage(pageCount - 1);
+  }, [page, pageCount]);
 
   /** Delete one thread + its store side items (pin — else it orphans and
    * blocks config deletes — plus session-tracking and full-output items).
@@ -208,16 +210,13 @@ export default function IssuesPage() {
     await refresh();
   }
 
-  // Needs attention: active (waiting / escalated / interrupted) and not
-  // dismissed. A dismissal is final — the item stays out of this section
-  // (it remains visible in the all-threads table below).
-  const attention = (rows ?? []).filter((r) => {
-    const st = rowStatus(r);
-    const active = st === "awaiting_gate" || st === "escalated" || r.interrupted;
-    if (!active) return false;
-    if (dismissed[r.thread_id] !== undefined) return false;
-    return true;
-  });
+  // Needs attention: the batch endpoint computes this globally (every thread
+  // paused at a gate/escalation, whatever page it's on); this page only applies
+  // the per-browser dismissals. A dismissal is final — the item stays out of
+  // this section (it remains visible in the all-threads table below).
+  const attention = attentionRows.filter(
+    (r) => dismissed[r.thread_id] === undefined,
+  );
 
   const filterActive = search.trim() !== "" || statusFilter !== "all";
   const filtered = (rows ?? []).filter((r) => {
@@ -351,8 +350,8 @@ export default function IssuesPage() {
           className="text-sm font-semibold text-muted-foreground"
         >
           {filterActive
-            ? `Issues (${filtered.length} of ${rows?.length ?? 0})`
-            : `All threads (${rows?.length ?? "…"})`}
+            ? `Issues (${filtered.length} matching on this page)`
+            : `All threads (${rows === null ? "…" : total})`}
         </h2>
 
         {/* Filter toolbar (live, client-side). <search> wrapper + labeled
@@ -515,6 +514,40 @@ export default function IssuesPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Pagination: server-side pages. Previous/Next fetch the adjacent
+            page (only that page's thread states load — nothing is prefetched). */}
+        {rows !== null && pageCount > 1 && (
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-xs text-muted-foreground">
+              Showing {page * PAGE_SIZE + 1}–
+              {Math.min((page + 1) * PAGE_SIZE, total)} of {total}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                disabled={page === 0}
+                aria-label="Previous page"
+                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+              >
+                ‹ Previous
+              </button>
+              <span className="text-xs text-muted-foreground">
+                Page {page + 1} of {pageCount}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+                disabled={page >= pageCount - 1}
+                aria-label="Next page"
+                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+              >
+                Next ›
+              </button>
+            </div>
           </div>
         )}
 
