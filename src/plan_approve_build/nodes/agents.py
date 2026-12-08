@@ -320,6 +320,10 @@ def sync_worktree(
     _fetch_origin(client, services, state, directory)
     if not branch:
         return
+    # Defense in depth: the worktree must be on the branch here too — this
+    # runs at every work node, covering retries (where ensure_worktree
+    # early-returns) and detachments that happened mid-run.
+    _ensure_checkout_branch(client, directory, branch)
     if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
         return  # the branch is not on origin (yet) — nothing to sync
     code, out = client.run_shell_command(
@@ -533,6 +537,35 @@ def _issue_branch(client: Any, repo_dir: str, title: str, issue: str, thread_id:
     raise RuntimeError(f"branch candidates for '{slug}' all exist: {candidates}")
 
 
+def _ensure_checkout_branch(client: Any, directory: str, branch: str) -> None:
+    """Postcondition: ``directory`` is checked out on ``branch``.
+
+    OpenCode's worktree API lands a worktree on a DETACHED HEAD when the
+    branch cannot be applied there (e.g. it is already checked out in
+    another worktree) — the stage's agent would then commit into a detached
+    HEAD (the push still publishes via ``HEAD:refs/heads/<branch>``, but the
+    local checkout stays wrong for every later run). Verify, repair with a
+    checkout, re-verify; an unrepairable state fails loudly with the
+    worktree list so the escalation shows who holds the branch.
+    """
+    code, out = client.run_shell_command("git branch --show-current", cwd=directory)
+    if code == 0 and (out or "").strip() == branch:
+        return
+    ccode, cout = client.run_shell_command(f"git checkout {branch}", cwd=directory)
+    code, out = client.run_shell_command("git branch --show-current", cwd=directory)
+    if code == 0 and (out or "").strip() == branch:
+        return
+    _code, listing = client.run_shell_command(
+        "git worktree list --porcelain", cwd=directory
+    )
+    raise RuntimeError(
+        f"worktree at {directory} is not checked out on branch {branch} "
+        f"(HEAD: {(out or '').strip()[:80]!r}); checkout repair failed "
+        f"(exit {ccode}): {tail(cout, 200)} — the branch is likely held by "
+        f"another worktree:\n{tail(listing, 800)}"
+    )
+
+
 def _find_worktree(client: Any, project_id: str, repo_dir: str, branch: str) -> str | None:
     repo_norm = repo_dir.replace("\\", "/").rstrip("/").lower()
     for directory in client.list_worktrees(project_id):
@@ -621,6 +654,10 @@ def ensure_worktree(
     else:
         # Fresh clone: no OpenCode project registration — plain git worktree.
         worktree = _shell_worktree(client, directory, branch, _workspace_of(services, role))
+    # The worktree must actually BE on the branch (the API can land a detached
+    # HEAD when the branch cannot be applied) — verify/repair before any agent
+    # runs in it.
+    _ensure_checkout_branch(client, worktree, branch)
     return {"branch": branch, ("worktree" if dev else "test_worktree"): worktree}
 
 

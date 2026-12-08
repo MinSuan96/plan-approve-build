@@ -116,7 +116,20 @@ class MockOpenCode:
                         if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
                             self.remote_branches.add(tokens[idx + 1])
             return (0, "")
-        if cmd.startswith(("git fetch", "git checkout", "git merge")):
+        if cmd.startswith("git worktree add"):
+            # ``git worktree add <path> <branch>`` checks the branch out at
+            # <path> — record it (the checkout postcondition verifies it).
+            parts = cmd.split()
+            if len(parts) >= 5 and cwd is not None:
+                target = parts[3].strip('"')
+                self.worktree_branches[target] = parts[4].strip('"')
+            return (0, "")
+        if cmd.startswith("git checkout"):
+            parts = cmd.split()
+            if len(parts) >= 3 and cwd is not None:
+                self.worktree_branches[cwd] = parts[-1]
+            return (0, "")
+        if cmd.startswith(("git fetch", "git merge")):
             return (0, "")
         if cmd.startswith("git diff"):
             return (0, "diff --git a/src/demoapp/app.py b/src/demoapp/app.py\n+rate limiting")

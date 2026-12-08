@@ -583,6 +583,50 @@ def test_diverged_worktree_escalates():
     assert "diverged" in (intr.get("error") or "")
 
 
+def test_detached_worktree_is_repaired():
+    """OpenCode's worktree API can land a worktree on a detached HEAD — the
+    postcondition check repairs it (checkout back onto the branch) instead of
+    letting the agent commit into the detachment."""
+    graph, cfg, mock, gh = _new_graph("detached-repair")
+    detached = {"value": True}
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c == "git branch --show-current" and detached["value"]:
+            return (0, "")
+        if c.startswith("git checkout") and detached["value"]:
+            detached["value"] = False  # the checkout "succeeds"
+            return (0, "")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = graph.invoke(_initial(), cfg)
+    # Repaired before the agent ran: the stage proceeds to the gate.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert not detached["value"]
+
+
+def test_unrepairable_worktree_escalates_loudly():
+    """When the checkout repair fails (the branch is held by another
+    worktree), the stage escalates with the worktree list in the error."""
+    graph, cfg, mock, gh = _new_graph("detached-stuck")
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c == "git branch --show-current":
+            return (0, "")
+        if c.startswith("git checkout"):
+            return (1, "fatal: branch is already checked out at '/wt/0'")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = graph.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert "not checked out on branch" in (intr.get("error") or "")
+
+
 # --------------------------------------------------------------------------
 # Automatic loops: CI red, review findings, merge conflicts
 # --------------------------------------------------------------------------
