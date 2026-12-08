@@ -65,7 +65,9 @@ or
 
 VERDICT: findings
 
-When verdict is "findings", list them one per line after the verdict, each
+After the verdict line, write a SHORT SUMMARY (2-4 sentences) of what you
+reviewed and your overall conclusion. When the verdict is "findings", put
+the summary BEFORE the findings list: list them one per line after it, each
 prefixed with "- " and tagged [security|correctness|performance|style|plan-drift].
 Report only findings that genuinely matter (bugs, security issues, plan
 violations) — no nitpicks. If the diff is fine, output VERDICT: clean."""

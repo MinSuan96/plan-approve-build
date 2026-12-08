@@ -141,12 +141,15 @@ export default function IssuesPage() {
     } catch {
       /* best effort */
     }
+    // Session/output items live at <ns>/<thread_id> with the stage as the
+    // KEY — delete via the item's own (full) namespace, not the bare prefix
+    // (the bare prefix + stage key would delete the wrong item or nothing).
     for (const ns of [["pipeline", "sessions"], ["pipeline", "outputs"]] as const) {
       try {
         const items = await storeSearch([...ns], 500);
         for (const item of items) {
           if (item.namespace.includes(threadId)) {
-            await storeDelete([...ns], item.key);
+            await storeDelete(item.namespace, item.key);
           }
         }
       } catch {

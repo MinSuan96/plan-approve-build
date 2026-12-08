@@ -129,6 +129,10 @@ def make_pr_node(
         return {
             "pr_number": pull["number"],
             "pr_url": pull.get("html_url"),
+            # The PR's body as created on GitHub (the agent wrote it) — the
+            # panel renders it so the description is visible without opening
+            # the PR.
+            "pr_description": pull.get("body"),
             "pr_outcome": "created",
             "status": status,
             "attempts": bump_attempts(state, stage_id),

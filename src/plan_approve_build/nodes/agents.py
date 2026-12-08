@@ -124,18 +124,24 @@ def store_full_output(
         pass
 
 
-def parse_review(text: str) -> tuple[str, list[str]]:
-    """Reviewer output contract -> ("clean"|"findings", findings list).
+def parse_review(text: str) -> tuple[str, list[str], str]:
+    """Reviewer output contract -> ("clean"|"findings", findings list, summary).
 
     Unparseable verdicts are treated as findings (the safe side: the loop
-    bounces rather than shipping an unreviewed change)."""
+    bounces rather than shipping an unreviewed change). The summary is the
+    reviewer's PROSE after the verdict line — everything that is not a
+    ``- `` findings line (old contract-shaped answers simply yield "")."""
     match = re.search(r"VERDICT:\s*(clean|findings)", text or "", re.IGNORECASE)
     if not match:
-        return "findings", [f"(verdict missing) {(text or '').strip()[:800]}"]
+        return "findings", [f"(verdict missing) {(text or '').strip()[:800]}"], ""
+    rest = (text or "")[match.end() :]
     if match.group(1).lower() == "clean":
-        return "clean", []
-    findings = [line.strip() for line in (text or "").splitlines() if line.strip().startswith("- ")]
-    return "findings", findings or [(text or "").strip()[:800]]
+        return "clean", [], rest.strip()
+    findings = [line.strip() for line in rest.splitlines() if line.strip().startswith("- ")]
+    summary = "\n".join(
+        line for line in rest.splitlines() if not line.strip().startswith("- ")
+    ).strip()
+    return "findings", findings or [(text or "").strip()[:800]], summary
 
 
 # -- permissions ------------------------------------------------------------------

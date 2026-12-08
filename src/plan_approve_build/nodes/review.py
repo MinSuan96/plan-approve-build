@@ -98,13 +98,20 @@ def make_review_node(
 
         sessions = dict(state.get("sessions") or {})
         all_findings: list[str] = []
+        all_summaries: list[str] = []
         for index, (_key, _fn), (text, _outcome, updates) in zip(
             range(count), tasks, results
         ):
             sessions.update(updates.get("sessions") or {})
-            verdict, findings = parse_review(text)
+            verdict, findings, summary = parse_review(text)
             if verdict != "clean":
                 all_findings.extend(f"[reviewer {index + 1}] {f}" for f in findings)
+            if summary:
+                # Single reviewer: the summary verbatim; parallel reviewers:
+                # tagged like the findings (they're separate sessions).
+                all_summaries.append(
+                    f"[reviewer {index + 1}]\n{summary}" if count > 1 else summary
+                )
 
         attempts = bump_attempts(state, stage_id)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
@@ -127,6 +134,7 @@ def make_review_node(
         updates_out: dict = {
             "review_status": review_status,
             "review_findings": all_findings,
+            "review_summary": "\n\n".join(all_summaries) or None,
             "feedback": feedback,
             "status": status,
             "sessions": sessions,

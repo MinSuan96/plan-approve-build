@@ -53,7 +53,7 @@ def make_implement_node(
                 state.get("feedback"), "feedback to address"
             ),
         )
-        _text, _outcome, sess = run_stage_agent(
+        text, _outcome, sess = run_stage_agent(
             state,
             services,
             role="dev",
@@ -92,6 +92,9 @@ def make_implement_node(
         return {
             "feedback": None,
             "status": status,
+            # The agent's final message — its summary of what changed (the
+            # IMPLEMENT prompt asks for it); the panel renders it verbatim.
+            "implement_summary": text,
             "attempts": bump_attempts(state, stage_id),
             **wt_updates,
             **sess,

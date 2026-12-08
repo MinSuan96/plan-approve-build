@@ -280,6 +280,13 @@ with the server password). The stage kind fixes the server role:
   `pipeline/meta` / `default_shell_timeout` → 600s. The stage's prompt comes
   from `work.prompt` if set, otherwise the hardcoded template in
   `nodes/prompts.py`.
+- **Panel evidence**: what each stage shows on the thread page is stored in
+  state — implement keeps the agent's final message (`implement_summary`),
+  review keeps the reviewers' summary prose (`review_summary`; the verdict
+  contract also asks for a short summary after the verdict line), pr keeps
+  the PR's GitHub body (`pr_description`, shown under the link), and
+  verify/deploy keep the command that ran (`verify_command` /
+  `deploy_command`, shown as `$ <command>` above the output).
 - **Permissions**: per-session rulesets — reviewers are read-only (edits and
   shell denied), plan/test deny edits, `.env` reads denied for read-only
   stages. The GitHub token reaches the PR agent via the session environment

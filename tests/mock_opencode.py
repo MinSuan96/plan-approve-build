@@ -55,7 +55,10 @@ class MockOpenCode:
         if "IMPLEMENTATION stage" in text:
             return "Implemented the change and pushed."
         if "READ-ONLY code reviewer" in text:
-            return "VERDICT: clean"
+            return (
+                "VERDICT: clean\n\n"
+                "The diff is small and follows the plan; no issues found."
+            )
         if "TESTING stage" in text:
             return "Booted at http://localhost:8080 — health endpoint responds."
         if "PULL REQUEST stage" in text:
@@ -281,6 +284,7 @@ class MockGitHub:
             "number": number,
             "head": head,
             "html_url": f"https://github.com/octo/repo/pull/{number}",
+            "body": f"PR {number} description: the plan, the diff summary, and the evidence.",
             "mergeable": state == "clean",
             "mergeable_state": state,
         }

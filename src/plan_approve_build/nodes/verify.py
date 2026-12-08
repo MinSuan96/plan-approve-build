@@ -69,6 +69,7 @@ def make_verify_node(
             return {
                 "verify_status": "pass",
                 "verify_output": evidence,
+                "verify_command": command,
                 "feedback": None,
                 "status": status,
                 "attempts": attempts,
@@ -83,6 +84,7 @@ def make_verify_node(
         updates: dict = {
             "verify_status": "fail_capped" if capped else "fail",
             "verify_output": evidence,
+            "verify_command": command,
             "feedback": f"CI failed (exit {exit_code}):\n{tail(output)}",
             "status": status,
             "attempts": attempts,

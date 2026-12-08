@@ -21,10 +21,15 @@ interface ThreadState {
     plan?: string;
     test_output?: string;
     verify_output?: string;
+    verify_command?: string;
+    implement_summary?: string;
+    review_summary?: string;
     review_findings?: string[];
     pr_number?: number;
     pr_url?: string;
+    pr_description?: string;
     deploy_output?: string;
+    deploy_command?: string;
     branch?: string;
     status?: string;
     round?: number;
@@ -676,24 +681,33 @@ export default function ThreadDetailPage() {
                   <p className="text-sm text-muted-foreground">(no plan yet)</p>
                 ))}
               {stage.kind === "implement" &&
-                (values.branch ? (
-                  <div className="space-y-1">
-                    <p className="text-sm text-muted-foreground">
-                      Branch:{" "}
-                      <span className="font-mono text-xs text-foreground">{values.branch}</span>{" "}
-                      — implementation commits land here (see run activity).
-                    </p>
-                    {ghOwner && repoBasename(values.repo) && (
-                      <p className="text-xs">
-                        <a
-                          href={`https://github.com/${ghOwner}/${repoBasename(values.repo)}/commits/${encodeURIComponent(values.branch)}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-accent underline"
-                        >
-                          View commits on GitHub ↗
-                        </a>
-                      </p>
+                (values.implement_summary || values.branch ? (
+                  <div className="space-y-2">
+                    {values.implement_summary ? (
+                      <Markdown content={values.implement_summary} />
+                    ) : (
+                      <p className="text-sm text-muted-foreground">(no summary yet)</p>
+                    )}
+                    {values.branch && (
+                      <div className="space-y-1 border-t border-border pt-2">
+                        <p className="text-sm text-muted-foreground">
+                          Branch:{" "}
+                          <span className="font-mono text-xs text-foreground">{values.branch}</span>{" "}
+                          — implementation commits land here (see run activity).
+                        </p>
+                        {ghOwner && repoBasename(values.repo) && (
+                          <p className="text-xs">
+                            <a
+                              href={`https://github.com/${ghOwner}/${repoBasename(values.repo)}/commits/${encodeURIComponent(values.branch)}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-accent underline"
+                            >
+                              View commits on GitHub ↗
+                            </a>
+                          </p>
+                        )}
+                      </div>
                     )}
                   </div>
                 ) : (
@@ -702,6 +716,11 @@ export default function ThreadDetailPage() {
               {stage.kind === "verify" &&
                 (values.verify_output ? (
                   <div className="space-y-1">
+                    {values.verify_command && (
+                      <p className="font-mono text-xs" title="Command this stage ran">
+                        $ {values.verify_command}
+                      </p>
+                    )}
                     <p className="text-xs text-muted-foreground">
                       Latest CI output
                       {(values.verify_output ?? "").startsWith("…")
@@ -720,16 +739,23 @@ export default function ThreadDetailPage() {
               {stage.kind === "review" &&
                 (values.review_findings === undefined ? (
                   <p className="text-sm text-muted-foreground">(not reviewed yet)</p>
-                ) : values.review_findings.length === 0 ? (
-                  <p className="text-sm text-success">Clean review — no findings.</p>
                 ) : (
-                  <ul className="space-y-1">
-                    {values.review_findings.map((finding, i) => (
-                      <li key={i} className="text-sm text-muted-foreground">
-                        • {finding}
-                      </li>
-                    ))}
-                  </ul>
+                  <div className="space-y-2">
+                    {values.review_summary && (
+                      <Markdown content={values.review_summary} />
+                    )}
+                    {values.review_findings.length === 0 ? (
+                      <p className="text-sm text-success">Clean review — no findings.</p>
+                    ) : (
+                      <ul className="space-y-1">
+                        {values.review_findings.map((finding, i) => (
+                          <li key={i} className="text-sm text-muted-foreground">
+                            • {finding}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 ))}
               {stage.kind === "test" &&
                 (values.test_output ? (
@@ -739,23 +765,35 @@ export default function ThreadDetailPage() {
                 ))}
               {stage.kind === "pr" &&
                 (values.pr_url ? (
-                  <p className="text-sm">
-                    PR:{" "}
-                    <a
-                      href={values.pr_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-accent underline"
-                    >
-                      {values.pr_url}
-                    </a>
-                  </p>
+                  <div className="space-y-2">
+                    <p className="text-sm">
+                      PR:{" "}
+                      <a
+                        href={values.pr_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-accent underline"
+                      >
+                        {values.pr_url}
+                      </a>
+                    </p>
+                    {values.pr_description && (
+                      <div className="border-t border-border pt-2">
+                        <Markdown content={values.pr_description} />
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <p className="text-sm text-muted-foreground">(no PR yet)</p>
                 ))}
               {stage.kind === "deploy" &&
                 (values.deploy_output ? (
                   <div className="space-y-1">
+                    {values.deploy_command && (
+                      <p className="font-mono text-xs" title="Command this stage ran">
+                        $ {values.deploy_command}
+                      </p>
+                    )}
                     <p className="text-xs text-muted-foreground">
                       Deploy output
                       {(values.deploy_output ?? "").startsWith("…")

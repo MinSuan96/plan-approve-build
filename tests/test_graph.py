@@ -276,6 +276,11 @@ def test_full_pipeline_happy_path_merge_only():
     assert result["verify_status"] == "pass"
     assert result["review_status"] == "clean"
     assert result["attempts"] == {"plan": 1, "implement": 1, "verify": 1, "review": 1}
+    # Stage outputs the panels render: implement's summary, the CI command,
+    # and the reviewer's summary prose.
+    assert result["implement_summary"] == "Implemented the change and pushed."
+    assert result["verify_command"] == "make test"
+    assert "small and follows the plan" in result["review_summary"]
 
     # approve gate2 -> test -> gate3
     result = graph.invoke(_approve(), cfg)
@@ -289,6 +294,8 @@ def test_full_pipeline_happy_path_merge_only():
     assert intr["release"] is True
     assert result["pr_number"] == 1
     assert result["pr_url"] == "https://github.com/octo/repo/pull/1"
+    # The PR's description (body) is stored for the panel, not just the link.
+    assert "PR 1 description" in result["pr_description"]
 
     # merge (no deploy): merge node merges via the API, skips deploy, done.
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
@@ -314,6 +321,8 @@ def test_full_pipeline_merge_and_deploy_runs_deploy():
     # The deploy command ran on the production server.
     assert any("echo" in shell["command"] for shell in mock.shells.values())
     assert result["deploy_output"] == "ok"
+    # The command the panel shows is the one that actually ran.
+    assert "echo" in result["deploy_command"]
 
 
 def test_release_gate_rejects_plain_approve():
@@ -401,8 +410,15 @@ def test_review_findings_bounce_to_implement_then_clean():
         if "READ-ONLY code reviewer" in text:
             rounds["n"] += 1
             if rounds["n"] == 1:
-                return "VERDICT: findings\n- [correctness] off-by-one in the limiter"
-            return "VERDICT: clean"
+                return (
+                    "VERDICT: findings\n\n"
+                    "The change is close, but the limiter has an off-by-one error.\n"
+                    "- [correctness] off-by-one in the limiter"
+                )
+            return (
+                "VERDICT: clean\n\n"
+                "The off-by-one is fixed; the rest of the diff is unchanged."
+            )
         return mock.default_respond(text, sid)
 
     mock.respond = respond
@@ -413,6 +429,8 @@ def test_review_findings_bounce_to_implement_then_clean():
     assert result["attempts"]["implement"] == 2
     assert result["review_status"] == "clean"
     assert result["review_findings"] == []
+    # The panel summary is the reviewer's prose (the latest round's).
+    assert "off-by-one is fixed" in result["review_summary"]
 
     # The findings reached the implement session as feedback.
     implement_session = result["sessions"]["implement"]
@@ -950,3 +968,69 @@ def test_worktree_is_created_once_and_reused():
     graph.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
     assert len(mock.worktrees) == 1
     assert result["worktree"] == "/wt/0"
+
+
+# --------------------------------------------------------------------------
+# parse_review: verdict + findings + the summary prose (panel display)
+# --------------------------------------------------------------------------
+
+
+def test_parse_review_clean_with_summary():
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review(
+        "VERDICT: clean\n\nThe diff is small and follows the plan."
+    )
+    assert verdict == "clean"
+    assert findings == []
+    assert summary == "The diff is small and follows the plan."
+
+
+def test_parse_review_clean_without_summary():
+    """Old contract-shaped answers (verdict only) still parse — empty summary."""
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review("VERDICT: clean")
+    assert verdict == "clean"
+    assert findings == []
+    assert summary == ""
+
+
+def test_parse_review_findings_with_summary():
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review(
+        "VERDICT: findings\n\n"
+        "The change is close, but the limiter has an off-by-one error.\n"
+        "- [correctness] off-by-one in the limiter\n"
+        "- [security] unvalidated input"
+    )
+    assert verdict == "findings"
+    assert findings == [
+        "- [correctness] off-by-one in the limiter",
+        "- [security] unvalidated input",
+    ]
+    # The summary is the prose, WITHOUT the findings lines.
+    assert summary == "The change is close, but the limiter has an off-by-one error."
+
+
+def test_parse_review_findings_without_summary():
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review(
+        "VERDICT: findings\n- [style] naming nit"
+    )
+    assert verdict == "findings"
+    assert findings == ["- [style] naming nit"]
+    assert summary == ""
+
+
+def test_parse_review_missing_verdict_is_findings():
+    """The safe side: an unparseable verdict bounces the loop, never ships."""
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review("I think it looks fine to me")
+    assert verdict == "findings"
+    assert len(findings) == 1
+    assert findings[0].startswith("(verdict missing)")
+    assert summary == ""

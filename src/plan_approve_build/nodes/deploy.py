@@ -57,6 +57,7 @@ def make_deploy_node(
         status = "awaiting_gate" if next_is_gate else "running"
         return {
             "deploy_output": tail(output, OUTPUT_TRUNCATE_CHARS),
+            "deploy_command": command,
             "status": status,
             "attempts": _bump(state, stage_id),
             "timeline": [

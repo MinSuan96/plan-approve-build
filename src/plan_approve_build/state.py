@@ -52,10 +52,15 @@ class PipelineState(TypedDict, total=False):
     plan: str  # plan-stage output (agent-written)
     test_output: str  # test-stage output: how to reach the booted system
     verify_output: str  # latest CI output (evidence for the PR)
+    verify_command: str | None  # the CI command verify ran (panel evidence)
+    implement_summary: str | None  # implement stage's final agent message (what changed)
+    review_summary: str | None  # reviewers' summary prose (verdict contract + summary)
     review_findings: list[str]  # aggregated reviewer findings (empty = clean)
     pr_number: int | None  # GitHub PR number (pr stage)
     pr_url: str | None  # GitHub PR URL
+    pr_description: str | None  # the PR's body (markdown) as created on GitHub
     deploy_output: str | None  # deploy-stage command output
+    deploy_command: str | None  # the deploy command that ran (panel evidence)
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # note/error/findings fed into the next work stage
     round: int  # plan-stage pass counter (informational; manual loops are uncapped)
