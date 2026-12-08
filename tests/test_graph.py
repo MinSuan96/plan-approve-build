@@ -183,6 +183,73 @@ def test_release_gate_reject_loops_to_implement():
     assert result["attempts"]["implement"] == 2
 
 
+def test_gate_skip_optional_stage_goes_to_pr():
+    """gate2's next stage (test) is optional in the base config: the gate
+    offers "skip", which jumps past test AND its gate (gate3) straight to pr —
+    the test stage never runs."""
+    graph, cfg, mock, gh = _full_graph("skip-test")
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> review -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    # The payload offers skipping the optional next stage.
+    assert result["__interrupt__"][0].value["skip"] == "test"
+
+    # Skip: past test + gate3 -> pr -> gate4 (release).
+    result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    # test never ran.
+    assert "test" not in result.get("attempts", {})
+    assert result.get("test_output") is None
+
+
+def test_gate_reject_target_override():
+    """A gate's configured reject_target overrides the automatic bounce: this
+    gate2 rejects to review (not the nearest implement), so implement does NOT
+    re-run."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "reject-target",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "verify", "kind": "verify"},
+                {"id": "review", "kind": "review"},
+                {"id": "gate2", "kind": "gate", "gate": {"reject_target": "review"}},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "reject-target"}}
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> review -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["attempts"]["implement"] == 1
+    assert result["attempts"]["review"] == 1
+
+    # Reject -> review (the configured target), NOT implement.
+    result = graph.invoke(Command(resume={"action": "reject", "note": "re-check"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["attempts"]["review"] == 2  # review re-ran
+    assert result["attempts"]["implement"] == 1  # implement did NOT
+
+
+def test_stage_history_accumulates_on_rerun():
+    """A rerun refreshes the live output but keeps the old runs in
+    stage_history (the node card shows them collapsed instead of lost)."""
+    graph, cfg, mock, gh = _new_graph("history")  # plan -> gate1
+    graph.invoke(_initial(), cfg)  # plan runs (round 1) -> gate1
+    result = graph.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    # plan re-ran (round 2) -> gate1.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    history = result["stage_history"]["plan"]
+    assert len(history) == 2  # both plan runs snapshotted
+    assert all("at" in e and "output" in e for e in history)
+    # The live plan field is the LATEST run.
+    assert result["plan"] == history[-1]["output"]
+
+
 # --------------------------------------------------------------------------
 # Escalation decision point (manual gate escalation)
 # --------------------------------------------------------------------------
@@ -500,48 +567,61 @@ def test_merge_conflict_loops_pr_session_then_caps():
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate4"
 
-    # merge -> dirty -> pr round 2 (resolve) -> merge -> dirty -> pr round 3
-    # -> merge -> capped -> escalate. One resume, no interrupts in between.
+    # merge -> dirty -> pr resolves -> BACK TO gate4 (re-approve, NOT auto-
+    # merged). Each resolution re-pauses at the release gate.
+    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["attempts"]["pr"] == 2  # create + 1 resolution
+
+    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["attempts"]["pr"] == 3  # create + 2 resolutions
+
+    # The next merge hits the round cap -> escalate (no further pr round).
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["node"] == "pr"
     assert intr["reason"] == "merge_conflict"
     assert result["merge_outcome"] == "conflict_capped"
-    assert result["attempts"]["pr"] == 3  # create + 2 resolutions
+    assert result["attempts"]["pr"] == 3
 
     # The pr session was resumed with the conflict prompt (not a fresh PR).
     pr_session = result["sessions"]["pr"]
     prompts = mock.prompts_for(pr_session)
-    assert len(prompts) == 3
+    assert len(prompts) == 3  # create + 2 resolutions
     assert "merge conflicts" in prompts[1]
     assert "merge conflicts" in prompts[2]
 
-    # Continue retries conflict resolution with a FRESH bounce budget: the
-    # loop re-caps after max_rounds more rounds (the marker survives).
+    # Continue retries the conflict resolution with a FRESH bounce budget:
+    # attempts reset, the pr node re-runs, and it lands back at the gate.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "escalation"
-    assert result["attempts"]["pr"] == 3  # fresh budget, re-capped
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["attempts"]["pr"] == 1  # budget reset, one resolution so far
     prompts = mock.prompts_for(pr_session)
     assert "merge conflicts" in prompts[3]
 
 
 def test_merge_conflict_recovery_after_resolution():
-    """First merge check dirty (conflict -> pr resolves), then clean: the
-    merge succeeds and the pipeline is done."""
+    """First merge check dirty (conflict -> pr resolves -> BACK TO gate4 for
+    re-approval), then clean: merging at the gate succeeds and the pipeline is
+    done — the resolution is never auto-merged."""
     graph, cfg, mock, gh = _full_graph("conflict-ok")
     gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(3):
         result = graph.invoke(_approve(), cfg)
+    # merge -> dirty -> pr resolves -> re-paused at gate4 (NOT auto-merged).
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
-
+    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["attempts"]["pr"] == 2  # create + 1 resolution
+    # Merge again at the gate: now clean -> merged -> done.
+    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
     assert "__interrupt__" not in result
     assert result["status"] == "done"
     assert result["merge_outcome"] == "merged"
     assert gh.merged == [1]
-    assert result["attempts"]["pr"] == 2  # create + 1 resolution
     assert result["conflict"] is None
 
 

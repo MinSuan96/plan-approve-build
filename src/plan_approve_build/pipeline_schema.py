@@ -69,11 +69,18 @@ class GateSettings(BaseModel):
     ``merge`` (merge the PR to the base branch) and ``merge_and_deploy`` (the
     same, then run the deploy stage). A release gate must be followed by a
     ``deploy`` stage.
+
+    ``reject_target`` is the stage a reject loops back to (a stage id). Unset,
+    the compiler routes a reject to the nearest preceding implement stage (the
+    fix belongs in the code), falling back to the stage right before the gate
+    (e.g. gate 1 -> re-plan). Set it to override — e.g. send gate 2's reject
+    back to ``review`` instead of ``implement``.
     """
 
     round_cap: int = Field(default=MAX_ROUNDS, ge=1)
     note_required: bool = True  # README: "no 'no' without a note"
     release: bool = False
+    reject_target: str | None = None
 
 
 class WorkSettings(BaseModel):
@@ -112,6 +119,11 @@ class StageConfig(BaseModel):
     kind: StageKind
     gate: GateSettings | None = None
     work: WorkSettings | None = None
+    # An optional stage can be SKIPPED from the gate before it: that gate's
+    # decision offers a "skip" action that jumps past this stage AND its gate
+    # (the gate that reviews it) to the next work stage. E.g. `test` optional
+    # -> gate2 offers "Skip test" -> straight to pr.
+    optional: bool = False
 
     @model_validator(mode="after")
     def _settings_consistency(self) -> "StageConfig":
@@ -160,6 +172,22 @@ class PipelineConfig(BaseModel):
                 raise ValueError(
                     "gate stages must follow a work stage (nothing to loop back to)"
                 )
+            if stage.optional and stage.kind not in WORK_KINDS:
+                raise ValueError(
+                    f"stage '{stage.id}' (kind={stage.kind}) cannot be optional — "
+                    "only work stages can be skipped"
+                )
+            if stage.kind == "gate" and stage.gate and stage.gate.reject_target:
+                target = stage.gate.reject_target
+                if target not in ids:
+                    raise ValueError(
+                        f"gate '{stage.id}' reject_target '{target}' is not a stage id"
+                    )
+                if ids.index(target) >= i:
+                    raise ValueError(
+                        f"gate '{stage.id}' reject_target '{target}' must be a "
+                        "preceding stage (a reject loops back)"
+                    )
             if stage.kind == "escalated" and i != len(self.stages) - 1:
                 raise ValueError("an 'escalated' stage must be the last stage")
             if stage.kind == "gate" and stage.gate and stage.gate.release:
@@ -183,8 +211,10 @@ class PipelineConfig(BaseModel):
 # The built-in baseline: the full README pipeline (the store's "base" config).
 #   plan -> gate1 -> implement -> verify -> review -> gate2 -> test -> gate3
 #        -> pr -> gate4 (release) -> deploy
-# Automatic loops (verify red / review findings / merge conflict) bounce to
-# the implement stage (pr for conflicts) up to MAX_ROUNDS, then escalate.
+# `test` is OPTIONAL: gate2 offers "Skip test", jumping past test AND gate3
+# straight to pr. Automatic loops (verify red / review findings / merge
+# conflict) bounce to the implement stage (pr for conflicts) up to MAX_ROUNDS,
+# then escalate.
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
     name="base",
     stages=[
@@ -194,7 +224,7 @@ DEFAULT_PIPELINE_CONFIG = PipelineConfig(
         StageConfig(id="verify", kind="verify"),
         StageConfig(id="review", kind="review"),
         StageConfig(id="gate2", kind="gate"),
-        StageConfig(id="test", kind="test"),
+        StageConfig(id="test", kind="test", optional=True),
         StageConfig(id="gate3", kind="gate"),
         StageConfig(id="pr", kind="pr"),
         StageConfig(id="gate4", kind="gate", gate=GateSettings(release=True)),

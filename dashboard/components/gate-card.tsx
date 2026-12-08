@@ -11,6 +11,9 @@ interface InterruptPayload {
   round?: number;
   /** Release gate (GATE 4): merge / merge-and-deploy instead of approve. */
   release?: boolean;
+  /** The gate's next stage is optional: "skip" jumps past it (and the gate
+   * that reviews it) to the next work stage — e.g. skip test -> pr. */
+  skip?: string;
 }
 
 export type GateAction =
@@ -18,7 +21,8 @@ export type GateAction =
   | "reject"
   | "escalate"
   | "merge"
-  | "merge_and_deploy";
+  | "merge_and_deploy"
+  | "skip";
 
 interface GateCardProps {
   interruptId: string;
@@ -43,6 +47,10 @@ interface GateCardProps {
  * RELEASE gates (payload.release) are the ship-it gate: the approve action
  * becomes "Merge" (merge the PR to the base branch) plus "Merge & deploy"
  * (also run the deploy stage).
+ *
+ * When the gate's next stage is optional (payload.skip), a "Skip <stage>"
+ * action jumps past it — and the gate that reviews it — to the next work
+ * stage (e.g. gate 2 -> skip test -> pr).
  *
  * The heading names the stage the gate reviews (``after``), not the gate id.
  */
@@ -159,6 +167,17 @@ export function GateCard({ interruptId, payload, currentModel, onDecide }: GateC
               className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
             >
               {busy ? "Working…" : "Approve"}
+            </button>
+          )}
+          {payload.skip && (
+            <button
+              type="button"
+              onClick={() => decide("skip")}
+              disabled={busy}
+              title={`Skip ${payload.skip} — jump past it (and its gate) to the next stage`}
+              className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
+            >
+              {busy ? "Working…" : `Skip ${payload.skip}`}
             </button>
           )}
           <button

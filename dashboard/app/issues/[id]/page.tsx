@@ -7,6 +7,7 @@ import { GateCard } from "@/components/gate-card";
 import { StatusBadge } from "@/components/status-badge";
 import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
+import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconPause, IconTrash, IconX } from "@/components/icons";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
@@ -35,6 +36,14 @@ interface ThreadState {
     round?: number;
     gate?: { action: string; note: string | null } | null;
     feedback?: string | null;
+    /** Merge-conflict context (set while the pr stage resolves a conflict;
+     * cleared once the merge succeeds) — the pr panel warns on it. */
+    conflict?: string | null;
+    /** Per-stage output history: stage id -> [{at, output}] (newest last).
+     * Each successful work-stage run snapshots its output here, so a rerun
+     * refreshes the live field but the node card can still show the OLD runs
+     * (collapsed "previous runs"). */
+    stage_history?: Record<string, { at?: string; output: string }[]>;
     /** Checkpointed run-activity history (full history, across reloads). */
     timeline?: { node: string; at?: string; delta: Record<string, unknown> }[];
   };
@@ -632,6 +641,10 @@ export default function ThreadDetailPage() {
         const isSubject = pendingGateId !== null && stage.id === pendingSubjectId;
         const isEscalationSource = escalationId !== null && stage.id === escalationId;
         const isRunning = stage.id === runningId;
+        // Each gate shows ITS OWN decision (from the timeline), not the single
+        // global values.gate — so gate 3 / gate 4 don't echo an earlier gate.
+        const gateDecision =
+          stage.kind === "gate" ? latestGateDecision(values.timeline, stage.id) : null;
         const border =
           pending || isSubject || isEscalationSource
             ? "border-warning/60"
@@ -683,17 +696,11 @@ export default function ThreadDetailPage() {
               {stage.kind === "implement" &&
                 (values.implement_summary || values.branch ? (
                   <div className="space-y-2">
-                    {values.implement_summary ? (
-                      <Markdown content={values.implement_summary} />
-                    ) : (
-                      <p className="text-sm text-muted-foreground">(no summary yet)</p>
-                    )}
                     {values.branch && (
-                      <div className="space-y-1 border-t border-border pt-2">
-                        <p className="text-sm text-muted-foreground">
+                      <div className="space-y-1">
+                        <p className="text-sm">
                           Branch:{" "}
-                          <span className="font-mono text-xs text-foreground">{values.branch}</span>{" "}
-                          — implementation commits land here (see run activity).
+                          <span className="font-mono text-xs text-foreground">{values.branch}</span>
                         </p>
                         {ghOwner && repoBasename(values.repo) && (
                           <p className="text-xs">
@@ -708,6 +715,11 @@ export default function ThreadDetailPage() {
                           </p>
                         )}
                       </div>
+                    )}
+                    {values.implement_summary ? (
+                      <Markdown content={values.implement_summary} />
+                    ) : (
+                      <p className="text-sm text-muted-foreground">(no summary yet)</p>
                     )}
                   </div>
                 ) : (
@@ -766,15 +778,32 @@ export default function ThreadDetailPage() {
               {stage.kind === "pr" &&
                 (values.pr_url ? (
                   <div className="space-y-2">
-                    <p className="text-sm">
-                      PR:{" "}
+                    {values.conflict && (
+                      <div className="flex items-start gap-2 rounded border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
+                        <IconAlertTriangle size={16} className="mt-0.5 shrink-0" />
+                        <span>
+                          Merge conflict — this branch is merging the base and
+                          resolving the conflict; the release gate re-approves it
+                          before the merge retries.
+                        </span>
+                      </div>
+                    )}
+                    {values.branch && (
+                      <p className="text-sm">
+                        Branch:{" "}
+                        <span className="font-mono text-xs text-foreground">
+                          {values.branch}
+                        </span>
+                      </p>
+                    )}
+                    <p className="text-xs">
                       <a
                         href={values.pr_url}
                         target="_blank"
                         rel="noreferrer"
                         className="text-accent underline"
                       >
-                        {values.pr_url}
+                        View PR on GitHub ↗
                       </a>
                     </p>
                     {values.pr_description && (
@@ -818,19 +847,25 @@ export default function ThreadDetailPage() {
                         kind?: string;
                         round?: number;
                         release?: boolean;
+                        skip?: string;
                       }
                     }
                     currentModel={currentModel ?? undefined}
                     onDecide={decide}
                   />
-                ) : values.gate ? (
+                ) : gateDecision ? (
                   <p className="text-sm">
-                    decision: <strong>{values.gate.action}</strong>
-                    {values.gate.note ? ` — “${values.gate.note}”` : ""}
+                    decision: <strong>{gateDecision.action}</strong>
+                    {gateDecision.note ? ` — “${gateDecision.note}”` : ""}
                   </p>
                 ) : (
                   <p className="text-sm text-muted-foreground">(no decision yet)</p>
                 ))}
+              {/* Previous runs (collapsed) — a rerun keeps the OLD outputs here
+                  instead of losing them; the live field above is the latest. */}
+              {WORK_STAGE_KINDS.has(stage.kind) && (
+                <StageHistory entries={values.stage_history?.[stage.id] ?? []} />
+              )}
             </div>
           </details>
         );
@@ -858,6 +893,68 @@ function repoBasename(repo: string | undefined): string | null {
   if (!repo) return null;
   const parts = repo.replace(/\\/g, "/").split("/").filter(Boolean);
   return parts.length > 0 ? parts[parts.length - 1] : null;
+}
+
+/** A gate's OWN latest decision, from the checkpointed timeline: the most
+ * recent event whose ``node`` is this gate and whose delta carries a gate
+ * decision. Using the timeline (not the single global ``values.gate``) is what
+ * keeps gate 3 / gate 4 from echoing gate 2's decision before they run — an
+ * unreached gate has no event and shows "(no decision yet)". */
+function latestGateDecision(
+  timeline: { node: string; delta: Record<string, unknown> }[] | undefined,
+  gateId: string,
+): { action: string; note: string | null } | null {
+  if (!timeline) return null;
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    const ev = timeline[i];
+    if (ev.node !== gateId) continue;
+    const gate = ev.delta?.gate;
+    if (gate && typeof gate === "object") {
+      return gate as { action: string; note: string | null };
+    }
+  }
+  return null;
+}
+
+/**
+ * Previous runs of a stage, kept when a node reruns: the live field shows the
+ * LATEST output, and each older run stays collapsed here (expand to view)
+ * instead of being lost. The newest history entry IS the live run, so it is
+ * excluded — only genuinely older runs are listed.
+ */
+function StageHistory({
+  entries,
+}: {
+  entries: { at?: string; output: string }[];
+}) {
+  const previous = entries.length > 1 ? entries.slice(0, -1) : [];
+  if (previous.length === 0) return null;
+  return (
+    <details className="mt-2 rounded border border-border bg-muted/40 px-3 py-2">
+      <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+        Previous runs ({previous.length})
+      </summary>
+      <div className="mt-2 space-y-2">
+        {previous.map((entry, i) => (
+          <details
+            key={i}
+            className="rounded border border-border bg-background px-2 py-1"
+          >
+            <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+              {entry.at ? (
+                <RelativeTime iso={entry.at} />
+              ) : (
+                `Run ${i + 1}`
+              )}
+            </summary>
+            <div className="mt-1">
+              <Markdown content={entry.output} />
+            </div>
+          </details>
+        ))}
+      </div>
+    </details>
+  );
 }
 
 interface FullOutputItem {

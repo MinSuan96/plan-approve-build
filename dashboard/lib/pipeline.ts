@@ -19,6 +19,9 @@ export interface GateSettings {
   /** Release gate (GATE 4): merge / merge_and_deploy actions; must sit
    * between a pr stage and a deploy stage; only one per pipeline. */
   release?: boolean;
+  /** The stage a reject loops back to (a PRECEDING stage id). Unset = the
+   * compiler's automatic target (nearest preceding implement, else previous). */
+  reject_target?: string | null;
 }
 
 export interface WorkSettings {
@@ -47,6 +50,9 @@ export interface StageConfig {
   kind: StageKind;
   gate?: GateSettings | null;
   work?: WorkSettings | null;
+  /** An optional (skippable) work stage: the gate before it offers a "skip"
+   * action that jumps past this stage AND its gate to the next work stage. */
+  optional?: boolean;
 }
 
 export interface PipelineConfig {
@@ -158,6 +164,18 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
         if (g.round_cap !== undefined && (typeof g.round_cap !== "number" || g.round_cap < 1)) {
           errors.push(`stages[${i}]: gate.round_cap must be an integer >= 1`);
         }
+        if (g.reject_target !== undefined && g.reject_target !== null) {
+          const target = g.reject_target;
+          if (typeof target !== "string" || !STAGE_ID_PATTERN.test(target)) {
+            errors.push(
+              `stages[${i}]: gate.reject_target '${String(target)}' is not a stage id`,
+            );
+          } else if (!ids.has(target) || target === id) {
+            errors.push(
+              `stages[${i}]: gate.reject_target '${target}' must be a preceding stage`,
+            );
+          }
+        }
         if (g.release === true) {
           if (releaseGateSeen) {
             errors.push(`stages[${i}]: only one release gate per pipeline`);
@@ -174,6 +192,12 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
       }
     } else if (s.gate !== undefined && s.gate !== null) {
       errors.push(`stages[${i}]: only gate stages can carry gate settings`);
+    }
+
+    if (s.optional === true && (kind === "gate" || kind === "escalated")) {
+      errors.push(
+        `stages[${i}]: '${String(id)}' cannot be optional — only work stages can be skipped`,
+      );
     }
 
     if (s.work !== undefined && s.work !== null) {
@@ -213,7 +237,7 @@ export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
     { id: "verify", kind: "verify", work: { command: "make test" } },
     { id: "review", kind: "review", work: { reviewers: 1 } },
     { id: "gate2", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "test", kind: "test" },
+    { id: "test", kind: "test", optional: true },
     { id: "gate3", kind: "gate", gate: { round_cap: 3, note_required: true } },
     { id: "pr", kind: "pr" },
     { id: "gate4", kind: "gate", gate: { round_cap: 3, note_required: true, release: true } },

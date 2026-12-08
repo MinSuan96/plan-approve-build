@@ -18,6 +18,8 @@ interface NodeDrawerProps {
   stage: StageConfig;
   /** Model list from the dev server (empty = free text only). */
   models: ModelOption[];
+  /** Stage ids BEFORE this one — the valid reject targets for a gate. */
+  precedingIds: string[];
   onSave: (stage: StageConfig) => void;
   onClose: () => void;
 }
@@ -32,7 +34,7 @@ function numField(value: string): number | undefined {
  * Built on native <dialog> (top layer, Esc, focus containment/return,
  * ::backdrop) — same pattern as ConfirmDialog.
  */
-export function NodeDrawer({ stage, models, onSave, onClose }: NodeDrawerProps) {
+export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: NodeDrawerProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useRef(`node-drawer-title-${Math.random().toString(36).slice(2)}`);
 
@@ -58,6 +60,8 @@ export function NodeDrawer({ stage, models, onSave, onClose }: NodeDrawerProps) 
   const [roundCap, setRoundCap] = useState(
     stage.gate?.round_cap != null ? String(stage.gate.round_cap) : "",
   );
+  const [optional, setOptional] = useState(stage.optional ?? false);
+  const [rejectTarget, setRejectTarget] = useState(stage.gate?.reject_target ?? "");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -94,10 +98,14 @@ export function NodeDrawer({ stage, models, onSave, onClose }: NodeDrawerProps) 
 
     const next: StageConfig = { id: trimmedId, kind };
     if (Object.keys(work).length > 0) next.work = work as StageConfig["work"];
+    if (kind !== "gate" && kind !== "escalated" && optional) {
+      next.optional = true;
+    }
     if (kind === "gate") {
       const gate: Record<string, unknown> = { release, note_required: noteRequired };
       const cap = numField(roundCap);
       if (cap != null) gate.round_cap = cap;
+      if (rejectTarget) gate.reject_target = rejectTarget;
       next.gate = gate as StageConfig["gate"];
     }
     onSave(next);
@@ -352,6 +360,18 @@ export function NodeDrawer({ stage, models, onSave, onClose }: NodeDrawerProps) 
             </div>
           )}
 
+          {/* work stages: optional (skippable from the gate before it) */}
+          {kind !== "gate" && kind !== "escalated" && (
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={optional}
+                onChange={(e) => setOptional(e.target.checked)}
+              />
+              Optional — the gate before it can skip this stage
+            </label>
+          )}
+
           {/* gate settings */}
           {kind === "gate" && (
             <div className="space-y-3 rounded-lg border border-border bg-background/40 p-3">
@@ -384,6 +404,28 @@ export function NodeDrawer({ stage, models, onSave, onClose }: NodeDrawerProps) 
                   placeholder="empty = 3"
                   className={inputCls}
                 />
+              </div>
+              <div>
+                <label htmlFor="nd-reject-target" className={labelCls}>
+                  Reject loops back to
+                </label>
+                <select
+                  id="nd-reject-target"
+                  value={rejectTarget}
+                  onChange={(e) => setRejectTarget(e.target.value)}
+                  className={inputCls}
+                >
+                  <option value="">auto (nearest preceding implement)</option>
+                  {precedingIds.map((sid) => (
+                    <option key={sid} value={sid}>
+                      {sid}
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-xs text-muted-foreground/80">
+                  Where a reject sends the issue. Empty = the compiler's automatic
+                  target (the nearest preceding implement stage).
+                </p>
               </div>
               <p className="text-xs text-muted-foreground/80">
                 A release gate must sit between a pr stage and a deploy stage.

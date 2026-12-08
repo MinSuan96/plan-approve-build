@@ -57,6 +57,21 @@ def _bounce_target(stages: list[StageConfig], index: int) -> str:
     return stages[0].id
 
 
+def _skip_target(stages: list[StageConfig], optional_index: int) -> str:
+    """Where a gate's "skip" lands: past the optional stage AND the gates that
+    review it (a gate corresponds to the node before it, so skipping a stage
+    skips its gate too), on to the next work stage. E.g. gate2 -> skip test ->
+    past test + gate3 -> pr. Only work stages can be optional (schema), so the
+    scan stops at the next non-gate stage."""
+    i = optional_index + 1
+    while i < len(stages) and stages[i].kind == "gate":
+        i += 1
+    if i >= len(stages):
+        # Nothing but gates after the optional stage — land on "done".
+        return "done"
+    return stages[i].id
+
+
 def _find_pr_stage(stages: list[StageConfig], index: int) -> str:
     """The pr stage a release gate merges (nearest preceding pr stage)."""
     for i in range(index - 1, -1, -1):
@@ -65,13 +80,14 @@ def _find_pr_stage(stages: list[StageConfig], index: int) -> str:
     raise ValueError("a release gate must be preceded by a 'pr' stage")
 
 
-def _gate_router(reject_target: str, next_id: str):
-    """Normal gate: approve -> next, escalate -> decision point,
-    reject -> the bounce target (unlimited). The target is the nearest
-    preceding IMPLEMENT stage (README: "disapproving at gate 2 goes back to
-    implementation, not review" — re-reviewing unchanged code changes
-    nothing); the compiler falls back to the previous stage when no implement
-    precedes the gate (e.g. gate 1 -> re-plan)."""
+def _gate_router(reject_target: str, next_id: str, skip_target: str | None = None):
+    """Normal gate: approve -> next, skip -> past the optional next stage (and
+    its gate), escalate -> decision point, reject -> the bounce target
+    (unlimited). The reject target is the gate's configured ``reject_target``
+    or, unset, the nearest preceding implement stage (README: "disapproving at
+    gate 2 goes back to implementation, not review"); the compiler falls back
+    to the previous stage when no implement precedes the gate (gate 1 ->
+    re-plan)."""
 
     def route(state: PipelineState) -> str:
         decision = state.get("gate")
@@ -79,6 +95,8 @@ def _gate_router(reject_target: str, next_id: str):
             action = decision.get("action")
             if action == "approve":
                 return next_id
+            if action == "skip" and skip_target:
+                return skip_target
             if action == "escalate":
                 return "escalated"
         return reject_target
@@ -123,13 +141,14 @@ def _merge_router(pr_stage_id: str, deploy_id: str):
 
 
 def _pr_router(gate_id: str):
-    """After the pr stage: a conflict resolution goes straight back to the
-    merge node (no re-approval); a fresh PR goes to its gate."""
+    """After the pr stage: BOTH a fresh PR and a conflict resolution go back to
+    the gate — a resolved conflict is NOT auto-merged; the release gate
+    re-approves it (merge / merge_and_deploy) before the merge node retries."""
 
     def route(state: PipelineState) -> str:
         if state.get("stage_error"):
             return "escalated"
-        return "merge" if state.get("pr_outcome") == "resolved" else gate_id
+        return gate_id
 
     return route
 
@@ -224,7 +243,11 @@ def _executor_for(
         return make_deploy_node(stage.id, services, work, next_is_gate=next_is_gate)
     if stage.kind == "gate":
         previous = stages[index - 1].id if index > 0 else None
-        return make_gate_node(stage.id, stage.gate, previous)
+        # If the NEXT stage is optional, this gate offers "skip" (the payload
+        # names it so the dashboard can label the button).
+        next_stage = stages[index + 1] if index + 1 < len(stages) else None
+        skip_stage = next_stage.id if (next_stage and next_stage.optional) else None
+        return make_gate_node(stage.id, stage.gate, previous, skip_stage=skip_stage)
     if stage.kind == "escalated":
         return escalated
     raise ValueError(f"unhandled stage kind: {stage.kind}")  # pragma: no cover
@@ -264,30 +287,44 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
         next_id = next_stage.id if next_stage is not None else "done"
 
         if stage.kind == "gate":
-            # Reject bounces to the nearest preceding implement stage (the
-            # fix belongs in the code — README), else the previous stage
-            # (gate 1 -> re-plan). The schema forbids a gate as the first
-            # stage, so a backward target always exists.
-            reject_target = _bounce_target(stages, index)
+            # Reject loops back to the gate's configured reject_target, else
+            # the nearest preceding implement stage (the fix belongs in the
+            # code — README), else the previous stage (gate 1 -> re-plan). The
+            # schema forbids a gate as the first stage, so a backward target
+            # always exists.
+            reject_target = (stage.gate.reject_target if stage.gate else None) or _bounce_target(
+                stages, index
+            )
+            # A gate whose NEXT stage is optional offers "skip": jump past the
+            # optional stage AND the gates that review it -> the next work
+            # stage (e.g. gate2 -> skip test -> past test + gate3 -> pr).
+            skip_target = (
+                _skip_target(stages, index + 1)
+                if next_stage is not None and next_stage.optional
+                else None
+            )
             if stage.gate and stage.gate.release:
                 router = _release_gate_router(reject_target)
                 targets = {reject_target: reject_target, "merge": "merge", "escalated": "escalated"}
             else:
-                router = _gate_router(reject_target, next_id)
+                router = _gate_router(reject_target, next_id, skip_target)
                 targets = {
                     reject_target: reject_target,
                     next_id: next_id,
                     "escalated": "escalated",
                 }
+                if skip_target:
+                    targets[skip_target] = skip_target
             builder.add_conditional_edges(stage.id, router, targets)
         elif stage.kind == "escalated":
             # terminal: the escalated executor sets status; go straight to END
             builder.add_edge(stage.id, END)
         elif stage.kind == "pr" and merge_pr_stage == stage.id:
-            # the release PR: created -> its gate, resolved -> the merge node
+            # the release PR: a fresh PR AND a conflict resolution both go back
+            # to the gate (a resolved conflict is re-approved, not auto-merged)
             router = _pr_router(next_id)
             builder.add_conditional_edges(
-                stage.id, router, {next_id: next_id, "merge": "merge", "escalated": "escalated"}
+                stage.id, router, {next_id: next_id, "escalated": "escalated"}
             )
         elif stage.kind in WORK_KINDS:
             bounce = _bounce_target(stages, index) if stage.kind in ("verify", "review") else None

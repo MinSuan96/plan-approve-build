@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from langchain_core.runnables import RunnableLambda
@@ -122,6 +123,53 @@ def store_full_output(
         )
     except Exception:  # best-effort by contract
         pass
+
+
+# -- stage output history -------------------------------------------------------
+
+# Per-entry output cap + per-stage entry cap: a node card shows the latest run
+# live and the OLD runs collapsed, so history is bounded (checkpoints stay lean).
+HISTORY_OUTPUT_CAP = 4_000
+HISTORY_KEEP = 6
+
+# The state field each work stage's output lands in (first match wins). Used to
+# snapshot a stage's output into ``stage_history`` on every successful run.
+_STAGE_OUTPUT_KEYS = (
+    "implement_summary",
+    "review_summary",
+    "test_output",
+    "verify_output",
+    "pr_description",
+    "deploy_output",
+    "plan",
+)
+
+
+def _snapshot_stage_history(
+    state: PipelineState, stage_id: str, result: dict
+) -> dict:
+    """Append this run's output to ``stage_history[stage_id]`` (newest last,
+    bounded). A rerun refreshes the live output field, but the node card can
+    still show the PREVIOUS runs collapsed instead of losing them. No-op when
+    the result carries no stage output (e.g. the internal merge node)."""
+    output = None
+    for key in _STAGE_OUTPUT_KEYS:
+        value = result.get(key)
+        if isinstance(value, str) and value.strip():
+            output = value
+            break
+    if output is None:
+        return result
+    history = {k: list(v) for k, v in (state.get("stage_history") or {}).items()}
+    entries = history.setdefault(stage_id, [])
+    entries.append(
+        {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "output": output[:HISTORY_OUTPUT_CAP],
+        }
+    )
+    del entries[:-HISTORY_KEEP]  # keep the newest HISTORY_KEEP
+    return {**result, "stage_history": history}
 
 
 def parse_review(text: str) -> tuple[str, list[str], str]:
@@ -404,7 +452,17 @@ def ensure_worktree(
             branch = _issue_branch(client, directory, title, issue, thread_id)
             if not _branch_exists(client, directory, branch):
                 base = detect_base_branch(client, directory)
-                client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
+                # Fetch first and branch from the FRESH remote ref: a stale
+                # local base ref would branch from an old commit, diverge from
+                # the base, and conflict on merge (the README-rewrite bug).
+                client.run_shell_command("git fetch origin", cwd=directory)
+                code, _ = client.run_shell_command(
+                    f"git branch {branch} origin/{base}", cwd=directory
+                )
+                if code != 0:
+                    # No remote-tracking ref (fetch failed / detached): fall
+                    # back to the local base rather than failing the stage.
+                    client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
                 client.run_shell_command(f"git push -u origin {branch}", cwd=directory)
     else:
         if not branch:
@@ -684,6 +742,8 @@ def work_node(
         # and any stop flag that raced past its target stage.
         result.setdefault("stage_error", None)
         result.setdefault("stop_request", None)
-        return result
+        # Snapshot this run's output into stage_history (the node card shows
+        # the latest live + the previous runs collapsed).
+        return _snapshot_stage_history(state, stage_id, result)
 
     return RunnableLambda(node)

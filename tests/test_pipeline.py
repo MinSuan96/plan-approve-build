@@ -180,6 +180,31 @@ def test_default_config_is_the_full_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan"}], "max_rounds": 0},
             "max_rounds",
         ),
+        # reject_target references a non-existent stage
+        (
+            {"name": "c", "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate", "gate": {"reject_target": "nope"}},
+            ]},
+            "is not a stage id",
+        ),
+        # reject_target must be a PRECEDING stage (a reject loops back)
+        (
+            {"name": "c", "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate", "gate": {"reject_target": "later"}},
+                {"id": "later", "kind": "plan"},
+            ]},
+            "must be a preceding stage",
+        ),
+        # only work stages can be optional (a gate can't be skipped)
+        (
+            {"name": "c", "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate", "optional": True},
+            ]},
+            "cannot be optional",
+        ),
     ],
 )
 def test_invalid_configs_rejected(config_dict, match):

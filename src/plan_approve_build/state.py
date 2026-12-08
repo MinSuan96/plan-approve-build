@@ -61,6 +61,12 @@ class PipelineState(TypedDict, total=False):
     pr_description: str | None  # the PR's body (markdown) as created on GitHub
     deploy_output: str | None  # deploy-stage command output
     deploy_command: str | None  # the deploy command that ran (panel evidence)
+    # Per-stage output history: stage_id -> [{"at": iso, "output": str}, ...]
+    # (newest last). Every successful work-stage run snapshots its output here,
+    # so a rerun REFRESHES the live field but the node card can still show the
+    # OLD runs (collapsed "previous runs") instead of losing them. Bounded per
+    # entry (truncated) and per stage (capped) so checkpoints stay lean.
+    stage_history: dict[str, list[dict]]
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # note/error/findings fed into the next work stage
     round: int  # plan-stage pass counter (informational; manual loops are uncapped)

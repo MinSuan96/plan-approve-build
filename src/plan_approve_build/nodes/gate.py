@@ -30,17 +30,25 @@ from plan_approve_build.state import PipelineState
 
 NORMAL_ACTIONS = ("approve", "reject", "escalate")
 RELEASE_ACTIONS = ("merge", "merge_and_deploy", "reject", "escalate")
+# Added when the gate's next stage is optional (the gate then offers "skip").
+SKIP_ACTION = "skip"
 
 
 def make_gate_node(
     stage_id: str,
     settings: GateSettings,
     previous_stage: str | None = None,
+    skip_stage: str | None = None,
 ):
-    """Build a gate executor bound to a stage id, its settings, and the stage
-    it gates (the node before it — dashboards show that as the gate's subject)."""
+    """Build a gate executor bound to a stage id, its settings, the stage it
+    gates (the node before it — dashboards show that as the gate's subject),
+    and — when the NEXT stage is optional — the stage a "skip" would jump past
+    (the gate then offers skip: the compiler routes it past that stage and its
+    gate to the next work stage)."""
     release = bool(settings.release)
     allowed = RELEASE_ACTIONS if release else NORMAL_ACTIONS
+    if skip_stage:
+        allowed = allowed + (SKIP_ACTION,)
 
     def gate(state: PipelineState) -> dict:
         # The payload carries the gate's subject (the stage it follows, the
@@ -58,6 +66,10 @@ def make_gate_node(
         }
         if previous_stage:
             payload["after"] = previous_stage
+        if skip_stage:
+            # The next stage is optional: the dashboard offers "Skip <stage>",
+            # which jumps past it (and its gate) to the next work stage.
+            payload["skip"] = skip_stage
         decision = interrupt(payload)
 
         if not isinstance(decision, dict):

@@ -176,7 +176,8 @@ Rules:
 
 - **Empty store → built-in baseline** (`DEFAULT_PIPELINE_CONFIG`, named `base`:
   the full README pipeline — `plan → gate1 → implement → verify → review →
-  gate2 → test → gate3 → pr → gate4 (release) → deploy`).
+  gate2 → test → gate3 → pr → gate4 (release) → deploy`, with `test` marked
+  optional — gate 2 can skip it, and its gate, straight to pr).
 - **Config pinning**: each thread pins its resolved config (name + snapshot) on
   its first RUN, so config edits never change an in-flight/paused thread's graph
   — checkpoints stay consistent across resumes. The new-issue page can pin a
@@ -188,13 +189,18 @@ Rules:
 - **Stage kinds** (fixed enum, near-linear topology): `plan`, `implement`,
   `review`, `test`, `pr` (OpenCode agent stages), `verify`, `deploy` (shell
   command stages — CI and deployment, no agent), `gate` (interrupt +
-  approve/reject-with-note/escalate — manual rejects are unlimited, and a
-  reject bounces to the nearest preceding **implement** stage — the fix
-  belongs in the code, so gate 2 re-runs implement → CI → review → gate 2,
-  not review; a gate with no implement before it, like gate 1, re-plans), and
-  `escalated` (terminal). A gate with `release: true` is the ship-it gate:
-  its approve actions are `merge` / `merge_and_deploy`, it must be preceded by
-  a `pr` stage and followed by a `deploy` stage; only one per pipeline.
+  approve/reject-with-note/escalate — manual rejects are unlimited), and
+  `escalated` (terminal). A gate's reject bounces to the configured
+  `gate.reject_target` stage; unset, it falls back to the nearest preceding
+  **implement** stage — the fix belongs in the code, so gate 2 re-runs
+  implement → CI → review → gate 2, not review; a gate with no implement
+  before it, like gate 1, re-plans. Work stages can be marked
+  `optional: true`: the gate directly before such a stage offers a `skip`
+  action that jumps past the stage **and** the gate that reviews it, on to the
+  next work stage (gate 2 → skip test → straight to pr). A gate with
+  `release: true` is the ship-it gate: its approve actions are
+  `merge` / `merge_and_deploy`, it must be preceded by a `pr` stage and
+  followed by a `deploy` stage; only one per pipeline.
   Automatic loops (CI red / review findings → implement, merge conflict → pr)
   are capped (3 rounds by default; override per config with `max_rounds`) and
   then escalate. Escalation hands the
@@ -289,7 +295,12 @@ with the server password). The stage kind fixes the server role:
   contract also asks for a short summary after the verdict line), pr keeps
   the PR's GitHub body (`pr_description`, shown under the link), and
   verify/deploy keep the command that ran (`verify_command` /
-  `deploy_command`, shown as `$ <command>` above the output).
+  `deploy_command`, shown as `$ <command>` above the output). Every successful
+  work-stage run also snapshots its output into `stage_history`, so a rerun
+  keeps the previous runs collapsed ("previous runs") instead of losing them;
+  each gate panel shows its OWN decision (read from the timeline), so a later
+  gate never echoes an earlier gate's. While the pr stage resolves a merge
+  conflict, `conflict` is set and the pr panel shows a warning.
 - **Permissions**: per-session rulesets — reviewers are read-only (edits and
   shell denied), plan/test deny edits, `.env` reads denied for read-only
   stages. The GitHub token reaches the PR agent via the session environment
@@ -300,7 +311,10 @@ with the server password). The stage kind fixes the server role:
   repo per call; the config stores owner + token only). A dirty PR (conflicts)
   routes back to the pr stage — its
   session resolves the conflicts — round-capped, then escalating with reason
-  `merge_conflict`.
+  `merge_conflict`. A resolved conflict is **not** auto-merged: it returns to
+  the release gate and is re-approved there (merge / merge & deploy) before
+  the merge retries. The issue branch is created from the freshly fetched
+  `origin/<base>` ref, so it never starts from a stale local base.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
   config) escalates with `stage_error`; "continue" retries that node.
 
@@ -310,19 +324,24 @@ A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
 layer: issues list with a "needs your attention" section, markdown issue entry
 (with a repo picker fed by the settings page's curated selection + a
 per-issue pipeline-config picker), thread detail with an issue section (the
-first panel, minimized) and the gate card (approve / reject-with-required-note
+first panel, minimized) and the gate card (approve / skip-optional-stage /
+reject-with-required-note
 — decision UI only; the gated stage's output renders in that stage's own
 panel; its "round N" badge counts THIS gate's passes — 1 on first appearance,
 +1 per reject of that gate) and live SSE run timeline. Node panels are headed
 by their id (kind on
-hover), the implement panel links to the branch's GitHub commits, and the
+hover), the implement and pr panels each show the branch with a "View commits /
+View PR on GitHub ↗" link (the pr panel also warns while a merge conflict is
+being resolved), node panels keep a rerun's previous outputs collapsed under
+"previous runs", and the
 verify / deploy panels offer the FULL command output (a store side item under
 `pipeline/outputs`, collected across OpenCode's ~64KB output pages; the graph
 state keeps only the tail). A pending gate
 highlights its panel AND the node it reviews and auto-opens both; the
 running node gets an accent highlight; a pipeline
 page managing named configs (topology view of the node chain with a per-node
-settings drawer — model, prompt override, timeout, commands — plus an
+settings drawer — model, prompt override, timeout, commands, a gate's reject
+target, and the optional/skip flag — plus an
 "Edit JSON" mode, set default, guarded delete, legacy-version migration, and
 a config-level loop cap), and a settings page for the infrastructure config
 (OpenCode servers per role with workspace + test-connection, GitHub owner/token
