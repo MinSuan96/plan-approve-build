@@ -65,10 +65,21 @@ or
 
 VERDICT: findings
 
-After the verdict line, write a SHORT SUMMARY (2-4 sentences) of what you
-reviewed and your overall conclusion. When the verdict is "findings", put
-the summary BEFORE the findings list: list them one per line after it, each
-prefixed with "- " and tagged [security|correctness|performance|style|plan-drift].
+After the verdict line, write a readable review summary in markdown with
+these two sections:
+
+## Reviewed
+What you covered: the scope, the files/areas you looked at, and the aspects
+you checked (correctness, safety, adherence to the plan). 2-4 sentences.
+
+## Conclusion
+Your overall assessment, and why it backs the verdict. 1-3 sentences.
+
+When the verdict is "findings", list them AFTER those sections — one per
+line, each prefixed with "- " and tagged
+[security|correctness|performance|style|plan-drift]. Do NOT add a findings
+header or list title; the dashboard renders the findings list itself.
+
 Report only findings that genuinely matter (bugs, security issues, plan
 violations) — no nitpicks. If the diff is fine, output VERDICT: clean."""
 
@@ -113,8 +124,9 @@ You work in a git worktree; branch {branch}, base {base}.
      -H "Authorization: Bearer $GITHUB_TOKEN" \\
      -H "Accept: application/vnd.github+json" \\
      -d '{{"title": "<issue title>", "head": "{branch}", "base": "{base}", "body": "<markdown body>"}}'
-3. The PR body must contain: the plan, a summary of the diff, and the evidence
-   above (CI result, review verdict, testing report).
+3. The PR body must contain: a SHORT summary of the plan (2-4 bullets — not
+   the full plan), a summary of the diff, and the evidence above (CI result,
+   review verdict, testing report).
 4. End with a short message containing the PR URL."""
 
 CONFLICT = """The pull request for branch {branch} cannot merge: the base

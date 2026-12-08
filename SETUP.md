@@ -296,9 +296,11 @@ with the server password). The stage kind fixes the server role:
   `nodes/prompts.py`.
 - **Panel evidence**: what each stage shows on the thread page is stored in
   state — implement keeps the agent's final message (`implement_summary`),
-  review keeps the reviewers' summary prose (`review_summary`; the verdict
-  contract also asks for a short summary after the verdict line), pr keeps
-  the PR's GitHub body (`pr_description`, shown under the link), and
+  review keeps the reviewers' summary (`review_summary`; the verdict contract
+  asks for a verdict line then structured `## Reviewed` / `## Conclusion`
+  sections, with findings as tagged `- ` lines — the panel renders the summary
+  and a "Findings (N)" list), pr keeps the PR's GitHub body (`pr_description`,
+  shown under the link — a SHORT summary of the plan, not the full plan), and
   verify/deploy keep the command that ran (`verify_command` /
   `deploy_command`, shown as `$ <command>` above the output). A RERUN archives
   the stage's current output into `stage_history` the moment it starts (and
@@ -345,7 +347,10 @@ being resolved), node panels keep a rerun's previous outputs collapsed under
 verify / deploy panels offer the FULL command output (a store side item under
 `pipeline/outputs`, collected across OpenCode's ~64KB output pages; the graph
 state keeps only the tail). A pending gate
-highlights its panel AND the node it reviews and auto-opens both; the
+highlights its panel AND the node it reviews and auto-opens both; when a WORK
+node FINISHES (while the page is open) its panel opens exactly once — the user
+can minimize it again, and it re-opens on that node's next completion (a thread
+visit seeds the existing history without expanding it); the
 running node gets an accent highlight; a pipeline
 page managing named configs (topology view of the node chain with a per-node
 settings drawer — model, prompt override, timeout, commands, a gate's reject

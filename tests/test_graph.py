@@ -1209,3 +1209,30 @@ def test_parse_review_missing_verdict_is_findings():
     assert len(findings) == 1
     assert findings[0].startswith("(verdict missing)")
     assert summary == ""
+
+
+def test_parse_review_structured_summary_sections():
+    """The structured contract (## Reviewed / ## Conclusion + tagged findings
+    lines) parses: the markdown sections stay in the summary (the panel renders
+    them as readable sections), the '- ' lines become the findings list."""
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review(
+        "VERDICT: findings\n\n"
+        "## Reviewed\n"
+        "The limiter change end to end — the diff and the touched files.\n\n"
+        "## Conclusion\n"
+        "The change is close, but the limiter has an off-by-one error.\n"
+        "- [correctness] off-by-one in the limiter\n"
+        "- [security] unvalidated input"
+    )
+    assert verdict == "findings"
+    assert findings == [
+        "- [correctness] off-by-one in the limiter",
+        "- [security] unvalidated input",
+    ]
+    # The summary keeps both markdown sections, WITHOUT the findings lines.
+    assert "## Reviewed" in summary
+    assert "## Conclusion" in summary
+    assert "[correctness]" not in summary
+    assert "[security]" not in summary

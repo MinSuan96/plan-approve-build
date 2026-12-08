@@ -110,6 +110,15 @@ export default function ThreadDetailPage() {
   const [deleting, setDeleting] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actingRef = useRef(false);
+  // One-time auto-maximize: the timeline event keys (`node:index`) whose panel
+  // was already auto-opened, tagged with the thread they belong to (a thread
+  // switch re-seeds instead of treating the new thread's events as seen).
+  const autoOpenedRef = useRef<{ thread: string; keys: Set<string> } | null>(null);
+  // The thread the CURRENT `state` was fetched for — on a switch, `state` still
+  // holds the previous thread's data for a moment while `threadId` is already
+  // the new one; the auto-maximize effect only acts when these match, so it
+  // never seeds the outgoing thread's timeline under the incoming thread.
+  const stateThreadRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -117,6 +126,9 @@ export default function ThreadDetailPage() {
       if (!res.ok) throw new Error(`state fetch failed: ${res.status}`);
       const next = (await res.json()) as ThreadState;
       setState(next);
+      // Record which thread this state belongs to (the auto-maximize effect
+      // uses it to skip seeding while a thread switch leaves stale state).
+      stateThreadRef.current = threadId;
       setError(null);
       return next;
     } catch (e) {
@@ -485,6 +497,41 @@ export default function ThreadDetailPage() {
     }
   }, [interrupt?.id, pendingGateId, pendingSubjectId, escalationId, stages]);
 
+  // One-time auto-maximize: when a WORK node FINISHES — a new timeline event
+  // for it appears while the page is open — its panel opens exactly once; the
+  // user can minimize it afterwards, and it re-opens only on that node's NEXT
+  // completion. The first state load (and a thread switch) SEEDS all existing
+  // events without opening them, so visiting a thread never mass-expands
+  // history. Gates/escalations keep the interrupt-driven behavior above.
+  useEffect(() => {
+    if (!state) return; // wait for the first load
+    // Skip while `state` is stale (a thread switch happened but the new state
+    // hasn't been fetched yet) — seeding then would tag the OUTGOING thread's
+    // timeline keys under the incoming thread and suppress its first opens.
+    if (stateThreadRef.current !== threadId) return;
+    const timeline = state.values.timeline ?? [];
+    if (autoOpenedRef.current === null || autoOpenedRef.current.thread !== threadId) {
+      autoOpenedRef.current = {
+        thread: threadId,
+        keys: new Set(timeline.map((ev, i) => `${ev.node}:${i}`)),
+      };
+      return;
+    }
+    const opened = autoOpenedRef.current.keys;
+    timeline.forEach((ev, i) => {
+      const key = `${ev.node}:${i}`;
+      if (opened.has(key)) return;
+      // Resolve the stage kind; while the stages haven't loaded yet, leave the
+      // event unmarked so a later poll handles it.
+      const kind = stageList.find((s) => s.id === ev.node)?.kind;
+      if (!kind) return;
+      opened.add(key);
+      if (!WORK_STAGE_KINDS.has(kind)) return;
+      const el = document.getElementById(`panel-${ev.node}`) as HTMLDetailsElement | null;
+      if (el) el.open = true;
+    });
+  }, [state, stages, threadId, stageList]);
+
   if (!state && !error) {
     return (
       <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
@@ -783,13 +830,18 @@ export default function ThreadDetailPage() {
                     {values.review_findings.length === 0 ? (
                       <p className="text-sm text-success">Clean review — no findings.</p>
                     ) : (
-                      <ul className="space-y-1">
-                        {values.review_findings.map((finding, i) => (
-                          <li key={i} className="text-sm text-muted-foreground">
-                            • {finding}
-                          </li>
-                        ))}
-                      </ul>
+                      <div className="space-y-1">
+                        <p className="text-xs font-semibold text-muted-foreground">
+                          Findings ({values.review_findings.length})
+                        </p>
+                        <ul className="space-y-1">
+                          {values.review_findings.map((finding, i) => (
+                            <li key={i} className="text-sm text-muted-foreground">
+                              • {finding}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     )}
                   </div>
                 ))}
