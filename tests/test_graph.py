@@ -817,6 +817,25 @@ def test_feedback_section_wraps_content_in_tags():
     assert prompts.feedback_section("   ") == ""
 
 
+def test_review_prompt_has_the_agent_run_the_diff_itself():
+    """The diff is NOT pasted into the review prompt — the reviewer runs
+    git diff in the worktree (shell allowed, edits denied)."""
+    from plan_approve_build.nodes import prompts
+
+    text = prompts.render(
+        None,
+        prompts.REVIEW,
+        issue="I",
+        plan="P",
+        branch="issue/x",
+        base="main",
+        gate_feedback_section="",
+    )
+    assert "git diff main...HEAD" in text
+    assert "<diff>" not in text
+    assert "issue/x" in text  # the branch context still reaches the agent
+
+
 def test_max_rounds_config_caps_the_verify_loop():
     """Config-level max_rounds replaces the built-in 3-round cap: with 1, the
     first verify failure escalates (implement ran exactly once)."""

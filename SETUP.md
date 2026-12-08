@@ -235,7 +235,7 @@ Rules:
 - **Work settings**: work stages take an optional `work` object — `model`
   (`"provider/model-id"`; unset = the default model, then the server default),
   `prompt` (agent stages: override the hardcoded prompt template — variables
-  like `{issue}`/`{diff}` still interpolate; dropping a contract variable
+  like `{issue}`/`{branch}` still interpolate; dropping a contract variable
   changes what the agent sees), `command` (verify/deploy/test), `cwd`,
   `timeout` (all work stages — agent wait cap / shell command timeout),
   `reviewers` (review), `server` (`testing`/`production`, deploy target),

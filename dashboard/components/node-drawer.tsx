@@ -214,13 +214,13 @@ export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: Nod
                   onChange={(e) => setPrompt(e.target.value)}
                   rows={6}
                   spellCheck={false}
-                  placeholder="Empty = the built-in prompt. Variables like {issue} or {diff} still interpolate."
+                  placeholder="Empty = the built-in prompt. Variables like {issue} or {branch} still interpolate."
                   className={`${inputCls} font-mono leading-relaxed`}
                 />
                 <p className="mt-1 text-xs text-warning/90">
                   Warning: dropping a contract variable changes what the agent sees — e.g.
                   review must keep its VERDICT contract (unparseable answers count as
-                  findings) and {`{diff}`} to review the actual change.
+                  findings) and the instruction to run {`git diff {base}...HEAD`} itself.
                 </p>
               </div>
               <div>

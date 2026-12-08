@@ -1,11 +1,12 @@
 """REVIEW stage — N parallel READ-ONLY reviewer sessions, findings aggregated.
 
-The diff goes into each prompt (the diff is in the prompt, so reviewers get
-no shell — edits and shell are both denied by their session ruleset). Each
-reviewer must answer with the verdict contract (``VERDICT: clean`` /
-``VERDICT: findings`` + tagged lines); unparseable answers count as findings
-(the safe side). Findings bounce back to the implement stage — up to
-MAX_ROUNDS, then escalate. A clean review proceeds to the gate.
+The reviewers run ``git diff`` in the issue worktree themselves (the prompt
+tells them which command; the diff is NOT pasted into the prompt), so their
+sessions allow shell but deny edits. Each reviewer must answer with the
+verdict contract (``VERDICT: clean`` / ``VERDICT: findings`` + tagged lines);
+unparseable answers count as findings (the safe side). Findings bounce back
+to the implement stage — up to MAX_ROUNDS, then escalate. A clean review
+proceeds to the gate.
 """
 
 from __future__ import annotations
@@ -14,7 +15,6 @@ from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
-    DIFF_TRUNCATE_CHARS,
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
@@ -23,7 +23,6 @@ from plan_approve_build.nodes.agents import (
     repo_dir,
     run_parallel,
     run_stage_agent,
-    tail,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
@@ -54,10 +53,6 @@ def make_review_node(
 
         client = services.client_for("dev")
         base = detect_base_branch(client, repo_dir(services, "dev", state))
-        diff_code, diff = client.run_shell_command(f"git diff {base}...HEAD", cwd=worktree)
-        if diff_code != 0:
-            diff = f"(diff unavailable: {tail(diff, 500)})"
-        diff = tail(diff, DIFF_TRUNCATE_CHARS)
 
         prompt = prompts.render(
             work.prompt,
@@ -66,7 +61,6 @@ def make_review_node(
             plan=state.get("plan", ""),
             branch=state.get("branch", ""),
             base=base,
-            diff=diff,
             # The latest human gate-reject note (own channel — implement
             # consumes/clears ``feedback`` before review runs): the reviewers
             # check the concern is addressed in the diff, not just the plan.

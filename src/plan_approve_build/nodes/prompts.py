@@ -6,11 +6,12 @@ that runs them; every template states an explicit output contract where the
 pipeline parses the result (review verdicts), or is free-form where a human
 reads the output (plan, test report).
 
-Injected content (issue, plan, diff, feedback, commands) is wrapped in XML
-tags (``<issue>``, ``<plan>``, ``<diff>``, ``<feedback>``, …) so markdown
-headings inside the content can't be confused with the prompt's own
+Injected content (issue, plan, feedback, evidence, commands) is wrapped in
+XML tags (``<issue>``, ``<plan>``, ``<feedback>``, ``<evidence>``, …) so
+markdown headings inside the content can't be confused with the prompt's own
 structure. The templates' own sections stay plain markdown (``## Your task``)
-and so do output contracts (``## Reviewed`` / ``## Conclusion``).
+and so do output contracts (``## Reviewed`` / ``## Conclusion``). The review
+diff is NOT injected — the reviewer runs ``git diff`` in its worktree.
 """
 
 from __future__ import annotations
@@ -65,13 +66,15 @@ Your session is denied file edits — you review, you never change code.
 </plan>
 {gate_feedback_section}
 
-Diff — branch {branch} vs base {base}:
-<diff>
-{diff}
-</diff>
-
 ## Your task
-Review the diff for correctness, safety, and adherence to the plan.
+The diff is NOT in this prompt — this worktree is already checked out to
+{branch}, so get the changes against the base branch ({base}) yourself:
+
+    git diff {base}...HEAD
+
+(`git diff {base}...HEAD --stat` first for an overview of the touched files.)
+Review the diff for correctness, safety, and adherence to the plan. Run read
+commands only — never modify files.
 
 Output contract — your FINAL message must start with exactly one verdict line:
 
@@ -145,9 +148,8 @@ Testing: {test_summary}
      -H "Authorization: Bearer $GITHUB_TOKEN" \\
      -H "Accept: application/vnd.github+json" \\
      -d '{{"title": "<issue title>", "head": "{branch}", "base": "{base}", "body": "<markdown body>"}}'
-3. The PR body must contain: a SHORT summary of the plan (2-4 bullets — not
-   the full plan), a summary of the diff, and the evidence above (CI result,
-   review verdict, testing report).
+3. The PR body must contain: a summary of the plan, a summary of the diff,
+   and the evidence above (CI result, review verdict, testing report).
 4. End with a short message containing the PR URL."""
 
 CONFLICT = """The pull request for branch {branch} cannot merge: the base
@@ -176,7 +178,7 @@ def render(override: str | None, default: str, **variables: str) -> str:
     An override with stray braces (e.g. a JSON example) would crash
     ``str.format`` — such an override is then used verbatim instead, so a
     misconfigured prompt degrades (the agent sees the raw text) rather than
-    failing the stage. Dropping a CONTRACT variable (e.g. {diff} in review)
+    failing the stage. Dropping a CONTRACT variable (e.g. {branch} in review)
     changes what the agent sees — the config schema docs carry the warning.
     """
     template = override if override and override.strip() else default

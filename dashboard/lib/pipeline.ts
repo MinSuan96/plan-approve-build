@@ -29,7 +29,7 @@ export interface WorkSettings {
    * (pipeline/meta -> default_model), then the server default. */
   model?: string | { providerID?: string; id?: string };
   /** Agent stages: prompt override — replaces the hardcoded template.
-   * Variables ({issue}, {diff}, ...) still interpolate when present. */
+   * Variables ({issue}, {branch}, ...) still interpolate when present. */
   prompt?: string;
   /** verify: CI command; deploy: deploy command; test: boot command. */
   command?: string;

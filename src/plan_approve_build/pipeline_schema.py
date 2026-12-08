@@ -44,7 +44,7 @@ CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 # Which ``work`` settings fields each kind may set (the rest must stay unset —
 # a misconfigured stage fails loudly at config validation, not at run time).
 # ``prompt`` overrides the stage's hardcoded prompt template (variables like
-# {issue}/{diff} are still interpolated when present — see prompts.render);
+# {issue}/{branch} are still interpolated when present — see prompts.render);
 # ``timeout`` bounds an agent stage's wait (shell stages: the command itself).
 _WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
     "plan": frozenset({"model", "prompt", "timeout"}),
@@ -92,7 +92,7 @@ class WorkSettings(BaseModel):
     # (pipeline/meta -> default_model), then the server default.
     model: str | dict | None = None
     # Agent stages: prompt override — replaces the hardcoded template.
-    # Variables ({issue}, {diff}, ...) are still interpolated when present;
+    # Variables ({issue}, {branch}, ...) are still interpolated when present;
     # an override that drops them changes what the agent sees (review: the
     # verdict contract must be kept or reviews fail safe to "findings").
     prompt: str | None = None

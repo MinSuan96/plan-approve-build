@@ -27,7 +27,6 @@ from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.client import OpenCodeError, parse_model_ref
 from plan_approve_build.state import PipelineState
 
-DIFF_TRUNCATE_CHARS = 60_000
 FEEDBACK_TRUNCATE_CHARS = 2_000
 
 
@@ -225,8 +224,10 @@ def parse_review(text: str) -> tuple[str, list[str], str]:
 def permissions_for(kind: str) -> list[dict] | None:
     """Per-session permission rulesets (applied on top of the agent's rules).
 
-    Headless pipeline: questions are denied (nobody can answer them); the
-    remaining asks come only from .env reads, which are allowed for the stages
+    Headless pipeline: questions are denied (nobody can answer them). Shell is
+    allowed everywhere except plan, which is pure reading; review keeps shell
+    so the reviewer can run ``git diff`` itself (edits stay denied — the
+    review prompt says read-only). ``.env`` reads are allowed for the stages
     that need them (implement/pr run in the sandbox worktree) and denied for
     the read-only ones (plan/review/test never see secrets).
     """
@@ -245,7 +246,8 @@ def permissions_for(kind: str) -> list[dict] | None:
     if kind == "plan":
         return [deny_edit, deny_shell, *deny_env, *no_questions]
     if kind == "review":
-        return [deny_edit, deny_shell, *deny_env, *no_questions]
+        # Shell allowed (the reviewer runs git diff itself); edits denied.
+        return [deny_edit, *deny_env, *no_questions]
     if kind == "test":
         return [deny_edit, *deny_env, *no_questions]
     if kind in ("implement", "pr"):
