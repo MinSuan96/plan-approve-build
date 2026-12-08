@@ -46,7 +46,7 @@ def make_test_node(
 
         command_section = ""
         if work.command:
-            command_section = f"\n## Boot command\nRun: {work.command}\n"
+            command_section = f"\n<boot_command>\nRun: {work.command}\n</boot_command>\n"
 
         prompt = prompts.render(
             work.prompt,

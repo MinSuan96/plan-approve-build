@@ -5,15 +5,23 @@ are part of the engine, not the topology). Variables are filled by the node
 that runs them; every template states an explicit output contract where the
 pipeline parses the result (review verdicts), or is free-form where a human
 reads the output (plan, test report).
+
+Injected content (issue, plan, diff, feedback, commands) is wrapped in XML
+tags (``<issue>``, ``<plan>``, ``<diff>``, ``<feedback>``, …) so markdown
+headings inside the content can't be confused with the prompt's own
+structure. The templates' own sections stay plain markdown (``## Your task``)
+and so do output contracts (``## Reviewed`` / ``## Conclusion``).
 """
 
 from __future__ import annotations
 
 PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 
-## Issue
+<issue>
 {issue}
+</issue>
 {feedback_section}
+
 ## Your task
 Read the repository and produce a concrete implementation plan for this issue.
 
@@ -26,12 +34,15 @@ Rules:
 IMPLEMENT = """You are the IMPLEMENTATION stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
 
-## Issue
+<issue>
 {issue}
+</issue>
 
-## Approved plan
+<plan>
 {plan}
+</plan>
 {feedback_section}
+
 ## Your task
 Implement the plan in this worktree.
 
@@ -45,14 +56,19 @@ Rules:
 REVIEW = """You are a READ-ONLY code reviewer in an autonomous coding pipeline.
 Your session is denied file edits — you review, you never change code.
 
-## Issue
+<issue>
 {issue}
+</issue>
 
-## Approved plan
+<plan>
 {plan}
+</plan>
 {gate_feedback_section}
-## Diff (branch {branch} vs base {base})
+
+Diff — branch {branch} vs base {base}:
+<diff>
 {diff}
+</diff>
 
 ## Your task
 Review the diff for correctness, safety, and adherence to the plan.
@@ -87,9 +103,11 @@ TEST = """You are the TESTING stage of an autonomous coding pipeline.
 You are on the testing server. Your working directory is a git worktree that
 is ALREADY checked out to the issue branch {branch} — do not switch branches.
 
-## Issue
+<issue>
 {issue}
+</issue>
 {command_section}
+
 ## Your task
 Boot the system from this worktree and report how to reach it.
 
@@ -105,16 +123,19 @@ Rules:
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
 You work in a git worktree; branch {branch}, base {base}.
 
-## Issue
+<issue>
 {issue}
+</issue>
 
-## Approved plan
+<plan>
 {plan}
+</plan>
 
-## Evidence
-- CI: {verify_summary}
-- Review: {review_summary}
-- Testing: {test_summary}
+<evidence>
+CI: {verify_summary}
+Review: {review_summary}
+Testing: {test_summary}
+</evidence>
 
 ## Your task
 1. Ensure the branch is pushed to origin (git push).
@@ -132,8 +153,9 @@ You work in a git worktree; branch {branch}, base {base}.
 CONFLICT = """The pull request for branch {branch} cannot merge: the base
 branch ({base}) has diverged and GitHub reports merge conflicts.
 
-## Issue
+<issue>
 {issue}
+</issue>
 
 ## Your task
 1. Fetch the base branch (git fetch origin) and merge it into this branch
@@ -144,10 +166,6 @@ branch ({base}) has diverged and GitHub reports merge conflicts.
 4. End with a short summary of what you resolved."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
-
-FOOTER = """
-
-End with a short summary of what you did."""
 
 
 def render(override: str | None, default: str, **variables: str) -> str:
@@ -171,4 +189,4 @@ def render(override: str | None, default: str, **variables: str) -> str:
 def feedback_section(feedback: str | None, label: str = "previous feedback") -> str:
     if not feedback or not feedback.strip():
         return ""
-    return f"\n## {label.capitalize()}\n{feedback.strip()}\n"
+    return f"\n{label.capitalize()}:\n<feedback>\n{feedback.strip()}\n</feedback>\n"
