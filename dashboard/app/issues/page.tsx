@@ -66,6 +66,16 @@ export default function IssuesPage() {
   // EVERY page (the endpoint finds paused ones via the search payload's thread
   // status), not just the current page's rows.
   const [attentionRows, setAttentionRows] = useState<ThreadRow[]>([]);
+  // Which page the displayed rows belong to. While it differs from `page`, a
+  // page-change fetch is in flight and the table shows a pending state instead
+  // of pretending stale rows are current.
+  const [rowsPage, setRowsPage] = useState<number | null>(null);
+  // Request sequencing: only the MOST RECENT refresh may apply its response.
+  // Overlapping fetches (a 10s poll in flight when the user changes page, or
+  // rapid page clicks) can resolve out of order — without this guard a stale
+  // response would snap the table back to an older page's rows (visible
+  // zig-zag) until the next poll corrected it, and could flash a stale error.
+  const reqSeq = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
   const [dismissed, setDismissed] = useState<DismissMap>({});
   // List filters: free-text title search + status. Live client-side (the
@@ -95,6 +105,7 @@ export default function IssuesPage() {
   }
 
   const refresh = useCallback(async () => {
+    const seq = ++reqSeq.current;
     try {
       const res = await fetch(
         `/api/issues?offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`,
@@ -105,11 +116,17 @@ export default function IssuesPage() {
         total: number;
         attention?: ThreadRow[];
       };
+      // Superseded by a newer request (page changed mid-flight) — drop it.
+      if (seq !== reqSeq.current) return;
       setRows(data.rows);
+      setRowsPage(page);
       setTotal(data.total);
       setAttentionRows(data.attention ?? []);
       setError(null);
     } catch (e) {
+      // Stale failures are ignored too — don't flash the error banner for a
+      // request the user already moved past.
+      if (seq !== reqSeq.current) return;
       setError(String(e));
     }
   }, [page]);
@@ -209,6 +226,10 @@ export default function IssuesPage() {
     );
     await refresh();
   }
+
+  // True while the displayed rows belong to a different page than the controls
+  // show (a page-change fetch is in flight). Same-page polls never trigger it.
+  const rowsStale = rows !== null && rowsPage !== null && rowsPage !== page;
 
   // Needs attention: the batch endpoint computes this globally (every thread
   // paused at a gate/escalation, whatever page it's on); this page only applies
@@ -439,10 +460,11 @@ export default function IssuesPage() {
 
         {filtered.length > 0 && (
           <div
-            className="table-wrap"
+            className={`table-wrap transition-opacity${rowsStale ? " opacity-60" : ""}`}
             tabIndex={0}
             role="region"
             aria-label="All pipeline threads"
+            aria-busy={rowsStale || undefined}
           >
             <table>
               <caption className="visually-hidden">
@@ -535,8 +557,16 @@ export default function IssuesPage() {
               >
                 ‹ Previous
               </button>
-              <span className="text-xs text-muted-foreground">
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 Page {page + 1} of {pageCount}
+                {/* Reserved-size slot: the spinner appearing/disappearing must
+                    not shift the controls horizontally. */}
+                <span
+                  className="inline-flex h-3 w-3 items-center justify-center"
+                  aria-hidden={!rowsStale}
+                >
+                  {rowsStale && <Spinner label="Loading page" size="0.75rem" />}
+                </span>
               </span>
               <button
                 type="button"
