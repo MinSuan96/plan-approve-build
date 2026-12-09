@@ -15,7 +15,8 @@ The decision arrives as ``Command(resume=...)``:
   and/or ``title``, the ``repo``, and the base/target branch selections (the
   dashboard's edit-issue page collects them);
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
-  kept, excluded from needs-attention).
+  kept, excluded from needs-attention). The terminal cancel branch also
+  deletes the issue's worktrees (disposable — the branch is the record).
 
 The compiler's post-escalation router reads ``state["escalation_choice"]``
 (+ ``escalation.node`` / ``gate`` / ``previous``) to pick the target.
@@ -27,15 +28,19 @@ from __future__ import annotations
 
 from langgraph.types import interrupt
 
+from plan_approve_build.nodes.agents import cleanup_worktrees
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
 VALID_ACTIONS = ("continue", "restart", "cancel")
 
 
-def make_escalation_node(first_stage: str):
+def make_escalation_node(first_stage: str, services=None):
     """Build the escalation decision executor. ``first_stage`` is the restart
-    target (the pipeline's first stage)."""
+    target (the pipeline's first stage); ``services`` lets the terminal
+    ``cancel`` branch delete the issue's worktrees (disposable — the branch is
+    the record). ``continue``/``restart`` keep them: the retry needs the
+    checkout."""
 
     def escalation(state: PipelineState) -> dict:
         context = state.get("escalation") or {}
@@ -64,10 +69,18 @@ def make_escalation_node(first_stage: str):
             )
 
         if action == "cancel":
+            # Terminal: the issue's worktrees are disposable (the branch is
+            # the record) — delete them so the VMs don't keep the checkout.
+            # Best-effort: a cleanup failure rides the timeline, never blocks
+            # the cancellation.
+            updates, outcome = cleanup_worktrees(services, state)
             return {
                 "status": "cancelled",
                 "escalation_choice": action,
-                "timeline": [timeline_event("escalated", {"status": "cancelled"})],
+                **updates,
+                "timeline": [
+                    timeline_event("escalated", {"status": "cancelled", "worktrees": outcome})
+                ],
             }
 
         # Continue retries the triggering target with a FRESH bounce budget

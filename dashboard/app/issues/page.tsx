@@ -9,6 +9,7 @@ import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useToast } from "@/components/toast";
 import { storeDelete, storeSearch } from "@/lib/store";
+import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
 import { IconAlertTriangle, IconPause, IconPlus, IconTrash, IconX } from "@/components/icons";
 
 interface ThreadRow {
@@ -151,8 +152,19 @@ export default function IssuesPage() {
 
   /** Delete one thread + its store side items (pin — else it orphans and
    * blocks config deletes — plus session-tracking and full-output items).
-   * Side-item cleanup is best-effort; a thread-delete failure propagates. */
-  async function deleteThreadSafely(threadId: string) {
+   * The issue's WORKTREES are deleted first (the thread state names them;
+   * cleanup is best-effort and never blocks the deletion — failures come back
+   * in the result for the caller to report). Side-item cleanup is best-effort
+   * too; a thread-delete failure propagates. */
+  async function deleteThreadSafely(
+    threadId: string,
+  ): Promise<CleanupResult | null> {
+    let cleanup: CleanupResult | null = null;
+    try {
+      cleanup = await cleanupIssueWorktrees(threadId);
+    } catch {
+      /* best effort — the deletion below is what matters */
+    }
     const res = await fetch(`/api/aegra/threads/${threadId}`, { method: "DELETE" });
     if (!res.ok && res.status !== 404) throw new Error(`delete failed: ${res.status}`);
     try {
@@ -175,6 +187,21 @@ export default function IssuesPage() {
         /* best effort */
       }
     }
+    return cleanup;
+  }
+
+  /** Toast when a worktree cleanup partially failed (the deletion itself
+   * succeeded — the leftovers need a manual `git worktree remove`). */
+  function reportCleanupFailures(cleanup: CleanupResult | null) {
+    if (cleanup && cleanup.failed.length > 0) {
+      toast({
+        variant: "error",
+        title: "Issue deleted — worktree cleanup failed",
+        description: cleanup.failed
+          .map((f) => `${f.role} (${f.directory || "?"}): ${f.error}`)
+          .join("; "),
+      });
+    }
   }
 
   async function confirmDelete() {
@@ -183,12 +210,13 @@ export default function IssuesPage() {
     setDeleteTarget(null);
     if (!target) return;
     try {
-      await deleteThreadSafely(target.thread_id);
+      const cleanup = await deleteThreadSafely(target.thread_id);
       toast({
         variant: "success",
         title: "Issue deleted",
         description: labelOf(target.values),
       });
+      reportCleanupFailures(cleanup);
     } catch (e) {
       toast({ variant: "error", title: "Delete failed", description: String(e) });
     } finally {
@@ -204,9 +232,11 @@ export default function IssuesPage() {
     setSelected(new Set());
     if (ids.length === 0) return;
     let failed = 0;
+    const cleanupFailures: CleanupResult["failed"] = [];
     for (const id of ids) {
       try {
-        await deleteThreadSafely(id);
+        const cleanup = await deleteThreadSafely(id);
+        cleanupFailures.push(...(cleanup?.failed ?? []));
       } catch {
         failed += 1;
       }
@@ -224,6 +254,11 @@ export default function IssuesPage() {
             title: `Deleted ${ids.length} issue(s)`,
           },
     );
+    // One combined toast for every worktree cleanup failure (a per-issue
+    // toast would spam the stack on a bulk delete).
+    if (cleanupFailures.length > 0) {
+      reportCleanupFailures({ removed: [], failed: cleanupFailures });
+    }
     await refresh();
   }
 

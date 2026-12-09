@@ -12,6 +12,8 @@ import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
+import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
+import { useToast } from "@/components/toast";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun } from "@/lib/sse";
 
@@ -115,6 +117,7 @@ export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
   const threadId = params.id;
+  const { toast } = useToast();
 
   const [state, setState] = useState<ThreadState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -418,11 +421,13 @@ export default function ThreadDetailPage() {
     }
   }
 
-  /** Delete the issue for good: cancel any active run, delete the thread, and
-   * remove its store side items (pin — so a finished/dead thread never stays
-   * pinned to a config — plus its session-tracking and full-output items).
-   * Then leave for the issues list. Best-effort on the side items: a failed
-   * cleanup never blocks the deletion itself. */
+  /** Delete the issue for good: cancel any active run, delete its worktrees
+   * (the thread state names them — the graph only cleans up at ITS terminal
+   * states), delete the thread, and remove its store side items (pin — so a
+   * finished/dead thread never stays pinned to a config — plus its
+   * session-tracking and full-output items). Then leave for the issues list.
+   * Best-effort on the side items and the worktrees: a failed cleanup never
+   * blocks the deletion itself. */
   async function deleteIssue() {
     setDeleting(true);
     setError(null);
@@ -438,6 +443,22 @@ export default function ThreadDetailPage() {
               method: "POST",
             });
           }
+        }
+      } catch {
+        // best effort — the thread deletion below is what matters
+      }
+      // 1b. delete the issue's worktrees while the state still names them
+      // (best effort — a cleanup failure is reported, never blocking).
+      try {
+        const cleanup = await cleanupIssueWorktrees(threadId);
+        if (cleanup && cleanup.failed.length > 0) {
+          toast({
+            variant: "error",
+            title: "Worktree cleanup failed",
+            description: cleanup.failed
+              .map((f) => `${f.role} (${f.directory || "?"}): ${f.error}`)
+              .join("; "),
+          });
         }
       } catch {
         // best effort — the thread deletion below is what matters

@@ -9,6 +9,8 @@ agent is needed. Script the behavior via the hooks:
 - ``mock.shell_handler(command, cwd) -> (exit, output)`` — shell commands
   (default: git-aware simulator);
 - ``mock.fail_prompts_remaining`` — next N prompts raise (hard-failure tests);
+- ``mock.fail_worktree_removal`` — worktree removals fail (cleanup tests);
+  ``mock.removed_worktrees`` records what the cleanup deleted;
 - ``gh.merge_state_script(n, check_index) -> state`` — PR mergeability
   scripting (``"dirty"``/``"clean"``/...) for conflict-loop tests.
 """
@@ -31,6 +33,11 @@ class MockOpenCode:
         self.shells: dict[str, dict] = {}  # shid -> command/cwd/exit/output
         self.worktrees: list[str] = []
         self.worktree_branches: dict[str, str | None] = {}
+        # Worktrees the pipeline removed (DELETE /api/worktree or shell
+        # `git worktree remove`) — cleanup-on-terminal assertions read this.
+        self.removed_worktrees: list[str] = []
+        # Set to make worktree removals fail (best-effort cleanup tests).
+        self.fail_worktree_removal = False
         self.branches: set[str] = set()  # existing refs/heads names
         self.remote_branches: set[str] = set()  # refs/remotes/origin names
         self.base_branches = {"main", "master"}
@@ -145,6 +152,36 @@ class MockOpenCode:
                 target = parts[3].strip('"')
                 self.worktree_branches[target] = parts[4].strip('"')
             return (0, "")
+        if cmd.startswith("git worktree remove"):
+            if self.fail_worktree_removal:
+                return (1, "fatal: cannot remove worktree (mock failure)")
+            # ``git worktree remove [--force] <path>`` — forget the worktree.
+            path: str | None = None
+            if '"' in cmd:
+                path = cmd.rsplit('"', 2)[-2].strip()
+            else:
+                parts = cmd.split()
+                if len(parts) >= 3 and not parts[-1].startswith("-"):
+                    path = parts[-1]
+            if path:
+                self.worktree_branches.pop(path, None)
+                self.removed_worktrees.append(path)
+            return (0, "")
+        if cmd.startswith("git worktree list"):
+            # Porcelain listing: the main checkout plus every recorded
+            # worktree (what `_shell_worktree`'s reuse check and the cleanup
+            # helper's idempotency check parse).
+            paths = [self.project_dir] + [
+                d for d in self.worktree_branches if d != self.project_dir
+            ]
+            lines: list[str] = []
+            for path in paths:
+                br = self.worktree_branches.get(path)
+                lines.append(f"worktree {path}")
+                lines.append("HEAD " + "0" * 40)
+                lines.append(f"branch refs/heads/{br}" if br else "detached")
+                lines.append("")
+            return (0, "\n".join(lines))
         if cmd.startswith("git checkout"):
             parts = cmd.split()
             if len(parts) >= 3 and cwd is not None:
@@ -297,7 +334,13 @@ class MockOpenCode:
             self.worktree_branches[wt_dir] = body.get("branch")
             return self._json({"directory": wt_dir})
         if method == "DELETE" and path == "/api/worktree":
-            self.worktrees = [d for d in self.worktrees if d != body.get("directory")]
+            if self.fail_worktree_removal:
+                return self._json({"message": "worktree removal refused (mock failure)"}, 500)
+            directory = body.get("directory")
+            self.worktrees = [d for d in self.worktrees if d != directory]
+            self.worktree_branches.pop(directory, None)
+            if directory:
+                self.removed_worktrees.append(directory)
             return self._json(None, 204)
 
         return self._json({"_tag": "NotFound", "message": f"unmocked route: {method} {path}"}, 404)

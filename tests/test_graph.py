@@ -1598,6 +1598,150 @@ def test_worktree_is_created_once_and_reused():
 
 
 # --------------------------------------------------------------------------
+# Worktree cleanup at terminal states: the worktrees are disposable (the
+# branch is the record) — done / cancelled / the terminal escalated stage
+# delete them; the escalated PAUSE keeps them (continue/restart need them).
+# --------------------------------------------------------------------------
+
+
+def test_done_deletes_worktree():
+    """Reaching `done` removes the issue's worktree (via the worktree API —
+    the project is registered), clears the state field, and records it on
+    the timeline."""
+    graph, cfg, mock, gh = _new_graph("cleanup-done")
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)  # gate1 -> done
+    assert result["status"] == "done"
+    assert "/wt/0" in mock.removed_worktrees
+    assert result["worktree"] is None
+    done_events = [e for e in result["timeline"] if e["node"] == "done"]
+    assert done_events[-1]["delta"] == {"status": "done", "worktrees": "removed dev"}
+
+
+def test_done_deletes_dev_and_test_worktrees():
+    """Both checkouts go: the dev worktree on the dev server and the test
+    worktree on the testing server (the mock serves both roles from one
+    server, so both fields clear and both removals are recorded)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "test", "kind": "test"},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "cleanup-both"}}
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> test -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    dev_wt, test_wt = result["worktree"], result["test_worktree"]
+    assert dev_wt and test_wt
+    result = graph.invoke(_approve(), cfg)  # gate2 -> done
+    assert result["status"] == "done"
+    assert dev_wt in mock.removed_worktrees
+    assert test_wt in mock.removed_worktrees
+    assert result["worktree"] is None
+    assert result["test_worktree"] is None
+    done_events = [e for e in result["timeline"] if e["node"] == "done"]
+    assert done_events[-1]["delta"]["worktrees"] == "removed dev + test"
+
+
+def test_done_deletes_shell_worktree():
+    """Fresh-clone repos have no project registration — their worktree is a
+    plain git worktree; cleanup removes it with `git worktree remove`."""
+    services, mock, gh = mock_services()
+    existing = {"/repo/demo"}  # directories that "exist" on the server
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git rev-parse --is-inside-work-tree"):
+            if cwd not in existing:
+                raise RuntimeError("failed to spawn: directory missing")
+            return (0, "true")
+        if c.startswith("git clone"):
+            existing.add(c.split('"')[-2])
+            return (0, "")
+        if c.startswith("git worktree list --porcelain"):
+            return (0, "")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "cleanup-shell"}}
+    result = graph.invoke({**_initial(), "repo": "fresh"}, cfg)
+    wt = result["worktree"]
+    assert wt.startswith("/repo/.worktrees/fresh--issue-")
+    result = graph.invoke(_approve(), cfg)  # gate1 -> done
+    assert result["status"] == "done"
+    assert wt in mock.removed_worktrees
+    assert result["worktree"] is None
+    assert any(
+        s["command"].startswith("git worktree remove --force") for s in mock.shells.values()
+    )
+
+
+def test_escalation_cancel_deletes_worktree():
+    """Cancel is terminal: the worktree goes with the issue."""
+    graph, cfg, mock, gh = _new_graph("cleanup-cancel")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
+    assert result["status"] == "cancelled"
+    assert "/wt/0" in mock.removed_worktrees
+    assert result["worktree"] is None
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert esc[-1]["delta"] == {"status": "cancelled", "worktrees": "removed dev"}
+
+
+def test_escalation_continue_keeps_worktree():
+    """The escalated PAUSE is not terminal: continue/restart retry the issue,
+    so the worktree must survive the decision point."""
+    graph, cfg, mock, gh = _new_graph("cleanup-continue")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["worktree"] == "/wt/0"
+    assert mock.removed_worktrees == []
+
+
+def test_cancel_without_worktree_is_a_noop():
+    """An issue that never reached a work node (plan failed before the
+    worktree existed) cancels cleanly — nothing to delete, nothing breaks."""
+    graph, cfg, mock, gh = _new_graph("cleanup-nowt")
+    result = graph.invoke({**_initial(), "repo": ""}, cfg)  # plan: no repo -> escalation
+    assert result["__interrupt__"][0].value["kind"] == "escalation"
+    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
+    assert result["status"] == "cancelled"
+    assert mock.removed_worktrees == []
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert esc[-1]["delta"]["worktrees"] == "none"
+
+
+def test_cleanup_failure_is_best_effort():
+    """A removal the server refuses (locked worktree, API down) never breaks
+    the terminal transition: the run still ends `done`, the field stays (the
+    checkout is still there), and the timeline records the failure."""
+    graph, cfg, mock, gh = _new_graph("cleanup-fail")
+    mock.fail_worktree_removal = True
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)  # gate1 -> done
+    assert result["status"] == "done"
+    assert result["worktree"] == "/wt/0"  # NOT cleared — removal failed
+    assert mock.removed_worktrees == []
+    done_events = [e for e in result["timeline"] if e["node"] == "done"]
+    assert done_events[-1]["delta"]["worktrees"].startswith("failed: dev (/wt/0)")
+
+
+# --------------------------------------------------------------------------
 # parse_review: verdict + findings + the summary prose (panel display)
 # --------------------------------------------------------------------------
 

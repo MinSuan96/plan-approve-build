@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from langgraph.graph import END, START, StateGraph
 
-from plan_approve_build.nodes.done import done, escalated
+from plan_approve_build.nodes.done import make_done_node, make_escalated_node
 from plan_approve_build.nodes.deploy import make_deploy_node
 from plan_approve_build.nodes.escalation import make_escalation_node
 from plan_approve_build.nodes.gate import make_gate_node
@@ -277,7 +277,7 @@ def _executor_for(
             reject_target_kind=target_stage.kind if target_stage else None,
         )
     if stage.kind == "escalated":
-        return escalated
+        return make_escalated_node(services)
     raise ValueError(f"unhandled stage kind: {stage.kind}")  # pragma: no cover
 
 
@@ -302,11 +302,11 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
 
     for index, stage in enumerate(stages):
         builder.add_node(stage.id, _executor_for(index, stage, stages, services, max_rounds))
-    builder.add_node("done", done)
+    builder.add_node("done", make_done_node(services))
     # The built-in "escalated" node is the escalation DECISION point (not
     # terminal): it interrupts, and the router below picks the target from
-    # the applied choice.
-    builder.add_node("escalated", make_escalation_node(stages[0].id))
+    # the applied choice. Its cancel branch cleans up the issue's worktrees.
+    builder.add_node("escalated", make_escalation_node(stages[0].id, services))
 
     builder.add_edge(START, stages[0].id)
 

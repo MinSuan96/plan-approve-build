@@ -734,6 +734,117 @@ def _workspace_of(services: Any, role: str) -> str:
     return info.workspace
 
 
+def _worktree_still_listed(client: Any, repo: str, directory: str) -> bool:
+    """Whether ``git worktree list`` still shows ``directory`` (path
+    comparison normalizes separators/case, as in :func:`_find_worktree`).
+    Unreadable listings count as "still present" — never claim a removal
+    that can't be verified."""
+    try:
+        code, out = client.run_shell_command("git worktree list --porcelain", cwd=repo)
+    except Exception:  # noqa: BLE001
+        return True
+    if code != 0:
+        return True
+    target = directory.replace("\\", "/").rstrip("/").lower()
+    for line in (out or "").splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree ") :].strip().replace("\\", "/").rstrip("/").lower()
+            if path == target:
+                return True
+    return False
+
+
+def _remove_worktree(
+    services: Any, role: str, state: PipelineState, field: str
+) -> tuple[bool, str | None]:
+    """Force-remove one issue worktree on a server role (best-effort).
+
+    Prefers the OpenCode worktree API when the repo has a project
+    registration (how the worktree was created — the DELETE also drops any
+    server-side registration); otherwise a plain ``git worktree remove
+    --force`` through the shell (fresh-clone shell worktrees). Returns
+    ``(removed, error)`` — never raises.
+    """
+    directory = state.get(field)
+    if not directory:
+        return True, None
+    try:
+        repo = repo_dir(services, role, state)
+        client = services.client_for(role)
+    except Exception as exc:  # noqa: BLE001 - missing repo/workspace/server: report
+        return False, f"{role}: {exc}"
+    api_error: str | None = None
+    try:
+        project = client.find_project(repo)
+    except Exception:  # noqa: BLE001 - API unreachable: the shell path may still work
+        project = None
+    if project is not None:
+        try:
+            client.remove_worktree(project["id"], directory, force=True)
+            return True, None
+        except Exception as exc:  # noqa: BLE001 - fall through to plain git
+            api_error = str(exc)
+    try:
+        code, out = client.run_shell_command(
+            f'git worktree remove --force "{directory}"', cwd=repo
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{role} ({directory}): {api_error or exc}"
+    if code == 0:
+        return True, None
+    # Idempotency: a worktree already gone (removed/pruned by a crashed
+    # earlier attempt) counts as removed; anything else (locked, ...) is a
+    # real failure worth reporting.
+    if not _worktree_still_listed(client, repo, directory):
+        return True, None
+    return False, (
+        f"{role} ({directory}): git worktree remove failed (exit {code}): "
+        f"{tail(_scrub(out, services), 200)}"
+    )
+
+
+def cleanup_worktrees(services: Any, state: PipelineState) -> tuple[dict, str]:
+    """Delete the issue's dev + test worktrees — called at terminal states.
+
+    The worktrees are disposable (the BRANCH is the record — it stays): when
+    an issue ends (done / cancelled / terminal escalated) its checkout on the
+    dev server and on the testing server is removed, so the VMs don't
+    accumulate one per issue forever. Removal is FORCED: uncommitted edits
+    are lost by design — committed+pushed work lives on the branch.
+
+    Best-effort — never raises: failures come back in the outcome string
+    (the terminal node puts it on the timeline), so a cleanup problem can
+    never break the terminal transition. Returns ``(updates, outcome)``: the
+    updates clear the fields of worktrees that are gone, so a later re-run
+    recreates them instead of syncing to a dead directory.
+    """
+    if services is None:
+        return {}, "none (no OpenCode services configured)"
+    updates: dict = {}
+    removed: list[str] = []
+    failed: list[str] = []
+    for role, field, label in (
+        ("dev", "worktree", "dev"),
+        ("test", "test_worktree", "test"),
+    ):
+        if not state.get(field):
+            continue
+        ok, error = _remove_worktree(services, role, state, field)
+        if ok:
+            updates[field] = None
+            removed.append(label)
+        else:
+            failed.append(error or f"{role}: unknown error")
+    if not removed and not failed:
+        return {}, "none"
+    parts: list[str] = []
+    if removed:
+        parts.append("removed " + " + ".join(removed))
+    if failed:
+        parts.append("failed: " + "; ".join(failed))
+    return updates, "; ".join(parts)
+
+
 # -- agent runs ---------------------------------------------------------------------
 
 

@@ -221,17 +221,21 @@ and compiles it. `max_rounds = config.max_rounds or MAX_ROUNDS`.
 - Every stage becomes a node under its `id`, built by `_executor_for` (the
   per-kind executor factories in `nodes/`).
 - Reserved nodes the compiler always adds:
-  - **`done`** (`nodes/done.py:done`) — terminal: sets `status: "done"` → `END`.
+  - **`done`** (`nodes/done.py:make_done_node`) — terminal: sets
+    `status: "done"` → `END`, and deletes the issue's worktrees (see
+    [§7](#7-git--workspace-lifecycle)).
   - **`escalated`** (`nodes/escalation.py:make_escalation_node`) — the
     escalation **decision point** (an interrupt, not terminal; see below).
+    Its terminal `cancel` branch runs the same worktree cleanup.
 - **`merge`** (`nodes/merge.py:make_merge_node`) — added only when the config
   has a release gate; bound to the nearest preceding `pr` stage
   (`_find_pr_stage`), whose session resolves conflicts.
 
 Note the two meanings of "escalated": a config stage of **kind** `escalated`
-is a terminal marker (→ `END`, sets `status: "escalated"`), while the
-compiler-internal **`escalated` node** is the human decision point. They never
-collide because `escalated` is a reserved stage id.
+is a terminal marker (→ `END`, sets `status: "escalated"`, built by
+`nodes/done.py:make_escalated_node` — which cleans up the issue's worktrees
+like `done`), while the compiler-internal **`escalated` node** is the human
+decision point. They never collide because `escalated` is a reserved stage id.
 
 ### Edges and routers
 
@@ -552,10 +556,13 @@ worktree fails loudly (stage escalation) — never a silent merge.
   `attempts[pr_stage] >= max_rounds` → `"conflict_capped"` + escalation
   (reason `merge_conflict`) — and the conflict context is set on BOTH paths,
   so "continue" retries conflict *resolution*, not PR creation.
-- **done / escalated terminals** (`done.py`) — set `status` and append a
-  timeline event. The `escalated`-kind config stage is terminal; the
-  compiler-internal `escalated` **node** is the interrupt-driven decision
-  point (`nodes/escalation.py`, see [§4](#4-the-compiler--routing)).
+- **done / escalated terminals** (`done.py`) — set `status`, append a
+  timeline event, and delete the issue's worktrees (`cleanup_worktrees` —
+  best-effort + forced; the outcome rides the timeline event). The
+  `escalated`-kind config stage is terminal; the compiler-internal `escalated`
+  **node** is the interrupt-driven decision point
+  (`nodes/escalation.py`, see [§4](#4-the-compiler--routing)), whose `cancel`
+  branch cleans up the same way.
 
 ### The verdict contracts (`parse_review` / `parse_test`)
 
@@ -671,6 +678,20 @@ Idempotent; returns state updates (`branch` + `worktree` / `test_worktree`).
   register API), so they fall back to plain `git worktree add` under
   `<workspace>/.worktrees/<repo>--<branch-slug>` (`_shell_worktree`) —
   sessions don't need registration, only the worktree API does.
+- **Cleanup at the terminals** (`cleanup_worktrees`): the worktrees are
+  disposable — **the branch is the record**. When an issue reaches a true
+  terminal state (`done`, the escalation `cancel`, a terminal `escalated`
+  stage) both checkouts (dev + test) are removed: forced via the worktree API
+  (`DELETE /api/worktree`, `force`) when the repo has a project registration,
+  else `git worktree remove --force` through the shell. Best-effort — a
+  failure rides the timeline event and never breaks the terminal transition;
+  the state fields of removed worktrees clear (a later re-run recreates
+  instead of syncing to a dead directory), and an already-gone worktree
+  counts as removed (idempotent re-runs). Removal is FORCED: uncommitted
+  edits are lost by design. The `escalated` PAUSE keeps the worktrees
+  (continue/restart need them). The exits that bypass the graph — issue /
+  thread deletion and config-deletion cancellation — delete them through the
+  dashboard's `/api/worktrees/cleanup` route (a TS mirror of the helper).
 
 ### Per-session permissions (`permissions_for`)
 
@@ -891,6 +912,16 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
 - **Store helpers** (`lib/store.ts`): search/put/delete over
   `/api/aegra/store/items` (the HTTP API auto user-scopes; search requires
   `namespace_prefix`).
+- **Worktree cleanup** (`lib/worktree-cleanup.ts` +
+  `app/api/worktrees/cleanup/route.ts`): the graph deletes an issue's
+  worktrees at its own terminal states — but issue/thread deletion and
+  config-deletion cancellation bypass the graph, so the dashboard does it
+  there. The helper reads the thread state (which names the worktree dirs)
+  + `pipeline/servers` and posts to the route, a TS mirror of the Python
+  `cleanup_worktrees`: worktree-API delete when the repo has a project
+  registration, else `git worktree remove --force` through the shell API.
+  Best-effort (failures toast, never block a deletion); removal is forced —
+  uncommitted work is lost by design, the branch is the record.
 - **Session links** (`lib/session-links.ts`,
   `components/stage-sessions.tsx`): every agent-stage panel carries a deep
   link that opens its OpenCode session in the server's web UI
@@ -905,14 +936,16 @@ Pages and the store namespaces they edit:
 
 | Page | What it does | Store namespaces |
 | --- | --- | --- |
-| `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes a thread's pins + checkpoints on issue delete |
+| `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes the issue's worktrees + a thread's pins + checkpoints on issue delete |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
 | `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every agent-stage panel carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / cancel), Stop button, full shell output, live SSE timeline | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
-| `/pipeline` | named configs: topology view (node chain, per-node settings drawer, reorder/add/remove), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
+| `/pipeline` | named configs: topology view (node chain, per-node settings drawer, reorder/add/remove), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands` |
 
 Other API routes: `/api/login`, `/api/logout`, `/api/github/repos` (the repo
-curation list), `/api/github/test`, `/api/servers/models`, `/api/servers/test`.
+curation list), `/api/github/test`, `/api/servers/models`, `/api/servers/test`,
+`/api/worktrees/cleanup` (worktree deletion for the exits that bypass the
+graph — issue/thread deletion, config-deletion cancellation).
 
 ## 11. Interfaces & deployment
 
@@ -975,8 +1008,8 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget), the automatic loops (verify red, review findings, merge conflict — bounce then cap), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, worktree branch naming/collision/reuse, PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
-| `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated`, timeline accumulation, test-stage behavior, repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget), the automatic loops (verify red, review findings, merge conflict — bounce then cap), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue/restart keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
+| `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
 

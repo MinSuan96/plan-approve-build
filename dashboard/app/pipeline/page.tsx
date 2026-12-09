@@ -13,6 +13,7 @@ import {
   type StageConfig,
 } from "@/lib/pipeline";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
+import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { PipelineTopology } from "@/components/pipeline-topology";
@@ -431,9 +432,10 @@ export default function PipelinePage() {
 
   /**
    * Confirm the delete: every LIVE thread pinned to the config is cancelled
-   * (active run stopped, status set to "cancelled"), ALL pinned threads are
-   * unpinned (a finished/cancelled issue should never stay pinned to a
-   * config), then the config is removed.
+   * (active run stopped, status set to "cancelled", its worktrees deleted —
+   * the cancellation bypasses the graph, which only cleans up at ITS terminal
+   * states), ALL pinned threads are unpinned (a finished/cancelled issue
+   * should never stay pinned to a config), then the config is removed.
    */
   async function performDelete() {
     const target = deleteDialog;
@@ -443,6 +445,7 @@ export default function PipelinePage() {
     setBusy(true);
     let cancelled = 0;
     let unpinned = 0;
+    let cleanupFailed = 0;
     try {
       // Re-collect ALL pinned ids (finished ones were not listed in the
       // popup but still need unpinning).
@@ -474,6 +477,16 @@ export default function PipelinePage() {
               headers: { "content-type": "application/json" },
               body: JSON.stringify({ values: { status: "cancelled" } }),
             });
+            // The cancelled issue's worktrees go with it (best effort —
+            // while the thread state still names them).
+            try {
+              const cleanup = await cleanupIssueWorktrees(threadId);
+              if (cleanup && cleanup.failed.length > 0) {
+                cleanupFailed += cleanup.failed.length;
+              }
+            } catch {
+              cleanupFailed += 1;
+            }
             cancelled += 1;
           }
           await storeDelete(PINS_NS, threadId);
@@ -488,7 +501,10 @@ export default function PipelinePage() {
         title: `Deleted "${name}"`,
         description:
           unpinned > 0
-            ? `${cancelled} thread(s) cancelled, ${unpinned} unpinned.`
+            ? `${cancelled} thread(s) cancelled, ${unpinned} unpinned.` +
+              (cleanupFailed > 0
+                ? ` ${cleanupFailed} worktree cleanup failure(s) — remove them manually.`
+                : "")
             : undefined,
       });
       await load();

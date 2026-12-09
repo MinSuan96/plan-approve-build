@@ -366,6 +366,10 @@ def test_escalated_stage_is_terminal():
     result = _run(g, _initial())
     assert "__interrupt__" not in result
     assert result["status"] == "escalated"
+    # Terminal cleanup: the escalated stage ends the issue, so the worktree
+    # is deleted (disposable — the branch is the record).
+    assert "/wt/0" in mock.removed_worktrees
+    assert result["worktree"] is None
 
 
 def test_timeline_accumulates_across_reject_loop():
@@ -420,8 +424,11 @@ def test_test_stage_reports_access_info():
     assert result["status"] == "done"
     # The session ran in the test worktree, not the main checkout.
     session = mock.sessions[result["sessions"]["t"]]
-    assert result["test_worktree"] == "/wt/0"
     assert session["directory"] == "/wt/0"
+    # Terminal cleanup (done): the test worktree is deleted and the field
+    # cleared (the branch is the record).
+    assert result["test_worktree"] is None
+    assert "/wt/0" in mock.removed_worktrees
 
 
 def test_test_stage_without_issue_branch_errors():

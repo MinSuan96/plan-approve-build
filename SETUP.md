@@ -204,7 +204,9 @@ with the server password). The stage kind fixes the server role:
   Fresh clones have no OpenCode project registration (there is no register
   API), so their worktrees are plain `git worktree add` under
   `<workspace>/.worktrees/` — sessions don't need registration, only the
-  worktree API does.
+  worktree API does. Worktrees are disposable: when an issue reaches a
+  terminal state (done / cancelled / failed) or is deleted from the
+  dashboard, its worktrees are removed — the branch is the record.
 - **Testing-server tooling**: the test agent's browser checks drive the
   booted app through the **Playwright MCP** server — configure it in the
   testing server's OpenCode (`opencode.json` → `mcp.servers`). PAB neither
