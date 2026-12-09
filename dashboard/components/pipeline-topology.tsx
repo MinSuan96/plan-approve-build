@@ -12,7 +12,9 @@ interface PipelineTopologyProps {
   onMove: (index: number, dir: -1 | 1) => void;
   onRemove: (index: number) => void;
   onAdd: () => void;
-  /** Read-only baseline config: no drawer, no reorder/remove/add. */
+  /** Structure-locked baseline config (the README pipeline): no
+   * reorder/remove/add — but nodes stay clickable so their settings
+   * (model, timeout, command…) can still be edited. */
   readOnly?: boolean;
 }
 
@@ -69,11 +71,13 @@ export function PipelineTopology({
                 </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    if (!readOnly) onSelect(stage.id);
-                  }}
+                  onClick={() => onSelect(stage.id)}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                  title={readOnly ? `${stage.id} (read-only baseline)` : `Edit ${stage.id}`}
+                  title={
+                    readOnly
+                      ? `${stage.id} — topology is fixed, but node settings are editable`
+                      : `Edit ${stage.id}`
+                  }
                 >
                   <span className="font-mono text-sm font-medium">{stage.id}</span>
                   <span
