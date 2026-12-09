@@ -23,7 +23,6 @@ from typing import Any, Callable
 
 from langchain_core.runnables import RunnableLambda
 
-from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.client import OpenCodeError, parse_model_ref
 from plan_approve_build.state import PipelineState
@@ -809,74 +808,6 @@ def _session_model_matches(client: Any, session_id: str, model: Any) -> bool:
         str(cur.get("providerID") or "") == str(want.get("providerID") or "")
         and str(cur.get("id") or "") == str(want.get("id") or "")
     )
-
-
-# Title generation for issues created without one: a short one-shot session
-# on the dev server (plan permissions — read-only, no shell). The wait cap is
-# deliberately short: a title is cheap, the stage's own timeout stays reserved
-# for the real work.
-TITLE_WAIT_SECONDS = 120
-TITLE_MAX_CHARS = 80
-
-
-def _sanitize_title(text: str | None) -> str | None:
-    """The model's reply -> a clean single-line title (None if nothing usable).
-
-    First non-empty line; markdown heading markers and surrounding
-    quotes/backticks stripped; truncated to ``TITLE_MAX_CHARS``.
-    """
-    for line in (text or "").splitlines():
-        line = line.strip().lstrip("#").strip().strip("`\"'").strip()
-        if line:
-            return line[:TITLE_MAX_CHARS]
-    return None
-
-
-def generate_title(
-    services: Any,
-    *,
-    model: str | dict | None,
-    issue: str,
-    thread_id: str | None = None,
-) -> str | None:
-    """Best-effort: ask the issue's model for a title from the description.
-
-    One-shot READ-ONLY session on the dev server (plan permissions: no edits,
-    no shell). The model resolves exactly like :func:`run_stage_agent`:
-    explicit ``model`` (the issue's pinned ``work.model``) -> the services'
-    default -> the server's own default. The session is deleted afterwards —
-    it is a throwaway, never resumed.
-
-    Returns the sanitized title, or ``None`` on ANY failure (no services,
-    empty issue, dead server, timeout, unusable reply): callers keep the
-    existing first-line-of-the-issue fallbacks; title generation must never
-    fail the stage.
-    """
-    issue = (issue or "").strip()
-    if services is None or not issue:
-        return None
-    session_id: str | None = None
-    try:
-        client = services.client_for("dev")
-        resolved = model if model is not None else getattr(services, "default_model", None)
-        session_id = client.create_session(
-            title="issue-title",
-            model=resolved,
-            permissions=permissions_for("plan"),
-            metadata={"pipeline_stage": "issue-title", "thread_id": thread_id},
-        )
-        client.send_prompt(session_id, prompts.render(None, prompts.TITLE, issue=issue))
-        client.wait_until_idle(session_id, timeout=TITLE_WAIT_SECONDS)
-        text, _outcome = client.get_final_text(session_id)
-        return _sanitize_title(text)
-    except Exception:  # noqa: BLE001 — best-effort by contract
-        return None
-    finally:
-        if session_id:
-            try:
-                client.delete_session(session_id)
-            except Exception:  # noqa: BLE001 — best effort; it's a throwaway
-                pass
 
 
 def run_parallel(

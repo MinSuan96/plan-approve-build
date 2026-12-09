@@ -50,17 +50,6 @@ class MockOpenCode:
     # -- default scripted behavior ------------------------------------------
 
     def default_respond(self, text: str, session_id: str) -> str:
-        if "TITLE stage" in text:
-            # The title-generation prompt: emulate a model that titles the
-            # issue with its first line (the pipeline's own fallback text).
-            match = re.search(r"<issue>\n(.*?)\n</issue>", text, re.DOTALL)
-            first = ""
-            if match:
-                first = next(
-                    (line.strip() for line in match.group(1).splitlines() if line.strip()),
-                    "",
-                )
-            return first[:70] or "Issue"
         if "PLANNING stage" in text:
             return "1. Read the code.\n2. Make the smallest change.\n3. Verify with make test."
         if "IMPLEMENTATION stage" in text:

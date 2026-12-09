@@ -321,7 +321,7 @@ export default function NewIssuePage() {
         body: JSON.stringify({
           assistant_id: "pipeline",
           input: {
-            title: title.trim() || undefined,
+            title: title.trim(),
             issue: issue.trim(),
             repo: repo || undefined,
             base_branch: baseBranch.trim() || undefined,
@@ -396,7 +396,7 @@ export default function NewIssuePage() {
 
       <div>
         <label htmlFor="issue-title" className="mb-1 block text-sm font-medium">
-          Title
+          Title <span className="text-danger" aria-hidden="true">*</span>
         </label>
         <input
           id="issue-title"
@@ -404,12 +404,9 @@ export default function NewIssuePage() {
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           placeholder="e.g. Add rate limiting to /api/build"
+          required
           className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-base outline-none focus:border-accent"
         />
-        <p className="mt-1 text-xs text-muted-foreground">
-          Optional — leave empty and the issue&apos;s model generates one from
-          the description.
-        </p>
       </div>
 
       <div>

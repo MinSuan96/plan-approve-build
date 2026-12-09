@@ -16,18 +16,6 @@ diff is NOT injected — the reviewer runs ``git diff`` in its worktree.
 
 from __future__ import annotations
 
-TITLE = """You are the TITLE stage of an autonomous coding pipeline.
-
-<issue>
-{issue}
-</issue>
-
-## Your task
-Write a short human-readable title for this issue — lists and headers show it.
-
-Output ONLY the title itself: one line, at most 70 characters, no quotes, no
-markdown, no trailing period. Do not answer the issue; do not explain."""
-
 PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 
 <issue>
