@@ -48,9 +48,10 @@ interface ThreadState {
      * cleared once the merge succeeds) — the pr panel warns on it. */
     conflict?: string | null;
     /** Per-stage output history: stage id -> [{at, output}] (newest last).
-     * Each successful work-stage run snapshots its output here, so a rerun
-     * refreshes the live field but the node card can still show the OLD runs
-     * (collapsed "previous runs"). */
+     * A rerun archives the stage's current output here the moment it starts
+     * (the update commits when the node finishes), so the node card shows the
+     * SUPERSEDED runs collapsed ("previous runs") while the live field holds
+     * the current one. */
     stage_history?: Record<string, { at?: string; output: string }[]>;
     /** Checkpointed run-activity history (full history, across reloads). */
     timeline?: { node: string; at?: string; delta: Record<string, unknown> }[];
@@ -95,6 +96,20 @@ const STAGE_OUTPUT_FIELD: Record<string, string> = {
   pr: "pr_description",
   deploy: "deploy_output",
 };
+
+// Work stages whose output the SERVER archives on a rerun — a mirror of
+// ``_STAGE_OUTPUT_FIELDS`` in nodes/agents.py (``pr`` archives NOTHING: its
+// description is PR metadata, not per-run output). Only these can go stale
+// mid-rerun: the archive+clear update commits when the node RETURNS, so
+// while the node runs the live field still holds the superseded output.
+const STALE_ON_RERUN_KINDS = new Set([
+  "plan",
+  "implement",
+  "verify",
+  "review",
+  "test",
+  "deploy",
+]);
 
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
@@ -743,9 +758,14 @@ export default function ThreadDetailPage() {
           ? ((values as Record<string, unknown>)[outputField] as string | undefined)
           : undefined;
         // A rerun is in flight and the old output is STILL the live field (the
-        // server archives it only when the node RETURNS): collapse it while
-        // the node runs instead of showing it as current output.
-        const staleOutput = isRunning && (liveOutput ?? "").trim() !== "";
+        // server's archive+clear commits when the node RETURNS): don't pass
+        // the stale output off as current — the "Previous runs" list below
+        // shows it as the newest entry. ``pr`` never goes stale: its
+        // description is metadata the server never archives.
+        const staleOutput =
+          isRunning &&
+          STALE_ON_RERUN_KINDS.has(stage.kind) &&
+          (liveOutput ?? "").trim() !== "";
         // Failed hard (the server sets stage_error; it clears on the next
         // successful work-node run) and not running again: red until then.
         const isFailed = values.stage_error?.node === stage.id && !isRunning;
@@ -825,23 +845,13 @@ export default function ThreadDetailPage() {
                 </p>
               )}
               {/* The node is rerunning and its OLD output is still the live
-                  field (the server archives it only when the node RETURNS):
-                  collapse it as "previous run output" instead of passing the
-                  stale output off as current. */}
+                  field (the server's archive commits when the node RETURNS):
+                  don't pass the stale output off as current — the "Previous
+                  runs" list below includes it as its newest entry. */}
               {staleOutput ? (
-                <div className="space-y-2">
-                  <p className="text-sm text-muted-foreground">
-                    (running — previous output collapsed below)
-                  </p>
-                  <details className="rounded border border-border bg-muted/40 px-3 py-2">
-                    <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-                      Previous run output
-                    </summary>
-                    <div className="mt-2">
-                      <Markdown content={liveOutput ?? ""} />
-                    </div>
-                  </details>
-                </div>
+                <p className="text-sm text-muted-foreground">
+                  (running — previous output collapsed below)
+                </p>
               ) : (
                 <>
                   {stage.kind === "plan" &&
@@ -1051,12 +1061,16 @@ export default function ThreadDetailPage() {
               )}
               {/* Previous runs (collapsed) — a rerun archives the OLD output
                   here instead of losing it; the live field above is the
-                  current run. A trailing entry duplicating the live output
-                  (old-model checkpoints) is dropped. */}
+                  current run. While a rerun is IN FLIGHT the superseded
+                  output isn't archived yet (that commits when the node
+                  RETURNS) — it joins this list as the newest entry. A
+                  trailing entry duplicating the live output (old-model
+                  checkpoints) is dropped. */}
               {WORK_STAGE_KINDS.has(stage.kind) && (
                 <StageHistory
                   entries={values.stage_history?.[stage.id] ?? []}
                   liveOutput={liveOutput}
+                  stale={staleOutput}
                 />
               )}
             </div>
@@ -1125,25 +1139,37 @@ function StageEmpty({ message, hasPrev }: { message: string; hasPrev: boolean })
  * clears the live field), so every entry here is a SUPERSEDED run — the live
  * field shows the current one. Each old run stays collapsed (expand to view)
  * instead of being lost or lingering as the live output.
+ *
+ * ``stale``: a rerun is IN FLIGHT and its superseded output is still the live
+ * field (the server's archive only commits when the node RETURNS) — it joins
+ * this list as the newest entry, so the panel shows ONE collapsed list
+ * instead of a second "previous output" block beside it.
  */
 function StageHistory({
   entries,
   liveOutput,
+  stale,
 }: {
   entries: { at?: string; output: string }[];
   liveOutput?: string;
+  stale?: boolean;
 }) {
   // Drop a trailing entry that duplicates the LIVE output: threads
   // checkpointed under the older snapshot-on-completion model kept the current
   // run as their last history entry (the archive-on-rerun model does not).
   // Archived entries are truncated, so match it as a prefix of the live output.
-  let visible = entries;
+  let visible: { at?: string; output: string; unarchived?: boolean }[] = entries;
   if (
     liveOutput &&
     entries.length > 0 &&
     liveOutput.startsWith(entries[entries.length - 1].output)
   ) {
     visible = entries.slice(0, -1);
+  }
+  // A rerun in flight: the live field still holds the superseded output (not
+  // archived yet) — show it as the newest previous run.
+  if (stale && liveOutput) {
+    visible = [...visible, { output: liveOutput, unarchived: true }];
   }
   if (visible.length === 0) return null;
   return (
@@ -1160,6 +1186,8 @@ function StageHistory({
             <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
               {entry.at ? (
                 <RelativeTime iso={entry.at} />
+              ) : entry.unarchived ? (
+                "latest completed run"
               ) : (
                 `Run ${i + 1}`
               )}
