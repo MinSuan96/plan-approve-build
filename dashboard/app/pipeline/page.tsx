@@ -793,7 +793,7 @@ export default function PipelinePage() {
                   value={draft.max_rounds ?? ""}
                   onChange={(e) => onMaxRoundsChange(e.target.value)}
                   placeholder="3"
-                  title="Automatic retry rounds (verify red / review findings / merge conflicts) before escalation. Empty = 3."
+                  title="Automatic retry rounds (verify red / review findings / test failures / merge conflicts) before escalation. Empty = 3."
                   className="w-14 rounded border border-border-strong bg-background px-1.5 py-1 text-xs focus:border-accent focus:outline-none"
                 />
               </label>

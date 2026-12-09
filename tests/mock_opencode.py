@@ -64,7 +64,17 @@ class MockOpenCode:
                 "The diff is small and follows the plan; no issues found."
             )
         if "TESTING stage" in text:
-            return "Booted at http://localhost:8080 — health endpoint responds."
+            return (
+                "VERDICT: pass\n\n"
+                "## Checked\n"
+                "- Booted the system from the branch; the health endpoint "
+                "responds at http://localhost:8080.\n"
+                "- Integration probes on the changed surfaces pass; logs clean.\n\n"
+                "## Conclusion\n"
+                "The booted system behaves as the issue promises; no regressions found.\n\n"
+                "## Teardown\n"
+                "System stopped, port 8080 freed."
+            )
         if "PULL REQUEST stage" in text:
             # The node posts this verbatim as the PR body.
             return (

@@ -8,8 +8,9 @@ Topology rules (deliberately narrow):
   rejects are human decisions and never auto-escalate);
 - a RELEASE gate (``gate.release``) merges the PR via the compiler-internal
   ``merge`` node: ``merge`` -> done, ``merge_and_deploy`` -> the deploy stage;
-- verify red / review findings bounce back to the implement stage (its old
-  session + the error/findings appended) up to ``MAX_ROUNDS``, then escalate;
+- verify red / review findings / test failures bounce back to the implement
+  stage (its old session + the error/findings/failed checks appended) up to
+  ``MAX_ROUNDS``, then escalate;
 - a merge conflict bounces to the pr stage (its session resolves conflicts,
   round-capped the same way), then escalate;
 - a work node's hard failure escalates (``stage_error``) instead of crashing
@@ -47,8 +48,9 @@ from plan_approve_build.state import MAX_ROUNDS, PipelineState
 def _bounce_target(stages: list[StageConfig], index: int) -> str:
     """Where a failure or a gate reject bounces: the nearest preceding
     implement stage, else the previous stage, else the first. Used by the
-    verify/review automatic loops AND the gate reject routing (README: the
-    fix belongs in the code — re-reviewing unchanged code changes nothing)."""
+    verify/review/test automatic loops AND the gate reject routing (README:
+    the fix belongs in the code — re-reviewing unchanged code changes
+    nothing)."""
     for i in range(index - 1, -1, -1):
         if stages[i].kind == "implement":
             return stages[i].id
@@ -154,9 +156,9 @@ def _pr_router(gate_id: str):
 
 
 def _work_router(kind: str, next_id: str, bounce_target: str | None = None):
-    """Work stages: hard failure -> escalated; verify/review add their loop
-    markers (pass/clean -> next; fail/findings -> bounce or escalated when
-    the node already recorded the cap)."""
+    """Work stages: hard failure -> escalated; verify/review/test add their
+    loop markers (pass/clean -> next; fail/findings -> bounce or escalated
+    when the node already recorded the cap)."""
 
     def route(state: PipelineState) -> str:
         if state.get("stage_error"):
@@ -173,6 +175,13 @@ def _work_router(kind: str, next_id: str, bounce_target: str | None = None):
             if status == "clean":
                 return next_id
             if status == "findings_capped":
+                return "escalated"
+            return bounce_target or next_id
+        if kind == "test":
+            status = state.get("test_status")
+            if status == "pass":
+                return next_id
+            if status == "fail_capped":
                 return "escalated"
             return bounce_target or next_id
         return next_id
@@ -236,7 +245,12 @@ def _executor_for(
             max_rounds=max_rounds,
         )
     if stage.kind == "test":
-        return make_test_node(stage.id, services, work, next_is_gate=next_is_gate)
+        return make_test_node(
+            stage.id, services, work,
+            next_is_gate=next_is_gate,
+            bounce_target=_bounce_target(stages, index),
+            max_rounds=max_rounds,
+        )
     if stage.kind == "pr":
         return make_pr_node(stage.id, services, work, next_is_gate=next_is_gate)
     if stage.kind == "deploy":
@@ -341,7 +355,11 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
                 stage.id, router, {next_id: next_id, "escalated": "escalated"}
             )
         elif stage.kind in WORK_KINDS:
-            bounce = _bounce_target(stages, index) if stage.kind in ("verify", "review") else None
+            bounce = (
+                _bounce_target(stages, index)
+                if stage.kind in ("verify", "review", "test")
+                else None
+            )
             router = _work_router(stage.kind, next_id, bounce)
             targets = {next_id: next_id, "escalated": "escalated"}
             if bounce:

@@ -61,9 +61,9 @@ class GateSettings(BaseModel):
     """A gate's loop settings.
 
     ``round_cap`` is reserved for future per-gate cap tuning — automatic loops
-    (CI red, review findings, merge conflicts) currently share the global
-    ``MAX_ROUNDS`` cap. Manual rejects are unlimited human decisions and never
-    auto-escalate.
+    (CI red, review findings, test failures, merge conflicts) currently share
+    the global ``MAX_ROUNDS`` cap. Manual rejects are unlimited human
+    decisions and never auto-escalate.
 
     ``release`` marks the ship-it gate (GATE 4): its approve actions become
     ``merge`` (merge the PR to the base branch) and ``merge_and_deploy`` (the
@@ -156,7 +156,8 @@ class PipelineConfig(BaseModel):
     name: str = Field(pattern=CONFIG_NAME_PATTERN)
     stages: list[StageConfig] = Field(min_length=1)
     # Config-level cap on automatic retry rounds (verify red / review findings
-    # / merge conflicts bounce back to implement/pr). Unset = MAX_ROUNDS (3).
+    # / test failures / merge conflicts bounce back to implement/pr). Unset =
+    # MAX_ROUNDS (3).
     max_rounds: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
@@ -212,9 +213,9 @@ class PipelineConfig(BaseModel):
 #   plan -> gate1 -> implement -> verify -> review -> gate2 -> test -> gate3
 #        -> pr -> gate4 (release) -> deploy
 # `test` is OPTIONAL: gate2 offers "Skip test", jumping past test AND gate3
-# straight to pr. Automatic loops (verify red / review findings / merge
-# conflict) bounce to the implement stage (pr for conflicts) up to MAX_ROUNDS,
-# then escalate.
+# straight to pr. Automatic loops (verify red / review findings / test
+# failures / merge conflict) bounce to the implement stage (pr for conflicts)
+# up to MAX_ROUNDS, then escalate.
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
     name="base",
     stages=[

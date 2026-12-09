@@ -828,6 +828,117 @@ def test_review_findings_bounce_to_implement_then_clean():
     assert "off-by-one" in prompts[1]
 
 
+TEST_FAIL_RESPONSE = (
+    "VERDICT: fail\n\n"
+    "## Checked\n"
+    "Boot ok — the health endpoint responds.\n\n"
+    "## Conclusion\n"
+    "The changed endpoint is broken.\n"
+    "- [api] POST /api/build returned 500 (exit 1) — expected 200"
+)
+
+
+def test_test_failure_bounces_to_implement_then_caps():
+    """A failed test bounces to implement with the failed checks (error codes
+    included) as feedback; at the round cap it escalates (test_failed) — the
+    same loop shape as CI red / review findings. Each retry round passes
+    gate2 on the way back (the bounce goes straight to implement)."""
+    graph, cfg, mock, gh = _full_graph("test-loop")
+    mock.respond = lambda text, sid: (
+        TEST_FAIL_RESPONSE if "TESTING stage" in text else mock.default_respond(text, sid)
+    )
+
+    result = graph.invoke(_initial(), cfg)  # plan -> gate1
+    for _ in range(3):  # gate2 -> test(fail -> bounce) -> implement -> verify -> review -> gate2
+        result = graph.invoke(_approve(), cfg)
+    # The 4th round caps: test fails again with implement at max_rounds.
+    result = graph.invoke(_approve(), cfg)
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "test_failed"
+    assert result["test_status"] == "fail_capped"
+    # implement ran 3 times (initial + 2 retries), test matched.
+    assert result["attempts"]["implement"] == 3
+    assert result["attempts"]["test"] == 3
+
+    # The failed check (WITH its error code) reached the implement session.
+    prompts = mock.prompts_for(result["sessions"]["implement"])
+    assert len(prompts) == 3
+    assert "POST /api/build returned 500" in prompts[1]
+    assert "POST /api/build returned 500" in prompts[2]
+
+
+def test_test_failure_bounces_once_then_passes():
+    """Fail -> bounce -> implement fixes -> the re-test passes: gate3 sees
+    the passing report and the failed-check list clears."""
+    graph, cfg, mock, gh = _full_graph("test-once")
+    rounds = {"n": 0}
+
+    def respond(text, sid):
+        if "TESTING stage" in text:
+            rounds["n"] += 1
+            if rounds["n"] == 1:
+                return TEST_FAIL_RESPONSE
+        return mock.default_respond(text, sid)
+
+    mock.respond = respond
+    result = graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # -> implement -> verify -> review -> gate2
+    result = graph.invoke(_approve(), cfg)  # -> test(fail) -> bounce -> implement -> ... -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["attempts"]["implement"] == 2
+    # The failure is parked for the panels while the fix round runs.
+    assert result["test_status"] == "fail"
+    assert result["test_findings"] == [
+        "- [api] POST /api/build returned 500 (exit 1) — expected 200"
+    ]
+
+    result = graph.invoke(_approve(), cfg)  # -> test(pass) -> gate3
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["test_status"] == "pass"
+    assert result["test_findings"] == []
+    assert result["feedback"] is None
+
+
+def test_test_prompt_carries_the_ci_evidence_from_state():
+    """The test prompt shows the verify stage's ACTUAL result — the command
+    and exit code straight from state, never a hardcoded line — as
+    display-only evidence, plus the diff base and the verdict contract."""
+    graph, cfg, mock, gh = _full_graph("ci-evidence")
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    graph.invoke(_approve(), cfg)  # implement -> verify(make test, exit 0) -> review -> gate2
+    result = graph.invoke(_approve(), cfg)  # test -> gate3
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["verify_exit"] == 0  # the verify node recorded its real exit
+    prompt = mock.prompts_for(result["sessions"]["test"])[0]
+    assert "<ci_evidence>" in prompt
+    assert "make test — exit 0" in prompt
+    assert "already run by the verify stage" in prompt
+    assert "VERDICT: pass" in prompt  # the output contract
+    assert "git diff main...HEAD" in prompt  # the resolved diff base
+    assert "INTEGRATION and REGRESSION" in prompt  # the scope framing
+
+
+def test_test_prompt_without_ci_output_omits_the_evidence():
+    """No verify stage in the pipeline (a custom config) -> no
+    <ci_evidence> block: nothing is claimed about CI that never ran."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
+    )
+    g = build_graph(config=config, services=services)
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)  # the dev stage would have pushed it
+    result = g.invoke(
+        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "t-no-ci"}}
+    )
+    assert result["status"] == "done"
+    prompt = mock.prompts_for(result["sessions"]["t"])[0]
+    assert "<ci_evidence>" not in prompt
+
+
 def test_merge_conflict_loops_pr_session_then_caps():
     graph, cfg, mock, gh = _full_graph("conflict")
     # Every merge check reports dirty (the PR the node creates starts clean).
@@ -1058,6 +1169,30 @@ def test_review_prompt_has_the_agent_run_the_diff_itself():
     assert "git diff main...HEAD" in text
     assert "<diff>" not in text
     assert "issue/x" in text  # the branch context still reaches the agent
+
+
+def test_test_prompt_requires_teardown():
+    """The test environment is EPHEMERAL: the template boots the system,
+    runs the checklist, tears everything down before reporting (nobody pokes
+    it after the agent), and the report contract carries a ## Teardown
+    section — the gate's evidence that the testing server was left clean."""
+    from plan_approve_build.nodes import prompts
+
+    text = prompts.render(
+        None,
+        prompts.TEST,
+        issue="I",
+        plan="P",
+        implement_summary="S",
+        branch="issue/x",
+        base="main",
+        command_section="",
+        ci_evidence_section="",
+    )
+    assert "keeps running after you finish" not in text  # no keep-alive
+    assert "Tear down" in text
+    assert "## Teardown" in text
+    assert "VERDICT: pass" in text and "VERDICT: fail" in text
 
 
 def test_max_rounds_config_caps_the_verify_loop():
@@ -1512,3 +1647,57 @@ def test_parse_review_structured_summary_sections():
     assert "## Conclusion" in summary
     assert "[correctness]" not in summary
     assert "[security]" not in summary
+
+
+# --------------------------------------------------------------------------
+# parse_test: verdict + failed checks (error codes) + the report prose
+# --------------------------------------------------------------------------
+
+
+def test_parse_test_pass_with_summary():
+    from plan_approve_build.nodes.agents import parse_test
+
+    verdict, findings, summary = parse_test(
+        "VERDICT: pass\n\n"
+        "## Checked\n"
+        "1. Boot ok — the health endpoint responds.\n\n"
+        "## Conclusion\n"
+        "The change behaves as the issue promises."
+    )
+    assert verdict == "pass"
+    assert findings == []
+    assert "## Checked" in summary
+    assert "behaves as the issue promises" in summary
+
+
+def test_parse_test_fail_with_findings_and_summary():
+    from plan_approve_build.nodes.agents import parse_test
+
+    verdict, findings, summary = parse_test(
+        "VERDICT: fail\n\n"
+        "## Checked\n"
+        "Boot ok — the health endpoint responds.\n\n"
+        "## Conclusion\n"
+        "The changed endpoint is broken.\n"
+        "- [api] POST /api/build returned 500 (exit 1) — expected 200\n"
+        "- [frontend] the checkout flow shows an error toast"
+    )
+    assert verdict == "fail"
+    assert findings == [
+        "- [api] POST /api/build returned 500 (exit 1) — expected 200",
+        "- [frontend] the checkout flow shows an error toast",
+    ]
+    # The summary keeps the prose sections, WITHOUT the failed-check lines.
+    assert "## Conclusion" in summary
+    assert "[api]" not in summary
+
+
+def test_parse_test_missing_verdict_is_fail():
+    """The safe side: an unparseable verdict bounces the loop, never ships."""
+    from plan_approve_build.nodes.agents import parse_test
+
+    verdict, findings, summary = parse_test("The system seems to work fine")
+    assert verdict == "fail"
+    assert len(findings) == 1
+    assert findings[0].startswith("(verdict missing)")
+    assert summary == ""

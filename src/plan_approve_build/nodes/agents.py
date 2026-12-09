@@ -177,8 +177,8 @@ def _archive_stage_output(
 
 # Which state fields hold each work stage's output — the single source of truth
 # for archiving. ``archive_fields``: the output text (archived into history +
-# cleared on a rerun). ``clear_fields``: cleared without archiving (review's
-# findings list). The pr stage archives NOTHING: its description is PR metadata
+# cleared on a rerun). ``clear_fields``: cleared without archiving (review's /
+# test's findings lists). The pr stage archives NOTHING: its description is PR metadata
 # (re-fetched from GitHub on the create path, untouched on conflict resolution),
 # not a per-run output. The internal merge node has no stage output either.
 _STAGE_OUTPUT_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -186,7 +186,7 @@ _STAGE_OUTPUT_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "implement": (("implement_summary",), ()),
     "verify": (("verify_output",), ()),
     "review": (("review_summary",), ("review_findings",)),
-    "test": (("test_output",), ()),
+    "test": (("test_output",), ("test_findings",)),
     "pr": ((), ()),
     "deploy": (("deploy_output",), ()),
 }
@@ -216,6 +216,28 @@ def parse_review(text: str) -> tuple[str, list[str], str]:
         line for line in rest.splitlines() if not line.strip().startswith("- ")
     ).strip()
     return "findings", findings or [(text or "").strip()[:800]], summary
+
+
+def parse_test(text: str) -> tuple[str, list[str], str]:
+    """Test-stage output contract -> ("pass"|"fail", failed checks, summary).
+
+    Unparseable verdicts are treated as failures (the safe side: the loop
+    bounces rather than shipping an untested change). Each failed-check line
+    carries its error code / exit code — they ride ``feedback`` into the
+    implement stage. The summary is the report's PROSE after the verdict line
+    — everything that is not a ``- `` failed-check line.
+    """
+    match = re.search(r"VERDICT:\s*(pass|fail)", text or "", re.IGNORECASE)
+    if not match:
+        return "fail", [f"(verdict missing) {(text or '').strip()[:800]}"], ""
+    rest = (text or "")[match.end() :]
+    if match.group(1).lower() == "pass":
+        return "pass", [], rest.strip()
+    findings = [line.strip() for line in rest.splitlines() if line.strip().startswith("- ")]
+    summary = "\n".join(
+        line for line in rest.splitlines() if not line.strip().startswith("- ")
+    ).strip()
+    return "fail", findings or [(text or "").strip()[:800]], summary
 
 
 # -- permissions ------------------------------------------------------------------

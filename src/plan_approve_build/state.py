@@ -7,7 +7,7 @@ interrupt carries its own payload.
 OpenCode integration adds: per-stage session ids (round-1 session, resumed on
 every retry), per-stage attempt counters (the automatic-loop cap), the issue
 branch/worktree, stage outputs (CI, findings, PR, deploy), and the routing
-markers the compiler's conditional edges read (verify/review status, pr
+markers the compiler's conditional edges read (verify/review/test status, pr
 outcome, merge outcome, stage errors).
 """
 
@@ -56,9 +56,11 @@ class PipelineState(TypedDict, total=False):
     title: str  # human-readable title for lists/headers (optional; falls back to issue's first line)
     repo: str | None  # the issue's repo: workspace-relative path, picked on the new-issue page
     plan: str  # plan-stage output (agent-written)
-    test_output: str  # test-stage output: how to reach the booted system
+    test_output: str  # test-stage report: verdict, checklist, how to reach the booted system
     verify_output: str  # latest CI output (evidence for the PR)
     verify_command: str | None  # the CI command verify ran (panel evidence)
+    verify_exit: int | None  # the CI command's exit code (the test stage shows
+    # it as evidence of what CI already covered — it never re-runs CI)
     implement_summary: str | None  # implement stage's final agent message (what changed)
     review_summary: str | None  # reviewers' summary prose (verdict contract + summary)
     review_findings: list[str]  # aggregated reviewer findings (empty = clean)
@@ -104,6 +106,10 @@ class PipelineState(TypedDict, total=False):
     pr_outcome: str | None  # "created" (-> gate) | "resolved" (-> merge node)
     verify_status: str | None  # "pass" | "fail" | "fail_capped" (verify stage)
     review_status: str | None  # "clean" | "findings" | "findings_capped" (review stage)
+    test_status: str | None  # "pass" | "fail" | "fail_capped" (test stage)
+    test_findings: list[str]  # failed test checks (empty = pass); each line
+    # carries its error code / exit code — they ride ``feedback`` into the
+    # implement stage when a failure bounces
     merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (merge node)
     stage_error: dict | None  # {node, error} set when a work node fails hard
     status: Literal[
@@ -111,7 +117,8 @@ class PipelineState(TypedDict, total=False):
     ]
     # Escalation decision point context: {gate, previous} for manual gate
     # escalations, {node, reason} for automatic ones (reason: verify_failed /
-    # review_findings / merge_conflict / stage_error / stopped). ``node`` is
+    # review_findings / test_failed / merge_conflict / stage_error / stopped).
+    # ``node`` is
     # the stage "continue" retries; ``escalation_choice`` is the resume
     # decision.
     escalation: dict | None

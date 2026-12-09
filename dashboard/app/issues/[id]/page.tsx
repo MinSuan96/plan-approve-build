@@ -22,6 +22,7 @@ interface ThreadState {
     repo?: string;
     plan?: string;
     test_output?: string;
+    test_findings?: string[];
     verify_output?: string;
     verify_command?: string;
     implement_summary?: string;
@@ -932,7 +933,23 @@ export default function ThreadDetailPage() {
                     ))}
                   {stage.kind === "test" &&
                     (values.test_output ? (
-                      <Markdown content={values.test_output} />
+                      <div className="space-y-2">
+                        <Markdown content={values.test_output} />
+                        {values.test_findings && values.test_findings.length > 0 && (
+                          <div className="space-y-1">
+                            <p className="text-xs font-semibold text-muted-foreground">
+                              Failed checks ({values.test_findings.length})
+                            </p>
+                            <ul className="space-y-1">
+                              {values.test_findings.map((finding, i) => (
+                                <li key={i} className="text-sm text-muted-foreground">
+                                  • {finding}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <StageEmpty message="(no output yet)" hasPrev={hasPrevRuns} />
                     ))}

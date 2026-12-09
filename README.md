@@ -4,7 +4,7 @@
 
 ## What this is
 
-You describe a change as an issue. The agent proposes a plan. You approve it, or reject it with a note and it tries again. Only then does it write code, in a disposable sandbox on its own branch. CI then runs, and one or more read-only reviewers check the work — red CI and findings bounce back to implementation automatically, capped at three rounds before an escalation lands on you. You step in three times: the plan, the clean review, and the merge, where you also decide whether the change ships to the live system — plus one optional stop: a live-test stage where an agent boots the system on a dedicated VM and you test it yourself. Each PR carries the plan, the diff, and the proof, so you approve evidence, not claims.
+You describe a change as an issue. The agent proposes a plan. You approve it, or reject it with a note and it tries again. Only then does it write code, in a disposable sandbox on its own branch. CI then runs, and one or more read-only reviewers check the work — red CI and findings bounce back to implementation automatically, capped at three rounds before an escalation lands on you. You step in three times: the plan, the clean review, and the merge, where you also decide whether the change ships to the live system — plus one optional stop: a live-test stage where an agent boots the system on a dedicated VM and integration-tests it itself, failed checks bouncing back to implementation with their error codes. Each PR carries the plan, the diff, and the proof, so you approve evidence, not claims.
 
 ## High-level architecture
 
@@ -30,8 +30,8 @@ You describe a change as an issue. The agent proposes a plan. You approve it, or
   ⏸  YOUR GATE 2 — approve, or disapprove with feedback ↺ old build session
         │   approve → run testing, or skip straight to the PR
         ▼
-  Testing (optional): agent boots the system on VM B — you test it yourself
-        │
+  Testing (optional): agent boots the system on VM B — integration & regression tests
+        │        fail ↺ old build session with the failed checks + error codes (≤3)
         ▼
   ⏸  YOUR GATE 3 — approve, or disapprove with feedback ↺ old build session (≤3)
         │        skipped if you didn't run testing
@@ -57,7 +57,7 @@ Technical details — graph, state, routing, OpenCode integration: see [ARCHITEC
 - **Verification is plain CI/CD today**: no agent — exit code and raw output are the evidence. An agent verification skill can be added after CI/CD later to make verification rounds more robust.
 - **Review is read-only, and may be several reviewers**: `edit: deny` — multiple review agents can run and discuss before anything returns, so implementation gets what they agree truly matters, not one agent's raw list. Found problems bounce back automatically, no gate; you see only a clean review. Each review states what changed and what was reviewed. Safety is structural: edits denied, no git credentials in any session (the pipeline alone fetches/pushes), access scoped to the issue's worktree, and only the orchestrator answers permission requests.
 - **Disapproving at gate 2 goes back to implementation, not review**: your note joins the old build session as feedback and the loop runs implement → CI → review → gate 2 again — the same machinery as the automatic findings loop. The reviewers get your note too (on a separate channel that survives the implement stage consuming it), so they check your concern specifically in the diff, not just the plan. Re-reviewing unchanged code would change nothing; the fix belongs in the code. Open question: whether human-initiated loops count toward the three-round cap (each round burns CI + review compute), unlike gate-1 rejects, which are unlimited and free.
-- **Sandbox — three persistent VMs**: VM A runs the pipeline (orchestrator, OpenCode server, one disposable worktree per issue × repo — the branch is the record). VM B is the optional testing box: an agent boots the committed branch, a human does the testing. VM C is the live system — it receives code only via merge-and-push at GATE 4.
+- **Sandbox — three persistent VMs**: VM A runs the pipeline (orchestrator, OpenCode server, one disposable worktree per issue × repo — the branch is the record). VM B is the optional testing box: an agent boots the committed branch and integration-tests it (regression probes around the diff; UI flows via Playwright MCP), you read the report at gate 3 — the test environment is ephemeral: the agent tears everything it booted down before reporting, and nothing is left running on VM B. VM C is the live system — it receives code only via merge-and-push at GATE 4.
 - **Noted alternative — E2B**: the orchestrator spins up an isolated VM per issue from a prebuilt template and pauses it at each gate (filesystem and memory survive; resume ~1s). True OS-level isolation; the adapter boundary means it can swap in later.
 
 ## Development setup

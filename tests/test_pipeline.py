@@ -415,6 +415,8 @@ def test_test_stage_reports_access_info():
         {**_initial(), "branch": branch}, {"configurable": {"thread_id": "t1"}}
     )
     assert "localhost:8080" in result["test_output"]
+    assert result["test_status"] == "pass"
+    assert result["test_findings"] == []
     assert result["status"] == "done"
     # The session ran in the test worktree, not the main checkout.
     session = mock.sessions[result["sessions"]["t"]]

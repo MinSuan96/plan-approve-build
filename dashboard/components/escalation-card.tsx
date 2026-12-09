@@ -39,6 +39,8 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
       return "CI kept failing — the implement stage hit the retry cap.";
     case "review_findings":
       return "Review findings kept bouncing — the implement stage hit the retry cap.";
+    case "test_failed":
+      return "Integration tests kept failing — the implement stage hit the retry cap.";
     case "merge_conflict":
       return "The merge conflict could not be resolved — the pr stage hit the retry cap.";
     case "stage_error":
@@ -53,8 +55,9 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
 /**
  * ESCALATION card: the pipeline paused at the escalation decision point —
  * a human escalated at a gate, an automatic loop hit its retry cap
- * (CI red / review findings / merge conflict), a stage failed hard, or the
- * human STOPPED the running node (same decision point, same options).
+ * (CI red / review findings / test failures / merge conflict), a stage failed
+ * hard, or the human STOPPED the running node (same decision point, same
+ * options).
  * The card names the node the escalation came from. Ways out:
  * - continue: retry the triggering node (or return to the gate for manual
  *   escalations) with a FRESH bounce budget; optionally a model override

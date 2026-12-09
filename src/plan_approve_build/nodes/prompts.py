@@ -3,8 +3,8 @@
 Hardcoded per the pipeline's design (editable here, not in config — prompts
 are part of the engine, not the topology). Variables are filled by the node
 that runs them; every template states an explicit output contract where the
-pipeline parses the result (review verdicts), or is free-form where a human
-reads the output (plan, test report).
+pipeline parses the result (review verdicts, test verdicts), or is free-form
+where a human reads the output (plan).
 
 Injected content (issue, plan, feedback, evidence, commands) is wrapped in
 XML tags (``<issue>``, ``<plan>``, ``<feedback>``, ``<evidence>``, …) so
@@ -110,19 +110,82 @@ is ALREADY checked out to the issue branch {branch} — do not switch branches.
 <issue>
 {issue}
 </issue>
-{command_section}
+
+<plan>
+{plan}
+</plan>
+
+<implement_summary>
+{implement_summary}
+</implement_summary>
+{command_section}{ci_evidence_section}
 
 ## Your task
-Boot the system from this worktree and report how to reach it.
+Test this change as an INTEGRATION and REGRESSION tester: boot the system
+from this worktree and verify it behaves as the issue and plan promise.
+
+## Scope
+The pipeline's verify stage already ran the repo's unit test suite (CI) —
+your job is what only a RUNNING system can prove:
+- Integration: exercise the changed interfaces end-to-end (API / CLI / UI
+  flows) and check the side effects they leave (DB rows, files, queues) and
+  that the logs stay clean.
+- Regression: probe the behavior AROUND the changed area — it must still work.
+- Exception: test suites that REQUIRE the booted system (e2e/integration
+  markers, docker-compose test setups) are yours to run.
+
+## How to test
+1. See what changed: `git diff {base}...HEAD --stat`, then read the diff.
+   A docs-only change needs no boot — report VERDICT: pass with a note.
+2. Derive a checklist: the behaviors the issue and plan promise, plus a probe
+   for every surface the diff touches. Work out how to boot/run the system
+   from the repo itself (Makefile, CI config, README, manifests).
+3. Boot the system. Pick a FREE port (do not assume 8080 — check what is
+   listening, or try successive ports until one binds). Verify it responds
+   (curl the health endpoint or similar).
+4. Run the checklist against the booted system. For UI changes, drive the
+   changed flows in the browser (Playwright MCP if available) and keep
+   screenshots as evidence.
+5. Tear down: stop every process/container you started and free the port —
+   the system is EPHEMERAL, nobody pokes it after you, and the testing
+   server must be left as you found it.
+6. Report every check with its result and evidence. A check that cannot run
+   (the system won't boot, the surface is unobservable) is a FAILURE — never
+   a silent pass.
 
 Rules:
-- Boot the system in the background so it keeps running after you finish.
-- Pick a FREE port (do not assume 8080 — check what is listening, or try
-  successive ports until one binds).
-- Verify it responds (curl the health endpoint or similar).
-- Report: the access URL (including the port), how you booted it, and any
-  caveats.
-- Do NOT modify the code."""
+- Do NOT modify the code — you test, you never change.
+- Report: how you booted and where (the URL/port you probed), the checklist
+  results, the teardown confirmation, and any caveats.
+
+Output contract — your FINAL message must start with exactly one verdict line:
+
+VERDICT: pass
+
+or
+
+VERDICT: fail
+
+After the verdict line, write a readable report in markdown with these three
+sections:
+
+## Checked
+The checklist: each check, what it exercised, and its result — with the
+evidence (commands, responses, exit codes, screenshots). Use prose or
+numbered items here — the pipeline parses "- " lines as failed checks.
+
+## Conclusion
+Your overall assessment, and why it backs the verdict. 1-3 sentences.
+
+## Teardown
+One line: what you stopped and freed (or "nothing booted — docs-only change").
+
+When the verdict is "fail", list the failed checks AFTER those sections — one
+per line, each prefixed with "- " and tagged
+[api|frontend|db|logs|boot|other], each carrying its ERROR CODE / exit code
+and the key output (the implement stage reads these lines to debug). Do NOT
+add a findings header or list title; the dashboard renders the failed-checks
+list itself."""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
 Draft the pull request body — the pipeline creates the PR itself. You never

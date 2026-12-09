@@ -198,11 +198,20 @@ with the server password). The stage kind fixes the server role:
   on the dev server; every dev stage reuses them, and the branch is pushed
   best-effort. The **test stage gets its own worktree on the testing server**
   (fetched from origin, already on the issue branch) so two issues on the same
-  repo never share a checkout; the agent boots from it on a free port.
+  repo never share a checkout; the agent boots from it on a free port,
+  integration-tests the change, and tears everything down before reporting —
+  failed checks (with their error codes) bounce back to implementation.
   Fresh clones have no OpenCode project registration (there is no register
   API), so their worktrees are plain `git worktree add` under
   `<workspace>/.worktrees/` — sessions don't need registration, only the
   worktree API does.
+- **Testing-server tooling**: the test agent's browser checks drive the
+  booted app through the **Playwright MCP** server — configure it in the
+  testing server's OpenCode (`opencode.json` → `mcp.servers`). PAB neither
+  requires nor blocks MCP tools: without it the agent falls back to
+  non-browser probes (HTTP/CLI), so a UI-only change on a server without
+  Playwright reports what it could verify — and a check it cannot run fails
+  the stage rather than passing silently.
 - **Sessions**: each stage creates a fresh OpenCode session on its first run
   and resumes the SAME session on every retry (round 2+ appends the
   feedback/error/findings as a new prompt). Session ids live in

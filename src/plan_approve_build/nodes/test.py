@@ -1,11 +1,20 @@
-"""TEST stage — an agent on the TESTING server boots the issue's branch.
+"""TEST stage — an agent on the TESTING server integration-tests the branch.
 
 The agent works in the issue's OWN worktree on the testing server (created by
 ``ensure_worktree(role="test")`` — fetched from origin, already on the issue
 branch), boots the system from it (repo override (Settings) -> ``work.command``
--> its own judgement), verifies it responds on a free port, and reports how to
-reach it. The report lands in ``test_output``; the gate after this stage is
-where the human tests it themselves. Smoke checks are a later phase.
+-> its own judgement), and tests the change as an INTEGRATION and REGRESSION
+tester — the unit CI already ran in the verify stage (its command + exit code
+ride the prompt as display-only evidence, never re-run).
+
+It answers with the verdict contract (``VERDICT: pass`` / ``VERDICT: fail`` +
+failed-check lines carrying their error codes); a failure bounces to the
+implement stage with those lines as feedback — up to MAX_ROUNDS, then
+escalate (reason ``test_failed``). The report lands in ``test_output``; the
+gate after this stage is where the human reads the evidence. The test
+environment is EPHEMERAL: the agent tears down everything it booted before
+reporting (the report's ``## Teardown`` section is the evidence) — nothing is
+left running on the testing server.
 """
 
 from __future__ import annotations
@@ -15,16 +24,19 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     bump_attempts,
+    detect_base_branch,
     ensure_worktree,
+    parse_test,
     permissions_for,
     repo_command,
+    repo_dir,
     run_stage_agent,
     sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.pipeline_schema import WorkSettings
-from plan_approve_build.state import PipelineState
+from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
 
 def make_test_node(
@@ -33,6 +45,8 @@ def make_test_node(
     work: WorkSettings,
     *,
     next_is_gate: bool,
+    bounce_target: str,
+    max_rounds: int = MAX_ROUNDS,
 ) -> RunnableLambda:
     def test(state: PipelineState, config: dict) -> dict:
         thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
@@ -51,6 +65,24 @@ def make_test_node(
             services, "test", state, directory, state.get("branch", "")
         )
 
+        # The diff base: where the issue branch was CUT from (what the change
+        # touches) — the issue's explicit base (validated against origin, like
+        # review's target), else auto-detected (main/master).
+        test_client = services.client_for("test")
+        base = (state.get("base_branch") or "").strip()
+        if base:
+            code, _ = test_client.run_shell_command(
+                f"git rev-parse --verify --quiet origin/{base}", cwd=directory
+            )
+            if code != 0:
+                raise RuntimeError(
+                    f"base branch '{base}' not found on origin — check the "
+                    "issue's base branch selection"
+                )
+            base_ref = f"origin/{base}"
+        else:
+            base_ref = detect_base_branch(test_client, repo_dir(services, "test", state))
+
         # Boot command resolution: repo override (Settings) -> work.command
         # -> unset (the agent works it out from the repo).
         boot_command = repo_command(services, state, "test") or work.command
@@ -62,8 +94,13 @@ def make_test_node(
             work.prompt,
             prompts.TEST,
             issue=state.get("issue", ""),
+            plan=state.get("plan", ""),
+            implement_summary=state.get("implement_summary")
+            or "(no implement summary)",
             branch=state.get("branch", ""),
+            base=base_ref,
             command_section=command_section,
+            ci_evidence_section=_ci_evidence_section(state),
         )
         text, _outcome, sess = run_stage_agent(
             state,
@@ -78,14 +115,75 @@ def make_test_node(
             thread_id=thread_id,
         )
 
+        verdict, findings, _summary = parse_test(text)
+        attempts = bump_attempts(state, stage_id)
+        bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
+        capped = verdict == "fail" and bounce_attempts >= max_rounds
+
         status = "awaiting_gate" if next_is_gate else "running"
-        return {
+        if verdict == "pass":
+            return {
+                "test_status": "pass",
+                "test_findings": [],
+                "test_output": text,
+                "feedback": None,
+                "status": status,
+                "attempts": attempts,
+                **wt_updates,
+                **sess,
+                "timeline": [
+                    timeline_event(stage_id, {"status": status, "verdict": "pass"})
+                ],
+            }
+
+        if capped:
+            status = "escalated"
+        updates: dict = {
+            "test_status": "fail_capped" if capped else "fail",
+            "test_findings": findings,
             "test_output": text,
+            # The bounce package: the failed checks WITH their error codes —
+            # the implement stage fixes the code they name.
+            "feedback": "Testing failed:\n" + "\n".join(findings),
             "status": status,
-            "attempts": bump_attempts(state, stage_id),
+            "attempts": attempts,
             **wt_updates,
             **sess,
-            "timeline": [timeline_event(stage_id, {"status": status})],
+            "timeline": [
+                timeline_event(
+                    stage_id,
+                    {"status": status, "verdict": "fail", "findings": len(findings)},
+                )
+            ],
         }
+        if capped:
+            updates["escalation"] = {
+                "node": bounce_target,
+                "reason": "test_failed",
+                "count": len(findings),
+            }
+        return updates
 
     return work_node(stage_id, test, services, kind="test")
+
+
+def _ci_evidence_section(state: PipelineState) -> str:
+    """The verify stage's ACTUAL result as display-only context — what CI
+    already covered, so the tester probes the gap (integration + regression
+    against the booted system) instead of re-running it. Omitted when no CI
+    ran (a custom pipeline without a verify stage); the verify node owns the
+    CI verdict — nothing here judges or re-runs it."""
+    command = (state.get("verify_command") or "").strip()
+    output = (state.get("verify_output") or "").strip()
+    exit_code = state.get("verify_exit")
+    status = (state.get("verify_status") or "").strip()
+    if not (command or output or status):
+        return ""
+    result = f"exit {exit_code}" if exit_code is not None else (status or "unknown")
+    lines = [
+        "CI (already run by the verify stage):",
+        f"{command or 'unknown command'} — {result}",
+    ]
+    if output:
+        lines.append(output)
+    return "\n<ci_evidence>\n" + "\n".join(lines) + "\n</ci_evidence>\n"

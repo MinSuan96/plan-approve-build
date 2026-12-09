@@ -59,7 +59,7 @@ export interface PipelineConfig {
   name: string;
   stages: StageConfig[];
   /** Config-level cap on automatic retry rounds (verify red / review findings
-   * / merge conflicts). Unset = the built-in 3. */
+   * / test failures / merge conflicts). Unset = the built-in 3. */
   max_rounds?: number;
 }
 

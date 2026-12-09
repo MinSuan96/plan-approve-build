@@ -140,7 +140,7 @@ RESERVED_IDS = frozenset({"done", "escalated", "merge"})  # compiler-owned node 
 | --- | --- |
 | `name` | matches `^[a-z][a-z0-9_-]*$` (config names are entities, not versions) |
 | `stages` | non-empty list of `StageConfig`, executed in order |
-| `max_rounds` | optional int ≥ 1 — config-level cap on **automatic** retry rounds (verify red / review findings / merge conflicts); unset → `MAX_ROUNDS` (3) |
+| `max_rounds` | optional int ≥ 1 — config-level cap on **automatic** retry rounds (verify red / review findings / test failures / merge conflicts); unset → `MAX_ROUNDS` (3) |
 
 ### `StageConfig`
 
@@ -248,7 +248,7 @@ The routers:
 | `_release_gate_router` | the release gate | `merge` / `merge_and_deploy` → `merge`; `escalate` → `escalated`; reject → the reject target (the fix-and-reship loop). |
 | `_merge_router` | the merge node | `stage_error` → `escalated`; `merge_outcome == "merged"` → deploy stage (if the decision was `merge_and_deploy`) else `done`; `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage. |
 | `_pr_router` | the release pr stage | `stage_error` → `escalated`; otherwise → the gate. BOTH a fresh PR and a conflict resolution go back to the gate — a resolved conflict is **not** auto-merged; the release gate re-approves it. |
-| `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target. |
+| `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target; test: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target. |
 | `_escalation_router` | the `escalated` node | `cancel` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
 
 ### Targeting helpers
@@ -270,21 +270,21 @@ The routers:
 ### Round caps
 
 Automatic loops are bounded by `state.attempts` (per-stage execution counts):
-verify/review record `fail_capped` / `findings_capped` when
-`attempts[bounce_target] >= max_rounds`; the merge node records
-`conflict_capped` when `attempts[pr_stage_id] >= max_rounds`. All three
-escalate (reasons `verify_failed` / `review_findings` / `merge_conflict`).
-"Continue" from escalation resets `attempts` to `{}` — the cap that triggered
-the escalation gets a **fresh budget** and never re-fires on the retry's first
-bounce. Manual gate rejects are unlimited human decisions; `gate_attempts` is
-an informational per-gate tally only.
+verify/review/test record `fail_capped` / `findings_capped` / `fail_capped`
+when `attempts[bounce_target] >= max_rounds`; the merge node records
+`conflict_capped` when `attempts[pr_stage_id] >= max_rounds`. All four
+escalate (reasons `verify_failed` / `review_findings` / `test_failed` /
+`merge_conflict`). "Continue" from escalation resets `attempts` to `{}` — the
+cap that triggered the escalation gets a **fresh budget** and never re-fires
+on the retry's first bounce. Manual gate rejects are unlimited human
+decisions; `gate_attempts` is an informational per-gate tally only.
 
 ### The escalation decision point
 
 `nodes/escalation.py:make_escalation_node` interrupts with the escalation
 context (`{gate, previous}` for manual gate escalations; `{node, reason}` for
-automatic ones — reasons `verify_failed`, `review_findings`, `merge_conflict`,
-`stage_error`, `stopped`) and accepts:
+automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
+`merge_conflict`, `stage_error`, `stopped`) and accepts:
 
 - **`continue`** — retry the triggering node/gate with a fresh bounce budget;
   may carry `feedback`, written to `state.feedback` (and the `gate_note`
@@ -307,7 +307,7 @@ automatic ones — reasons `verify_failed`, `review_findings`, `merge_conflict`,
 | 4 | `verify` | verify | dev shell (`make test`) | red → `implement`, ≤ `max_rounds` |
 | 5 | `review` | review | dev agents (read-only) | findings → `implement`, ≤ `max_rounds` |
 | 6 | `gate2` | gate | — | reject → `implement`; offers **skip** (`test` is optional) |
-| 7 | `test` | test | testing agent | optional; skipped via gate2's skip → past gate3 → `pr` |
+| 7 | `test` | test | testing agent | optional; integration+regression against the booted system; fail → `implement`, ≤ `max_rounds`; skipped via gate2's skip → past gate3 → `pr` |
 | 8 | `gate3` | gate | — | reject → `implement` (nearest preceding implement) |
 | 9 | `pr` | pr | dev agent | creates the PR; conflict resolutions return here |
 | 10 | `gate4` | gate | — | **release**: `merge` / `merge_and_deploy` / reject → `implement` / escalate |
@@ -340,12 +340,14 @@ carries its own payload.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `plan` | `str` | plan-stage agent output |
-| `test_output` | `str` | how to reach the booted system |
+| `test_output` | `str` | test-stage report: verdict, checklist, evidence, teardown confirmation |
 | `verify_output` | `str` | latest CI output tail (the FULL output goes to a store side item, [§9](#9-store-layout)) |
 | `verify_command` | `str \| None` | the CI command that ran |
+| `verify_exit` | `int \| None` | the CI command's exit code — the test stage shows it as display-only `<ci_evidence>` (what CI already covered; it never re-runs CI) |
 | `implement_summary` | `str \| None` | the implement agent's final message (what changed) |
 | `review_summary` | `str \| None` | reviewers' summary prose |
 | `review_findings` | `list[str]` | aggregated findings (empty = clean) |
+| `test_findings` | `list[str]` | failed test checks (empty = pass); each line carries its error code / exit code — they ride `feedback` into implement when a failure bounces |
 | `pr_number`, `pr_url`, `pr_description` | `int?`, `str?`, `str?` | PR identity + its body as created on GitHub |
 | `deploy_output`, `deploy_command` | `str?` | deploy evidence |
 | `stage_history` | `dict[str, list[dict]]` | per-stage superseded outputs — a rerun archives the current output here the moment it starts (`{at, output}`, capped) |
@@ -359,6 +361,7 @@ carries its own payload.
 | `gate_note` | `str \| None` | the latest human gate-REJECT note on its own channel (see below) |
 | `verify_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
 | `review_status` | `str \| None` | `"clean"` / `"findings"` / `"findings_capped"` |
+| `test_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
 | `pr_outcome` | `str \| None` | `"created"` (→ gate) / `"resolved"` (→ merge node) |
 | `merge_outcome` | `str \| None` | `"merged"` / `"conflict"` / `"conflict_capped"` |
 | `conflict` | `str \| None` | merge-conflict context for pr retries |
@@ -488,10 +491,24 @@ worktree fails loudly (stage escalation) — never a silent merge.
   aggregated and tagged `[reviewer N]`. Clean → next; findings → bounce
   (capped → escalation, reason `review_findings`).
 - **test** (`test.py:make_test_node`) — an agent on the **testing** server in
-  its OWN worktree (`ensure_worktree(role="test")`): boots the system from
-  the branch (boot command resolved **repo override → `work.command` → the
-  agent's own judgement**), picks a free port, verifies it responds, reports
-  how to reach it (`test_output`). Edits denied by its ruleset.
+  its OWN worktree (`ensure_worktree(role="test")`): an **integration and
+  regression tester** — the unit CI already ran in verify, and its command +
+  exit code ride the prompt as display-only `<ci_evidence>` (never re-run).
+  It boots the system from the branch (boot command resolved **repo override
+  → `work.command` → the agent's own judgement**), picks a free port, derives
+  a checklist from the issue/plan + `git diff <base>...HEAD` (the issue's
+  explicit base, validated against origin, else auto-detected), and probes
+  the changed surfaces: end-to-end flows, side effects (DB/files/queues),
+  clean logs; browser flows via Playwright MCP when the testing server has
+  it. It answers with a verdict contract (`VERDICT: pass` / `VERDICT: fail` +
+  failed-check lines carrying their error codes — `parse_test`): pass → the
+  gate; fail → bounce to the implement stage with the failed checks as
+  `feedback`, capped → escalation (reason `test_failed`). A check that cannot
+  run (system unbootable, surface unobservable) is a FAILURE, never a silent
+  pass. Edits denied by its ruleset. The test environment is EPHEMERAL: the
+  agent tears down everything it booted before reporting (the report's
+  `## Teardown` section is the evidence) — nothing is left running on the
+  testing server; the gate reviews the report, not a live system.
 - **pr** (`pr.py:make_pr_node`) — the merge target resolves as
   `state.target_branch` → `work.base` → auto-detect (main/master), and is
   validated against origin before anything depends on it (a typo fails loudly
@@ -540,7 +557,7 @@ worktree fails loudly (stage escalation) — never a silent merge.
   compiler-internal `escalated` **node** is the interrupt-driven decision
   point (`nodes/escalation.py`, see [§4](#4-the-compiler--routing)).
 
-### The verdict contract (`parse_review`)
+### The verdict contracts (`parse_review` / `parse_test`)
 
 Reviewers must answer with a contract (the `REVIEW` template states it): a
 final message starting with exactly one `VERDICT: clean` /
@@ -552,6 +569,13 @@ findings as tagged `- ` lines after. `agents.py:parse_review` extracts
   the safe side: the loop bounces rather than shipping an unreviewed change.
 - Findings = the `- ` lines; summary = everything that is not a findings line
   (old contract-shaped answers simply yield an empty summary).
+
+The test stage answers with the same shape (`agents.py:parse_test`):
+`VERDICT: pass` / `VERDICT: fail`, then `## Checked` / `## Conclusion`, with
+the failed checks as tagged `- ` lines carrying their error codes after.
+Missing verdict → **fail** (the safe side: the loop bounces rather than
+shipping an untested change); the `- ` lines become `test_findings` and ride
+`feedback` into the implement stage.
 
 ### The session model (`run_stage_agent`)
 
@@ -652,7 +676,7 @@ Applied on top of the agent's own rules at session creation:
 | --- | --- |
 | `plan` | deny edit, deny shell, deny `.env` reads, deny questions |
 | `review` | deny edit, deny `.env` reads, deny questions (shell allowed — the reviewer runs `git diff` itself) |
-| `test` | deny edit, deny `.env` reads, deny questions (shell allowed — it boots things) |
+| `test` | deny edit, deny `.env` reads, deny questions (shell allowed — it boots and probes things) |
 | `implement`, `pr` | allow `.env` reads (sandbox worktree), deny questions |
 | `verify`, `deploy` | default policy (shell stages; no session) |
 
@@ -783,17 +807,18 @@ default, **variables)`: variables interpolate when the template contains them
 (unused variables are fine); an override with stray braces (e.g. a JSON
 example) that would crash `str.format` is used **verbatim** instead, so a
 misconfigured prompt degrades rather than fails the stage. Dropping a
-**contract** variable (e.g. `{branch}` or the verdict contract in review)
-changes what the agent sees — review answers without the verdict contract fail
-safe to "findings". `feedback_section` renders the feedback block when
+**contract** variable (e.g. `{branch}` or the verdict contract in review/test)
+changes what the agent sees — review answers without the verdict contract
+fail safe to "findings", test answers fail safe to "fail".
+`feedback_section` renders the feedback block when
 present (empty string otherwise). Injected content (issue, plan, feedback,
 evidence) is wrapped in XML tags (``<issue>``, ``<plan>``, ``<feedback>``, …)
 so markdown headings inside the content can't be confused with the prompt's
 own structure; the templates' own sections (``## Your task``) and output
 contracts (``## Reviewed`` / ``## Conclusion``) stay plain markdown. The
 review diff is NOT injected — the reviewer runs ``git diff`` itself. The
-`REVIEW` template also states the
-verdict contract ([§6](#6-stage-execution)); the pr stage's `work.prompt`
+`REVIEW` and `TEST` templates state the
+verdict contracts ([§6](#6-stage-execution)); the pr stage's `work.prompt`
 overrides the PR-BODY-DRAFTING prompt only — conflict resolution keeps the
 built-in `CONFLICT` template.
 
