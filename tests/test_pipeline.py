@@ -573,6 +573,29 @@ class FakeStore:
         return out[:limit]
 
 
+class AsyncGuardStore(FakeStore):
+    """Mimics AsyncPostgresStore's sync/async split: the SYNC api raises when
+    called from the event loop (langgraph's ``_check_loop`` guard), the async
+    api works. Code on the graph-factory path (main loop) must use ``asearch``
+    — a sync call here fails EVERY request that builds the graph (state reads
+    included), which is exactly the "state fetch failed: 500" regression."""
+
+    def search(self, namespace_prefix, limit=10, **_kwargs):
+        raise asyncio.InvalidStateError(
+            "Synchronous calls to AsyncPostgresStore detected in the main "
+            "event loop. Please use the asynchronous interface."
+        )
+
+    async def asearch(self, namespace_prefix, limit=10, **_kwargs):
+        prefix = tuple(namespace_prefix)
+        out = [
+            SimpleNamespace(key=key, value=value)
+            for (ns, key), value in self.items.items()
+            if ns[: len(prefix)] == prefix
+        ]
+        return out[:limit]
+
+
 def _runtime(store, access_context="threads.create_run"):
     # The real ServerRuntime always carries access_context; runs use
     # "threads.create_run" (pins written), state reads "threads.read" (no
@@ -716,6 +739,19 @@ def test_services_load_repo_commands():
     not_a_dict = FakeStore({(_ns(("pipeline", "repo_commands")), "demo"): "oops"})
     with pytest.raises(ValueError, match="demo"):
         asyncio.run(PipelineServices.from_store(not_a_dict, "anonymous"))
+
+
+def test_services_load_repo_commands_from_async_store():
+    """Regression ("state fetch failed: 500"): Aegra injects an
+    AsyncPostgresStore whose SYNC api raises in the event loop — the graph
+    factory runs there, so from_store must read repo_commands via ``asearch``
+    and never touch sync ``search`` (a sync call 500s every request that
+    builds the graph)."""
+    store = AsyncGuardStore(
+        {(_ns(("pipeline", "repo_commands")), "demo"): {"verify": "pytest -q"}}
+    )
+    services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
+    assert services.repo_commands["demo"].verify == "pytest -q"
 
 
 def test_verify_writes_full_output_side_item():
@@ -911,6 +947,18 @@ def _config_two():
 
 def test_factory_empty_store_uses_default():
     runtime = _runtime(FakeStore())
+    g = asyncio.run(graph({"configurable": {"thread_id": "a"}}, runtime))
+    assert {"plan", "gate1", "deploy", "merge", "done", "escalated"} <= set(g.nodes)
+
+
+def test_factory_state_read_with_async_guarded_store():
+    """The issue page's state fetch (threads.read -> graph factory ->
+    services): with an AsyncPostgresStore-shaped store the factory must not
+    touch the sync search api — that call 500'd every state read."""
+    store = AsyncGuardStore(
+        {(_ns(("pipeline", "repo_commands")), "demo"): {"verify": "pytest -q"}}
+    )
+    runtime = _runtime(store, access_context="threads.read")
     g = asyncio.run(graph({"configurable": {"thread_id": "a"}}, runtime))
     assert {"plan", "gate1", "deploy", "merge", "done", "escalated"} <= set(g.nodes)
 

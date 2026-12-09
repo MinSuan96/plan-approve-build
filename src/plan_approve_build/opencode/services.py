@@ -191,20 +191,32 @@ class PipelineServices:
             candidate = value.get("seconds") if isinstance(value, dict) else value
             if isinstance(candidate, int) and candidate >= 1:
                 default_shell_timeout = candidate
-        # Per-repo command overrides (one item per repo). A store double
-        # without ``search`` yields no overrides (the feature degrades to
-        # today's behavior); malformed ENTRIES still raise.
+        # Per-repo command overrides (one item per repo). The ASYNC interface
+        # comes first: Aegra injects an AsyncPostgresStore whose SYNC API
+        # raises InvalidStateError when called from the main event loop — and
+        # the graph factory runs there (every state read builds the graph, so
+        # a sync call here 500s the issue page). A store double without
+        # ``asearch`` falls back to sync ``search``; one without either yields
+        # no overrides (the feature degrades to today's behavior). Malformed
+        # ENTRIES still raise.
         repo_commands: dict[str, RepoCommands] = {}
+        ns = user_scoped(user_id, ("pipeline", "repo_commands"))
+        asearch = getattr(store, "asearch", None)
         search = getattr(store, "search", None)
-        if callable(search):
-            for item in search(user_scoped(user_id, ("pipeline", "repo_commands")), limit=200) or []:
-                key = getattr(item, "key", None)
-                if not key:
-                    continue
-                value = getattr(item, "value", None)
-                if not value:
-                    continue  # empty item = no overrides for this repo
-                repo_commands[str(key)] = RepoCommands.from_value(value, str(key))
+        if callable(asearch):
+            items = await asearch(ns, limit=200) or []
+        elif callable(search):
+            items = search(ns, limit=200) or []
+        else:
+            items = []
+        for item in items:
+            key = getattr(item, "key", None)
+            if not key:
+                continue
+            value = getattr(item, "value", None)
+            if not value:
+                continue  # empty item = no overrides for this repo
+            repo_commands[str(key)] = RepoCommands.from_value(value, str(key))
         return cls(
             registry=registry,
             github=github,
