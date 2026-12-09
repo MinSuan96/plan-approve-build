@@ -653,6 +653,13 @@ export default function SettingsPage() {
     new Set([...repoSelection, ...Object.keys(repoCommands)]),
   ).sort();
 
+  // Repos with at least one command override — the badge on the (collapsed by
+  // default) section summary: it tells you whether anything is configured
+  // without expanding the section.
+  const configuredCommandCount = Object.values(repoCommands).filter(
+    (f) => f.verify.trim() || f.test.trim() || f.deploy.trim(),
+  ).length;
+
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       <div>
@@ -891,106 +898,122 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* Section: per-repo testing/verification/deployment commands */}
+      {/* Section: per-repo testing/verification/deployment commands — collapsed
+          by default (native details/summary disclosure, the same interaction
+          as the issue page's node panels). The heading lives INSIDE the
+          summary (heading semantics kept; the summary carries the expanded
+          state natively) and shows a count badge, so the collapsed section
+          still tells you whether anything is configured. */}
       <section aria-labelledby="repo-commands-heading" className="space-y-3">
-        <h2
-          id="repo-commands-heading"
-          className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
-        >
-          <IconInfo size={13} />
-          Repo commands
-        </h2>
-        <p className="text-sm text-muted-foreground">
-          Different repos need different commands for testing, verification and
-          deployment. An override here <strong>beats</strong> the pipeline
-          config&apos;s <span className="font-mono">work.command</span> (set in
-          the node drawer on the Pipeline page) for that repo — resolution:
-          repo override → config command → built-in default. Overrides apply
-          across <em>every</em> config (they&apos;re repo-keyed, not
-          config-keyed) and are not pinned: an edit takes effect from the next
-          node run. Empty fields fall back; clearing all three deletes the
-          repo&apos;s item.
-        </p>
-        {commandRepos.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-border-strong bg-card/50 p-4">
+        <details className="rounded-lg border border-border bg-card">
+          <summary className="cursor-pointer px-4 py-3">
+            <h2
+              id="repo-commands-heading"
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
+            >
+              <IconInfo size={13} />
+              Repo commands
+            </h2>
+            {configuredCommandCount > 0 && (
+              <span className="ms-2 rounded-full border border-border-strong px-2 py-0.5 text-xs text-muted-foreground">
+                {configuredCommandCount} configured
+              </span>
+            )}
+          </summary>
+          <div className="space-y-3 border-t border-border px-4 py-3">
             <p className="text-sm text-muted-foreground">
-              No repos yet — curate the Issue picker repos above (or save an
-              override) to configure per-repo commands.
+              Different repos need different commands for testing, verification and
+              deployment. An override here <strong>beats</strong> the pipeline
+              config&apos;s <span className="font-mono">work.command</span> (set in
+              the node drawer on the Pipeline page) for that repo — resolution:
+              repo override → config command → built-in default. Overrides apply
+              across <em>every</em> config (they&apos;re repo-keyed, not
+              config-keyed) and are not pinned: an edit takes effect from the next
+              node run. Empty fields fall back; clearing all three deletes the
+              repo&apos;s item.
             </p>
-          </div>
-        ) : (
-          commandRepos.map((name) => {
-            const form = repoCommands[name] ?? EMPTY_REPO_COMMANDS;
-            const set = (patch: Partial<RepoCommandForm>) =>
-              setRepoCommands((rc) => ({
-                ...rc,
-                [name]: { ...(rc[name] ?? EMPTY_REPO_COMMANDS), ...patch },
-              }));
-            return (
-              <div
-                key={name}
-                className={`rounded-lg border p-4 ${
-                  form.verify || form.test || form.deploy
-                    ? "border-border bg-card"
-                    : "border-dashed border-border-strong bg-card/50"
-                }`}
-              >
-                <h3 className="mb-3 font-mono text-sm font-medium">{name}</h3>
-                <div className="grid gap-3">
-                  <Field
-                    label="CI command (verify)"
-                    htmlFor={`rc-${name}-verify`}
-                    hint="Empty = the pipeline config's command, then make test"
-                  >
-                    <TextInput
-                      id={`rc-${name}-verify`}
-                      value={form.verify}
-                      onChange={(v) => set({ verify: v })}
-                      placeholder="e.g. pytest -q"
-                      mono
-                    />
-                  </Field>
-                  <Field
-                    label="Boot command (test)"
-                    htmlFor={`rc-${name}-test`}
-                    hint="Empty = the pipeline config's command, then the agent works it out"
-                  >
-                    <TextInput
-                      id={`rc-${name}-test`}
-                      value={form.test}
-                      onChange={(v) => set({ test: v })}
-                      placeholder="e.g. npm run dev"
-                      mono
-                    />
-                  </Field>
-                  <Field
-                    label="Deploy command (deploy)"
-                    htmlFor={`rc-${name}-deploy`}
-                    hint="Empty = the pipeline config's command, then the built-in placeholder"
-                  >
-                    <TextInput
-                      id={`rc-${name}-deploy`}
-                      value={form.deploy}
-                      onChange={(v) => set({ deploy: v })}
-                      placeholder="e.g. make deploy"
-                      mono
-                    />
-                  </Field>
-                </div>
-                <div className="mt-3">
-                  <button
-                    type="button"
-                    onClick={() => void saveRepoCommands(name)}
-                    disabled={busy}
-                    className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
-                  >
-                    Save
-                  </button>
-                </div>
+            {commandRepos.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border-strong bg-card/50 p-4">
+                <p className="text-sm text-muted-foreground">
+                  No repos yet — curate the Issue picker repos above (or save an
+                  override) to configure per-repo commands.
+                </p>
               </div>
-            );
-          })
-        )}
+            ) : (
+              commandRepos.map((name) => {
+                const form = repoCommands[name] ?? EMPTY_REPO_COMMANDS;
+                const set = (patch: Partial<RepoCommandForm>) =>
+                  setRepoCommands((rc) => ({
+                    ...rc,
+                    [name]: { ...(rc[name] ?? EMPTY_REPO_COMMANDS), ...patch },
+                  }));
+                return (
+                  <div
+                    key={name}
+                    className={`rounded-lg border p-4 ${
+                      form.verify || form.test || form.deploy
+                        ? "border-border bg-card"
+                        : "border-dashed border-border-strong bg-card/50"
+                    }`}
+                  >
+                    <h3 className="mb-3 font-mono text-sm font-medium">{name}</h3>
+                    <div className="grid gap-3">
+                      <Field
+                        label="CI command (verify)"
+                        htmlFor={`rc-${name}-verify`}
+                        hint="Empty = the pipeline config's command, then make test"
+                      >
+                        <TextInput
+                          id={`rc-${name}-verify`}
+                          value={form.verify}
+                          onChange={(v) => set({ verify: v })}
+                          placeholder="e.g. pytest -q"
+                          mono
+                        />
+                      </Field>
+                      <Field
+                        label="Boot command (test)"
+                        htmlFor={`rc-${name}-test`}
+                        hint="Empty = the pipeline config's command, then the agent works it out"
+                      >
+                        <TextInput
+                          id={`rc-${name}-test`}
+                          value={form.test}
+                          onChange={(v) => set({ test: v })}
+                          placeholder="e.g. npm run dev"
+                          mono
+                        />
+                      </Field>
+                      <Field
+                        label="Deploy command (deploy)"
+                        htmlFor={`rc-${name}-deploy`}
+                        hint="Empty = the pipeline config's command, then the built-in placeholder"
+                      >
+                        <TextInput
+                          id={`rc-${name}-deploy`}
+                          value={form.deploy}
+                          onChange={(v) => set({ deploy: v })}
+                          placeholder="e.g. make deploy"
+                          mono
+                        />
+                      </Field>
+                    </div>
+                    <div className="mt-3">
+                      <button
+                        type="button"
+                        onClick={() => void saveRepoCommands(name)}
+                        disabled={busy}
+                        className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </details>
       </section>
 
       {/* Section: which models the gate/escalation cards offer */}
