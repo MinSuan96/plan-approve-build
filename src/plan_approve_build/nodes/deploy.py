@@ -13,6 +13,7 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes.agents import (
     effective_shell_timeout,
     ensure_checkout,
+    repo_command,
     store_full_output,
     tail,
     work_node,
@@ -37,7 +38,12 @@ def make_deploy_node(
         role = "test" if work.server == "testing" else "production"
         client = services.client_for(role)
 
-        command = work.command or DEPLOY_PLACEHOLDER
+        # Command resolution: repo override (Settings) -> work.command ->
+        # the placeholder. The resolved command is what the evidence
+        # (deploy_command + the store side item) shows.
+        command = (
+            repo_command(services, state, "deploy") or work.command or DEPLOY_PLACEHOLDER
+        )
         cwd = work.cwd or ensure_checkout(services, role, state)
         exit_code, output = client.run_shell_command(
             command,

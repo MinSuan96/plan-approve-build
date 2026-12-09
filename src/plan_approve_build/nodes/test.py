@@ -2,10 +2,10 @@
 
 The agent works in the issue's OWN worktree on the testing server (created by
 ``ensure_worktree(role="test")`` — fetched from origin, already on the issue
-branch), boots the system from it (``work.command`` or its own judgement),
-verifies it responds on a free port, and reports how to reach it. The report
-lands in ``test_output``; the gate after this stage is where the human tests
-it themselves. Smoke checks are a later phase.
+branch), boots the system from it (repo override (Settings) -> ``work.command``
+-> its own judgement), verifies it responds on a free port, and reports how to
+reach it. The report lands in ``test_output``; the gate after this stage is
+where the human tests it themselves. Smoke checks are a later phase.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     ensure_worktree,
     permissions_for,
+    repo_command,
     run_stage_agent,
     sync_worktree,
     work_node,
@@ -50,9 +51,12 @@ def make_test_node(
             services, "test", state, directory, state.get("branch", "")
         )
 
+        # Boot command resolution: repo override (Settings) -> work.command
+        # -> unset (the agent works it out from the repo).
+        boot_command = repo_command(services, state, "test") or work.command
         command_section = ""
-        if work.command:
-            command_section = f"\n<boot_command>\nRun: {work.command}\n</boot_command>\n"
+        if boot_command:
+            command_section = f"\n<boot_command>\nRun: {boot_command}\n</boot_command>\n"
 
         prompt = prompts.render(
             work.prompt,
