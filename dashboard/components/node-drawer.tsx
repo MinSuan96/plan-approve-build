@@ -20,6 +20,10 @@ interface NodeDrawerProps {
   models: ModelOption[];
   /** Stage ids BEFORE this one — the valid reject targets for a gate. */
   precedingIds: string[];
+  /** Structure-locked config (the base pipeline): id / kind / optional /
+   * release / reject-target are fixed — everything that tunes how a stage
+   * RUNS (work settings, note_required, round cap) stays editable. */
+  lockStructure?: boolean;
   onSave: (stage: StageConfig) => void;
   onClose: () => void;
 }
@@ -34,7 +38,14 @@ function numField(value: string): number | undefined {
  * Built on native <dialog> (top layer, Esc, focus containment/return,
  * ::backdrop) — same pattern as ConfirmDialog.
  */
-export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: NodeDrawerProps) {
+export function NodeDrawer({
+  stage,
+  models,
+  precedingIds,
+  lockStructure = false,
+  onSave,
+  onClose,
+}: NodeDrawerProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useRef(`node-drawer-title-${Math.random().toString(36).slice(2)}`);
 
@@ -149,8 +160,9 @@ export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: Nod
                 type="text"
                 value={id}
                 onChange={(e) => setId(e.target.value)}
+                disabled={lockStructure}
                 spellCheck={false}
-                className={`${inputCls} font-mono`}
+                className={`${inputCls} font-mono disabled:opacity-60`}
               />
             </div>
             <div>
@@ -161,7 +173,8 @@ export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: Nod
                 id="nd-kind"
                 value={kind}
                 onChange={(e) => setKind(e.target.value as StageKind)}
-                className={inputCls}
+                disabled={lockStructure}
+                className={`${inputCls} disabled:opacity-60`}
               >
                 {STAGE_KINDS.map((k) => (
                   <option key={k} value={k}>
@@ -171,6 +184,13 @@ export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: Nod
               </select>
             </div>
           </div>
+
+          {lockStructure && (
+            <p className="text-xs text-muted-foreground/80">
+              Part of the base topology — duplicate the config to change it. Work
+              settings (model, prompt, timeout, command…) stay editable.
+            </p>
+          )}
 
           {/* Agent stages: model / prompt / timeout (+ kind extras) */}
           {AGENT_KINDS.includes(kind) && (
@@ -367,6 +387,7 @@ export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: Nod
                 type="checkbox"
                 checked={optional}
                 onChange={(e) => setOptional(e.target.checked)}
+                disabled={lockStructure}
               />
               Optional — the gate before it can skip this stage
             </label>
@@ -380,6 +401,7 @@ export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: Nod
                   type="checkbox"
                   checked={release}
                   onChange={(e) => setRelease(e.target.checked)}
+                  disabled={lockStructure}
                 />
                 Release gate (merge / merge &amp; deploy actions)
               </label>
@@ -413,7 +435,8 @@ export function NodeDrawer({ stage, models, precedingIds, onSave, onClose }: Nod
                   id="nd-reject-target"
                   value={rejectTarget}
                   onChange={(e) => setRejectTarget(e.target.value)}
-                  className={inputCls}
+                  disabled={lockStructure}
+                  className={`${inputCls} disabled:opacity-60`}
                 >
                   <option value="">auto (nearest preceding implement)</option>
                   {precedingIds.map((sid) => (

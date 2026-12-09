@@ -35,6 +35,12 @@ interface ThreadState {
     branch?: string;
     status?: string;
     round?: number;
+    /** Per-stage completed-run counts (stage id -> runs); the in-flight run
+     * is ``attempts + 1`` (committed when the node finishes). */
+    attempts?: Record<string, number>;
+    /** Set when a work node fails hard ({node, error}); cleared by the next
+     * successful work-node run — drives the node's red "failed" highlight. */
+    stage_error?: { node?: string; error?: string } | null;
     gate?: { action: string; note: string | null } | null;
     feedback?: string | null;
     /** Merge-conflict context (set while the pr stage resolves a conflict;
@@ -111,10 +117,12 @@ export default function ThreadDetailPage() {
   const [deleting, setDeleting] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const actingRef = useRef(false);
-  // One-time auto-maximize: the timeline event keys (`node:index`) whose panel
-  // was already auto-opened, tagged with the thread they belong to (a thread
-  // switch re-seeds instead of treating the new thread's events as seen).
-  const autoOpenedRef = useRef<{ thread: string; keys: Set<string> } | null>(null);
+  // One-time auto-maximize: the id of the node whose panel was already
+  // auto-opened for its CURRENT run, tagged with the thread it belongs to (a
+  // thread switch re-seeds instead of treating the incoming thread's run as
+  // seen). Reset to null when nothing is running, so the same node maximizes
+  // again on each of its later runs.
+  const autoOpenedRunRef = useRef<{ thread: string; id: string | null } | null>(null);
   // The thread the CURRENT `state` was fetched for — on a switch, `state` still
   // holds the previous thread's data for a moment while `threadId` is already
   // the new one; the auto-maximize effect only acts when these match, so it
@@ -509,40 +517,37 @@ export default function ThreadDetailPage() {
     }
   }, [interrupt?.id, pendingGateId, pendingSubjectId, escalationId, stages]);
 
-  // One-time auto-maximize: when a WORK node FINISHES — a new timeline event
-  // for it appears while the page is open — its panel opens exactly once; the
-  // user can minimize it afterwards, and it re-opens only on that node's NEXT
-  // completion. The first state load (and a thread switch) SEEDS all existing
-  // events without opening them, so visiting a thread never mass-expands
-  // history. Gates/escalations keep the interrupt-driven behavior above.
+  // Auto-maximize a node WHEN IT STARTS RUNNING: the running node's panel
+  // opens exactly once per run; the user can minimize it mid-run and it
+  // re-opens only on that node's NEXT run. First load (and a thread switch)
+  // opens the node if one is already running — visiting a live thread shows
+  // the running node, not a mass-expand of history. Gates/escalations keep
+  // the interrupt-driven behavior above.
   useEffect(() => {
     if (!state) return; // wait for the first load
     // Skip while `state` is stale (a thread switch happened but the new state
-    // hasn't been fetched yet) — seeding then would tag the OUTGOING thread's
-    // timeline keys under the incoming thread and suppress its first opens.
+    // hasn't been fetched yet) — seeding then would record the OUTGOING
+    // thread's run under the incoming thread and suppress its first open.
     if (stateThreadRef.current !== threadId) return;
-    const timeline = state.values.timeline ?? [];
-    if (autoOpenedRef.current === null || autoOpenedRef.current.thread !== threadId) {
-      autoOpenedRef.current = {
-        thread: threadId,
-        keys: new Set(timeline.map((ev, i) => `${ev.node}:${i}`)),
-      };
+    if (autoOpenedRunRef.current === null || autoOpenedRunRef.current.thread !== threadId) {
+      autoOpenedRunRef.current = { thread: threadId, id: null };
+    }
+    // Nothing running (gate pause / run end): forget the last run so the next
+    // run of any node — including the same one — opens its panel again.
+    if (!runningId) {
+      autoOpenedRunRef.current.id = null;
       return;
     }
-    const opened = autoOpenedRef.current.keys;
-    timeline.forEach((ev, i) => {
-      const key = `${ev.node}:${i}`;
-      if (opened.has(key)) return;
-      // Resolve the stage kind; while the stages haven't loaded yet, leave the
-      // event unmarked so a later poll handles it.
-      const kind = stageList.find((s) => s.id === ev.node)?.kind;
-      if (!kind) return;
-      opened.add(key);
-      if (!WORK_STAGE_KINDS.has(kind)) return;
-      const el = document.getElementById(`panel-${ev.node}`) as HTMLDetailsElement | null;
-      if (el) el.open = true;
-    });
-  }, [state, stages, threadId, stageList]);
+    if (autoOpenedRunRef.current.id === runningId) return;
+    // Resolve the stage kind; while the stages haven't loaded yet, leave the
+    // run unmarked so a later poll handles it.
+    const kind = stageList.find((s) => s.id === runningId)?.kind;
+    if (!kind) return;
+    autoOpenedRunRef.current.id = runningId;
+    if (!WORK_STAGE_KINDS.has(kind)) return;
+    const el = document.getElementById(`panel-${runningId}`) as HTMLDetailsElement | null;
+    if (el) el.open = true;
+  }, [state, stages, threadId, runningId, stageList]);
 
   if (!state && !error) {
     return (
@@ -736,12 +741,24 @@ export default function ThreadDetailPage() {
         const liveOutput = outputField
           ? ((values as Record<string, unknown>)[outputField] as string | undefined)
           : undefined;
+        // A rerun is in flight and the old output is STILL the live field (the
+        // server archives it only when the node RETURNS): collapse it while
+        // the node runs instead of showing it as current output.
+        const staleOutput = isRunning && (liveOutput ?? "").trim() !== "";
+        // Failed hard (the server sets stage_error; it clears on the next
+        // successful work-node run) and not running again: red until then.
+        const isFailed = values.stage_error?.node === stage.id && !isRunning;
+        // Completed runs of this stage (the in-flight run is attempts + 1 —
+        // the count commits when the node finishes).
+        const stageAttempts = values.attempts?.[stage.id] ?? 0;
         const border =
           pending || isSubject || isEscalationSource
             ? "border-warning/60"
             : isRunning
               ? "border-accent"
-              : "border-border";
+              : isFailed
+                ? "border-danger"
+                : "border-border";
         return (
           <details
             key={stage.id}
@@ -767,14 +784,31 @@ export default function ThreadDetailPage() {
                   escalation source
                 </span>
               )}
-              {isRunning && (
+              {isFailed && (
+                <span
+                  className="ms-2 text-xs font-medium text-danger"
+                  title={values.stage_error?.error ?? undefined}
+                >
+                  failed
+                </span>
+              )}
+              {isRunning ? (
                 <span className="ms-2 inline-flex items-center gap-1.5 text-xs font-medium text-accent">
                   <span
                     className="inline-block size-1.5 animate-pulse rounded-full bg-accent"
                     aria-hidden="true"
                   />
-                  running…
+                  round {stageAttempts + 1} running…
                 </span>
+              ) : (
+                stageAttempts > 0 && (
+                  <span
+                    className="ms-2 text-xs text-muted-foreground"
+                    title="Completed runs of this node"
+                  >
+                    round {stageAttempts}
+                  </span>
+                )
               )}
             </summary>
             <div className="mt-2">
@@ -784,193 +818,220 @@ export default function ThreadDetailPage() {
               {AGENT_STAGE_KINDS.has(stage.kind) && (
                 <StageSessionLinks stageId={stage.id} data={sessionData} />
               )}
-              {stage.kind === "plan" &&
-                (values.plan ? (
-                  <Markdown content={values.plan} />
-                ) : (
-                  <StageEmpty message="(no plan yet)" hasPrev={hasPrevRuns} />
-                ))}
-              {stage.kind === "implement" &&
-                (values.implement_summary || values.branch ? (
-                  <div className="space-y-2">
-                    {values.branch && (
-                      <div className="space-y-1">
-                        <p className="text-sm">
-                          Branch:{" "}
-                          <span className="font-mono text-xs text-foreground">{values.branch}</span>
-                        </p>
-                        {ghOwner && repoBasename(values.repo) && (
-                          <p className="text-xs">
-                            <a
-                              href={`https://github.com/${ghOwner}/${repoBasename(values.repo)}/commits/${encodeURIComponent(values.branch)}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="text-accent underline"
-                            >
-                              View commits on GitHub ↗
-                            </a>
-                          </p>
+              {isFailed && values.stage_error?.error && (
+                <p role="alert" className="mb-2 text-xs text-danger">
+                  {values.stage_error.error}
+                </p>
+              )}
+              {/* The node is rerunning and its OLD output is still the live
+                  field (the server archives it only when the node RETURNS):
+                  collapse it as "previous run output" instead of passing the
+                  stale output off as current. */}
+              {staleOutput ? (
+                <div className="space-y-2">
+                  <p className="text-sm text-muted-foreground">
+                    (running — previous output collapsed below)
+                  </p>
+                  <details className="rounded border border-border bg-muted/40 px-3 py-2">
+                    <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+                      Previous run output
+                    </summary>
+                    <div className="mt-2">
+                      <Markdown content={liveOutput ?? ""} />
+                    </div>
+                  </details>
+                </div>
+              ) : (
+                <>
+                  {stage.kind === "plan" &&
+                    (values.plan ? (
+                      <Markdown content={values.plan} />
+                    ) : (
+                      <StageEmpty message="(no plan yet)" hasPrev={hasPrevRuns} />
+                    ))}
+                  {stage.kind === "implement" &&
+                    (values.implement_summary || values.branch ? (
+                      <div className="space-y-2">
+                        {values.branch && (
+                          <div className="space-y-1">
+                            <p className="text-sm">
+                              Branch:{" "}
+                              <span className="font-mono text-xs text-foreground">{values.branch}</span>
+                            </p>
+                            {ghOwner && repoBasename(values.repo) && (
+                              <p className="text-xs">
+                                <a
+                                  href={`https://github.com/${ghOwner}/${repoBasename(values.repo)}/commits/${encodeURIComponent(values.branch)}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-accent underline"
+                                >
+                                  View commits on GitHub ↗
+                                </a>
+                              </p>
+                            )}
+                          </div>
+                        )}
+                        {values.implement_summary ? (
+                          <Markdown content={values.implement_summary} />
+                        ) : (
+                          <StageEmpty message="(no summary yet)" hasPrev={hasPrevRuns} />
                         )}
                       </div>
-                    )}
-                    {values.implement_summary ? (
-                      <Markdown content={values.implement_summary} />
                     ) : (
-                      <StageEmpty message="(no summary yet)" hasPrev={hasPrevRuns} />
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted-foreground">(not started)</p>
-                ))}
-              {stage.kind === "verify" &&
-                (values.verify_output ? (
-                  <div className="space-y-1">
-                    {values.verify_command && (
-                      <p className="font-mono text-xs" title="Command this stage ran">
-                        $ {values.verify_command}
-                      </p>
-                    )}
-                    <p className="text-xs text-muted-foreground">
-                      Latest CI output
-                      {(values.verify_output ?? "").startsWith("…")
-                        ? " (truncated — last 20,000 chars)"
-                        : ""}
-                      :
-                    </p>
-                    <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
-                      {values.verify_output}
-                    </pre>
-                    <FullOutputSection threadId={threadId} stageId={stage.id} />
-                  </div>
-                ) : (
-                  <StageEmpty message="(no CI run yet)" hasPrev={hasPrevRuns} />
-                ))}
-              {stage.kind === "review" &&
-                (values.review_findings == null ? (
-                  <StageEmpty message="(not reviewed yet)" hasPrev={hasPrevRuns} />
-                ) : (
-                  <div className="space-y-2">
-                    {values.review_summary && (
-                      <Markdown content={values.review_summary} />
-                    )}
-                    {values.review_findings.length === 0 ? (
-                      <p className="text-sm text-success">Clean review — no findings.</p>
-                    ) : (
+                      <p className="text-sm text-muted-foreground">(not started)</p>
+                    ))}
+                  {stage.kind === "verify" &&
+                    (values.verify_output ? (
                       <div className="space-y-1">
-                        <p className="text-xs font-semibold text-muted-foreground">
-                          Findings ({values.review_findings.length})
+                        {values.verify_command && (
+                          <p className="font-mono text-xs" title="Command this stage ran">
+                            $ {values.verify_command}
+                          </p>
+                        )}
+                        <p className="text-xs text-muted-foreground">
+                          Latest CI output
+                          {(values.verify_output ?? "").startsWith("…")
+                            ? " (truncated — last 20,000 chars)"
+                            : ""}
+                          :
                         </p>
-                        <ul className="space-y-1">
-                          {values.review_findings.map((finding, i) => (
-                            <li key={i} className="text-sm text-muted-foreground">
-                              • {finding}
-                            </li>
-                          ))}
-                        </ul>
+                        <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
+                          {values.verify_output}
+                        </pre>
+                        <FullOutputSection threadId={threadId} stageId={stage.id} />
                       </div>
-                    )}
-                  </div>
-                ))}
-              {stage.kind === "test" &&
-                (values.test_output ? (
-                  <Markdown content={values.test_output} />
-                ) : (
-                  <StageEmpty message="(no output yet)" hasPrev={hasPrevRuns} />
-                ))}
-              {stage.kind === "pr" &&
-                (values.pr_url ? (
-                  <div className="space-y-2">
-                    {values.conflict && (
-                      <div className="flex items-start gap-2 rounded border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
-                        <IconAlertTriangle size={16} className="mt-0.5 shrink-0" />
-                        <span>
-                          Merge conflict — this branch is merging the base and
-                          resolving the conflict; the release gate re-approves it
-                          before the merge retries.
-                        </span>
-                      </div>
-                    )}
-                    {values.branch && (
-                      <p className="text-sm">
-                        Branch:{" "}
-                        <span className="font-mono text-xs text-foreground">
-                          {values.branch}
-                        </span>
-                      </p>
-                    )}
-                    <p className="text-xs">
-                      <a
-                        href={values.pr_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-accent underline"
-                      >
-                        View PR on GitHub ↗
-                      </a>
-                    </p>
-                    {values.pr_description && (
-                      <div className="border-t border-border pt-2">
-                        <Markdown content={values.pr_description} />
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted-foreground">(no PR yet)</p>
-                ))}
-              {stage.kind === "deploy" &&
-                (values.deploy_output ? (
-                  <div className="space-y-1">
-                    {values.deploy_command && (
-                      <p className="font-mono text-xs" title="Command this stage ran">
-                        $ {values.deploy_command}
-                      </p>
-                    )}
-                    <p className="text-xs text-muted-foreground">
-                      Deploy output
-                      {(values.deploy_output ?? "").startsWith("…")
-                        ? " (truncated — last 20,000 chars)"
-                        : ""}
-                      :
-                    </p>
-                    <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
-                      {values.deploy_output}
-                    </pre>
-                    <FullOutputSection threadId={threadId} stageId={stage.id} />
-                  </div>
-                ) : (
-                  <StageEmpty message="(not deployed yet)" hasPrev={hasPrevRuns} />
-                ))}
-              {stage.kind === "gate" &&
-                (pending && interrupt ? (
-                  <GateCard
-                    interruptId={interrupt.id}
-                    payload={
-                      interrupt.value as {
-                        kind?: string;
-                        round?: number;
-                        release?: boolean;
-                        skip?: string;
-                      }
-                    }
-                    currentModel={currentModel ?? undefined}
-                    onDecide={decide}
-                  />
-                ) : gateDecision ? (
-                  <p className="text-sm">
-                    decision:{" "}
-                    {gateDecision.action === "skip" ? (
-                      <>
-                        <strong>approve</strong> and skip{" "}
-                        <strong>{skippedStage ?? "the optional stage"}</strong>
-                      </>
                     ) : (
-                      <strong>{gateDecision.action}</strong>
-                    )}
-                    {gateDecision.note ? ` — “${gateDecision.note}”` : ""}
-                  </p>
-                ) : (
-                  <p className="text-sm text-muted-foreground">(no decision yet)</p>
-                ))}
+                      <StageEmpty message="(no CI run yet)" hasPrev={hasPrevRuns} />
+                    ))}
+                  {stage.kind === "review" &&
+                    (values.review_findings == null ? (
+                      <StageEmpty message="(not reviewed yet)" hasPrev={hasPrevRuns} />
+                    ) : (
+                      <div className="space-y-2">
+                        {values.review_summary && (
+                          <Markdown content={values.review_summary} />
+                        )}
+                        {values.review_findings.length === 0 ? (
+                          <p className="text-sm text-success">Clean review — no findings.</p>
+                        ) : (
+                          <div className="space-y-1">
+                            <p className="text-xs font-semibold text-muted-foreground">
+                              Findings ({values.review_findings.length})
+                            </p>
+                            <ul className="space-y-1">
+                              {values.review_findings.map((finding, i) => (
+                                <li key={i} className="text-sm text-muted-foreground">
+                                  • {finding}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  {stage.kind === "test" &&
+                    (values.test_output ? (
+                      <Markdown content={values.test_output} />
+                    ) : (
+                      <StageEmpty message="(no output yet)" hasPrev={hasPrevRuns} />
+                    ))}
+                  {stage.kind === "pr" &&
+                    (values.pr_url ? (
+                      <div className="space-y-2">
+                        {values.conflict && (
+                          <div className="flex items-start gap-2 rounded border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
+                            <IconAlertTriangle size={16} className="mt-0.5 shrink-0" />
+                            <span>
+                              Merge conflict — this branch is merging the base and
+                              resolving the conflict; the release gate re-approves it
+                              before the merge retries.
+                            </span>
+                          </div>
+                        )}
+                        {values.branch && (
+                          <p className="text-sm">
+                            Branch:{" "}
+                            <span className="font-mono text-xs text-foreground">
+                              {values.branch}
+                            </span>
+                          </p>
+                        )}
+                        <p className="text-xs">
+                          <a
+                            href={values.pr_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-accent underline"
+                          >
+                            View PR on GitHub ↗
+                          </a>
+                        </p>
+                        {values.pr_description && (
+                          <div className="border-t border-border pt-2">
+                            <Markdown content={values.pr_description} />
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">(no PR yet)</p>
+                    ))}
+                  {stage.kind === "deploy" &&
+                    (values.deploy_output ? (
+                      <div className="space-y-1">
+                        {values.deploy_command && (
+                          <p className="font-mono text-xs" title="Command this stage ran">
+                            $ {values.deploy_command}
+                          </p>
+                        )}
+                        <p className="text-xs text-muted-foreground">
+                          Deploy output
+                          {(values.deploy_output ?? "").startsWith("…")
+                            ? " (truncated — last 20,000 chars)"
+                            : ""}
+                          :
+                        </p>
+                        <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
+                          {values.deploy_output}
+                        </pre>
+                        <FullOutputSection threadId={threadId} stageId={stage.id} />
+                      </div>
+                    ) : (
+                      <StageEmpty message="(not deployed yet)" hasPrev={hasPrevRuns} />
+                    ))}
+                  {stage.kind === "gate" &&
+                    (pending && interrupt ? (
+                      <GateCard
+                        interruptId={interrupt.id}
+                        payload={
+                          interrupt.value as {
+                            kind?: string;
+                            round?: number;
+                            release?: boolean;
+                            skip?: string;
+                          }
+                        }
+                        currentModel={currentModel ?? undefined}
+                        onDecide={decide}
+                      />
+                    ) : gateDecision ? (
+                      <p className="text-sm">
+                        decision:{" "}
+                        {gateDecision.action === "skip" ? (
+                          <>
+                            <strong>approve</strong> and skip{" "}
+                            <strong>{skippedStage ?? "the optional stage"}</strong>
+                          </>
+                        ) : (
+                          <strong>{gateDecision.action}</strong>
+                        )}
+                        {gateDecision.note ? ` — “${gateDecision.note}”` : ""}
+                      </p>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">(no decision yet)</p>
+                    ))}
+                </>
+              )}
               {/* Previous runs (collapsed) — a rerun archives the OLD output
                   here instead of losing it; the live field above is the
                   current run. A trailing entry duplicating the live output

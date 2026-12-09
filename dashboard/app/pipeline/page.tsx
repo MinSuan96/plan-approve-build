@@ -580,7 +580,7 @@ export default function PipelinePage() {
       toast({
         variant: "success",
         title: `Duplicated as "${copyName}"`,
-        description: "The copy is fully editable; the baseline stays read-only.",
+        description: "The copy is fully editable; the base topology stays fixed.",
       });
       await load(copyName);
     } catch (e) {
@@ -598,7 +598,8 @@ export default function PipelinePage() {
       toast({
         variant: "success",
         title: "Seeded the store",
-        description: 'Built-in pipeline saved as the read-only "base" config.',
+        description:
+          "Built-in pipeline saved as the base config — topology fixed, node settings editable.",
       });
       await load("base");
     } catch (e) {
@@ -622,11 +623,13 @@ export default function PipelinePage() {
 
   const isEditingDefault = editingName !== null && editingName === defaultName;
   const canDeleteEditing = editingName !== null && !isEditingDefault;
-  // The config named "base" IS the README pipeline: a read-only baseline
-  // (view-only; duplicate to customize). Deletion was already guarded.
+  // The config named "base" IS the README pipeline: its TOPOLOGY is fixed
+  // (no reorder/add/remove; the drawer's structure fields are locked) but
+  // node settings are editable — duplicate it for full control. Deletion was
+  // already guarded.
   const readOnly = editingName === "base";
   const drawerStage =
-    drawerIndex != null && draft && !readOnly ? draft.stages[drawerIndex] ?? null : null;
+    drawerIndex != null && draft ? draft.stages[drawerIndex] ?? null : null;
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -726,7 +729,7 @@ export default function PipelinePage() {
                   }`}
                   title={
                     name === "base"
-                      ? "base — read-only README baseline"
+                      ? "base — fixed topology, editable node settings"
                       : isDefault
                         ? "default config — followed by new issues"
                         : `Edit ${name}`
@@ -780,7 +783,8 @@ export default function PipelinePage() {
                   Edit JSON
                 </button>
               </div>
-              {/* Config-level loop cap */}
+              {/* Config-level loop cap — editable even on base (it tunes
+                  behavior, not topology). */}
               <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 Loop cap
                 <input
@@ -789,9 +793,8 @@ export default function PipelinePage() {
                   value={draft.max_rounds ?? ""}
                   onChange={(e) => onMaxRoundsChange(e.target.value)}
                   placeholder="3"
-                  disabled={readOnly}
                   title="Automatic retry rounds (verify red / review findings / merge conflicts) before escalation. Empty = 3."
-                  className="w-14 rounded border border-border-strong bg-background px-1.5 py-1 text-xs focus:border-accent focus:outline-none disabled:opacity-60"
+                  className="w-14 rounded border border-border-strong bg-background px-1.5 py-1 text-xs focus:border-accent focus:outline-none"
                 />
               </label>
             </div>
@@ -844,62 +847,61 @@ export default function PipelinePage() {
             </p>
           )}
 
-          {/* Actions */}
+          {/* Actions — base keeps topology-locked, but node settings and the
+              loop cap are editable, so it gets Validate + Save too. */}
           <div className="flex flex-wrap items-center justify-end gap-2">
-            {readOnly ? (
-              <>
-                <span className="text-xs text-muted-foreground">
-                  Read-only baseline — the README pipeline. Duplicate it to customize.
-                </span>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void duplicateConfig("base")}
-                  className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
-                >
-                  Duplicate
-                </button>
-              </>
-            ) : (
-              <>
-                {editingName !== null && !isEditingDefault && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void setDefault(editingName)}
-                    className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
-                  >
-                    Set as default
-                  </button>
-                )}
-                {canDeleteEditing && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void openDeleteDialog(editingName)}
-                    className="rounded border border-danger/50 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-60"
-                  >
-                    Delete
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={validateDraft}
-                  className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
-                >
-                  Validate
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void save()}
-                  disabled={busy}
-                  className="flex items-center gap-1.5 rounded bg-accent px-2.5 py-1 text-xs font-medium text-accent-foreground disabled:opacity-60"
-                >
-                  {busy && <Spinner label="Saving" size="0.75rem" />}
-                  {busy ? "Saving…" : editingName !== null ? "Save" : "Create config"}
-                </button>
-              </>
+            {readOnly && (
+              <span className="me-auto text-xs text-muted-foreground">
+                Base topology is fixed — node settings are editable. Duplicate for full
+                control.
+              </span>
             )}
+            {!readOnly && editingName !== null && !isEditingDefault && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void setDefault(editingName)}
+                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+              >
+                Set as default
+              </button>
+            )}
+            {!readOnly && canDeleteEditing && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void openDeleteDialog(editingName)}
+                className="rounded border border-danger/50 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-60"
+              >
+                Delete
+              </button>
+            )}
+            {readOnly && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void duplicateConfig("base")}
+                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+              >
+                Duplicate
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={validateDraft}
+              className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+            >
+              Validate
+            </button>
+            <button
+              type="button"
+              onClick={() => void save()}
+              disabled={busy}
+              className="flex items-center gap-1.5 rounded bg-accent px-2.5 py-1 text-xs font-medium text-accent-foreground disabled:opacity-60"
+            >
+              {busy && <Spinner label="Saving" size="0.75rem" />}
+              {busy ? "Saving…" : editingName !== null ? "Save" : "Create config"}
+            </button>
           </div>
         </section>
       )}
@@ -910,6 +912,7 @@ export default function PipelinePage() {
           key={drawerIndex}
           stage={drawerStage}
           models={models}
+          lockStructure={readOnly}
           precedingIds={
             drawerIndex != null && draft
               ? draft.stages.slice(0, drawerIndex).map((s) => s.id)
