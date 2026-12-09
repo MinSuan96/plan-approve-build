@@ -1,8 +1,9 @@
 """IMPLEMENT stage — the agent implements the approved plan in the worktree.
 
 Resumes its own session on retries (gate rejects, CI-red bounces, review
-findings) with the feedback appended. The agent commits and pushes; it never
-opens a PR (that's the pr stage).
+findings) with a short continuation prompt carrying the feedback — the full
+brief is already in the session, never re-injected. The agent commits; PAB
+pushes — the agent never opens a PR (that's the pr stage).
 """
 
 from __future__ import annotations
@@ -59,12 +60,19 @@ def make_implement_node(
                 state.get("feedback"), "feedback to address"
             ),
         )
+        # A retry RESUMES the session (it already carries the brief) — only
+        # the feedback is new. A (re)created session still gets the full prompt.
+        retry_prompt = prompts.continue_prompt(
+            "your implementation was sent back",
+            prompts.feedback_section(state.get("feedback"), "feedback to address"),
+        )
         text, _outcome, sess = run_stage_agent(
             state,
             services,
             role="dev",
             stage_id=stage_id,
             prompt=prompt,
+            retry_prompt=retry_prompt,
             model=work.model,
             directory=worktree,
             permissions=permissions_for("implement"),

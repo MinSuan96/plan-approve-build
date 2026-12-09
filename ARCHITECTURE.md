@@ -584,9 +584,13 @@ shipping an untested change); the `- ` lines become `test_findings` and ride
 - **Round 1 creates a fresh session** (keyed by `session_key or stage_id`;
   review uses `<stage>:<reviewer>` per parallel reviewer) with title,
   directory, model, permissions, and metadata `{pipeline_stage, thread_id}`.
-- **Retries resume the SAME session** — the agent remembers what it already
-  did; the feedback/error/findings arrive as a new prompt (README: "retries
-  resume the old session").
+- **Retries resume the SAME session with a `CONTINUE` continuation** — the
+  agent remembers what it already did, so it is NOT re-briefed: the retry
+  prompt carries only what is new (the reason + the feedback / human gate
+  note / previous failed checks). A **(re)created session always gets the
+  FULL template** — a fresh run, or a model change that recreated it, would
+  otherwise be contextless. `run_stage_agent` owns that choice via its
+  `retry_prompt` argument (README: "retries resume the old session").
 - **Model change recreates the session**: OpenCode pins a session's model at
   creation and ignores patches, so before resuming, `_session_model_matches`
   compares the resolved model against the session's pinned model — a mismatch
@@ -801,12 +805,17 @@ computation settles (≤ 60s; `"unknown"` past that).
 ### Prompts (`nodes/prompts.py`)
 
 Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `TEST`, `PR`,
-`CONFLICT`, `DEPLOY_PLACEHOLDER`) — prompts are part of the engine, not the
-topology. `work.prompt` overrides a stage's template via `render(override,
-default, **variables)`: variables interpolate when the template contains them
-(unused variables are fine); an override with stray braces (e.g. a JSON
-example) that would crash `str.format` is used **verbatim** instead, so a
-misconfigured prompt degrades rather than fails the stage. Dropping a
+`CONFLICT`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part of the
+engine, not the topology. `work.prompt` overrides a stage's template via
+`render(override, default, **variables)`: variables interpolate when the
+template contains them (unused variables are fine); an override with stray
+braces (e.g. a JSON example) that would crash `str.format` is used
+**verbatim** instead, so a misconfigured prompt degrades rather than fails
+the stage. **The override applies to the stage's FIRST round only** — a retry
+resumes the session with the built-in `CONTINUE` continuation (only what is
+new: the reason + injected feedback/note/previous failures), regardless of
+the override; a (re)created session (model change) still gets the full
+template. Dropping a
 **contract** variable (e.g. `{branch}` or the verdict contract in review/test)
 changes what the agent sees — review answers without the verdict contract
 fail safe to "findings", test answers fail safe to "fail".

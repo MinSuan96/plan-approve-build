@@ -1,9 +1,9 @@
 """PLAN stage — the agent reads the repo and writes the plan.
 
 Round 1 creates the stage's OpenCode session; gate rejects resume that SAME
-session with the note appended (README: "retries resume the old session").
-The session is read-only (no edits, no shell): planning reads code, it never
-changes it.
+session with a short continuation prompt carrying the note (the full brief is
+already in the session — a retry never re-injects the template). The session
+is read-only (no edits, no shell): planning reads code, it never changes it.
 """
 
 from __future__ import annotations
@@ -62,12 +62,21 @@ def make_plan_node(
                 state.get("feedback"), "feedback from the previous round"
             ),
         )
+        # A retry RESUMES the session (it already carries the brief) — only
+        # the note is new. A (re)created session still gets the full prompt.
+        retry_prompt = prompts.continue_prompt(
+            "your plan was sent back",
+            prompts.feedback_section(
+                state.get("feedback"), "feedback from the previous round"
+            ),
+        )
         text, _outcome, sess = run_stage_agent(
             state,
             services,
             role="dev",
             stage_id=stage_id,
             prompt=prompt,
+            retry_prompt=retry_prompt,
             model=work.model,
             directory=worktree,
             permissions=permissions_for("plan"),

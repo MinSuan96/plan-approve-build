@@ -94,6 +94,17 @@ def make_review_node(
                 "Human gate feedback — verify it is addressed",
             ),
         )
+        # A retry RESUMES the reviewer sessions (they already carry the brief)
+        # — what is new: the code moved since their last round (re-diff!) and
+        # the human gate note, if any. A (re)created session gets the full prompt.
+        retry_prompt = prompts.continue_prompt(
+            f"the code changed since your last round — re-run "
+            f"`git diff {base}...HEAD` and re-review",
+            prompts.feedback_section(
+                state.get("gate_note"),
+                "Human gate feedback — verify it is addressed",
+            ),
+        )
 
         count = work.reviewers or 1
         tasks = []
@@ -108,6 +119,7 @@ def make_review_node(
                         role="dev",
                         stage_id=stage_id,
                         prompt=prompt,
+                        retry_prompt=retry_prompt,
                         model=work.model,
                         directory=worktree,
                         permissions=permissions_for("review"),

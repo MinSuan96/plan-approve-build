@@ -50,11 +50,20 @@ class MockOpenCode:
     # -- default scripted behavior ------------------------------------------
 
     def default_respond(self, text: str, session_id: str) -> str:
-        if "PLANNING stage" in text:
+        # The conflict-resolution prompt is NEW information in the pr session
+        # (its first prompt is the PR template) — check it before stage
+        # resolution. Round 2+ prompts elsewhere are CONTINUE continuations
+        # (no template markers) — resolve the stage from the session's FIRST
+        # prompt instead.
+        if "merge conflicts" in text:
+            return "Resolved the conflicts, tests pass, pushed."
+        prompts_seen = self.sessions.get(session_id, {}).get("prompts") or []
+        marker = prompts_seen[0] if prompts_seen else text
+        if "PLANNING stage" in marker:
             return "1. Read the code.\n2. Make the smallest change.\n3. Verify with make test."
-        if "IMPLEMENTATION stage" in text:
+        if "IMPLEMENTATION stage" in marker:
             return "Implemented the change and committed."
-        if "READ-ONLY code reviewer" in text:
+        if "READ-ONLY code reviewer" in marker:
             return (
                 "VERDICT: clean\n\n"
                 "## Reviewed\n"
@@ -63,7 +72,7 @@ class MockOpenCode:
                 "## Conclusion\n"
                 "The diff is small and follows the plan; no issues found."
             )
-        if "TESTING stage" in text:
+        if "TESTING stage" in marker:
             return (
                 "VERDICT: pass\n\n"
                 "## Checked\n"
@@ -75,15 +84,13 @@ class MockOpenCode:
                 "## Teardown\n"
                 "System stopped, port 8080 freed."
             )
-        if "PULL REQUEST stage" in text:
+        if "PULL REQUEST stage" in marker:
             # The node posts this verbatim as the PR body.
             return (
                 "## Plan\n- Add rate limiting to the build endpoint\n\n"
                 "## Changes\n- limiter middleware, config flag\n\n"
                 "## Evidence\n- CI: passed\n- Review: clean\n- Testing: verified"
             )
-        if "merge conflicts" in text:
-            return "Resolved the conflicts, tests pass, pushed."
         return "done"
 
     def default_shell(self, command: str, cwd: str | None) -> tuple[int, str]:

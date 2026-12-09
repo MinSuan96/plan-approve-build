@@ -242,6 +242,11 @@ export function NodeDrawer({
                   review must keep its VERDICT contract (unparseable answers count as
                   findings) and the instruction to run {`git diff {base}...HEAD`} itself.
                 </p>
+                <p className="mt-1 text-xs text-muted-foreground/80">
+                  Applies to the node&apos;s first round; a retry resumes the agent&apos;s
+                  session with the built-in continuation (just the new feedback), not a
+                  re-brief.
+                </p>
               </div>
               <div>
                 <label htmlFor="nd-timeout" className={labelCls}>

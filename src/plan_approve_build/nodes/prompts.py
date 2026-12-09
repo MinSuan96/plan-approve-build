@@ -4,7 +4,8 @@ Hardcoded per the pipeline's design (editable here, not in config — prompts
 are part of the engine, not the topology). Variables are filled by the node
 that runs them; every template states an explicit output contract where the
 pipeline parses the result (review verdicts, test verdicts), or is free-form
-where a human reads the output (plan).
+where a human reads the output (plan). A RETRY of a resumed session gets the
+short :data:`CONTINUE` prompt instead — only what is new — not a re-brief.
 
 Injected content (issue, plan, feedback, evidence, commands) is wrapped in
 XML tags (``<issue>``, ``<plan>``, ``<feedback>``, ``<evidence>``, …) so
@@ -238,6 +239,18 @@ already been fetched into this worktree.
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
 
+# The retry prompt for a RESUMED session: only what is NEW (the reason +
+# the injected content) — the full stage brief is already in the session
+# history, and re-injecting it would re-brief an agent that never left.
+# ``run_stage_agent`` sends this on resume; a (re)created session (a fresh
+# run, or a model change that recreated the session) still gets the full
+# template.
+CONTINUE = """You are being re-run: {reason}.
+
+{injected_section}
+Continue the task exactly as briefed in your session history — same rules,
+same output contract (your FINAL message is what the pipeline consumes)."""
+
 
 def render(override: str | None, default: str, **variables: str) -> str:
     """Render a stage prompt: the config override (``work.prompt``) wins over
@@ -261,3 +274,12 @@ def feedback_section(feedback: str | None, label: str = "previous feedback") -> 
     if not feedback or not feedback.strip():
         return ""
     return f"\n{label.capitalize()}:\n<feedback>\n{feedback.strip()}\n</feedback>\n"
+
+
+def continue_prompt(reason: str, injected_section: str = "") -> str:
+    """Build a :data:`CONTINUE` retry prompt. ``reason`` is a phrase filling
+    "You are being re-run: …"; ``injected_section`` carries what is new this
+    round (feedback / the human gate note / the previous failed checks) and
+    is empty when there is nothing to inject. Braces inside the VALUES are
+    inert — only the template's own placeholders interpolate."""
+    return CONTINUE.format(reason=reason, injected_section=injected_section)

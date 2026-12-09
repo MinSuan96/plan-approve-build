@@ -102,12 +102,31 @@ def make_test_node(
             command_section=command_section,
             ci_evidence_section=_ci_evidence_section(state),
         )
+        # A retry RESUMES the session (it already carries the brief) — what is
+        # new: the implement stage fixed the code since the last round, and
+        # the previous round's failed checks (still live in state; the rerun
+        # archive clears them only in the RETURNED updates). A (re)created
+        # session still gets the full prompt.
+        prev_failures = state.get("test_findings") or []
+        injected = ""
+        if prev_failures:
+            injected = (
+                "\n<previous_failures>\n"
+                + "\n".join(prev_failures)
+                + "\n</previous_failures>\n"
+            )
+        retry_prompt = prompts.continue_prompt(
+            "the implement stage fixed the code since your last round — "
+            "re-run your checklist against the new head",
+            injected,
+        )
         text, _outcome, sess = run_stage_agent(
             state,
             services,
             role="test",
             stage_id=stage_id,
             prompt=prompt,
+            retry_prompt=retry_prompt,
             model=work.model,
             directory=directory,
             permissions=permissions_for("test"),

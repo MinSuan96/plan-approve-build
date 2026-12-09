@@ -781,6 +781,7 @@ def run_stage_agent(
     session_key: str | None = None,
     timeout: float | None = None,
     thread_id: str | None = None,
+    retry_prompt: str | None = None,
 ) -> tuple[str, str | None, dict]:
     """Run (or resume) the stage's agent session; returns (text, outcome, updates).
 
@@ -790,6 +791,12 @@ def run_stage_agent(
     ignores patches): the session is then recreated on the new model. The model
     resolves as: explicit ``model`` argument -> ``services.default_model`` ->
     the server's own default (unset model).
+
+    A RESUMED session already carries the full stage brief, so it gets
+    ``retry_prompt`` (the continuation: only what is new) when the node
+    provides one; a (re)created session — a fresh run, or a model change that
+    recreated it — always gets the full ``prompt``, never the continuation
+    (the new session would have no context).
 
     ``thread_id`` enables the store-side session tracking (see
     :func:`_track_session`) so a cancelled run's session stays interruptible.
@@ -802,6 +809,7 @@ def run_stage_agent(
         model = getattr(services, "default_model", None)
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
+    resumed = session_id is not None
     if session_id and not _session_model_matches(client, session_id, model):
         # The resolved model changed since the session was created (settings
         # default, pin edit). OpenCode pins a session's model at creation and
@@ -812,6 +820,7 @@ def run_stage_agent(
         except Exception:  # noqa: BLE001 — best effort; creation below fixes state
             pass
         session_id = None
+        resumed = False
     if not session_id:
         session_id = client.create_session(
             title=stage_id,
@@ -823,10 +832,11 @@ def run_stage_agent(
         sessions[key] = session_id
         if env:
             client.set_session_environment(session_id, env)
+        resumed = False
     # Track the session BEFORE the wait: a cancel during the wait would
     # otherwise leave it untracked and unstoppable.
     _track_session(services, thread_id, key, session_id, role)
-    client.send_prompt(session_id, prompt)
+    client.send_prompt(session_id, (retry_prompt or prompt) if resumed else prompt)
     # Timeout resolution: work.timeout -> services.default_timeout -> the
     # client's own cap (None).
     client.wait_until_idle(session_id, timeout=effective_timeout(timeout, services))

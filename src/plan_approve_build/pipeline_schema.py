@@ -95,6 +95,9 @@ class WorkSettings(BaseModel):
     # Variables ({issue}, {branch}, ...) are still interpolated when present;
     # an override that drops them changes what the agent sees (review: the
     # verdict contract must be kept or reviews fail safe to "findings").
+    # The override applies to the stage's FIRST round only: a retry resumes
+    # the session with the built-in continuation prompt (just what is new —
+    # the feedback / code change), not a re-brief.
     prompt: str | None = None
     # verify: the CI command (default "make test"); deploy: the deploy
     # command (placeholder until configured); test: the boot command (unset =

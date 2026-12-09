@@ -69,6 +69,13 @@ def _approve(resume={"action": "approve", "note": None}):
     return Command(resume=resume)
 
 
+def _stage_of(mock, session_id: str) -> str:
+    """The session's FIRST prompt. Round 2+ prompts are CONTINUE continuations
+    (no template markers), so scripted replies resolve the stage from round 1."""
+    seen = mock.sessions.get(session_id, {}).get("prompts") or []
+    return seen[0] if seen else ""
+
+
 # --------------------------------------------------------------------------
 # Gates: approve / reject / validation
 # --------------------------------------------------------------------------
@@ -106,10 +113,13 @@ def test_reject_loops_back_with_feedback_and_resumes_the_session():
     assert "__interrupt__" in result
     assert result["round"] == 2
 
-    # Same session, second prompt carries the feedback.
+    # Same session, second prompt carries the feedback — as a CONTINUE
+    # continuation (only what is new), NOT a re-injection of the template.
     prompts = mock.prompts_for(plan_session)
     assert len(prompts) == 2
     assert "misses the retry path" in prompts[1]
+    assert prompts[1].startswith("You are being re-run")
+    assert "PLANNING stage" not in prompts[1]
 
     # Round 3: no cap; the gate simply re-pauses.
     result = graph.invoke(Command(resume={"action": "reject", "note": "still wrong"}), cfg)
@@ -159,10 +169,12 @@ def test_gate2_reject_loops_to_implement_not_review():
     # The gate card shows the SECOND pass of gate 2 (the round follows the
     # gate's own rejects, not the plan counter).
     assert result["__interrupt__"][0].value["round"] == 2
-    # The reject note reached the implement session as feedback.
+    # The reject note reached the implement session as feedback — a CONTINUE
+    # continuation (only what is new), not a re-injection of the template.
     implement_prompts = mock.prompts_for(result["sessions"]["implement"])
     assert len(implement_prompts) == 2
     assert "cleanup pass" in implement_prompts[1]
+    assert "IMPLEMENTATION stage" not in implement_prompts[1]
     # The SAME note also reaches the REVIEW stage (on the gate_note channel —
     # implement consumes/clears ``feedback`` first), so the reviewers check the
     # human's concern is addressed in the diff, not just the plan.
@@ -796,7 +808,7 @@ def test_review_findings_bounce_to_implement_then_clean():
     rounds = {"n": 0}
 
     def respond(text, sid):
-        if "READ-ONLY code reviewer" in text:
+        if "READ-ONLY code reviewer" in _stage_of(mock, sid):
             rounds["n"] += 1
             if rounds["n"] == 1:
                 return (
@@ -827,6 +839,13 @@ def test_review_findings_bounce_to_implement_then_clean():
     assert len(prompts) == 2
     assert "off-by-one" in prompts[1]
 
+    # The reviewer's second round is a CONTINUE continuation: no template
+    # re-injection, but the re-diff reason carries the resolved base.
+    review_prompts = mock.prompts_for(result["sessions"]["review:0"])
+    assert len(review_prompts) == 2
+    assert "READ-ONLY code reviewer" not in review_prompts[1]
+    assert "git diff main...HEAD" in review_prompts[1]
+
 
 TEST_FAIL_RESPONSE = (
     "VERDICT: fail\n\n"
@@ -845,7 +864,9 @@ def test_test_failure_bounces_to_implement_then_caps():
     gate2 on the way back (the bounce goes straight to implement)."""
     graph, cfg, mock, gh = _full_graph("test-loop")
     mock.respond = lambda text, sid: (
-        TEST_FAIL_RESPONSE if "TESTING stage" in text else mock.default_respond(text, sid)
+        TEST_FAIL_RESPONSE
+        if "TESTING stage" in _stage_of(mock, sid)
+        else mock.default_respond(text, sid)
     )
 
     result = graph.invoke(_initial(), cfg)  # plan -> gate1
@@ -869,6 +890,14 @@ def test_test_failure_bounces_to_implement_then_caps():
     assert "POST /api/build returned 500" in prompts[1]
     assert "POST /api/build returned 500" in prompts[2]
 
+    # The test retries are CONTINUE continuations: no template re-injection,
+    # and the previous round's failed checks ride along.
+    test_prompts = mock.prompts_for(result["sessions"]["test"])
+    assert len(test_prompts) == 3
+    assert test_prompts[1].startswith("You are being re-run")
+    assert "TESTING stage" not in test_prompts[1]
+    assert "POST /api/build returned 500" in test_prompts[1]
+
 
 def test_test_failure_bounces_once_then_passes():
     """Fail -> bounce -> implement fixes -> the re-test passes: gate3 sees
@@ -877,7 +906,7 @@ def test_test_failure_bounces_once_then_passes():
     rounds = {"n": 0}
 
     def respond(text, sid):
-        if "TESTING stage" in text:
+        if "TESTING stage" in _stage_of(mock, sid):
             rounds["n"] += 1
             if rounds["n"] == 1:
                 return TEST_FAIL_RESPONSE
@@ -900,6 +929,11 @@ def test_test_failure_bounces_once_then_passes():
     assert result["test_status"] == "pass"
     assert result["test_findings"] == []
     assert result["feedback"] is None
+    # The retry was a CONTINUE continuation carrying the previous failed check.
+    test_prompts = mock.prompts_for(result["sessions"]["test"])
+    assert len(test_prompts) == 2
+    assert "TESTING stage" not in test_prompts[1]
+    assert "POST /api/build returned 500" in test_prompts[1]
 
 
 def test_test_prompt_carries_the_ci_evidence_from_state():
@@ -1071,11 +1105,18 @@ def test_session_recreated_when_resolved_model_changes():
     second = result["sessions"]["plan"]
     assert second != first
     assert mock.sessions[second]["model"] == {"providerID": "opencode", "id": "model-b"}
+    # The recreated session has NO history — it gets the full template, not
+    # the continuation (which would leave it contextless).
+    assert "PLANNING stage" in mock.prompts_for(second)[0]
 
     # Same model -> the session resumes (no churn).
     result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
     assert result["sessions"]["plan"] == second
     assert mock.sessions[second]["model"]["id"] == "model-b"
+    # The resumed session gets the continuation, not a re-brief.
+    resumed = mock.prompts_for(second)[-1]
+    assert resumed.startswith("You are being re-run")
+    assert "PLANNING stage" not in resumed
 
 
 def test_prompt_override_replaces_the_template():
