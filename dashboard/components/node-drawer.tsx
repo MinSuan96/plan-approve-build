@@ -276,6 +276,10 @@ export function NodeDrawer({
                   spellCheck={false}
                   className={`${inputCls} font-mono`}
                 />
+                <p className="mt-1 text-xs text-muted-foreground/80">
+                  A repo override on the Settings page (&quot;Repo commands&quot;)
+                  takes precedence for the issue&apos;s repo.
+                </p>
               </div>
               <div>
                 <label htmlFor="nd-cwd" className={labelCls}>
@@ -341,6 +345,10 @@ export function NodeDrawer({
                 spellCheck={false}
                 className={`${inputCls} font-mono`}
               />
+              <p className="mt-1 text-xs text-muted-foreground/80">
+                A repo override on the Settings page (&quot;Repo commands&quot;)
+                takes precedence for the issue&apos;s repo.
+              </p>
             </div>
           )}
 

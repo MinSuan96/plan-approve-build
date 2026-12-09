@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { storePut, storeSearch } from "@/lib/store";
+import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { useToast } from "@/components/toast";
 import { Spinner } from "@/components/spinner";
 import {
@@ -16,6 +16,7 @@ import {
 const SERVERS_NS = ["pipeline", "servers"]; // key: role -> ServerInfo
 const GITHUB_NS = ["pipeline", "github"]; // key "config" -> {owner, repo, token}
 const META_NS = ["pipeline", "meta"]; // key "default_model" -> "provider/model-id"
+const REPO_COMMANDS_NS = ["pipeline", "repo_commands"]; // key: repo name -> {verify, test, deploy}
 
 type Role = "dev" | "test" | "production";
 
@@ -36,6 +37,14 @@ const EMPTY_SERVER: ServerForm = {
   password: "",
   workspace: "",
 };
+
+interface RepoCommandForm {
+  verify: string;
+  test: string;
+  deploy: string;
+}
+
+const EMPTY_REPO_COMMANDS: RepoCommandForm = { verify: "", test: "", deploy: "" };
 
 type TestResult = { ok: true; text: string } | { ok: false; error: string } | null;
 
@@ -182,6 +191,12 @@ export default function SettingsPage() {
   // no model API calls on the thread pages.
   const [modelSelection, setModelSelection] = useState<string[]>([]);
 
+  // Per-repo command overrides (pipeline/repo_commands -> repo name): the
+  // verify/test/deploy commands that BEAT the config's work.command for that
+  // repo. Saved items are listed even for repos no longer in the picker
+  // selection, so a saved edit never becomes invisible.
+  const [repoCommands, setRepoCommands] = useState<Record<string, RepoCommandForm>>({});
+
   // Default model + default timeout
   const [defaultModel, setDefaultModel] = useState("");
   const [defaultTimeout, setDefaultTimeout] = useState("");
@@ -192,10 +207,11 @@ export default function SettingsPage() {
 
   const load = useCallback(async () => {
     try {
-      const [serverItems, ghItems, metaItems] = await Promise.all([
+      const [serverItems, ghItems, metaItems, repoCmdItems] = await Promise.all([
         storeSearch(SERVERS_NS, 10),
         storeSearch(GITHUB_NS, 5),
         storeSearch(META_NS, 50),
+        storeSearch(REPO_COMMANDS_NS, 100),
       ]);
       const nextServers: Record<Role, ServerForm> = {
         dev: EMPTY_SERVER,
@@ -265,6 +281,18 @@ export default function SettingsPage() {
       setDefaultShellTimeout(
         typeof stv?.seconds === "number" && stv.seconds >= 1 ? String(stv.seconds) : "",
       );
+
+      // Saved per-repo command overrides (one item per repo).
+      const nextRepoCommands: Record<string, RepoCommandForm> = {};
+      for (const item of repoCmdItems) {
+        const v = (item.value ?? {}) as Record<string, unknown>;
+        nextRepoCommands[String(item.key)] = {
+          verify: typeof v.verify === "string" ? v.verify : "",
+          test: typeof v.test === "string" ? v.test : "",
+          deploy: typeof v.deploy === "string" ? v.deploy : "",
+        };
+      }
+      setRepoCommands(nextRepoCommands);
     } catch (e) {
       toast({
         variant: "error",
@@ -486,6 +514,40 @@ export default function SettingsPage() {
     );
   }
 
+  // -- per-repo commands ------------------------------------------------------
+
+  async function saveRepoCommands(name: string) {
+    const form = repoCommands[name] ?? EMPTY_REPO_COMMANDS;
+    // Empty/whitespace-only -> null: the stage falls back to the config's
+    // work.command, then the built-in default.
+    const value = {
+      verify: form.verify.trim() || null,
+      test: form.test.trim() || null,
+      deploy: form.deploy.trim() || null,
+    };
+    setBusy(true);
+    try {
+      if (!value.verify && !value.test && !value.deploy) {
+        // All three empty: delete the item instead of storing an empty one
+        // (keeps the store clean; the graph reads absent = no override).
+        await storeDelete(REPO_COMMANDS_NS, name);
+      } else {
+        await storePut(REPO_COMMANDS_NS, name, value);
+      }
+      toast({
+        variant: "success",
+        title: `Repo commands saved — ${name}`,
+        description: value.verify || value.test || value.deploy
+          ? "The override beats the pipeline config's command for this repo (from the next node run)."
+          : "All overrides cleared — the config's commands (then the defaults) apply again.",
+      });
+    } catch (e) {
+      toast({ variant: "error", title: "Save failed", description: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function toggleModel(id: string) {
     setModelSelection((sel) =>
       sel.includes(id) ? sel.filter((m) => m !== id) : [...sel, id],
@@ -583,6 +645,13 @@ export default function SettingsPage() {
       </div>
     );
   }
+
+  // Repos offered in "Repo commands": the curated picker selection unioned
+  // with the keys of saved override items (a saved edit never becomes
+  // invisible when its repo leaves the selection).
+  const commandRepos = Array.from(
+    new Set([...repoSelection, ...Object.keys(repoCommands)]),
+  ).sort();
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
@@ -820,6 +889,108 @@ export default function SettingsPage() {
             </span>
           </div>
         </div>
+      </section>
+
+      {/* Section: per-repo testing/verification/deployment commands */}
+      <section aria-labelledby="repo-commands-heading" className="space-y-3">
+        <h2
+          id="repo-commands-heading"
+          className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
+        >
+          <IconInfo size={13} />
+          Repo commands
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          Different repos need different commands for testing, verification and
+          deployment. An override here <strong>beats</strong> the pipeline
+          config&apos;s <span className="font-mono">work.command</span> (set in
+          the node drawer on the Pipeline page) for that repo — resolution:
+          repo override → config command → built-in default. Overrides apply
+          across <em>every</em> config (they&apos;re repo-keyed, not
+          config-keyed) and are not pinned: an edit takes effect from the next
+          node run. Empty fields fall back; clearing all three deletes the
+          repo&apos;s item.
+        </p>
+        {commandRepos.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-border-strong bg-card/50 p-4">
+            <p className="text-sm text-muted-foreground">
+              No repos yet — curate the Issue picker repos above (or save an
+              override) to configure per-repo commands.
+            </p>
+          </div>
+        ) : (
+          commandRepos.map((name) => {
+            const form = repoCommands[name] ?? EMPTY_REPO_COMMANDS;
+            const set = (patch: Partial<RepoCommandForm>) =>
+              setRepoCommands((rc) => ({
+                ...rc,
+                [name]: { ...(rc[name] ?? EMPTY_REPO_COMMANDS), ...patch },
+              }));
+            return (
+              <div
+                key={name}
+                className={`rounded-lg border p-4 ${
+                  form.verify || form.test || form.deploy
+                    ? "border-border bg-card"
+                    : "border-dashed border-border-strong bg-card/50"
+                }`}
+              >
+                <h3 className="mb-3 font-mono text-sm font-medium">{name}</h3>
+                <div className="grid gap-3">
+                  <Field
+                    label="CI command (verify)"
+                    htmlFor={`rc-${name}-verify`}
+                    hint="Empty = the pipeline config's command, then make test"
+                  >
+                    <TextInput
+                      id={`rc-${name}-verify`}
+                      value={form.verify}
+                      onChange={(v) => set({ verify: v })}
+                      placeholder="e.g. pytest -q"
+                      mono
+                    />
+                  </Field>
+                  <Field
+                    label="Boot command (test)"
+                    htmlFor={`rc-${name}-test`}
+                    hint="Empty = the pipeline config's command, then the agent works it out"
+                  >
+                    <TextInput
+                      id={`rc-${name}-test`}
+                      value={form.test}
+                      onChange={(v) => set({ test: v })}
+                      placeholder="e.g. npm run dev"
+                      mono
+                    />
+                  </Field>
+                  <Field
+                    label="Deploy command (deploy)"
+                    htmlFor={`rc-${name}-deploy`}
+                    hint="Empty = the pipeline config's command, then the built-in placeholder"
+                  >
+                    <TextInput
+                      id={`rc-${name}-deploy`}
+                      value={form.deploy}
+                      onChange={(v) => set({ deploy: v })}
+                      placeholder="e.g. make deploy"
+                      mono
+                    />
+                  </Field>
+                </div>
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    onClick={() => void saveRepoCommands(name)}
+                    disabled={busy}
+                    className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
       </section>
 
       {/* Section: which models the gate/escalation cards offer */}

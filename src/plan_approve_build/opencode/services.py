@@ -18,6 +18,10 @@ Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
 - ``pipeline/meta``     — key ``default_shell_timeout`` -> {"seconds": n}:
                           the default command timeout for SHELL stages
                           (verify/deploy) whose ``work.timeout`` is unset
+- ``pipeline/repo_commands`` — key ``<repo name>`` -> {"verify", "test",
+                          "deploy"}: per-repo command overrides that BEAT
+                          the config's ``work.command`` (repo-keyed, shared
+                          across configs; curated on the Settings page)
 
 ``client_factory`` / ``github_factory`` exist so tests can wire mock
 transports; production uses the defaults (real HTTP).
@@ -50,6 +54,45 @@ class GitHubConfig:
         return cls(owner=str(owner), token=str(token))
 
 
+@dataclass(frozen=True)
+class RepoCommands:
+    """Per-repo command overrides for the three command-carrying stage kinds
+    (verify / test / deploy), curated on the Settings page
+    (``pipeline/repo_commands`` -> repo name). ``None`` = unset: the stage
+    falls back to the config's ``work.command``, then the built-in default.
+
+    Overrides are NOT pinned (config pins protect topology/``WorkSettings``
+    only) — an edit takes effect from the next run of the node, like the
+    default model/timeouts."""
+
+    verify: str | None = None
+    test: str | None = None
+    deploy: str | None = None
+
+    @classmethod
+    def from_value(cls, value: Any, repo: str) -> "RepoCommands":
+        """Validate a store item's shape (dict of kind -> string-or-null;
+        whitespace-only -> unset). Unknown keys are ignored (forward
+        compatible); malformed entries raise, naming the repo."""
+        if not isinstance(value, dict):
+            raise ValueError(
+                f"repo_commands '{repo}' must be a dict "
+                '{"verify": ..., "test": ..., "deploy": ...}'
+            )
+        out: dict[str, str | None] = {}
+        for kind in ("verify", "test", "deploy"):
+            raw = value.get(kind)
+            if raw is None:
+                out[kind] = None
+            elif isinstance(raw, str):
+                out[kind] = raw.strip() or None
+            else:
+                raise ValueError(
+                    f"repo_commands '{repo}' -> {kind} must be a string or null"
+                )
+        return cls(**out)
+
+
 @dataclass
 class PipelineServices:
     registry: ServerRegistry
@@ -65,6 +108,14 @@ class PipelineServices:
     # ``work.timeout`` is unset (pipeline/meta -> default_shell_timeout).
     # Unset = the built-in 600s fallback.
     default_shell_timeout: int | None = None
+    # Per-repo command overrides (pipeline/repo_commands -> <repo name>):
+    # the verify/test/deploy commands that BEAT the config's ``work.command``
+    # for that repo — different repos need different commands, and the
+    # override is repo-keyed (shared across configs, curated on Settings).
+    # Empty = the feature is off (today's behavior: work.command, then the
+    # built-in default). Like the defaults above, NOT pinned: an edit takes
+    # effect from the next run of the node.
+    repo_commands: dict[str, RepoCommands] = field(default_factory=dict)
     # Optional Aegra store + pre-scoped outputs namespace: shell stages write
     # their FULL command output here as side items (keyed by thread + stage)
     # so the dashboard can offer it — the graph state keeps only the
@@ -140,12 +191,27 @@ class PipelineServices:
             candidate = value.get("seconds") if isinstance(value, dict) else value
             if isinstance(candidate, int) and candidate >= 1:
                 default_shell_timeout = candidate
+        # Per-repo command overrides (one item per repo). A store double
+        # without ``search`` yields no overrides (the feature degrades to
+        # today's behavior); malformed ENTRIES still raise.
+        repo_commands: dict[str, RepoCommands] = {}
+        search = getattr(store, "search", None)
+        if callable(search):
+            for item in search(user_scoped(user_id, ("pipeline", "repo_commands")), limit=200) or []:
+                key = getattr(item, "key", None)
+                if not key:
+                    continue
+                value = getattr(item, "value", None)
+                if not value:
+                    continue  # empty item = no overrides for this repo
+                repo_commands[str(key)] = RepoCommands.from_value(value, str(key))
         return cls(
             registry=registry,
             github=github,
             default_model=default_model,
             default_timeout=default_timeout,
             default_shell_timeout=default_shell_timeout,
+            repo_commands=repo_commands,
             # Shell stages write their FULL output as side items under this
             # (user-scoped) namespace; the dashboard reads them back.
             store=store,

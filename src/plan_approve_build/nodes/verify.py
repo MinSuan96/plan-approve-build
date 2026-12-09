@@ -1,9 +1,10 @@
 """VERIFY stage — plain CI: a shell command on the dev server, no agent.
 
 README: "Verification is plain CI/CD today — exit code and raw output are
-the evidence." The command runs in the issue's worktree (``work.command``,
-default ``make test``). Red CI bounces back to the implement stage with the
-output appended — up to MAX_ROUNDS, then escalate.
+the evidence." The command runs in the issue's worktree, resolved as
+repo override (Settings) -> ``work.command`` -> ``make test``. Red CI
+bounces back to the implement stage with the output appended — up to
+MAX_ROUNDS, then escalate.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     effective_shell_timeout,
     ensure_worktree,
+    repo_command,
     store_full_output,
     sync_worktree,
     tail,
@@ -57,7 +59,14 @@ def make_verify_node(
         )
 
         client = services.client_for("dev")
-        command = work.command or DEFAULT_VERIFY_COMMAND
+        # Command resolution: repo override (Settings) -> work.command ->
+        # the built-in default. The resolved command is what the evidence
+        # (verify_command + the store side item) shows.
+        command = (
+            repo_command(services, state, "verify")
+            or work.command
+            or DEFAULT_VERIFY_COMMAND
+        )
         cwd = work.cwd or worktree
         exit_code, output = client.run_shell_command(
             command,

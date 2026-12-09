@@ -20,7 +20,7 @@ from plan_approve_build.graph import (
     graph,
     user_scoped,
 )
-from plan_approve_build.opencode.services import PipelineServices
+from plan_approve_build.opencode.services import PipelineServices, RepoCommands
 from plan_approve_build.pipeline_schema import (
     DEFAULT_PIPELINE_CONFIG,
     PipelineConfig,
@@ -545,7 +545,8 @@ def test_repo_name_resolves_to_nested_existing_checkout():
 
 
 class FakeStore:
-    """Minimal BaseStore stand-in: aget/aput + sync put over an in-memory dict."""
+    """Minimal BaseStore stand-in: aget/aput + sync put/search over an
+    in-memory dict (search mirrors tests/test_graph.py's _FakeStore)."""
 
     def __init__(self, items=None):
         self.items = items or {}
@@ -561,6 +562,15 @@ class FakeStore:
 
     def put(self, namespace, key, value):
         self.items[(tuple(namespace), key)] = value
+
+    def search(self, namespace_prefix, limit=10, **_kwargs):
+        prefix = tuple(namespace_prefix)
+        out = [
+            SimpleNamespace(key=key, value=value)
+            for (ns, key), value in self.items.items()
+            if ns[: len(prefix)] == prefix
+        ]
+        return out[:limit]
 
 
 def _runtime(store, access_context="threads.create_run"):
@@ -664,6 +674,50 @@ def test_services_load_default_timeout():
     assert loaded.default_shell_timeout is None
 
 
+def test_services_load_repo_commands():
+    """pipeline/repo_commands -> <repo name> -> {verify, test, deploy}:
+    per-repo command overrides load into the services; whitespace-only
+    entries stay unset; a store double without ``search`` yields none
+    (the feature degrades to today's behavior); malformed entries raise
+    naming the repo."""
+    store = FakeStore(
+        {
+            (_ns(("pipeline", "repo_commands")), "demo"): {
+                "verify": "pytest -q",
+                "test": None,
+                "deploy": "   ",
+            },
+            (_ns(("pipeline", "repo_commands")), "other"): {"verify": "make ci"},
+        }
+    )
+    services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
+    assert services.repo_commands["demo"].verify == "pytest -q"
+    assert services.repo_commands["demo"].test is None
+    assert services.repo_commands["demo"].deploy is None  # whitespace -> unset
+    assert services.repo_commands["other"].verify == "make ci"
+    assert services.repo_commands["other"].test is None
+
+    # Empty store -> the feature is off (today's behavior).
+    empty = asyncio.run(PipelineServices.from_store(FakeStore(), "anonymous"))
+    assert empty.repo_commands == {}
+
+    # A store double without search (older test doubles) -> no overrides.
+    class NoSearchStore(FakeStore):
+        search = None
+
+    no_search = asyncio.run(PipelineServices.from_store(NoSearchStore(), "anonymous"))
+    assert no_search.repo_commands == {}
+
+    # Malformed entry -> raises, naming the repo.
+    malformed = FakeStore({(_ns(("pipeline", "repo_commands")), "demo"): {"verify": 42}})
+    with pytest.raises(ValueError, match="demo"):
+        asyncio.run(PipelineServices.from_store(malformed, "anonymous"))
+
+    not_a_dict = FakeStore({(_ns(("pipeline", "repo_commands")), "demo"): "oops"})
+    with pytest.raises(ValueError, match="demo"):
+        asyncio.run(PipelineServices.from_store(not_a_dict, "anonymous"))
+
+
 def test_verify_writes_full_output_side_item():
     """Shell stages write their FULL output to a store side item
     (pipeline/outputs/<thread_id> -> stage id); the graph state keeps only the
@@ -707,6 +761,136 @@ def test_verify_writes_full_output_side_item():
     assert len(tail) <= 20_001
     assert tail.startswith("…")
     assert big_output.endswith(tail[1:])
+
+
+# --------------------------------------------------------------------------
+# Per-repo command overrides (pipeline/repo_commands)
+# --------------------------------------------------------------------------
+
+
+def test_verify_repo_override_runs_and_beats_work_command():
+    """The repo override (Settings) BEATS the config's ``work.command`` —
+    otherwise a config that already ships a command would never see its
+    repo-specific one. The evidence shows what actually ran."""
+    services, mock, gh = mock_services()
+    services.repo_commands = {"demo": RepoCommands(verify="pytest -q")}
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "verify", "kind": "verify", "work": {"command": "make test"}}
+            ],
+        }
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcv1"}}
+    )
+    assert result["status"] == "done"
+    assert result["verify_command"] == "pytest -q"
+    assert any(s["command"] == "pytest -q" for s in mock.shells.values())
+    assert not any(s["command"] == "make test" for s in mock.shells.values())
+
+
+def test_verify_command_falls_back_to_work_command_then_default():
+    """No override -> ``work.command``; neither -> the built-in default."""
+    services, mock, gh = mock_services()
+    g = build_graph(
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "verify", "kind": "verify"}]}
+        ),
+        services=services,
+    )
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcv2"}}
+    )
+    assert result["verify_command"] == "make test"  # DEFAULT_VERIFY_COMMAND
+
+    services2, mock2, _ = mock_services()
+    g2 = build_graph(
+        config=PipelineConfig.model_validate(
+            {
+                "name": "c",
+                "stages": [
+                    {"id": "verify", "kind": "verify", "work": {"command": "cargo test"}}
+                ],
+            }
+        ),
+        services=services2,
+    )
+    result2 = g2.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcv3"}}
+    )
+    assert result2["verify_command"] == "cargo test"
+
+
+def test_verify_repo_override_is_per_repo():
+    """An override for a DIFFERENT repo does not apply; legacy slash paths
+    resolve to their basename (the same identity the picker stores)."""
+    services, mock, gh = mock_services()
+    services.repo_commands = {"other": RepoCommands(verify="other-ci")}
+    g = build_graph(
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "verify", "kind": "verify"}]}
+        ),
+        services=services,
+    )
+    result = g.invoke(
+        {**_initial(), "repo": "teams/repo/demo"},
+        {"configurable": {"thread_id": "rcv4"}},
+    )
+    assert result["verify_command"] == "make test"
+    assert not any(s["command"] == "other-ci" for s in mock.shells.values())
+
+    # The same repo picked as a bare name matches the basename override.
+    services2, mock2, _ = mock_services()
+    services2.repo_commands = {"demo": RepoCommands(verify="pytest -q")}
+    g2 = build_graph(
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "verify", "kind": "verify"}]}
+        ),
+        services=services2,
+    )
+    result2 = g2.invoke(
+        {**_initial(), "repo": "org/demo"}, {"configurable": {"thread_id": "rcv5"}}
+    )
+    assert result2["verify_command"] == "pytest -q"
+
+
+def test_deploy_repo_override_runs_on_the_target_server():
+    """The deploy stage resolves the same way: repo override -> work.command
+    -> the placeholder. The evidence (deploy_command) shows what ran."""
+    services, mock, gh = mock_services()
+    services.repo_commands = {"demo": RepoCommands(deploy="make ship")}
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "deploy", "kind": "deploy"}]}
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcd1"}}
+    )
+    assert result["status"] == "done"
+    assert result["deploy_command"] == "make ship"
+    assert any(s["command"] == "make ship" for s in mock.shells.values())
+
+
+def test_test_stage_repo_override_feeds_the_boot_prompt():
+    """The test stage's boot command resolves the same way and lands in the
+    agent prompt's <boot_command> section."""
+    services, mock, gh = mock_services()
+    services.repo_commands = {"demo": RepoCommands(test="npm run dev")}
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
+    )
+    g = build_graph(config=config, services=services)
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)  # the dev stage would have pushed it
+    result = g.invoke(
+        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "rtt1"}}
+    )
+    assert result["status"] == "done"
+    prompt = mock.prompts_for(result["sessions"]["t"])[0]
+    assert "Run: npm run dev" in prompt
 
 
 # --------------------------------------------------------------------------

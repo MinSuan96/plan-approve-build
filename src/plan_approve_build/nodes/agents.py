@@ -438,6 +438,31 @@ def repo_name(state: PipelineState) -> str:
     return repo.split("/")[-1]
 
 
+def repo_command(services: Any, state: PipelineState, kind: str) -> str | None:
+    """The per-repo command override for a stage kind (``pipeline/repo_commands``
+    -> repo name -> {verify, test, deploy}), curated on the Settings page.
+
+    Resolution (the caller chains the fallbacks): repo override -> the
+    config's ``work.command`` -> the built-in default. The override BEATS
+    ``work.command`` — otherwise a config that already ships a command would
+    never see its repo-specific one. Returns ``None`` when there is no
+    override (services/overrides missing, the issue has no repo — the nodes'
+    own error paths still fire — or the repo has no entry for ``kind``).
+    Overrides are keyed by the repo BASENAME (legacy slash paths match too),
+    and are not pinned: an edit takes effect from the next node run."""
+    overrides = getattr(services, "repo_commands", None) if services is not None else None
+    if not overrides:
+        return None
+    repo = (state.get("repo") or "").strip().replace("\\", "/").rstrip("/")
+    if not repo:
+        return None
+    entry = overrides.get(repo.split("/")[-1])
+    if entry is None:
+        return None
+    command = getattr(entry, kind, None)
+    return command if isinstance(command, str) and command.strip() else None
+
+
 def _is_git_repo(client: Any, directory: str) -> bool | None:
     """``True`` (git repo), ``False`` (exists, not a repo), ``None`` (the
     directory is missing — spawning a shell there fails on the server)."""
