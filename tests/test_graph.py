@@ -1422,6 +1422,66 @@ def test_worktree_is_created_once_and_reused():
 
 
 # --------------------------------------------------------------------------
+# Optional title: the plan stage generates one when the issue has none
+# --------------------------------------------------------------------------
+
+
+def test_plan_generates_title_when_missing():
+    """Issue without a title: the plan stage asks the model for one (a
+    one-shot read-only session) and persists it — the branch slug derives
+    from the generated title, and the throwaway session is cleaned up."""
+    graph, cfg, mock, gh = _new_graph("auto-title")
+    canned = "Rate limiting for the build API"
+
+    def respond(prompt, sid):
+        if "TITLE stage" in prompt:
+            return canned
+        return mock.default_respond(prompt, sid)
+
+    mock.respond = respond
+    result = graph.invoke(_initial(), cfg)
+
+    assert "__interrupt__" in result  # the run reached the gate
+    assert result["title"] == canned
+    assert result["branch"] == "issue/rate-limiting-for-the-build-api"
+    # The title session is a throwaway: only the plan session remains.
+    assert list(mock.sessions) == [result["sessions"]["plan"]]
+
+
+def test_plan_keeps_given_title():
+    """An issue WITH a title never triggers generation: the given title is
+    kept verbatim (and feeds the branch slug)."""
+    graph, cfg, mock, gh = _new_graph("given-title")
+    sent: list[str] = []
+
+    def respond(prompt, sid):
+        sent.append(prompt)
+        return mock.default_respond(prompt, sid)
+
+    mock.respond = respond
+    result = graph.invoke({**_initial(), "title": "My own title"}, cfg)
+
+    assert result["title"] == "My own title"
+    assert not any("TITLE stage" in p for p in sent)
+    assert result["branch"] == "issue/my-own-title"
+
+
+def test_title_generation_failure_is_best_effort():
+    """A failing title prompt never fails the plan stage: the run proceeds,
+    the title stays unset, and the first-line fallbacks take over."""
+    graph, cfg, mock, gh = _new_graph("title-fails")
+    mock.fail_prompts_remaining = 1  # the title prompt explodes first
+
+    result = graph.invoke(_initial(), cfg)
+
+    assert "__interrupt__" in result
+    assert result["status"] == "awaiting_gate"
+    assert result.get("plan")  # the plan itself completed
+    assert not result.get("title")
+    assert result["branch"] == BRANCH  # first-line-of-the-issue fallback
+
+
+# --------------------------------------------------------------------------
 # parse_review: verdict + findings + the summary prose (panel display)
 # --------------------------------------------------------------------------
 
