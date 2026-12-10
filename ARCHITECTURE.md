@@ -291,8 +291,10 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
 `merge_conflict`, `stage_error`, `stopped`) and accepts:
 
 - **`continue`** — retry the triggering node/gate with a fresh bounce budget;
-  may carry `feedback`, written to `state.feedback` (and the `gate_note`
-  channel) for the retried node.
+  the escalation's `error` (when it carries one — a hard failure or a stop)
+  is injected into `state.feedback` FIRST, then any user `feedback`, so the
+  retried node sees why it is retried (both ride the `gate_note` channel for
+  the reviewers too).
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
   attempts); may carry a rewritten `issue` and/or `title`, the `repo`, and the
   `base_branch`/`target_branch` selections (an empty value clears back to
@@ -612,7 +614,7 @@ shipping an untested change); the `- ` lines become `test_findings` and ride
   would otherwise lose the id and the Stop button could not interrupt the
   orphan (the agent would keep editing files).
 - The run is `send_prompt` → `wait_until_idle` (timeout resolution:
-  `work.timeout` → `services.default_timeout` → the client's own 1800s cap)
+  `work.timeout` → `services.default_timeout` → the client's own 6000s cap)
   → `get_final_text` (latest assistant text + the idle outcome).
 
 ## 7. Git & workspace lifecycle
@@ -678,20 +680,26 @@ Idempotent; returns state updates (`branch` + `worktree` / `test_worktree`).
   register API), so they fall back to plain `git worktree add` under
   `<workspace>/.worktrees/<repo>--<branch-slug>` (`_shell_worktree`) —
   sessions don't need registration, only the worktree API does.
-- **Cleanup at the terminals** (`cleanup_worktrees`): the worktrees are
-  disposable — **the branch is the record**. When an issue reaches a true
-  terminal state (`done`, the escalation `cancel`, a terminal `escalated`
-  stage) both checkouts (dev + test) are removed: forced via the worktree API
-  (`DELETE /api/worktree`, `force`) when the repo has a project registration,
-  else `git worktree remove --force` through the shell. Best-effort — a
-  failure rides the timeline event and never breaks the terminal transition;
-  the state fields of removed worktrees clear (a later re-run recreates
-  instead of syncing to a dead directory), and an already-gone worktree
-  counts as removed (idempotent re-runs). Removal is FORCED: uncommitted
-  edits are lost by design. The `escalated` PAUSE keeps the worktrees
+- **Cleanup at the terminals** (`cleanup_worktrees` + `cleanup_branches`):
+  the checkouts are disposable — **the merged PR is the record**. When an
+  issue reaches a true terminal state (`done`, the escalation `cancel`, a
+  terminal `escalated` stage) both checkouts (dev + test) are removed: forced
+  via the worktree API (`DELETE /api/worktree`, `force`) when the repo has a
+  project registration, else `git worktree remove --force` through the shell.
+  The issue's **branch is deleted next** (same best-effort contract): the
+  local branch on the dev server (plus its origin branch via
+  `git push --delete` when the remote still lists it — never pushed / already
+  auto-deleted counts as gone) and on the testing server (local only).
+  `state.branch` stays (the dashboard's PR panel renders it after done).
+  Best-effort — a failure rides the timeline event (`worktrees` / `branches`
+  keys) and never breaks the terminal transition; the state fields of removed
+  worktrees clear (a later re-run recreates instead of syncing to a dead
+  directory), and an already-gone worktree/branch counts as removed
+  (idempotent re-runs). Removal is FORCED: uncommitted edits are lost by
+  design. The `escalated` PAUSE keeps the worktrees and branch
   (continue/restart need them). The exits that bypass the graph — issue /
   thread deletion and config-deletion cancellation — delete them through the
-  dashboard's `/api/worktrees/cleanup` route (a TS mirror of the helper).
+  dashboard's `/api/worktrees/cleanup` route (a TS mirror of the helpers).
 
 ### Per-session permissions (`permissions_for`)
 
@@ -912,16 +920,18 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
 - **Store helpers** (`lib/store.ts`): search/put/delete over
   `/api/aegra/store/items` (the HTTP API auto user-scopes; search requires
   `namespace_prefix`).
-- **Worktree cleanup** (`lib/worktree-cleanup.ts` +
+- **Worktree + branch cleanup** (`lib/worktree-cleanup.ts` +
   `app/api/worktrees/cleanup/route.ts`): the graph deletes an issue's
-  worktrees at its own terminal states — but issue/thread deletion and
-  config-deletion cancellation bypass the graph, so the dashboard does it
-  there. The helper reads the thread state (which names the worktree dirs)
-  + `pipeline/servers` and posts to the route, a TS mirror of the Python
-  `cleanup_worktrees`: worktree-API delete when the repo has a project
-  registration, else `git worktree remove --force` through the shell API.
+  worktrees AND branch at its own terminal states — but issue/thread deletion
+  and config-deletion cancellation bypass the graph, so the dashboard does it
+  there. The helper reads the thread state (which names the worktree dirs and
+  the branch) + `pipeline/servers` + the GitHub config, and posts to the
+  route, a TS mirror of the Python `cleanup_worktrees` +
+  `cleanup_branches`: worktree-API delete when the repo has a project
+  registration, else `git worktree remove --force` through the shell API; then
+  `git branch -D` (dev + origin, testing-server local only) for the branch.
   Best-effort (failures toast, never block a deletion); removal is forced —
-  uncommitted work is lost by design, the branch is the record.
+  uncommitted work is lost by design, the merged PR is the record.
 - **Session links** (`lib/session-links.ts`,
   `components/stage-sessions.tsx`): every agent-stage panel carries a deep
   link that opens its OpenCode session in the server's web UI

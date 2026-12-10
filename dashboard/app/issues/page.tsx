@@ -577,7 +577,7 @@ export default function IssuesPage() {
         {/* Pagination: server-side pages. Previous/Next fetch the adjacent
             page (only that page's thread states load — nothing is prefetched). */}
         {rows !== null && pageCount > 1 && (
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <span className="text-xs text-muted-foreground">
               Showing {page * PAGE_SIZE + 1}–
               {Math.min((page + 1) * PAGE_SIZE, total)} of {total}

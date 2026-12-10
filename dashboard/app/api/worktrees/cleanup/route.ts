@@ -1,22 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
 
-// Worktree cleanup for the exits that bypass the graph: issue/thread deletion
-// and config-deletion cancellation. (The graph cleans up at its own terminal
-// states — done / cancelled / the terminal escalated stage — via
-// src/plan_approve_build/nodes/agents.py:cleanup_worktrees; this route is the
-// TS mirror for deletions.)
+// Worktree + branch cleanup for the exits that bypass the graph: issue/thread
+// deletion and config-deletion cancellation. (The graph cleans up at its own
+// terminal states — done / cancelled / the terminal escalated stage — via
+// src/plan_approve_build/nodes/agents.py:cleanup_worktrees +
+// cleanup_branches; this route is the TS mirror for deletions.)
 //
-// Mechanics, mirroring the Python helper:
+// Mechanics, mirroring the Python helpers:
 // - prefer the OpenCode worktree API (DELETE /api/worktree, force) when the
 //   repo has a project registration — that is how the worktree was created;
 // - otherwise a plain `git worktree remove --force` through the shell API
 //   (fresh-clone shell worktrees under <workspace>/.worktrees);
-// - removal is FORCED: uncommitted work is lost by design (the branch is the
-//   record); best-effort per worktree — failures are reported, never thrown.
+// - after the worktrees go, the issue's BRANCH is deleted too: `git branch -D`
+//   on the dev server (plus its origin branch via `git push --delete` when the
+//   remote still lists it) and on the testing server (local only — origin is
+//   the same GitHub repo);
+// - removal is FORCED: uncommitted work is lost by design (the record of a
+//   finished issue is the merged PR); best-effort per target — failures are
+//   reported, never thrown.
 //
-// Same trust model as /api/servers/test: the caller (pages that already read
-// the store) passes the server url/password in the body; the browser never
-// talks to the OpenCode servers directly.
+// Same trust model as /api/servers/test and /api/github/test: the caller (pages
+// that already read the store) passes the server url/password (and the GitHub
+// owner/token for the one-shot authenticated remote URL) in the body; the
+// browser never talks to the OpenCode servers directly.
 
 interface ServerEntry {
   url?: unknown;
@@ -24,8 +30,15 @@ interface ServerEntry {
   workspace?: unknown;
 }
 
+interface GithubEntry {
+  owner?: unknown;
+  token?: unknown;
+}
+
 interface CleanupBody {
   repo?: unknown;
+  branch?: unknown; // the issue's branch (state.branch) — deleted at terminals
+  github?: GithubEntry; // pipeline/github -> config -> {owner, token}
   worktree?: unknown; // the dev worktree directory (state.worktree)
   testWorktree?: unknown; // the testing-server worktree (state.test_worktree)
   dev?: ServerEntry;
@@ -258,6 +271,103 @@ async function removeWorktree(
   );
 }
 
+/** Strip the GitHub token from command output before it reaches the response
+ * (git error messages echo the URL they were given) — mirrors agents.py's
+ * `_scrub`. */
+function scrub(text: string, token: string): string {
+  return token ? text.split(token).join("***") : text;
+}
+
+/** The repo's basename — the GitHub identity the remote URL needs (mirrors
+ * agents.py's `repo_name`). */
+function repoBasename(repo: string): string {
+  return repo.replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop() ?? "";
+}
+
+/** Whether `git show-ref` still lists the local branch (idempotency: a branch
+ * already gone counts as removed — mirrors the worktree helper's check). */
+async function branchStillExists(
+  server: Server,
+  repo: string,
+  branch: string,
+): Promise<boolean> {
+  try {
+    const { exit } = await runShell(
+      server,
+      `git show-ref --verify --quiet refs/heads/${branch}`,
+      repo,
+    );
+    return exit === 0;
+  } catch {
+    return true; // can't verify: never claim a removal
+  }
+}
+
+/** `git branch -D` in the repo dir; throws on a real failure. A missing branch
+ * counts as deleted (a prior cleanup or a manual delete got there first) —
+ * mirrors the Python helper's idempotency check. */
+async function deleteLocalBranch(
+  server: Server,
+  repo: string,
+  branch: string,
+  token: string,
+): Promise<void> {
+  let result: { exit: number; output: string };
+  try {
+    result = await runShell(server, `git branch -D ${branch}`, repo);
+  } catch (err) {
+    throw new Error(err instanceof Error ? err.message : String(err));
+  }
+  if (result.exit === 0) return;
+  if (!(await branchStillExists(server, repo, branch))) return; // already gone
+  throw new Error(
+    `git branch -D ${branch} failed (exit ${result.exit}): ${scrub(result.output, token).slice(-200)}`,
+  );
+}
+
+/** Delete the branch on origin: `git ls-remote --heads` first — an empty
+ * listing means it is already gone (never pushed, or GitHub auto-deleted it
+ * after merge: idempotent success); otherwise `git push --delete`. */
+async function deleteOriginBranch(
+  server: Server,
+  repo: string,
+  url: string,
+  branch: string,
+  token: string,
+): Promise<void> {
+  let listing: { exit: number; output: string };
+  try {
+    listing = await runShell(
+      server,
+      `git ls-remote --heads "${url}" refs/heads/${branch}`,
+      repo,
+    );
+  } catch (err) {
+    throw new Error(err instanceof Error ? err.message : String(err));
+  }
+  if (listing.exit !== 0) {
+    throw new Error(
+      `git ls-remote failed (exit ${listing.exit}): ${scrub(listing.output, token).slice(-200)}`,
+    );
+  }
+  if (!listing.output.trim()) return; // already gone on the remote
+  let result: { exit: number; output: string };
+  try {
+    result = await runShell(
+      server,
+      `git push "${url}" --delete refs/heads/${branch}`,
+      repo,
+    );
+  } catch (err) {
+    throw new Error(err instanceof Error ? err.message : String(err));
+  }
+  if (result.exit !== 0) {
+    throw new Error(
+      `origin branch deletion failed (exit ${result.exit}): ${scrub(result.output, token).slice(-200)}`,
+    );
+  }
+}
+
 export async function POST(req: NextRequest) {
   let body: CleanupBody;
   try {
@@ -267,11 +377,19 @@ export async function POST(req: NextRequest) {
   }
 
   const repo = typeof body.repo === "string" ? body.repo.trim() : "";
+  const branch = typeof body.branch === "string" ? body.branch.trim() : "";
+  const ghOwner =
+    typeof body.github?.owner === "string" ? body.github.owner.trim() : "";
+  const ghToken =
+    typeof body.github?.token === "string" ? body.github.token.trim() : "";
+  const testWorktree =
+    typeof body.testWorktree === "string" ? body.testWorktree.trim() : "";
+
   const targets: { role: string; directory: string; server: Server | null }[] =
     [];
   const pairs: [string, string | undefined, ServerEntry | null | undefined][] = [
     ["dev", typeof body.worktree === "string" ? body.worktree : undefined, body.dev],
-    ["test", typeof body.testWorktree === "string" ? body.testWorktree : undefined, body.test],
+    ["test", testWorktree || undefined, body.test],
   ];
   for (const [role, directory, entry] of pairs) {
     if (directory && directory.trim()) {
@@ -281,16 +399,20 @@ export async function POST(req: NextRequest) {
 
   const removed: string[] = [];
   const failed: FailedEntry[] = [];
-  if (targets.length === 0) {
+  if (targets.length === 0 && !branch) {
     return NextResponse.json({ removed, failed });
   }
   if (!repo) {
     for (const t of targets) {
       failed.push({ role: t.role, directory: t.directory, error: "issue has no repo" });
     }
+    if (branch) {
+      failed.push({ role: "dev", directory: branch, error: "issue has no repo" });
+    }
     return NextResponse.json({ removed, failed });
   }
 
+  // 1. Worktree removal (forced — uncommitted work is lost by design).
   for (const t of targets) {
     if (!t.server) {
       failed.push({
@@ -310,6 +432,63 @@ export async function POST(req: NextRequest) {
         directory: t.directory,
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  // 2. Branch deletion — AFTER the worktrees (the branch must not be checked
+  // out anywhere). dev: the local branch + the origin branch (independent
+  // best-effort steps); test: the local branch only (origin is the same GitHub
+  // repo — dev already deleted it; guarded by the test worktree field, like
+  // the Python helper). One-shot authenticated URL when GitHub is configured,
+  // the neutral "origin" otherwise.
+  if (branch) {
+    const url =
+      ghOwner && ghToken
+        ? `https://x-access-token:${ghToken}@github.com/${ghOwner}/${repoBasename(repo)}.git`
+        : "origin";
+    const fail = (role: string, err: unknown) =>
+      failed.push({
+        role,
+        directory: branch,
+        error: err instanceof Error ? err.message : String(err),
+      });
+
+    const dev = toServer(body.dev);
+    let devRepo: string | null = null;
+    if (!dev) {
+      fail("dev", new Error("no 'dev' server configured (pipeline/servers)"));
+    } else {
+      try {
+        devRepo = await resolveRepoDir(dev, repo);
+      } catch (err) {
+        fail("dev", err);
+      }
+    }
+    if (dev && devRepo) {
+      try {
+        await deleteLocalBranch(dev, devRepo, branch, ghToken);
+      } catch (err) {
+        fail("dev", err);
+      }
+      try {
+        await deleteOriginBranch(dev, devRepo, url, branch, ghToken);
+      } catch (err) {
+        fail("origin", err);
+      }
+    }
+
+    if (testWorktree) {
+      const test = toServer(body.test);
+      if (!test) {
+        fail("test", new Error("no 'test' server configured (pipeline/servers)"));
+      } else {
+        try {
+          const repoDir = await resolveRepoDir(test, repo);
+          await deleteLocalBranch(test, repoDir, branch, ghToken);
+        } catch (err) {
+          fail("test", err);
+        }
+      }
     }
   }
   return NextResponse.json({ removed, failed });

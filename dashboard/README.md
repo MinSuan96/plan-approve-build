@@ -1,5 +1,15 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Mobile compatibility
+
+The dashboard must work on phones as well as desktops: base styles are
+mobile-first, there is no horizontal page scroll at ~360 px (wide content gets
+its own `overflow-x-auto` container), header/toolbar rows wrap
+(`flex-wrap`), and interactive targets stay touch-sized. The full rules — and
+the pre-merge check at a 360–430 px viewport — live in
+[AGENTS.md](./AGENTS.md) under "Mobile compatibility"; follow them for every
+UI change.
+
 ## Getting Started
 
 First, run the development server:

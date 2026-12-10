@@ -11,6 +11,9 @@ agent is needed. Script the behavior via the hooks:
 - ``mock.fail_prompts_remaining`` — next N prompts raise (hard-failure tests);
 - ``mock.fail_worktree_removal`` — worktree removals fail (cleanup tests);
   ``mock.removed_worktrees`` records what the cleanup deleted;
+- ``mock.fail_branch_removal`` — branch removals (``git branch -D`` /
+  ``git push --delete``) fail (cleanup tests); ``mock.removed_branches``
+  records what the cleanup deleted;
 - ``gh.merge_state_script(n, check_index) -> state`` — PR mergeability
   scripting (``"dirty"``/``"clean"``/...) for conflict-loop tests.
 """
@@ -38,6 +41,11 @@ class MockOpenCode:
         self.removed_worktrees: list[str] = []
         # Set to make worktree removals fail (best-effort cleanup tests).
         self.fail_worktree_removal = False
+        # Branches the pipeline removed (`git branch -D` / `git push --delete`)
+        # — cleanup-on-terminal assertions read this.
+        self.removed_branches: list[str] = []
+        # Set to make branch removals fail (best-effort cleanup tests).
+        self.fail_branch_removal = False
         self.branches: set[str] = set()  # existing refs/heads names
         self.remote_branches: set[str] = set()  # refs/remotes/origin names
         self.base_branches = {"main", "master"}
@@ -123,26 +131,60 @@ class MockOpenCode:
             return (0, ref) if ref in self.base_branches else (1, "")
         if cmd.startswith("git branch --show-current"):
             return (0, self.worktree_branches.get(cwd) or "HEAD")
+        if cmd.startswith("git branch -D"):
+            # ``git branch -D <name>`` — delete the local branch. A missing
+            # branch exits 1 (like real git); the cleanup helper then counts
+            # it as removed via show-ref (idempotency).
+            name = cmd.split()[-1]
+            if self.fail_branch_removal:
+                return (1, f"error: cannot delete branch '{name}' (mock failure)")
+            if name not in self.branches:
+                return (1, f"error: branch '{name}' not found.")
+            self.branches.discard(name)
+            self.removed_branches.append(name)
+            return (0, "")
         if cmd.startswith("git branch "):
             parts = cmd.split()
             if len(parts) >= 3:
                 self.branches.add(parts[2])
             return (0, "")
+        if cmd.startswith("git ls-remote --heads"):
+            # ``git ls-remote --heads <url> refs/heads/<name>`` — report from
+            # the recorded remote branches (empty output = ref not on origin;
+            # the cleanup helper reads that as "already gone").
+            ref = cmd.split()[-1]
+            if ref.startswith("refs/heads/"):
+                name = ref[len("refs/heads/") :]
+                if name in self.remote_branches:
+                    return (0, f"{'0' * 40}\trefs/heads/{name}")
+            return (0, "")
         if cmd.startswith("git push"):
             # record what landed on origin (the test stage fetches it back):
             # one-shot URL pushes carry HEAD:refs/heads/<branch>; the legacy
             # `git push -u origin <branch>` form is handled too.
-            if "--delete" not in cmd:
-                tokens = cmd.split()
-                for tok in tokens:
-                    if "refs/heads/" in tok:
-                        self.remote_branches.add(tok.split("refs/heads/")[-1])
-                        break
-                else:
-                    if "origin" in tokens:
-                        idx = tokens.index("origin")
-                        if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
-                            self.remote_branches.add(tokens[idx + 1])
+            if "--delete" in cmd:
+                # ``git push <url> --delete refs/heads/<name>`` — delete the
+                # remote branch (a missing one exits 1, like real git).
+                name = cmd.split()[-1]
+                if name.startswith("refs/heads/"):
+                    name = name[len("refs/heads/") :]
+                if self.fail_branch_removal:
+                    return (1, f"error: could not delete '{name}' (mock failure)")
+                if name not in self.remote_branches:
+                    return (1, "error: remote ref does not exist")
+                self.remote_branches.discard(name)
+                self.removed_branches.append(name)
+                return (0, "")
+            tokens = cmd.split()
+            for tok in tokens:
+                if "refs/heads/" in tok:
+                    self.remote_branches.add(tok.split("refs/heads/")[-1])
+                    break
+            else:
+                if "origin" in tokens:
+                    idx = tokens.index("origin")
+                    if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+                        self.remote_branches.add(tokens[idx + 1])
             return (0, "")
         if cmd.startswith("git worktree add"):
             # ``git worktree add <path> <branch>`` checks the branch out at

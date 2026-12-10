@@ -175,7 +175,7 @@ export function GateCard({ interruptId, payload, currentModel, onDecide }: GateC
               onClick={() => decide("skip")}
               disabled={busy}
               title={`Skip ${payload.skip} — jump past it (and its gate) to the next stage`}
-              className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
+              className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
             >
               {busy ? "Working…" : `Skip ${payload.skip}`}
             </button>

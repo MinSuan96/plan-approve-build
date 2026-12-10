@@ -69,7 +69,7 @@ class OpenCodeClient:
         *,
         username: str = "opencode",
         timeout: float = 30.0,
-        wait_timeout: float = 1800.0,
+        wait_timeout: float = 6000.0,
         transport: httpx.BaseTransport | None = None,
     ):
         self.base_url = base_url.rstrip("/")
@@ -297,7 +297,7 @@ class OpenCodeClient:
         command: str,
         *,
         cwd: str | None = None,
-        timeout: float = 600.0,
+        timeout: float = 900.0,
         poll_interval: float = 0.5,
     ) -> tuple[int, str]:
         """Run a command to completion; returns ``(exit_code, output)``.

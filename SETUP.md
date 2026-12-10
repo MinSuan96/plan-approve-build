@@ -202,11 +202,12 @@ with the server password). The stage kind fixes the server role:
   integration-tests the change, and tears everything down before reporting —
   failed checks (with their error codes) bounce back to implementation.
   Fresh clones have no OpenCode project registration (there is no register
-  API), so their worktrees are plain `git worktree add` under
+  API), so they fall back to plain `git worktree add` under
   `<workspace>/.worktrees/` — sessions don't need registration, only the
   worktree API does. Worktrees are disposable: when an issue reaches a
   terminal state (done / cancelled / failed) or is deleted from the
-  dashboard, its worktrees are removed — the branch is the record.
+  dashboard, its worktrees AND branch are removed — the merged PR is the
+  record.
 - **Testing-server tooling**: the test agent's browser checks drive the
   booted app through the **Playwright MCP** server — configure it in the
   testing server's OpenCode (`opencode.json` → `mcp.servers`). PAB neither
@@ -232,8 +233,8 @@ with the server password). The stage kind fixes the server role:
   `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
   Settings page) → the server's own default. Timeouts resolve per kind:
   agent stages `work.timeout` → `pipeline/meta` / `default_timeout` → the
-  client's 1800s cap; shell stages (verify/deploy) `work.timeout` →
-  `pipeline/meta` / `default_shell_timeout` → 600s. The stage's prompt comes
+  client's 6000s cap; shell stages (verify/deploy) `work.timeout` →
+  `pipeline/meta` / `default_shell_timeout` → 900s. The stage's prompt comes
   from `work.prompt` if set, otherwise the hardcoded template in
   `nodes/prompts.py`.
 - **Panel evidence**: what each stage shows on the thread page is stored in

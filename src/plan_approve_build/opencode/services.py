@@ -106,7 +106,7 @@ class PipelineServices:
     default_timeout: int | None = None
     # Default timeout (seconds) for SHELL command stages (verify/deploy) whose
     # ``work.timeout`` is unset (pipeline/meta -> default_shell_timeout).
-    # Unset = the built-in 600s fallback.
+    # Unset = the built-in 900s fallback.
     default_shell_timeout: int | None = None
     # Per-repo command overrides (pipeline/repo_commands -> <repo name>):
     # the verify/test/deploy commands that BEAT the config's ``work.command``
