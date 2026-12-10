@@ -2,8 +2,10 @@
 
 The target is the stage's ``work.server`` (``testing`` or ``production``,
 default production). The command runs in ``work.cwd`` (default: the server's
-repo directory). A non-zero exit is a hard failure -> escalation; the output
-is kept as evidence (``deploy_output``).
+repo directory) through a tracked OpenCode session (``run_stage_shell``), so
+the command and its progress are visible in the web UI. A non-zero exit is a
+hard failure -> escalation; the output is kept as evidence
+(``deploy_output``).
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from plan_approve_build.nodes.agents import (
     effective_shell_timeout,
     ensure_checkout,
     repo_command,
+    run_stage_shell,
     store_full_output,
     tail,
     work_node,
@@ -36,7 +39,6 @@ def make_deploy_node(
     def deploy(state: PipelineState, config: dict) -> dict:
         thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
         role = "test" if work.server == "testing" else "production"
-        client = services.client_for(role)
 
         # Command resolution: an escalation retry's explicit command
         # (``retry_command``) -> repo override (Settings) -> work.command ->
@@ -49,10 +51,17 @@ def make_deploy_node(
             or DEPLOY_PLACEHOLDER
         )
         cwd = work.cwd or ensure_checkout(services, role, state)
-        exit_code, output = client.run_shell_command(
-            command,
+        # Runs in a tracked OpenCode session (no agent — the session exists so
+        # the command + its progress are visible in the web UI).
+        exit_code, output, session_updates = run_stage_shell(
+            state,
+            services,
+            stage_id=stage_id,
+            role=role,
+            command=command,
             cwd=cwd,
             timeout=effective_shell_timeout(work.timeout, services),
+            thread_id=thread_id,
         )
         # Full output goes to a store side item (best-effort) — also on failure,
         # where it's the evidence; state keeps only the truncated tail.
@@ -73,6 +82,7 @@ def make_deploy_node(
             "retry_command": None,
             "status": status,
             "attempts": _bump(state, stage_id),
+            **session_updates,
             "timeline": [
                 timeline_event(stage_id, {"status": status, "exit": exit_code, "server": role})
             ],

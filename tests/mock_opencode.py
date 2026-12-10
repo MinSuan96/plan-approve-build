@@ -7,7 +7,11 @@ agent is needed. Script the behavior via the hooks:
 - ``mock.respond(prompt, session_id) -> str`` — agent replies (default:
   sensible per-stage answers);
 - ``mock.shell_handler(command, cwd) -> (exit, output)`` — shell commands
-  (default: git-aware simulator);
+  (default: git-aware simulator); the session-scoped shell route
+  (``POST /api/session/{id}/shell``, what the verify/deploy stages run) goes
+  through the SAME handler and records the shell message in
+  ``mock.shell_messages`` (shells also land in ``mock.shells``, tagged with
+  their ``session``);
 - ``mock.fail_prompts_remaining`` — next N prompts raise (hard-failure tests);
 - ``mock.fail_worktree_removal`` — worktree removals fail (cleanup tests);
   ``mock.removed_worktrees`` records what the cleanup deleted;
@@ -33,7 +37,10 @@ class MockOpenCode:
         self.project_dir = project_dir
         self.project_id = project_id
         self.sessions: dict[str, dict] = {}  # sid -> prompts/responses/env/directory
-        self.shells: dict[str, dict] = {}  # shid -> command/cwd/exit/output
+        self.shells: dict[str, dict] = {}  # shid -> command/cwd/exit/output/session
+        # Session shell messages (POST /api/session/{sid}/shell): message id ->
+        # the shell message the real API exposes via the session's history.
+        self.shell_messages: dict[str, dict] = {}
         self.worktrees: list[str] = []
         self.worktree_branches: dict[str, str | None] = {}
         # Worktrees the pipeline removed (DELETE /api/worktree or shell
@@ -292,6 +299,14 @@ class MockOpenCode:
         m = re.fullmatch(r"/api/experimental/session/([^/]+)/wait", path)
         if m and method == "POST":
             return self._json({})
+        m = re.fullmatch(r"/api/session/([^/]+)/message/([^/]+)", path)
+        if m and method == "GET":
+            # One message by id — the shell stages read their session shell's
+            # result (exit + shellID) back this way.
+            message = self.shell_messages.get(m.group(2))
+            if message is None:
+                return self._json({"error": "message not found"}, 404)
+            return self._json({"data": message})
         m = re.fullmatch(r"/api/session/([^/]+)/message", path)
         if m and method == "GET":
             sess = self.sessions.get(m.group(1), {"prompts": [], "responses": []})
@@ -317,6 +332,47 @@ class MockOpenCode:
         if m and method == "POST":
             self.interrupts.append(m.group(1))
             return self._json({})
+        m = re.fullmatch(r"/api/session/([^/]+)/shell", path)
+        if m and method == "POST":
+            # Session-scoped shell (the CI verify / deploy stages run HERE so
+            # the command shows in the web UI): the real endpoint BLOCKS until
+            # the command exits and answers 204 — the run appears as a shell
+            # message of the session (the client picks the message id via the
+            # body). The command runs in the session's working directory (the
+            # body's cwd is ignored by the real API); the mock runs it through
+            # the same shell handler as /api/shell, so GET /api/shell/{id}
+            # and /output keep working on the result.
+            sid = m.group(1)
+            command = body.get("command", "")
+            self._shid += 1
+            shid = f"sh_mock_{self._shid}"
+            message_id = body.get("id") or f"msg_shell_mock_{self._shid}"
+            result = self.shell_handler(command, None) if self.shell_handler else None
+            if result is None:
+                result = self.default_shell(command, None)
+            exit_code, output = result
+            self.shells[shid] = {
+                "command": command,
+                "cwd": None,
+                "session": sid,
+                "exit": exit_code,
+                "output": output,
+            }
+            self.shell_messages[message_id] = {
+                "id": message_id,
+                "type": "shell",
+                "shellID": shid,
+                "command": command,
+                "status": "exited",
+                "exit": exit_code,
+                "output": {
+                    "output": output,
+                    "cursor": len(output),
+                    "size": len(output),
+                    "truncated": False,
+                },
+            }
+            return self._json(None, 204)
 
         # shell
         if method == "POST" and path == "/api/shell":
@@ -359,8 +415,23 @@ class MockOpenCode:
         if m and method == "GET":
             shell = self.shells.get(m.group(1), {})
             return self._json(
-                {"data": {"id": m.group(1), "status": "exited", "exit": shell.get("exit", 0)}}
+                {
+                    "data": {
+                        "id": m.group(1),
+                        "status": shell.get("status", "exited"),
+                        "exit": shell.get("exit", 0),
+                    }
+                }
             )
+        if m and method == "DELETE":
+            # Kill a shell (the client's timeout path). The real API also
+            # kills SESSION shells this way — their message then reads
+            # "killed" and the output goes away.
+            shell = self.shells.get(m.group(1))
+            if shell is not None:
+                shell["status"] = "killed"
+                shell["output"] = "Shell command output is no longer available."
+            return self._json(None, 204)
 
         # projects
         if method == "GET" and path == "/api/project":

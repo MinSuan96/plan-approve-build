@@ -1058,6 +1058,92 @@ def run_stage_agent(
     return text, outcome, {"sessions": sessions}
 
 
+def run_stage_shell(
+    state: PipelineState,
+    services: Any,
+    *,
+    stage_id: str,
+    role: str,
+    command: str,
+    cwd: str | None,
+    timeout: float,
+    thread_id: str | None = None,
+) -> tuple[int, str, dict]:
+    """Run a SHELL stage's (verify/deploy) command in a tracked OpenCode
+    session; returns ``(exit_code, output, updates)``.
+
+    Non-agentic stages still get a session so the command — and its live
+    progress — is visible in the OpenCode web UI through the dashboard's
+    session link. One session per shell stage per issue:
+    ``state.sessions[stage_id]`` is REUSED across rounds (every CI/deploy
+    round accumulates in the same session — the agent stages' resume model),
+    recreated when the resolved ``cwd`` no longer matches the session's
+    working directory (the session-scoped shell route runs the command THERE
+    — it takes no cwd of its own).
+
+    No agent is involved and nothing is ever prompted: the exit code and the
+    full output come straight from the shell. The session is tracked in the
+    store BEFORE the command runs (see :func:`_track_session`), so the
+    dashboard shows the link while the command is in flight and a cancelled
+    run's session stays findable. ``updates`` carries the ``sessions`` map
+    for the node to merge into its result.
+    """
+    if services is None:
+        raise RuntimeError("OpenCode services not configured")
+    client = services.client_for(role)
+    sessions = dict(state.get("sessions") or {})
+    session_id = sessions.get(stage_id)
+    if session_id and not _session_directory_matches(client, session_id, cwd):
+        # The cwd changed under the stage (a work.cwd edit, a new worktree):
+        # resuming would run the command in the OLD directory.
+        try:
+            client.delete_session(session_id)
+        except Exception:  # noqa: BLE001 — best effort; creation below fixes state
+            pass
+        session_id = None
+    if not session_id:
+        session_id = client.create_session(
+            title=stage_id,
+            directory=cwd,
+            metadata={"pipeline_stage": stage_id, "thread_id": thread_id},
+        )
+        sessions[stage_id] = session_id
+    # Track BEFORE the command runs: the link shows while CI/deploy is in
+    # flight, and a cancelled run's session stays interruptible.
+    _track_session(services, thread_id, stage_id, session_id, role)
+    exit_code, output = client.run_session_shell_command(
+        session_id, command, cwd=cwd, timeout=timeout
+    )
+    return exit_code, output, {"sessions": sessions}
+
+
+def _session_directory_matches(client: Any, session_id: str, cwd: str | None) -> bool:
+    """True when the existing session's working directory is ``cwd`` (the
+    session-scoped shell route runs the command there — a resumed session
+    pointing elsewhere would silently run in the wrong directory).
+
+    Unset ``cwd`` always matches. Transient API errors count as a match
+    (never churn on a flaky server); a 404 means the session is gone, so
+    recreate it; a session whose location the server doesn't report also
+    matches (older servers)."""
+    if not cwd:
+        return True
+    try:
+        sess = client.get_session(session_id)
+    except OpenCodeError as exc:
+        return exc.status != 404
+    except Exception:  # noqa: BLE001 — be conservative on unknown failures
+        return True
+    directory = str((sess.get("location") or {}).get("directory") or "")
+    if not directory:
+        return True
+
+    def _norm(path: str) -> str:
+        return path.replace("\\", "/").rstrip("/").lower()
+
+    return _norm(directory) == _norm(cwd)
+
+
 def _session_model_matches(client: Any, session_id: str, model: Any) -> bool:
     """True when the existing session's pinned model equals the resolved model.
 
@@ -1107,7 +1193,10 @@ def _interrupt_stage_sessions(
     session keeps generating (and may keep editing files). Stopping should
     stop the work, so the stage's sessions — ``stage_id`` itself plus any
     ``stage_id:<reviewer>`` parallel keys — get an interrupt. Shell stages
-    have no session; their command runs to completion or its timeout.
+    (verify/deploy) run their command in a session too, so it is interrupted
+    like any other — but a RUNNING direct shell command runs to completion or
+    its timeout regardless (OpenCode's interrupt stops agent runs, not the
+    session shell's process; verified against v2.5.0).
 
     Candidates come from BOTH ``state.sessions`` and the store-side tracking
     (``pipeline/sessions/<thread_id>``): a run cancelled mid-stage never

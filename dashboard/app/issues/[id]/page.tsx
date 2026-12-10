@@ -871,12 +871,12 @@ export default function ThreadDetailPage() {
               )}
             </summary>
             <div className="mt-2">
-              {/* Agent stages: the OpenCode web-UI session link(s) + the server
-                  password copy button (the UI's sign-in needs it). Shell stages
-                  (verify/deploy), gates and the issue panel have no session. */}
-              {AGENT_STAGE_KINDS.has(stage.kind) && (
-                <StageSessionLinks stageId={stage.id} data={sessionData} />
-              )}
+              {/* Every stage with a tracked session: the OpenCode web-UI session
+                  link(s) + the server password copy button (the UI's sign-in
+                  needs it). Shell stages (verify/deploy) run their command in a
+                  session too; gates and the issue panel have none — the row
+                  renders nothing when a stage has no tracked session. */}
+              <StageSessionLinks stageId={stage.id} data={sessionData} />
               {isFailed && values.stage_error?.error && (
                 <p role="alert" className="mb-2 text-xs text-danger">
                   {values.stage_error.error}

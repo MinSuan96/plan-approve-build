@@ -2,7 +2,9 @@
 
 README: "Verification is plain CI/CD today — exit code and raw output are
 the evidence." The command runs in the issue's worktree, resolved as
-repo override (Settings) -> ``work.command`` -> ``make test``. Red CI
+repo override (Settings) -> ``work.command`` -> ``make test`` — through a
+tracked OpenCode session (``run_stage_shell``), so the command and its live
+progress are visible in the web UI like any agent stage's. Red CI
 bounces back to the implement stage with the output appended — up to
 MAX_ROUNDS, then escalate.
 """
@@ -16,6 +18,7 @@ from plan_approve_build.nodes.agents import (
     effective_shell_timeout,
     ensure_worktree,
     repo_command,
+    run_stage_shell,
     store_full_output,
     sync_worktree,
     tail,
@@ -58,7 +61,6 @@ def make_verify_node(
             wt_updates.get("branch") or state.get("branch", ""),
         )
 
-        client = services.client_for("dev")
         # Command resolution: an escalation retry's explicit command
         # (``retry_command``) -> repo override (Settings) -> work.command ->
         # the built-in default. The resolved command is what the evidence
@@ -70,10 +72,18 @@ def make_verify_node(
             or DEFAULT_VERIFY_COMMAND
         )
         cwd = work.cwd or worktree
-        exit_code, output = client.run_shell_command(
-            command,
+        # Runs in a tracked OpenCode session (no agent — the session exists so
+        # the command + its progress are visible in the web UI); the session
+        # is reused across rounds.
+        exit_code, output, session_updates = run_stage_shell(
+            state,
+            services,
+            stage_id=stage_id,
+            role="dev",
+            command=command,
             cwd=cwd,
             timeout=effective_shell_timeout(work.timeout, services),
+            thread_id=thread_id,
         )
 
         attempts = bump_attempts(state, stage_id)
@@ -98,6 +108,7 @@ def make_verify_node(
                 "status": status,
                 "attempts": attempts,
                 **wt_updates,
+                **session_updates,
                 "timeline": [
                     timeline_event(stage_id, {"status": status, "exit": exit_code})
                 ],
@@ -114,6 +125,7 @@ def make_verify_node(
             "status": status,
             "attempts": attempts,
             **wt_updates,
+            **session_updates,
             "timeline": [
                 timeline_event(
                     stage_id, {"status": status, "exit": exit_code, "capped": capped}

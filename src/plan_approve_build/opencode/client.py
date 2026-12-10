@@ -1,10 +1,12 @@
-"""Synchronous OpenCode HTTP client (verified against opencode v2.4.5).
+"""Synchronous OpenCode HTTP client (verified against opencode v2.5.0).
 
 Covers the routes the pipeline needs:
 
 - sessions: create (idempotent via client-chosen ``id``), prompt (async agent
-  run), wait-until-idle, message history, delete
-- shell: run a command, poll status, read output (CI verify + deploy stages)
+  run), wait-until-idle, message history, delete, session-scoped shell (the
+  CI verify / deploy stages run their command THROUGH a session so it shows
+  in the web UI)
+- shell: run a command, poll status, read output
 - worktrees: per-issue checkouts (list/create/remove)
 - projects: locate the repo on a server (worktree creation needs projectID)
 - permissions: list pending requests, reply (orchestrator policy)
@@ -18,6 +20,8 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 
@@ -242,7 +246,11 @@ class OpenCodeClient:
         return self._unwrap(result) or {}
 
     def shell_output(
-        self, shell_id: str, *, cursor: int | None = None
+        self,
+        shell_id: str,
+        *,
+        cursor: int | None = None,
+        location: str | None = None,
     ) -> tuple[str, int | None, int]:
         """One page of a shell's output: ``(text, next_cursor, total_size)``.
 
@@ -250,10 +258,20 @@ class OpenCodeClient:
         the (exited) shell: ``next_cursor`` is the position to request next
         (None when exhausted), ``total_size`` the complete output length.
         Older/mock servers without pagination simply return no cursor.
+
+        ``location`` scopes the lookup to a directory — shell resources live
+        under the location they were created in (a SESSION shell's lives in
+        its session's working directory); omit it for the server's default
+        location (what location-scoped ``POST /api/shell`` shells use).
         """
         path = f"/api/shell/{shell_id}/output"
+        query: list[str] = []
         if cursor is not None:
-            path += f"?cursor={cursor}"
+            query.append(f"cursor={cursor}")
+        if location:
+            query.append(f"location[directory]={quote(location, safe='')}")
+        if query:
+            path += "?" + "&".join(query)
         result = self._request("GET", path)
         data = self._unwrap(result) or {}
         nxt = data.get("cursor")
@@ -268,17 +286,25 @@ class OpenCodeClient:
     # authoritative one for pathological logs.
     SHELL_OUTPUT_COLLECT_CAP = 4_000_000
 
-    def shell_output_full(self, shell_id: str, cap: int = SHELL_OUTPUT_COLLECT_CAP) -> str:
+    def shell_output_full(
+        self,
+        shell_id: str,
+        cap: int = SHELL_OUTPUT_COLLECT_CAP,
+        *,
+        location: str | None = None,
+    ) -> str:
         """The shell's COMPLETE output, following cursor pages (~64KB each).
 
         Stops at ``cap`` characters — bounded memory for runaway logs; the
-        store-side cap below then marks the overflow.
+        store-side cap below then marks the overflow. ``location`` scopes the
+        lookup as in :meth:`shell_output` (session shells live in their
+        session's working directory).
         """
         parts: list[str] = []
         total = 0
         cursor: int | None = None
         while True:
-            text, nxt, size = self.shell_output(shell_id, cursor=cursor)
+            text, nxt, size = self.shell_output(shell_id, cursor=cursor, location=location)
             parts.append(text)
             total += len(text)
             if (
@@ -317,6 +343,86 @@ class OpenCodeClient:
                 self._request("DELETE", f"/api/shell/{shell_id}")
                 raise OpenCodeTimeout(f"shell command timed out after {timeout:g}s: {command}")
             time.sleep(poll_interval)
+
+    # Margin on the session shell's REQUEST timeout: the POST blocks until the
+    # command exits (the request timeout IS the command timeout), so the margin
+    # only covers server-side scheduling + the 204 that follows the command.
+    SESSION_SHELL_TIMEOUT_MARGIN = 30.0
+
+    def run_session_shell_command(
+        self,
+        session_id: str,
+        command: str,
+        *,
+        cwd: str | None = None,
+        timeout: float = 900.0,
+    ) -> tuple[int, str]:
+        """Run one shell command IN a session; returns ``(exit_code, output)``.
+
+        The session-scoped route (``POST /api/session/{id}/shell``) executes
+        the command in the session's WORKING DIRECTORY (the body takes no cwd
+        — create the session with ``directory=``) and BLOCKS until the command
+        exits (204, no body); the run shows up in the OpenCode web UI as a
+        shell message of the session — that is the point: the CI verify /
+        deploy stages get a visible, linkable session without an agent.
+
+        The result is read back from the shell message (chosen via the body's
+        ``id``): the exit code + the shell id; the FULL output comes from the
+        shell resource (same cursor pagination as :meth:`run_shell_command`).
+        Shell resources live under the location they were created in, so
+        ``cwd`` — the session's working directory — scopes the output lookup
+        (and the timeout kill); omit it for the server's default location.
+
+        Raises :class:`OpenCodeTimeout` when the command outlives ``timeout``
+        — the shell is then killed (``DELETE /api/shell/{id}`` also kills a
+        session shell) so nothing keeps running. Note: ``interrupt_session``
+        does NOT kill a running session shell (verified against v2.5.0).
+        """
+        message_id = f"msg_shell_{uuid4().hex}"
+        try:
+            self._request(
+                "POST",
+                f"/api/session/{session_id}/shell",
+                json={"id": message_id, "command": command},
+                timeout=timeout + self.SESSION_SHELL_TIMEOUT_MARGIN,
+            )
+        except OpenCodeTimeout:
+            self._kill_session_shell(session_id, message_id, cwd)
+            raise
+        message = self._unwrap(
+            self._request("GET", f"/api/session/{session_id}/message/{message_id}")
+        ) or {}
+        exit_code = int(message.get("exit") or 0)
+        shell_id = message.get("shellID")
+        if shell_id:
+            return exit_code, self.shell_output_full(shell_id, location=cwd)
+        return exit_code, ((message.get("output") or {}).get("output") or "")
+
+    def _kill_session_shell(
+        self, session_id: str, message_id: str, cwd: str | None = None
+    ) -> None:
+        """Best-effort kill of a timed-out session shell: its message carries
+        the ``shellID`` even while the command runs, and DELETE kills it (the
+        message then reads "killed"; ``cwd`` scopes the lookup like in
+        :meth:`shell_output`). A failure here never masks the timeout.
+        """
+        try:
+            message = self._unwrap(
+                self._request("GET", f"/api/session/{session_id}/message/{message_id}")
+            ) or {}
+            shell_id = message.get("shellID")
+            if shell_id:
+                self._request(
+                    "DELETE",
+                    f"/api/shell/{shell_id}"
+                    + (
+                        f"?location[directory]={quote(cwd, safe='')}"
+                        if cwd
+                        else ""
+                    ),
+                )
+        except Exception:  # noqa: BLE001 — best effort; the timeout still raises
+            pass
 
     def delete_shell(self, shell_id: str) -> None:
         self._request("DELETE", f"/api/shell/{shell_id}")
