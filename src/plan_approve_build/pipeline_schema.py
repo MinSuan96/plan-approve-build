@@ -50,7 +50,7 @@ _WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
     "plan": frozenset({"model", "prompt", "timeout"}),
     "implement": frozenset({"model", "prompt", "timeout"}),
     "verify": frozenset({"command", "cwd", "timeout"}),
-    "review": frozenset({"model", "prompt", "timeout", "reviewers"}),
+    "review": frozenset({"model", "prompt", "timeout", "reviewers", "review_target"}),
     "test": frozenset({"model", "prompt", "command", "timeout"}),
     "pr": frozenset({"model", "prompt", "timeout", "base"}),
     "deploy": frozenset({"command", "cwd", "timeout", "server"}),
@@ -111,6 +111,12 @@ class WorkSettings(BaseModel):
     timeout: int | None = Field(default=None, ge=1)
     # review: how many parallel read-only reviewers (default 1).
     reviewers: int | None = Field(default=None, ge=1)
+    # review: what the reviewers review. Unset / "diff" (default) = the
+    # implement stage's diff (target...HEAD — the reviewers run git diff
+    # themselves). "plan" reviews the plan stage's output; "test" reviews
+    # the test stage's report — the artifact is injected into the prompt
+    # (nothing to diff), and an empty/missing artifact is itself a finding.
+    review_target: Literal["diff", "plan", "test"] | None = None
     # deploy: target server role (default "production").
     server: Literal["testing", "production"] | None = None
     # pr: base branch for the PR (default: the repo's default branch).

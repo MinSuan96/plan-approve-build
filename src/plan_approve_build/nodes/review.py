@@ -1,12 +1,21 @@
 """REVIEW stage — N parallel READ-ONLY reviewer sessions, findings aggregated.
 
-The reviewers run ``git diff`` in the issue worktree themselves (the prompt
-tells them which command; the diff is NOT pasted into the prompt), so their
-sessions allow shell but deny edits. Each reviewer must answer with the
-verdict contract (``VERDICT: clean`` / ``VERDICT: findings`` + tagged lines);
-unparseable answers count as findings (the safe side). Findings bounce back
-to the implement stage — up to MAX_ROUNDS, then escalate. A clean review
-proceeds to the gate.
+What the reviewers review is ``work.review_target``:
+
+- ``"diff"`` (default): the implement stage's diff. The reviewers run
+  ``git diff`` in the issue worktree themselves (the prompt tells them which
+  command; the diff is NOT pasted into the prompt), so their sessions allow
+  shell but deny edits.
+- ``"plan"`` / ``"test"``: a stage's OUTPUT (the plan / the test report) —
+  injected into the prompt (there is no diff to run); an empty or missing
+  artifact is itself a finding.
+
+Each reviewer must answer with the verdict contract (``VERDICT: clean`` /
+``VERDICT: findings`` + tagged lines) — identical for both targets, so
+``parse_review`` is target-agnostic; unparseable answers count as findings
+(the safe side). Findings bounce back to the nearest preceding implement
+stage (else the previous stage — a plan-review sits after plan, so its
+findings bounce to plan), then escalate. A clean review proceeds onward.
 """
 
 from __future__ import annotations
@@ -52,7 +61,8 @@ def make_review_node(
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
         # Fresh code first: the reviewer diffs what origin now has (a human
-        # may have pushed between nodes).
+        # may have pushed between nodes). Artifact reviews keep the sync too
+        # (idempotent; sessions still run IN the worktree).
         sync_worktree(
             services,
             "dev",
@@ -61,50 +71,87 @@ def make_review_node(
             wt_updates.get("branch") or state.get("branch", ""),
         )
 
-        client = services.client_for("dev")
-        # Review diffs against the PR TARGET — what the merge brings in (the
-        # PR diff GitHub shows is target...HEAD); auto-detect when the issue
-        # didn't pick one.
-        target = (state.get("target_branch") or "").strip()
-        if target:
-            base = f"origin/{target}"
-            code, _ = client.run_shell_command(
-                f"git rev-parse --verify --quiet {base}", cwd=worktree
-            )
-            if code != 0:
-                raise RuntimeError(
-                    f"target branch '{target}' not found on origin — check the "
-                    "issue's target branch selection"
+        # What is under review (work.review_target): the implement diff
+        # (default) or a stage's output (plan / test report — injected into
+        # the prompt; no diff to run, so no base resolution at all).
+        target = work.review_target or "diff"
+        gate_feedback_section = prompts.feedback_section(
+            state.get("gate_note"),
+            "Human gate feedback — verify it is addressed",
+        )
+        if target == "diff":
+            client = services.client_for("dev")
+            # Review diffs against the PR TARGET — what the merge brings in (the
+            # PR diff GitHub shows is target...HEAD); auto-detect when the issue
+            # didn't pick one.
+            target_branch = (state.get("target_branch") or "").strip()
+            if target_branch:
+                base = f"origin/{target_branch}"
+                code, _ = client.run_shell_command(
+                    f"git rev-parse --verify --quiet {base}", cwd=worktree
                 )
-        else:
-            base = detect_base_branch(client, repo_dir(services, "dev", state))
+                if code != 0:
+                    raise RuntimeError(
+                        f"target branch '{target_branch}' not found on origin — check the "
+                        "issue's target branch selection"
+                    )
+            else:
+                base = detect_base_branch(client, repo_dir(services, "dev", state))
 
-        prompt = prompts.render(
-            work.prompt,
-            prompts.REVIEW,
-            issue=state.get("issue", ""),
-            plan=state.get("plan", ""),
-            branch=state.get("branch", ""),
-            base=base,
-            # The latest human gate-reject note (own channel — implement
-            # consumes/clears ``feedback`` before review runs): the reviewers
-            # check the concern is addressed in the diff, not just the plan.
-            gate_feedback_section=prompts.feedback_section(
-                state.get("gate_note"),
-                "Human gate feedback — verify it is addressed",
-            ),
-        )
-        # A retry RESUMES the reviewer sessions (they already carry the brief)
-        # — what is new: the code moved since their last round (re-diff!) and
-        # the human gate note, if any. A (re)created session gets the full prompt.
-        retry_prompt = prompts.continue_prompt(
-            f"the code changed since your last round — re-run "
-            f"`git diff {base}...HEAD` and re-review",
-            prompts.feedback_section(
-                state.get("gate_note"),
-                "Human gate feedback — verify it is addressed",
-            ),
-        )
+            prompt = prompts.render(
+                work.prompt,
+                prompts.REVIEW,
+                issue=state.get("issue", ""),
+                plan=state.get("plan", ""),
+                branch=state.get("branch", ""),
+                base=base,
+                # The latest human gate-reject note (own channel — implement
+                # consumes/clears ``feedback`` before review runs): the reviewers
+                # check the concern is addressed in the diff, not just the plan.
+                gate_feedback_section=gate_feedback_section,
+            )
+            # A retry RESUMES the reviewer sessions (they already carry the brief)
+            # — what is new: the code moved since their last round (re-diff!) and
+            # the human gate note, if any. A (re)created session gets the full prompt.
+            retry_prompt = prompts.continue_prompt(
+                f"the code changed since your last round — re-run "
+                f"`git diff {base}...HEAD` and re-review",
+                gate_feedback_section,
+            )
+        else:
+            # Artifact target: the stage's OUTPUT is the review subject —
+            # injected into the prompt (the diff target's retry says "re-run
+            # git diff"; a resumed session here would otherwise re-review a
+            # STALE artifact, so the continuation carries the CURRENT content).
+            # An empty/missing artifact gets a placeholder the prompt turns
+            # into a finding — the bounce re-runs the artifact's producer
+            # (plan / test), which fills it; capped by max_rounds like every
+            # loop.
+            if target == "plan":
+                artifact_label, artifact_tag = "plan", "plan"
+                artifact = (state.get("plan") or "").strip() or (
+                    "(no plan produced — the plan stage returned nothing)"
+                )
+            else:  # "test"
+                artifact_label, artifact_tag = "test report", "test_report"
+                artifact = (state.get("test_output") or "").strip() or (
+                    "(no test report produced — the test stage returned nothing)"
+                )
+            prompt = prompts.render(
+                work.prompt,
+                prompts.REVIEW_ARTIFACT,
+                issue=state.get("issue", ""),
+                artifact_label=artifact_label,
+                artifact_tag=artifact_tag,
+                artifact=artifact,
+                gate_feedback_section=gate_feedback_section,
+            )
+            retry_prompt = prompts.continue_prompt(
+                f"the {artifact_label} was revised since your last round — "
+                "re-review it",
+                gate_feedback_section
+                + f"\n<{artifact_tag}>\n{artifact}\n</{artifact_tag}>\n",
+            )
 
         count = work.reviewers or 1
         tasks = []
@@ -181,7 +228,12 @@ def make_review_node(
             "timeline": [
                 timeline_event(
                     stage_id,
-                    {"status": status, "reviewers": count, "findings": len(all_findings)},
+                    {
+                        "status": status,
+                        "reviewers": count,
+                        "findings": len(all_findings),
+                        "target": target,
+                    },
                 )
             ],
         }

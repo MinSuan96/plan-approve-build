@@ -14,8 +14,10 @@ structure. The templates' own sections stay plain markdown (``## Your task``).
 The machine-read part of a verdict contract is a tagged OUTPUT block
 (``<findings>`` / ``<failed_checks>``, one item per line); the report around
 it is free-form markdown — ``- `` lines survive only as a legacy fallback for
-overridden prompts. The review diff is NOT injected — the reviewer runs
-``git diff`` in its worktree.
+overridden prompts. The review DIFF is NOT injected — the reviewer runs
+``git diff`` in its worktree; the exception is an artifact review
+(``work.review_target`` = ``plan`` / ``test``): :data:`REVIEW_ARTIFACT`
+injects the stage's output instead (there is no diff to run).
 """
 
 from __future__ import annotations
@@ -94,6 +96,52 @@ and, when the verdict is "findings", the findings in a block at the end —
 one per line, tagged [security|correctness|performance|style|plan-drift],
 each carrying enough detail to act on (the implement stage reads these
 lines; the dashboard renders the list itself):
+
+<findings>
+[security] session token logged in plaintext at app.py:42
+</findings>"""
+
+# Artifact review (work.review_target = "plan" / "test"): there is no diff to
+# run — the stage's OUTPUT is injected into the prompt (tagged, like every
+# injected block) and reviewed as-is. The output contract is IDENTICAL to
+# REVIEW's (same verdict lines, same <findings> block) so parse_review and
+# the loop mechanics are unchanged; an empty/missing artifact is itself a
+# finding (the node injects a placeholder the reviewer must report).
+REVIEW_ARTIFACT = """You are a READ-ONLY reviewer in an autonomous coding pipeline.
+Your session is denied file edits — you review, you never change code.
+
+<issue>
+{issue}
+</issue>
+
+<{artifact_tag}>
+{artifact}
+</{artifact_tag}>
+{gate_feedback_section}
+
+## Your task
+Review the {artifact_label} above for completeness, correctness, and
+adherence to the issue — read commands only, never modify files. There is
+no diff here: the {artifact_label} IS what is under review, and an empty or
+missing {artifact_label} is itself a finding. Report only findings that
+genuinely matter (bugs, security issues, plan violations) — no nitpicks. If
+the {artifact_label} is fine, output VERDICT: clean.
+
+## Output contract
+Your FINAL message starts with exactly one verdict line:
+
+VERDICT: clean
+
+or
+
+VERDICT: findings
+
+Then a readable report — the structure is yours (suggested: what you
+covered, your conclusion). The only machine-read parts are the verdict line
+and, when the verdict is "findings", the findings in a block at the end —
+one per line, tagged [security|correctness|performance|style|plan-drift],
+each carrying enough detail to act on (the stage the findings bounce to
+reads these lines; the dashboard renders the list itself):
 
 <findings>
 [security] session token logged in plaintext at app.py:42
