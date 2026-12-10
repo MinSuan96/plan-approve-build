@@ -15,7 +15,7 @@ import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
-import { streamRun } from "@/lib/sse";
+import { streamRun, RunStreamHttpError } from "@/lib/sse";
 
 interface ThreadState {
   values: {
@@ -113,6 +113,21 @@ const STALE_ON_RERUN_KINDS = new Set([
   "deploy",
 ]);
 
+/** The server's error text from a rejection body — Aegra errors are JSON
+ * (``{"error": "...", "message": "..."}``), so surface the message; anything
+ * else is shown raw (bounded). */
+function rejectionText(rejection: { status: number; body: string }): string {
+  try {
+    const parsed = JSON.parse(rejection.body) as { message?: unknown };
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return parsed.message.trim();
+    }
+  } catch {
+    // non-JSON body — surface it raw
+  }
+  return rejection.body.slice(0, 200) || `HTTP ${rejection.status}`;
+}
+
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -179,14 +194,21 @@ export default function ThreadDetailPage() {
   // Load + poll while a run is in flight. The acting ref matters: right after
   // a gate decision the stale state still carries the old interrupt, which
   // would otherwise freeze the poller (and the stage indicator) for the whole
-  // reject-loop run.
+  // reject-loop run. Terminal statuses stop the poller even with a phantom
+  // ``next`` (a direct close's state update leaves the pending node listed —
+  // the issue is closed; nothing will ever run for it again).
   useEffect(() => {
     refresh();
     pollRef.current = setInterval(() => {
       setState((cur) => {
+        const curStatus = cur?.values?.status ?? "";
         const running =
           actingRef.current ||
-          (cur && cur.next.length > 0 && cur.interrupts.length === 0);
+          (cur &&
+            cur.next.length > 0 &&
+            cur.interrupts.length === 0 &&
+            curStatus !== "done" &&
+            curStatus !== "cancelled");
         if (running) refresh();
         return cur;
       });
@@ -309,6 +331,12 @@ export default function ThreadDetailPage() {
     actingRef.current = true;
     setError(null);
     const controller = new AbortController();
+    // A rejection the server returned for the run creation itself (the run
+    // was never created) — surfaced below, and for terminal escalation
+    // decisions converted into a direct close. Anything else thrown
+    // mid-stream is the normal disconnect noise the state poll absorbs (the
+    // run's outcome renders from the checkpointed state, not this stream).
+    let rejection: { status: number; body: string } | null = null;
     try {
       // Model override on escalation: rewrite this thread's pinned config
       // snapshot (agent stages' work.model) BEFORE resuming — the factory
@@ -316,26 +344,177 @@ export default function ThreadDetailPage() {
       // model. The decision itself carries no model (already applied).
       const { model, ...resumeDecision } = decision;
       if (model) {
-        await applyModelToPin(model);
+        try {
+          await applyModelToPin(model);
+        } catch (e) {
+          rejection = { status: 0, body: `Model override failed: ${e}` };
+        }
       }
-      // Drain the resumed run's stream: liveness + early error surfacing.
-      // Run activity itself comes from the checkpointed state timeline
-      // (the poller refreshes while ``actingRef`` is set), so the history
-      // survives reloads instead of living only in this browser session.
-      for await (const _evt of streamRun(
-        threadId,
-        { command: { resume: resumeDecision } },
-        controller.signal,
-      )) {
-        // intentionally empty — state polling renders the activity
+      if (!rejection) {
+        // Drain the resumed run's stream: liveness + early error surfacing.
+        // Run activity itself comes from the checkpointed state timeline
+        // (the poller refreshes while ``actingRef`` is set), so the history
+        // survives reloads instead of living only in this browser session.
+        for await (const _evt of streamRun(
+          threadId,
+          { command: { resume: resumeDecision } },
+          controller.signal,
+        )) {
+          // intentionally empty — state polling renders the activity
+        }
       }
     } catch (e) {
-      // Disconnects are normal for long gate waits — fall back to state poll.
-      setError(`stream ended: ${e}`);
+      if (e instanceof RunStreamHttpError) {
+        rejection = { status: e.status, body: e.body };
+      }
+      // Else: a stream disconnect — normal for long gate waits; the poller
+      // renders the run's outcome (deliberately no error noise here).
     } finally {
       controller.abort();
       setActing(false);
       actingRef.current = false;
+      // refresh() clears the error banner on success — any rejection is set
+      // AFTER it (below), so a failed decision is never silently swallowed.
+      await refresh();
+    }
+    if (!rejection) return;
+    if (rejection.status === 0) {
+      // Pre-flight failure (the model override) — the run was never sent.
+      setError(rejection.body);
+      return;
+    }
+    // Stranded thread: an earlier run errored while its interrupt stayed
+    // pending, so the thread is no longer "interrupted" and Aegra refuses
+    // every resume ("Cannot resume: thread is not in interrupted state") —
+    // yet the checkpoint still carries the interrupt, so the decision card
+    // renders. The graph can never receive a decision for this thread:
+    // terminal escalation decisions (cancel / done) are honoured directly
+    // instead; anything else surfaces the rejection with guidance.
+    const stranded = rejection.status === 400 && /cannot resume/i.test(rejection.body);
+    if (
+      stranded &&
+      (decision.action === "cancel" || decision.action === "done")
+    ) {
+      await closeIssueDirectly(decision.action);
+      return;
+    }
+    setError(
+      stranded
+        ? `Decision refused: ${rejectionText(rejection)} — this issue's pipeline is stranded (an earlier run errored while it was paused), so it can no longer accept decisions. ${
+            decision.action === "continue" || decision.action === "restart"
+              ? "Cancel issue or Mark done close it directly; Delete removes it."
+              : "Delete the issue to remove it."
+          }`
+        : `Decision rejected (${rejection.status}): ${rejectionText(rejection)}`,
+    );
+  }
+
+  /** Close the issue WITHOUT the graph — the stranded-thread fallback for
+   * the escalation card's terminal decisions (cancel / mark done). Mirrors
+   * the graph's terminal branches as closely as the bypass allows: the same
+   * status + escalation_choice, the same cleanup (cancel: worktrees AND
+   * branch, like the graph's cancel branch; done: worktrees only — the
+   * branch is retained), and a timeline event so Run activity shows the
+   * close. The state update writes a fresh checkpoint, which clears the
+   * pending interrupt — the decision card disappears. (The pipeline page's
+   * cancel-on-config-delete uses the same bypass pattern.) Best-effort:
+   * cleanup failures toast, never block the close. */
+  async function closeIssueDirectly(action: "cancel" | "done") {
+    const status = action === "cancel" ? "cancelled" : "done";
+    try {
+      // Idempotency: another tab/session may have closed the issue already
+      // (the same click can race two clients through the proxy) — a terminal
+      // status means there is nothing left to do; the refresh below renders
+      // the closed state.
+      const cur = await fetch(`/api/aegra/threads/${threadId}/state`);
+      if (cur.ok) {
+        const curValues = ((await cur.json()) as { values?: { status?: string } })
+          .values ?? {};
+        if (curValues.status === "cancelled" || curValues.status === "done") {
+          return;
+        }
+      }
+      // 1. Stop any active run so nothing keeps writing to the thread.
+      try {
+        const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
+        if (runsRes.ok) {
+          const runs = (await runsRes.json()) as {
+            run_id: string;
+            status: string;
+          }[];
+          const active = runs.find(
+            (r) => r.status === "running" || r.status === "pending",
+          );
+          if (active) {
+            await fetch(
+              `/api/aegra/threads/${threadId}/runs/${active.run_id}/cancel`,
+              { method: "POST" },
+            );
+          }
+        }
+      } catch {
+        // best effort — the state write below is what matters
+      }
+      // 2. Clean the workspaces while the state still names them: cancel
+      //    takes the worktrees AND the branch (the merged PR is the record);
+      //    done keeps the branch (the work may be wanted).
+      const cleanup = await cleanupIssueWorktrees(threadId, {
+        keepBranch: action === "done",
+      });
+      // 3. Write the terminal state — the timeline channel's `add` reducer
+      //    appends the event to the checkpointed history.
+      const res = await fetch(`/api/aegra/threads/${threadId}/state`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          values: {
+            status,
+            escalation_choice: action,
+            timeline: [
+              {
+                node: action === "cancel" ? "escalated" : "done",
+                at: new Date().toISOString(),
+                delta: {
+                  status,
+                  note: "closed directly — the pipeline could not be resumed",
+                },
+              },
+            ],
+          },
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `state update failed: ${res.status} ${(await res.text()).slice(0, 160)}`,
+        );
+      }
+      toast({
+        variant: "success",
+        title: action === "cancel" ? "Issue cancelled" : "Issue marked done",
+        description:
+          "The pipeline could not be resumed (an earlier run errored while it was paused), so the issue was closed directly — history kept" +
+          (action === "cancel"
+            ? ", worktrees and branch removed"
+            : ", worktrees removed, branch retained") +
+          ".",
+      });
+      if (cleanup && cleanup.failed.length > 0) {
+        toast({
+          variant: "error",
+          title: "Worktree cleanup failed",
+          description: cleanup.failed
+            .map((f) => `${f.role} (${f.directory || "?"}): ${f.error}`)
+            .join("; "),
+        });
+      }
+    } catch (e) {
+      toast({
+        variant: "error",
+        title: "Could not close the issue",
+        description: String(e),
+      });
+      setError(String(e));
+    } finally {
       await refresh();
     }
   }
@@ -499,7 +678,11 @@ export default function ThreadDetailPage() {
   }
 
   const values = state?.values ?? {};
-  const interrupts = state?.interrupts ?? [];
+  // A terminal issue never shows a pending decision: the direct close's fresh
+  // checkpoint normally clears the interrupt, but should a stale one linger
+  // the card must not re-appear over a closed issue — drop it from the view.
+  const terminal = values.status === "done" || values.status === "cancelled";
+  const interrupts = terminal ? [] : (state?.interrupts ?? []);
   const interrupt = interrupts[0];
 
   // Panel highlighting, derived before the early return so the auto-open

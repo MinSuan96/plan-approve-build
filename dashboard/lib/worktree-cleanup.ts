@@ -39,9 +39,14 @@ export interface CleanupResult {
  * OpenCode calls to /api/worktrees/cleanup. Returns null when there was
  * nothing to clean (no state / no worktrees and no branch / thread gone); a
  * CleanupResult otherwise (check `failed` for partial failures).
+ *
+ * ``keepBranch`` cleans the worktrees but RETAINS the branch — mirroring the
+ * graph's terminal ``done`` branch (the work may be wanted); the default
+ * deletes the branch too, like the graph's ``cancel``/delete cleanup.
  */
 export async function cleanupIssueWorktrees(
   threadId: string,
+  opts?: { keepBranch?: boolean },
 ): Promise<CleanupResult | null> {
   // 1. The thread's state: repo + branch + worktree dirs.
   let values: IssueValues = {};
@@ -56,7 +61,9 @@ export async function cleanupIssueWorktrees(
     return null; // state unreadable (thread gone?): nothing to do
   }
   const branch = values.branch?.trim() || "";
-  if (!values.worktree && !values.test_worktree && !branch) return null; // never worked
+  const keepBranch = opts?.keepBranch === true;
+  if (!values.worktree && !values.test_worktree && (!branch || keepBranch))
+    return null; // never worked (or nothing to clean once the branch is retained)
 
   // 2. The server registry (pipeline/servers — Aegra scopes it per user).
   const servers: Record<string, ServerInfo> = {};
@@ -93,7 +100,7 @@ export async function cleanupIssueWorktrees(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       repo: values.repo ?? "",
-      branch: branch || null,
+      branch: keepBranch ? null : branch || null,
       github: github && github.owner && github.token ? github : null,
       worktree: values.worktree ?? null,
       testWorktree: values.test_worktree ?? null,

@@ -13,6 +13,24 @@ export interface SseEvent {
   data: unknown;
 }
 
+/** The run-stream request was rejected by the server before the run was
+ * created (non-2xx + the server's error body) — a genuine failure the caller
+ * must surface (e.g. 400 "Cannot resume: thread is not in interrupted state"
+ * on a stranded thread: an earlier run errored while its interrupt stayed
+ * pending, so Aegra refuses every resume). Distinct from a mid-stream
+ * disconnect, which the caller absorbs into state polling. */
+export class RunStreamHttpError extends Error {
+  readonly status: number;
+  readonly body: string;
+
+  constructor(status: number, body: string) {
+    super(`run stream failed: ${status} ${body}`);
+    this.name = "RunStreamHttpError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
 export async function* streamRun(
   threadId: string,
   body: Record<string, unknown>,
@@ -34,7 +52,7 @@ export async function* streamRun(
   });
 
   if (!res.ok || !res.body) {
-    throw new Error(`run stream failed: ${res.status} ${await res.text()}`);
+    throw new RunStreamHttpError(res.status, await res.text());
   }
 
   const reader = res.body.getReader();

@@ -953,6 +953,9 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
   reset the thread out of `interrupted` and block resume; runs must survive
   tab closes and network drops). On network failure the caller falls back to
   `get_state` polling — gates can pause for days, so disconnects are normal.
+  A **non-2xx response** (the run was never created) throws `RunStreamHttpError`
+  (status + body) instead — a genuine rejection the caller must surface,
+  distinct from mid-stream disconnect noise.
 - **Schema mirror** (`lib/pipeline.ts`): a client-side mirror of the Python
   schema (`validatePipelineConfig` + `DEFAULT_PIPELINE_CONFIG` + a new-config
   template) for editor validation; the server re-validates at run time, so a
@@ -962,16 +965,19 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
   `namespace_prefix`).
 - **Worktree + branch cleanup** (`lib/worktree-cleanup.ts` +
   `app/api/worktrees/cleanup/route.ts`): the graph deletes an issue's
-  worktrees AND branch at its own terminal states — but issue/thread deletion
-  and config-deletion cancellation bypass the graph, so the dashboard does it
-  there. The helper reads the thread state (which names the worktree dirs and
+  worktrees AND branch at its own terminal states — but issue/thread deletion,
+  config-deletion cancellation, and the issue page's stranded-thread direct
+  close bypass the graph, so the dashboard does it there. The helper reads the
+  thread state (which names the worktree dirs and
   the branch) + `pipeline/servers` + the GitHub config, and posts to the
   route, a TS mirror of the Python `cleanup_worktrees` +
   `cleanup_branches`: worktree-API delete when the repo has a project
   registration, else `git worktree remove --force` through the shell API; then
   `git branch -D` (dev + origin, testing-server local only) for the branch.
-  Best-effort (failures toast, never block a deletion); removal is forced —
-  uncommitted work is lost by design, the merged PR is the record.
+  `keepBranch` cleans the worktrees only — mirroring the graph's `done`
+  branch, which retains it. Best-effort (failures toast, never block a
+  deletion); removal is forced — uncommitted work is lost by design, the
+  merged PR is the record.
 - **Session links** (`lib/session-links.ts`,
   `components/stage-sessions.tsx`): every agent-stage panel carries a deep
   link that opens its OpenCode session in the server's web UI
@@ -988,7 +994,7 @@ Pages and the store namespaces they edit:
 | --- | --- | --- |
 | `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes the issue's worktrees + a thread's pins + checkpoints on issue delete |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
-| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / cancel), Stop button, full shell output, live SSE timeline | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
+| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, full shell output, live SSE timeline. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
 | `/pipeline` | named configs: topology view (node chain, per-node settings drawer, reorder/add/remove), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands` |
 
