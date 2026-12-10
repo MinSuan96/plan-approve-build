@@ -28,7 +28,10 @@ PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 {feedback_section}
 
 ## Your task
-Read the repository and produce a concrete implementation plan for this issue."""
+Read the repository and produce a concrete implementation plan for this issue.
+
+Rules:
+Output ONLY the plan — a human approver sees it verbatim."""
 
 IMPLEMENT = """You are the IMPLEMENTATION stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
