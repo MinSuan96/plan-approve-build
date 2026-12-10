@@ -1,11 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { Markdown } from "./markdown";
 import { IconAlertTriangle } from "./icons";
 import { CuratedModelSelect } from "./model-select";
 
-export type EscalationAction = "continue" | "restart" | "cancel";
+export type EscalationAction = "continue" | "restart" | "cancel" | "done";
 
 interface EscalationCardProps {
   interruptId: string;
@@ -17,16 +16,20 @@ interface EscalationCardProps {
     /** Why this escalated (automatic escalations). */
     reason?: string;
     error?: string;
-    issue?: string;
     round?: number;
   };
   /** The model currently in use — shown as the picker's default option. */
   currentModel?: string;
+  /** Kind of the stage the escalation came from (verify/deploy get the
+   * shell-retry UI; agent stages keep the model + feedback block). */
+  sourceKind?: string;
+  /** The command the shell stage actually ran — prefills the retry command. */
+  sourceCommand?: string;
   onDecide: (decision: {
     action: EscalationAction;
-    issue?: string;
     feedback?: string;
     model?: string;
+    command?: string;
   }) => Promise<void>;
   /** Opens the issue editor (create page in edit mode) for rewrite & restart. */
   onEditIssue: () => void;
@@ -60,43 +63,66 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
  * options).
  * The card names the node the escalation came from. Ways out:
  * - continue: retry the triggering node (or return to the gate for manual
- *   escalations) with a FRESH bounce budget; optionally a model override
- *   (applied to the issue's pinned config — the retried session is recreated
- *   on it) and feedback (written to state.feedback for the retry);
+ *   escalations) with a FRESH bounce budget. A SHELL source (verify/deploy)
+ *   offers a command override instead of the model + feedback block (the
+ *   retried stage is a shell command, not an agent — prefilled with the
+ *   command that ran); agent sources offer a model override (applied to the
+ *   issue's pinned config) and feedback (written to state.feedback);
  * - restart: full pipeline restart from the first stage;
  * - edit issue & restart: opens the issue editor (create page, edit mode);
+ * - mark done: the pipeline counts the issue COMPLETE (terminal ``done`` —
+ *   the worktree is cleaned, the branch is retained);
  * - cancel: soft-close the issue (history kept, out of attention).
  *
  * The model picker offers the models curated in Settings (a store read — the
- * thread page calls no model APIs), like the repo picker. Cancel gets its own
- * confirm step — no nested modals.
+ * thread page calls no model APIs), like the repo picker. Cancel and mark
+ * done get their own confirm step — no nested modals.
  */
-export function EscalationCard({ interruptId, payload, currentModel, onDecide, onEditIssue }: EscalationCardProps) {
+export function EscalationCard({
+  interruptId,
+  payload,
+  currentModel,
+  sourceKind,
+  sourceCommand,
+  onDecide,
+  onEditIssue,
+}: EscalationCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmDone, setConfirmDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  // Retry settings: model override (applies to continue & restart — the
-  // dashboard rewrites the thread's pinned config) and feedback (continue
-  // only — the retried node consumes state.feedback like a gate-reject note).
-  // The model picker offers the models curated in Settings (a store read —
-  // the thread page calls no model APIs).
+  // Shell-stage sources (verify/deploy) retry with a COMMAND, not an agent:
+  // they get the command input instead of the model + feedback block.
+  const shellSource = sourceKind === "verify" || sourceKind === "deploy";
+  // Retry settings (agent sources): model override (applies to continue &
+  // restart — the dashboard rewrites the thread's pinned config) and feedback
+  // (continue only — the retried node consumes state.feedback like a
+  // gate-reject note). Shell sources carry a command instead (continue only,
+  // prefilled with the command that ran).
   const [model, setModel] = useState("");
   const [feedback, setFeedback] = useState("");
+  const [command, setCommand] = useState(sourceCommand ?? "");
 
-  async function decide(action: EscalationAction, issue?: string) {
+  async function decide(action: EscalationAction) {
     setBusy(true);
     setError(null);
     try {
       const decision: {
         action: EscalationAction;
-        issue?: string;
         feedback?: string;
         model?: string;
+        command?: string;
       } = { action };
-      if (issue !== undefined) decision.issue = issue;
-      if (action !== "cancel") {
-        if (model.trim()) decision.model = model.trim();
-        if (action === "continue" && feedback.trim()) decision.feedback = feedback.trim();
+      // Only the fields the chosen path actually consumes ride along.
+      if (action === "continue" || action === "restart") {
+        if (!shellSource && model.trim()) decision.model = model.trim();
+      }
+      if (action === "continue") {
+        if (shellSource) {
+          if (command.trim()) decision.command = command.trim();
+        } else if (feedback.trim()) {
+          decision.feedback = feedback.trim();
+        }
       }
       await onDecide(decision);
     } catch (e) {
@@ -127,52 +153,69 @@ export function EscalationCard({ interruptId, payload, currentModel, onDecide, o
         <p className="mb-3 text-xs font-medium text-danger">{reasonText(payload)}</p>
       )}
 
-      {payload.issue && (
-        <div className="mb-3">
-          <h3 className="mb-1 text-xs font-medium text-muted-foreground">Issue</h3>
-          <div className="rounded border border-border bg-muted px-3 py-2">
-            <Markdown content={payload.issue} />
-          </div>
-        </div>
-      )}
-
-      {/* Retry settings (continue / restart) */}
+      {/* Retry settings: shell sources (verify/deploy) get a command
+          override; agent sources the model picker + feedback (as before). */}
       <div className="mb-3 space-y-2 rounded border border-border bg-muted/50 px-3 py-2">
-        <div>
-          <label
-            htmlFor="esc-model"
-            className="mb-1 block text-xs font-medium text-muted-foreground"
-          >
-            Model for the retry
-          </label>
-          <CuratedModelSelect
-            id="esc-model"
-            value={model}
-            onChange={setModel}
-            disabled={busy}
-            currentModel={currentModel}
-          />
-          <p className="mt-1 text-xs text-muted-foreground">
-            Applied to the agent stages of this issue&apos;s config (continue &amp;
-            restart); the retried session is recreated on it.
-          </p>
-        </div>
-        <div>
-          <label
-            htmlFor="esc-feedback"
-            className="mb-1 block text-xs font-medium text-muted-foreground"
-          >
-            Feedback for the retry <span className="font-normal">(continue)</span>
-          </label>
-          <textarea
-            id="esc-feedback"
-            value={feedback}
-            onChange={(e) => setFeedback(e.target.value)}
-            placeholder="What must the retry address? (the implement stage picks it up)"
-            rows={2}
-            className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-xs outline-none focus:border-accent"
-          />
-        </div>
+        {shellSource ? (
+          <div>
+            <label
+              htmlFor="esc-command"
+              className="mb-1 block text-xs font-medium text-muted-foreground"
+            >
+              Command for the retry <span className="font-normal">(continue)</span>
+            </label>
+            <input
+              id="esc-command"
+              type="text"
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              placeholder="The CI command to re-run"
+              className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-xs outline-none focus:border-accent"
+            />
+            <p className="mt-1 text-xs text-muted-foreground">
+              The command the retry runs instead of the configured one
+              {sourceCommand ? ` (currently: ${sourceCommand})` : ""}.
+            </p>
+          </div>
+        ) : (
+          <>
+            <div>
+              <label
+                htmlFor="esc-model"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
+                Model for the retry
+              </label>
+              <CuratedModelSelect
+                id="esc-model"
+                value={model}
+                onChange={setModel}
+                disabled={busy}
+                currentModel={currentModel}
+              />
+              <p className="mt-1 text-xs text-muted-foreground">
+                Applied to the agent stages of this issue&apos;s config (continue &amp;
+                restart); the retried session is recreated on it.
+              </p>
+            </div>
+            <div>
+              <label
+                htmlFor="esc-feedback"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
+                Feedback for the retry <span className="font-normal">(continue)</span>
+              </label>
+              <textarea
+                id="esc-feedback"
+                value={feedback}
+                onChange={(e) => setFeedback(e.target.value)}
+                placeholder="What must the retry address? (the implement stage picks it up)"
+                rows={2}
+                className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-xs outline-none focus:border-accent"
+              />
+            </div>
+          </>
+        )}
       </div>
 
       {error && (
@@ -182,7 +225,31 @@ export function EscalationCard({ interruptId, payload, currentModel, onDecide, o
         </p>
       )}
 
-      {confirmCancel ? (
+      {confirmDone ? (
+        <div className="space-y-2">
+          <p className="text-sm">
+            Mark this issue done? The pipeline counts it complete — the worktree
+            is removed, the branch is retained.
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmDone(false)}
+              className="rounded border border-border-strong px-4 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+            >
+              Keep
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide("done")}
+              className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+            >
+              {busy ? "Working…" : "Yes, mark done"}
+            </button>
+          </div>
+        </div>
+      ) : confirmCancel ? (
         <div className="space-y-2">
           <p className="text-sm text-danger">
             Cancel this issue? The history is kept and it leaves the attention list.
@@ -231,6 +298,15 @@ export function EscalationCard({ interruptId, payload, currentModel, onDecide, o
             className="rounded border border-accent/60 px-4 py-1.5 text-sm font-medium text-accent hover:bg-accent/10"
           >
             Edit issue &amp; restart
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setConfirmDone(true)}
+            title="Mark the issue done — the pipeline counts it complete (worktree removed, branch retained)"
+            className="rounded border border-accent/60 px-4 py-1.5 text-sm font-medium text-accent hover:bg-accent/10 disabled:opacity-60"
+          >
+            Mark done
           </button>
           <button
             type="button"

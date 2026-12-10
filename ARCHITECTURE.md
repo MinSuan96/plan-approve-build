@@ -253,7 +253,7 @@ The routers:
 | `_merge_router` | the merge node | `stage_error` → `escalated`; `merge_outcome == "merged"` → deploy stage (if the decision was `merge_and_deploy`) else `done`; `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage. |
 | `_pr_router` | the release pr stage | `stage_error` → `escalated`; otherwise → the gate. BOTH a fresh PR and a conflict resolution go back to the gate — a resolved conflict is **not** auto-merged; the release gate re-approves it. |
 | `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target; test: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target. |
-| `_escalation_router` | the `escalated` node | `cancel` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
+| `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
 
 ### Targeting helpers
 
@@ -294,12 +294,17 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
   the escalation's `error` (when it carries one — a hard failure or a stop)
   is injected into `state.feedback` FIRST, then any user `feedback`, so the
   retried node sees why it is retried (both ride the `gate_note` channel for
-  the reviewers too).
+  the reviewers too). A shell-stage escalation (verify/deploy) may also carry
+  a `command`: it rides as `state.retry_command` and the retried shell stage
+  runs it (consumed on its success).
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
   attempts); may carry a rewritten `issue` and/or `title`, the `repo`, and the
   `base_branch`/`target_branch` selections (an empty value clears back to
   auto-detect).
 - **`cancel`** — terminal `cancelled` status; history kept.
+- **`done`** — mark the issue done from the escalation: terminal `done`
+  status (the pipeline counts it COMPLETE); the worktrees are deleted, the
+  branch is RETAINED.
 
 ### The `base` pipeline
 
@@ -365,6 +370,7 @@ carries its own payload.
 | `gate` | `GateDecision \| None` | the last gate decision |
 | `feedback` | `str \| None` | the note/error/findings fed into the next work stage — **consumed and cleared by implement** |
 | `gate_note` | `str \| None` | the latest human gate-REJECT note on its own channel (see below) |
+| `retry_command` | `str \| None` | command override for the next verify/deploy run (set by an escalation's `continue`); **consumed on the shell stage's success** |
 | `verify_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
 | `review_status` | `str \| None` | `"clean"` / `"findings"` / `"findings_capped"` |
 | `test_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
@@ -390,7 +396,8 @@ carries its own payload.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, ...}` (automatic) |
-| `escalation_choice` | `str \| None` | the resume decision (`continue` / `restart` / `cancel`) |
+| `escalation_choice` | `str \| None` | the resume decision (`continue` / `restart` / `cancel` / `done`) |
+| `retry_command` | `str \| None` | command override for the next verify/deploy run (the escalation card's "command for the retry"); consumed on the shell stage's success |
 | `stop_request` | `str \| None` | the stage id the dashboard's Stop button targeted |
 
 **History**

@@ -11,7 +11,9 @@ The decision arrives as ``Command(resume=...)``:
   must not re-fire immediately), and the escalation's ``error`` (when it
   carries one — a hard failure) is injected into ``state.feedback`` FIRST,
   then any user ``feedback`` (like a gate-reject note), so the retried node
-  sees why it is retried;
+  sees why it is retried. A shell-stage escalation (verify/deploy) may also
+  carry a ``command``: it rides as ``state.retry_command`` and the retried
+  shell stage runs it (the card's "command for the retry");
 - ``restart`` — full pipeline restart from the first stage (rounds, plan,
   gate, feedback, attempts reset); optionally carries a rewritten ``issue``
   and/or ``title``, the ``repo``, and the base/target branch selections (the
@@ -19,7 +21,10 @@ The decision arrives as ``Command(resume=...)``:
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
   kept, excluded from needs-attention). The terminal cancel branch also
   deletes the issue's worktrees AND branch (disposable — the merged PR is
-  the record).
+  the record);
+- ``done`` — mark the issue done from the escalation (terminal ``done``
+  status — the pipeline counts it COMPLETE). Like cancel it deletes the
+  issue's worktrees, but RETAINS the branch (the work may be wanted).
 
 The compiler's post-escalation router reads ``state["escalation_choice"]``
 (+ ``escalation.node`` / ``gate`` / ``previous``) to pick the target.
@@ -35,15 +40,16 @@ from plan_approve_build.nodes.agents import cleanup_branches, cleanup_worktrees
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
-VALID_ACTIONS = ("continue", "restart", "cancel")
+VALID_ACTIONS = ("continue", "restart", "cancel", "done")
 
 
 def make_escalation_node(first_stage: str, services=None):
     """Build the escalation decision executor. ``first_stage`` is the restart
     target (the pipeline's first stage); ``services`` lets the terminal
-    ``cancel`` branch delete the issue's worktrees and branch (disposable —
-    the merged PR is the record). ``continue``/``restart`` keep them: the
-    retry needs the checkout."""
+    ``cancel`` branch delete the issue's worktrees AND branch (disposable —
+    the merged PR is the record) and the terminal ``done`` branch delete the
+    worktrees while RETAINING the branch. ``continue``/``restart`` keep them:
+    the retry needs the checkout."""
 
     def escalation(state: PipelineState) -> dict:
         context = state.get("escalation") or {}
@@ -95,6 +101,22 @@ def make_escalation_node(first_stage: str, services=None):
                 ],
             }
 
+        if action == "done":
+            # Terminal as COMPLETE: the worktree is disposable, the BRANCH is
+            # retained (unlike cancel — the work may be wanted). Best-effort
+            # cleanup, never blocks the completion.
+            updates, outcome = cleanup_worktrees(services, state)
+            return {
+                "status": "done",
+                "escalation_choice": action,
+                **updates,
+                "timeline": [
+                    timeline_event(
+                        "done", {"status": "done", "worktrees": outcome}
+                    )
+                ],
+            }
+
         # Continue retries the triggering target with a FRESH bounce budget
         # (the cap that triggered this escalation must not re-fire on the
         # retry's first bounce). WHERE it lands decides the status:
@@ -136,6 +158,12 @@ def make_escalation_node(first_stage: str, services=None):
                 combined = "\n\n".join(parts)
                 updates["feedback"] = combined
                 updates["gate_note"] = combined
+            # A shell-stage escalation may carry a command override (the card's
+            # "command for the retry"): it rides into ``retry_command`` for the
+            # verify/deploy stage that runs next (consumed on its success).
+            new_command = decision.get("command")
+            if isinstance(new_command, str) and new_command.strip():
+                updates["retry_command"] = new_command.strip()
         if action == "restart":
             updates.update(
                 {

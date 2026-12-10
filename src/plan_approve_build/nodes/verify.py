@@ -59,11 +59,13 @@ def make_verify_node(
         )
 
         client = services.client_for("dev")
-        # Command resolution: repo override (Settings) -> work.command ->
+        # Command resolution: an escalation retry's explicit command
+        # (``retry_command``) -> repo override (Settings) -> work.command ->
         # the built-in default. The resolved command is what the evidence
         # (verify_command + the store side item) shows.
         command = (
-            repo_command(services, state, "verify")
+            state.get("retry_command")
+            or repo_command(services, state, "verify")
             or work.command
             or DEFAULT_VERIFY_COMMAND
         )
@@ -90,6 +92,9 @@ def make_verify_node(
                 "verify_command": command,
                 "verify_exit": exit_code,
                 "feedback": None,
+                # Consumed: the override ran once (a FAILURE deliberately
+                # keeps it — a later retry without a new command re-runs it).
+                "retry_command": None,
                 "status": status,
                 "attempts": attempts,
                 **wt_updates,

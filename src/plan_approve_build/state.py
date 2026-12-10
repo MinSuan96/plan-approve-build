@@ -84,6 +84,12 @@ class PipelineState(TypedDict, total=False):
     # any gate reject; cleared on the next gate approve/merge (kept on
     # escalate), so it never leaks stale into later stages.
     gate_note: str | None
+    # Command override for the next verify/deploy run: the escalation card's
+    # "command for the retry" (shell-stage escalations) — set by the escalate
+    # node's ``continue`` decision, consumed (cleared) by the shell stage that
+    # runs it. A shell failure leaves it set so a later retry without a new
+    # command re-runs the same command.
+    retry_command: str | None
     round: int  # plan-stage pass counter (informational; manual loops are uncapped)
     gate_attempts: dict[str, int]  # per-gate reject tally, keyed by stage id (informational)
     # OpenCode session per stage: created on the stage's first run, resumed on
