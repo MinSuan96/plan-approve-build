@@ -764,8 +764,9 @@ def test_services_load_repo_commands_from_async_store():
 
 
 def test_verify_writes_full_output_side_item():
-    """Shell stages write their FULL output to a store side item
-    (pipeline/outputs/<thread_id> -> stage id); the graph state keeps only the
+    """Shell stages write their FULL output to store side items
+    (pipeline/outputs/<thread_id> -> the plain ``<stage_id>`` latest-run key
+    AND ``<stage_id>#<run>`` for this run); the graph state keeps only the
     truncated tail — checkpoints stay small, the dashboard offers the rest.
 
     The mock emulates OpenCode's ~64KB output pages + cursor, so this also
@@ -801,11 +802,68 @@ def test_verify_writes_full_output_side_item():
     assert item["output"] == big_output  # the FULL text (under the cap)
     assert item["truncated"] is False
     assert item["chars"] == len(big_output)
+    # The same run ALSO lands under its per-run key (<stage_id>#<run>): when a
+    # rerun supersedes it, the archived history entry (which carries ``run``)
+    # points at this item for the full text — and the wrapper must NOT
+    # overwrite it with the state's tail (shell kinds are exempt there).
+    run_item = store.items.get(
+        (("users", "anonymous", "pipeline", "outputs", "tv"), "v#1")
+    )
+    assert run_item == item
     # State carries the truncated tail (tail() prepends "…"), not the full text.
     tail = result["verify_output"]
     assert len(tail) <= 20_001
     assert tail.startswith("…")
     assert big_output.endswith(tail[1:])
+
+
+def test_agent_stage_writes_per_run_full_output():
+    """Agent stages write their FULL output to a per-run store side item
+    (``<stage_id>#<run>``) at completion — the work_node choke point — and a
+    gate reject archives the superseded run WITH its ``run`` number, so the
+    dashboard can lazy-load the FULL text of every previous run."""
+    services, mock, gh = mock_services()
+    store = FakeStore()
+    services.store = store
+    services.outputs_ns = _ns(("pipeline", "outputs"))
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(config=config, services=services, checkpointer=MemorySaver())
+    cfg = {"configurable": {"thread_id": "ta"}}
+    g.invoke({**_initial(), "repo": "demo"}, cfg)  # plan run 1 -> gate1
+    ns = ("users", "anonymous", "pipeline", "outputs", "ta")
+    first = store.items.get((ns, "plan#1"))
+    assert first is not None
+    assert first["output"] == (
+        "1. Read the code.\n2. Make the smallest change.\n3. Verify with make test."
+    )
+    assert first["command"] is None  # agent stage: no command / exit code
+    assert first["exit"] is None
+    # The plain latest-run key carries the same item.
+    assert store.items.get((ns, "plan")) == first
+
+    # Reject -> the gate archives run 1 (the entry carries run=1 + preview
+    # metadata) -> plan re-runs -> run 2's full output lands under its own key.
+    result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    history = result["stage_history"]["plan"]
+    assert len(history) == 1
+    assert history[0]["run"] == 1
+    assert history[0]["output"] == first["output"]  # preview (fits under cap)
+    assert history[0]["chars"] == len(first["output"])
+    assert history[0]["truncated"] is False
+    second = store.items.get((ns, "plan#2"))
+    assert second is not None
+    assert second["output"] == first["output"]  # the mock resumes the session
+    # Run 1's item SURVIVES the rerun (per-run keys are never overwritten).
+    assert store.items.get((ns, "plan#1")) == first
 
 
 # --------------------------------------------------------------------------

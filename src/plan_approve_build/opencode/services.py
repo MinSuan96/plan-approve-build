@@ -116,10 +116,13 @@ class PipelineServices:
     # built-in default). Like the defaults above, NOT pinned: an edit takes
     # effect from the next run of the node.
     repo_commands: dict[str, RepoCommands] = field(default_factory=dict)
-    # Optional Aegra store + pre-scoped outputs namespace: shell stages write
-    # their FULL command output here as side items (keyed by thread + stage)
-    # so the dashboard can offer it — the graph state keeps only the
-    # truncated tail. Tests leave these unset (writes are skipped).
+    # Optional Aegra store + pre-scoped outputs namespace: work stages write
+    # their FULL output here as side items (keyed by thread + stage) so the
+    # dashboard can offer it — the plain key ``<stage_id>`` is the LATEST run
+    # (overwritten each run), ``<stage_id>#<run>`` keeps every superseded run
+    # viewable (its ``stage_history`` entry carries the ``run`` number). The
+    # graph state keeps only the truncated tail/preview. Tests leave these
+    # unset (writes are skipped).
     store: Any = None
     outputs_ns: tuple[str, ...] | None = None
     # Pre-scoped session-tracking namespace: agent stages record each

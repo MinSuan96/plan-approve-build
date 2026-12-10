@@ -89,9 +89,18 @@ def make_verify_node(
         attempts = bump_attempts(state, stage_id)
         evidence = tail(output, OUTPUT_TRUNCATE_CHARS)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
-        # Full output goes to a store side item (best-effort); state keeps the tail.
+        # Full output goes to store side items (best-effort): the plain key
+        # (latest run — the live panel's "Full output") AND this run's key
+        # (``<stage_id>#<run>`` — what the archived history entry points at
+        # once a rerun supersedes this run). State keeps only the tail.
         store_full_output(
-            services, thread_id, stage_id, command=command, exit_code=exit_code, output=output
+            services,
+            thread_id,
+            stage_id,
+            command=command,
+            exit_code=exit_code,
+            output=output,
+            run=attempts[stage_id],
         )
 
         if exit_code == 0:

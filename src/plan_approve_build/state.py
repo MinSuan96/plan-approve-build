@@ -70,12 +70,15 @@ class PipelineState(TypedDict, total=False):
     pr_description: str | None  # the PR's body (markdown) as created on GitHub
     deploy_output: str | None  # deploy-stage command output
     deploy_command: str | None  # the deploy command that ran (panel evidence)
-    # Per-stage output history: stage_id -> [{"at": iso, "output": str}, ...]
-    # (newest last). A RERUN archives the stage's CURRENT output here (and
-    # clears the live field) the moment the rerun starts, so the node card
-    # minimizes the old output immediately — it never lingers as the live
-    # output until the new run lands. Bounded per entry (truncated) and per
-    # stage (capped) so checkpoints stay lean.
+    # Per-stage output history: stage_id -> [{"at": iso, "run": int,
+    # "output": str, "chars": int, "truncated": bool}, ...] (newest last).
+    # ``output`` is an inline PREVIEW; the run's FULL text lives in the store
+    # side item ``<stage_id>#<run>`` (``run`` = the attempt count that
+    # produced it), which the dashboard lazy-loads per entry. A RERUN archives
+    # the stage's CURRENT output here (and clears the live field) the moment
+    # the rerun starts, so the node card minimizes the old output immediately
+    # — it never lingers as the live output until the new run lands. Bounded
+    # per entry (preview) and per stage (capped) so checkpoints stay lean.
     stage_history: dict[str, list[dict]]
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # note/error/findings fed into the next work stage

@@ -63,10 +63,20 @@ def make_deploy_node(
             timeout=effective_shell_timeout(work.timeout, services),
             thread_id=thread_id,
         )
-        # Full output goes to a store side item (best-effort) — also on failure,
-        # where it's the evidence; state keeps only the truncated tail.
+        attempts = _bump(state, stage_id)
+        # Full output goes to store side items (best-effort) — also on failure,
+        # where it's the evidence (written BEFORE the raise so a failed
+        # deploy's log stays viewable); state keeps only the truncated tail.
+        # The plain key is the latest run; ``<stage_id>#<run>`` keeps this run
+        # viewable after a later deploy supersedes it.
         store_full_output(
-            services, thread_id, stage_id, command=command, exit_code=exit_code, output=output
+            services,
+            thread_id,
+            stage_id,
+            command=command,
+            exit_code=exit_code,
+            output=output,
+            run=attempts[stage_id],
         )
         if exit_code != 0:
             raise RuntimeError(
@@ -81,7 +91,7 @@ def make_deploy_node(
             # so it survives for a later retry without a new command).
             "retry_command": None,
             "status": status,
-            "attempts": _bump(state, stage_id),
+            "attempts": attempts,
             **session_updates,
             "timeline": [
                 timeline_event(stage_id, {"status": status, "exit": exit_code, "server": role})

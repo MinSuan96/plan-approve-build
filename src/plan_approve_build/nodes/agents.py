@@ -80,10 +80,15 @@ def effective_shell_timeout(
     return float(fallback)
 
 
-# Cap on the full-output side items the shell stages write to the store (~2MB:
+# Cap on the full-output side items the work stages write to the store (~2MB:
 # a runaway CI log must not bloat the store; the item carries a "truncated"
 # marker when this cap bites).
 FULL_OUTPUT_STORE_CAP = 2_000_000
+
+# Work kinds whose node body writes its OWN full-output side item (the RAW
+# command output + exit code — richer than the state field's truncated tail):
+# the ``work_node`` wrapper must not overwrite those with the tail text.
+_SHELL_OUTPUT_KINDS = frozenset({"verify", "deploy"})
 
 
 def store_full_output(
@@ -92,34 +97,42 @@ def store_full_output(
     stage_id: str,
     *,
     command: str | None,
-    exit_code: int,
+    exit_code: int | None,
     output: str,
+    run: int | None = None,
 ) -> None:
-    """Best-effort side-item write of a shell stage's FULL command output.
+    """Best-effort side-item write of a work stage's FULL output.
 
-    The graph state keeps only the truncated tail (feedback + checkpoints stay
-    small); the dashboard's "view full output" reads this item back
-    (``pipeline/outputs/<thread_id>`` -> key ``<stage_id>``). A failed write
-    never fails the stage — the panel just won't offer the full text.
+    The graph state keeps only the truncated tail/preview (feedback +
+    checkpoints stay small); the dashboard's "view full output" reads these
+    items back (``pipeline/outputs/<thread_id>``):
+
+    - key ``<stage_id>``: the LATEST run (overwritten each run — what the
+      live node panel's "Full output" disclosure loads);
+    - key ``<stage_id>#<run>`` (when ``run`` is given): THIS run's full
+      output, kept per run so superseded runs stay viewable from the node
+      card's "Previous runs" list — ``stage_history`` entries carry their
+      ``run`` number.
+
+    A failed write never fails the stage — the panel just won't offer the
+    full text.
     """
     store = getattr(services, "store", None) if services is not None else None
     ns = getattr(services, "outputs_ns", None) if services is not None else None
     if store is None or not ns:
         return
-    truncated = len(output) > FULL_OUTPUT_STORE_CAP
+    item = {
+        "stage": stage_id,
+        "command": command,
+        "exit": exit_code,
+        "output": output[:FULL_OUTPUT_STORE_CAP],
+        "truncated": len(output) > FULL_OUTPUT_STORE_CAP,
+        "chars": len(output),
+    }
     try:
-        store.put(
-            tuple(ns) + (str(thread_id),),
-            stage_id,
-            {
-                "stage": stage_id,
-                "command": command,
-                "exit": exit_code,
-                "output": output[:FULL_OUTPUT_STORE_CAP],
-                "truncated": truncated,
-                "chars": len(output),
-            },
-        )
+        store.put(tuple(ns) + (str(thread_id),), stage_id, item)
+        if run:
+            store.put(tuple(ns) + (str(thread_id),), f"{stage_id}#{run}", item)
     except Exception:  # best-effort by contract
         pass
 
@@ -146,9 +159,13 @@ def _archive_stage_output(
     The live fields named in ``archive_fields`` (the stage's output text,
     first non-empty wins) are pushed into ``stage_history[stage_id]`` and
     cleared; ``clear_fields`` are cleared without archiving (e.g. review's
-    findings list). Dedup guard: a thread checkpointed under the older
-    snapshot-on-completion model may already hold this exact output as its
-    last history entry — skip the append then (the fields still clear)."""
+    findings list). Each entry carries the run's FULL-output pointer —
+    ``run`` (the attempt count that produced it: the store side item
+    ``<stage_id>#<run>`` holds the full text the dashboard lazy-loads), plus
+    ``chars``/``truncated`` describing the inline PREVIEW. Dedup guard: a
+    thread checkpointed under the older snapshot-on-completion model may
+    already hold this exact output as its last history entry — skip the
+    append then (the fields still clear)."""
     updates: dict = {}
     output = None
     for key in archive_fields:
@@ -164,7 +181,13 @@ def _archive_stage_output(
             entries.append(
                 {
                     "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    # Which completed run PRODUCED this output (0 on threads
+                    # checkpointed before attempts tracking — the dashboard
+                    # then offers no full-output disclosure for the entry).
+                    "run": (state.get("attempts") or {}).get(stage_id, 0),
                     "output": archived,
+                    "chars": len(output),
+                    "truncated": len(output) > len(archived),
                 }
             )
             del entries[:-HISTORY_KEEP]  # keep the newest HISTORY_KEEP
@@ -196,6 +219,47 @@ def stage_output_fields(kind: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(archive_fields, clear_fields) for a stage kind — empty for kinds with
     no per-run output (pr, gate, merge, escalated, ...)."""
     return _STAGE_OUTPUT_FIELDS.get(kind, ((), ()))
+
+
+def _store_run_output(
+    services: Any,
+    config: dict,
+    stage_id: str,
+    archive_fields: tuple[str, ...],
+    state: PipelineState,
+    result: dict,
+) -> None:
+    """Best-effort per-run store write of an AGENT work stage's full output.
+
+    Shell stages (verify/deploy) write their own raw command output (with the
+    exit code) inside the node body; every other work stage's output IS its
+    state field's text, so :func:`work_node` writes it here as the run
+    completes: the first non-empty ``archive_fields`` value from the result,
+    keyed ``<stage_id>#<run>`` (run = the attempt count this run just bumped
+    to, falling back to the state's count + 1) alongside the plain
+    ``<stage_id>`` latest-run item. A superseded run then stays viewable from
+    ``stage_history`` (its entries carry their ``run`` number) after the live
+    field moves on. Best-effort by contract — a failed write never fails the
+    stage.
+    """
+    if services is None:
+        return
+    thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+    attempts = result.get("attempts")
+    run = (attempts or {}).get(stage_id) or (
+        (state.get("attempts") or {}).get(stage_id, 0) + 1
+    )
+    output = None
+    for key in archive_fields:
+        value = result.get(key)
+        if isinstance(value, str) and value.strip():
+            output = value
+            break
+    if output is None:
+        return
+    store_full_output(
+        services, thread_id, stage_id, command=None, exit_code=None, output=output, run=run
+    )
 
 
 def _report_items(rest: str, tag: str) -> tuple[list[str], str]:
@@ -1305,6 +1369,11 @@ def work_node(
     the target up front, so the collapse is committed before the target even
     starts; this is the catch-all for the other rerun paths.)
 
+    On SUCCESS an agent stage's full output also lands in the store as a
+    per-run side item (``<stage_id>#<run>``), so a superseded run stays
+    viewable from ``stage_history`` (whose entries carry their ``run``
+    number); shell stages write their own raw-output item in the body.
+
     A STOP request (``state.stop_request == stage_id``, set by the dashboard's
     stop button on the follow-up run it starts after cancelling the running
     one) bails before any work: the stage's sessions are interrupted and the
@@ -1354,6 +1423,12 @@ def work_node(
         # and any stop flag that raced past its target stage.
         result.setdefault("stage_error", None)
         result.setdefault("stop_request", None)
+        # Agent stages: persist THIS run's full output as a per-run store side
+        # item (``<stage_id>#<run>``) — the choke point for every non-shell
+        # work kind; shell bodies write their own raw-output item instead.
+        # Best-effort by contract.
+        if archive_fields and kind not in _SHELL_OUTPUT_KINDS:
+            _store_run_output(services, config, stage_id, archive_fields, state, result)
         # The archived (superseded) output stays archived; this run's fresh
         # output wins on the fields it produced.
         return {**archived, **result}

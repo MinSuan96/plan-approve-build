@@ -305,8 +305,29 @@ def test_rerun_archives_previous_output():
     assert len(history) == 1
     assert history[0]["output"] == first_plan
     assert "at" in history[0]
+    # The entry points at the run's FULL-output store item (``plan#1``) and
+    # describes its inline preview.
+    assert history[0]["run"] == 1
+    assert history[0]["chars"] == len(first_plan)
+    assert history[0]["truncated"] is False
     # The live plan field holds the rerun's (fresh) output.
     assert result["plan"]
+
+
+def test_archive_stage_output_without_attempts_tracks_run_zero():
+    """Legacy state (no ``attempts`` — a thread checkpointed before the counter
+    existed): the archived entry gets ``run`` 0, so the dashboard offers NO
+    full-output disclosure for it (falsy) and falls back to the inline preview.
+    A preview cut at the cap is flagged ``truncated`` with the full ``chars``.
+    """
+    from plan_approve_build.nodes.agents import _archive_stage_output
+
+    updates = _archive_stage_output({"plan": "x" * 5000}, "plan", ("plan",), ())
+    entry = updates["stage_history"]["plan"][0]
+    assert entry["run"] == 0
+    assert entry["chars"] == 5000
+    assert entry["truncated"] is True
+    assert entry["output"] == "x" * 4000  # HISTORY_OUTPUT_CAP
 
 
 # --------------------------------------------------------------------------

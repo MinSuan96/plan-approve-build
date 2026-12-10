@@ -49,12 +49,23 @@ interface ThreadState {
     /** Merge-conflict context (set while the pr stage resolves a conflict;
      * cleared once the merge succeeds) — the pr panel warns on it. */
     conflict?: string | null;
-    /** Per-stage output history: stage id -> [{at, output}] (newest last).
-     * A rerun archives the stage's current output here the moment it starts
-     * (the update commits when the node finishes), so the node card shows the
-     * SUPERSEDED runs collapsed ("previous runs") while the live field holds
-     * the current one. */
-    stage_history?: Record<string, { at?: string; output: string }[]>;
+    /** Per-stage output history: stage id -> [{at, run, output, chars,
+     * truncated}] (newest last). A rerun archives the stage's current output
+     * here the moment it starts (the update commits when the node finishes),
+     * so the node card shows the SUPERSEDED runs collapsed ("previous runs")
+     * while the live field holds the current one. ``output`` is an inline
+     * PREVIEW; ``run`` points at the store side item ``<stage_id>#<run>``
+     * holding that run's FULL output (lazy-loaded per entry). */
+    stage_history?: Record<
+      string,
+      {
+        at?: string;
+        output: string;
+        run?: number;
+        chars?: number;
+        truncated?: boolean;
+      }[]
+    >;
     /** Checkpointed run-activity history (full history, across reloads). */
     timeline?: { node: string; at?: string; delta: Record<string, unknown> }[];
   };
@@ -1131,7 +1142,7 @@ export default function ThreadDetailPage() {
                         <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
                           {values.verify_output}
                         </pre>
-                        <FullOutputSection threadId={threadId} stageId={stage.id} />
+                        <FullOutputSection threadId={threadId} storeKey={stage.id} />
                       </div>
                     ) : (
                       <StageEmpty message="(no CI run yet)" hasPrev={hasPrevRuns} />
@@ -1242,7 +1253,7 @@ export default function ThreadDetailPage() {
                         <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
                           {values.deploy_output}
                         </pre>
-                        <FullOutputSection threadId={threadId} stageId={stage.id} />
+                        <FullOutputSection threadId={threadId} storeKey={stage.id} />
                       </div>
                     ) : (
                       <StageEmpty message="(not deployed yet)" hasPrev={hasPrevRuns} />
@@ -1292,6 +1303,8 @@ export default function ThreadDetailPage() {
                   entries={values.stage_history?.[stage.id] ?? []}
                   liveOutput={liveOutput}
                   stale={staleOutput}
+                  threadId={threadId}
+                  stageId={stage.id}
                 />
               )}
             </div>
@@ -1361,6 +1374,12 @@ function StageEmpty({ message, hasPrev }: { message: string; hasPrev: boolean })
  * field shows the current one. Each old run stays collapsed (expand to view)
  * instead of being lost or lingering as the live output.
  *
+ * The inline text is a bounded PREVIEW; an archived entry carrying its ``run``
+ * number also gets a "Full output" disclosure that lazy-loads that run's FULL
+ * text from the store side item ``<stage_id>#<run>`` (entries without a run —
+ * threads checkpointed before per-run items — fall back to the preview, with
+ * a note when the preview was truncated).
+ *
  * ``stale``: a rerun is IN FLIGHT and its superseded output is still the live
  * field (the server's archive only commits when the node RETURNS) — it joins
  * this list as the newest entry, so the panel shows ONE collapsed list
@@ -1370,16 +1389,33 @@ function StageHistory({
   entries,
   liveOutput,
   stale,
+  threadId,
+  stageId,
 }: {
-  entries: { at?: string; output: string }[];
+  entries: {
+    at?: string;
+    output: string;
+    run?: number;
+    chars?: number;
+    truncated?: boolean;
+  }[];
   liveOutput?: string;
   stale?: boolean;
+  threadId: string;
+  stageId: string;
 }) {
   // Drop a trailing entry that duplicates the LIVE output: threads
   // checkpointed under the older snapshot-on-completion model kept the current
   // run as their last history entry (the archive-on-rerun model does not).
   // Archived entries are truncated, so match it as a prefix of the live output.
-  let visible: { at?: string; output: string; unarchived?: boolean }[] = entries;
+  let visible: {
+    at?: string;
+    output: string;
+    run?: number;
+    chars?: number;
+    truncated?: boolean;
+    unarchived?: boolean;
+  }[] = entries;
   if (
     liveOutput &&
     entries.length > 0 &&
@@ -1415,6 +1451,21 @@ function StageHistory({
             </summary>
             <div className="mt-1">
               <Markdown content={entry.output} />
+              {entry.run ? (
+                // The run's FULL text (the inline preview above is bounded):
+                // lazy-loaded from the per-run store side item on expand.
+                <FullOutputSection
+                  threadId={threadId}
+                  storeKey={`${stageId}#${entry.run}`}
+                />
+              ) : entry.truncated ? (
+                // Legacy entry (no run pointer) whose preview was cut: say so
+                // instead of silently truncating.
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Preview truncated — the full output of this run is not
+                  available.
+                </p>
+              ) : null}
             </div>
           </details>
         ))}
@@ -1426,20 +1477,29 @@ function StageHistory({
 interface FullOutputItem {
   stage: string;
   command?: string | null;
-  exit: number;
+  /** Shell stages carry the command's exit code; agent-stage items don't. */
+  exit?: number | null;
   output: string;
   truncated: boolean;
   chars: number;
 }
 
 /**
- * Full command output for shell stages: a native disclosure (arrow-right
- * collapsed / arrow-down expanded — same interaction as the node panels),
- * lazy-loading the store side item on first expand. The graph state keeps
- * only the truncated tail (checkpoints stay small); the FULL output lives in
- * ``pipeline/outputs/<thread_id>`` -> ``<stage_id>``.
+ * A run's FULL output: a native disclosure (arrow-right collapsed / arrow-down
+ * expanded — same interaction as the node panels), lazy-loading the store side
+ * item on first expand. The graph state keeps only the truncated tail/preview
+ * (checkpoints stay small); the FULL output lives in
+ * ``pipeline/outputs/<thread_id>`` -> ``storeKey``: the plain ``<stage_id>``
+ * key is the LATEST run (the live panel), ``<stage_id>#<run>`` is a specific
+ * archived run (a "Previous runs" entry).
  */
-function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: string }) {
+function FullOutputSection({
+  threadId,
+  storeKey,
+}: {
+  threadId: string;
+  storeKey: string;
+}) {
   const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
   const [item, setItem] = useState<FullOutputItem | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1448,8 +1508,11 @@ function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: s
     setStatus("loading");
     setError(null);
     try {
-      const items = await storeSearch(["pipeline", "outputs", threadId], 20);
-      const found = items.find((i) => i.key === stageId)?.value as
+      // Per-run keys accumulate (stages × rounds + the latest-run item), so
+      // the limit must cover the whole namespace or the wanted item can be
+      // missed entirely.
+      const items = await storeSearch(["pipeline", "outputs", threadId], 500);
+      const found = items.find((i) => i.key === storeKey)?.value as
         | FullOutputItem
         | undefined;
       if (!found || typeof found.output !== "string") {
@@ -1477,7 +1540,9 @@ function FullOutputSection({ threadId, stageId }: { threadId: string; stageId: s
       <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
         Full output
         {item
-          ? ` — ${item.command ? `${item.command} — ` : ""}${item.chars.toLocaleString()} chars, exit ${item.exit}${item.truncated ? " (capped at 2MB)" : ""}`
+          ? ` — ${item.command ? `${item.command} — ` : ""}${item.chars.toLocaleString()} chars${
+              typeof item.exit === "number" ? `, exit ${item.exit}` : ""
+            }${item.truncated ? " (capped at 2MB)" : ""}`
           : ""}
       </summary>
       <div className="mt-1">
