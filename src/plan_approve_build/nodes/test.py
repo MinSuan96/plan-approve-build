@@ -5,16 +5,27 @@ The agent works in the issue's OWN worktree on the testing server (created by
 branch), boots the system from it (repo override (Settings) -> ``work.command``
 -> its own judgement), and tests the change as an INTEGRATION and REGRESSION
 tester — the unit CI already ran in the verify stage (its command + exit code
-ride the prompt as display-only evidence, never re-run).
+ride the prompt as ``<ci_evidence>``: the gap audit's reference, not a verdict
+to re-litigate).
 
-It answers with the verdict contract (``VERDICT: pass`` / ``VERDICT: fail`` +
-failed-check lines carrying their error codes); a failure bounces to the
-implement stage with those lines as feedback — up to MAX_ROUNDS, then
-escalate (reason ``test_failed``). The report lands in ``test_output``; the
-gate after this stage is where the human reads the evidence. The test
-environment is EPHEMERAL: the agent tears down everything it booted before
-reporting (the report's ``## Teardown`` section is the evidence) — nothing is
-left running on the testing server.
+It is also a TEST AUTHOR and COVERAGE AUDITOR: it runs the repo's ENTIRE
+inherited live suite plus its diff-derived checklist against the booted
+system, audits what the CI evidence would have silently missed ([ci-gap]
+findings on changed surfaces bounce to implement like any failure), and
+commits every test worth keeping — PAB pushes those commits exactly like the
+implement stage's (zero commits is a valid outcome; the next issue's testing
+stage inherits the suite). New tests stay excluded from the unit suite — the
+agent re-runs it once after committing to prove it.
+
+It answers with the verdict contract (``VERDICT: pass`` / ``VERDICT: fail``
++ a ``<failed_checks>`` block carrying the error codes; legacy ``- `` lines
+still parse); a failure bounces to the implement stage with those lines as
+feedback — up to MAX_ROUNDS, then escalate (reason ``test_failed``). The
+report lands in ``test_output``; the gate after this stage is where the
+human reads the evidence. The test environment is EPHEMERAL: the agent tears
+down everything it booted and commits everything it wrote before reporting
+(the report carries the teardown confirmation) — nothing is left running on
+the testing server.
 """
 
 from __future__ import annotations
@@ -28,6 +39,7 @@ from plan_approve_build.nodes.agents import (
     ensure_worktree,
     parse_test,
     permissions_for,
+    push_branch,
     repo_command,
     repo_dir,
     run_stage_agent,
@@ -117,7 +129,9 @@ def make_test_node(
             )
         retry_prompt = prompts.continue_prompt(
             "the implement stage fixed the code since your last round — "
-            "re-run your checklist against the new head",
+            "re-run the ENTIRE live suite and your checklist against the new "
+            "head, and confirm each previous finding is addressed ([ci-gap] "
+            "lines need a covering test in the repo)",
             injected,
         )
         text, _outcome, sess = run_stage_agent(
@@ -133,6 +147,25 @@ def make_test_node(
             timeout=work.timeout,
             thread_id=thread_id,
         )
+
+        # The test agent authors live tests and commits them (test files are
+        # its to write — product code is not). PAB pushes those commits
+        # exactly like the implement stage's: the branch is the shared
+        # history the next round's worktrees sync from. Zero commits is a
+        # valid outcome (a clean pass needs no new tests) — no artifact
+        # guard here; an unparseable count falls through to the push, which
+        # fails loudly if something is really wrong.
+        branch = state.get("branch", "")
+        if branch:
+            code, count_out = test_client.run_shell_command(
+                f"git rev-list --count origin/{branch}..HEAD", cwd=directory
+            )
+            try:
+                ahead = int((count_out or "").strip())
+            except ValueError:
+                ahead = 0
+            if code != 0 or ahead > 0:
+                push_branch(services, "test", state, branch, directory)
 
         verdict, findings, _summary = parse_test(text)
         attempts = bump_attempts(state, stage_id)
@@ -188,10 +221,12 @@ def make_test_node(
 
 def _ci_evidence_section(state: PipelineState) -> str:
     """The verify stage's ACTUAL result as display-only context — what CI
-    already covered, so the tester probes the gap (integration + regression
-    against the booted system) instead of re-running it. Omitted when no CI
-    ran (a custom pipeline without a verify stage); the verify node owns the
-    CI verdict — nothing here judges or re-runs it."""
+    already covered, so the tester audits the gap (what only a running system
+    proves, and what a green CI would silently miss) instead of re-litigating
+    CI. Omitted when no CI ran (a custom pipeline without a verify stage);
+    the verify node owns the CI verdict — nothing here judges it (the test
+    agent's own unit-suite run only proves its committed tests stayed
+    excluded — not a re-judgement)."""
     command = (state.get("verify_command") or "").strip()
     output = (state.get("verify_output") or "").strip()
     exit_code = state.get("verify_exit")

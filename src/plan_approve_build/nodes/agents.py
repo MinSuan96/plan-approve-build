@@ -198,23 +198,53 @@ def stage_output_fields(kind: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     return _STAGE_OUTPUT_FIELDS.get(kind, ((), ()))
 
 
+def _report_items(rest: str, tag: str) -> tuple[list[str], str]:
+    """Split a stage report into machine-read items and human prose.
+
+    The contract: items live in a tagged block (``<tag>`` … one per line —
+    block extraction replaces the brittle ``- ``-line convention, where any
+    stray markdown bullet in the prose masqueraded as a finding). LEGACY
+    answers — old contract-shaped reports and user prompt overrides — still
+    parse: with no block present, ``- `` lines are the items. Within a
+    block, a leading ``- `` is stripped (a bullet habit degrades
+    cosmetically, not structurally). The summary is everything that is not
+    an item, with the block removed."""
+    block = re.search(rf"<{tag}>(.*?)</{tag}>", rest or "", re.DOTALL | re.IGNORECASE)
+    if block:
+        items = [
+            line.strip().removeprefix("- ").strip()
+            for line in block.group(1).splitlines()
+            if line.strip()
+        ]
+        summary = (rest[: block.start()] + "\n" + rest[block.end() :]).strip()
+        return items, summary
+    items = [
+        line.strip()
+        for line in (rest or "").splitlines()
+        if line.strip().startswith("- ")
+    ]
+    summary = "\n".join(
+        line for line in (rest or "").splitlines() if not line.strip().startswith("- ")
+    ).strip()
+    return items, summary
+
+
 def parse_review(text: str) -> tuple[str, list[str], str]:
     """Reviewer output contract -> ("clean"|"findings", findings list, summary).
 
     Unparseable verdicts are treated as findings (the safe side: the loop
-    bounces rather than shipping an unreviewed change). The summary is the
-    reviewer's PROSE after the verdict line — everything that is not a
-    ``- `` findings line (old contract-shaped answers simply yield "")."""
+    bounces rather than shipping an unreviewed change). Findings live in a
+    ``<findings>`` block (one per line, tagged); legacy ``- `` lines still
+    parse via the fallback. The summary is the reviewer's PROSE — with a
+    block, everything outside it; without, everything that is not a ``- ``
+    line (old contract-shaped answers simply yield "")."""
     match = re.search(r"VERDICT:\s*(clean|findings)", text or "", re.IGNORECASE)
     if not match:
         return "findings", [f"(verdict missing) {(text or '').strip()[:800]}"], ""
     rest = (text or "")[match.end() :]
     if match.group(1).lower() == "clean":
         return "clean", [], rest.strip()
-    findings = [line.strip() for line in rest.splitlines() if line.strip().startswith("- ")]
-    summary = "\n".join(
-        line for line in rest.splitlines() if not line.strip().startswith("- ")
-    ).strip()
+    findings, summary = _report_items(rest, "findings")
     return "findings", findings or [(text or "").strip()[:800]], summary
 
 
@@ -222,21 +252,19 @@ def parse_test(text: str) -> tuple[str, list[str], str]:
     """Test-stage output contract -> ("pass"|"fail", failed checks, summary).
 
     Unparseable verdicts are treated as failures (the safe side: the loop
-    bounces rather than shipping an untested change). Each failed-check line
-    carries its error code / exit code — they ride ``feedback`` into the
-    implement stage. The summary is the report's PROSE after the verdict line
-    — everything that is not a ``- `` failed-check line.
-    """
+    bounces rather than shipping an untested change). Failed checks live in
+    a ``<failed_checks>`` block (one per line, tagged, carrying their error
+    /exit code — they ride ``feedback`` into the implement stage); legacy
+    ``- `` lines still parse via the fallback. The summary is the report's
+    PROSE — with a block, everything outside it; without, everything that is
+    not a ``- `` line."""
     match = re.search(r"VERDICT:\s*(pass|fail)", text or "", re.IGNORECASE)
     if not match:
         return "fail", [f"(verdict missing) {(text or '').strip()[:800]}"], ""
     rest = (text or "")[match.end() :]
     if match.group(1).lower() == "pass":
         return "pass", [], rest.strip()
-    findings = [line.strip() for line in rest.splitlines() if line.strip().startswith("- ")]
-    summary = "\n".join(
-        line for line in rest.splitlines() if not line.strip().startswith("- ")
-    ).strip()
+    findings, summary = _report_items(rest, "failed_checks")
     return "fail", findings or [(text or "").strip()[:800]], summary
 
 
@@ -249,9 +277,12 @@ def permissions_for(kind: str) -> list[dict] | None:
     Headless pipeline: questions are denied (nobody can answer them). Shell is
     allowed everywhere except plan, which is pure reading; review keeps shell
     so the reviewer can run ``git diff`` itself (edits stay denied — the
-    review prompt says read-only). ``.env`` reads are allowed for the stages
-    that need them (implement/pr run in the sandbox worktree) and denied for
-    the read-only ones (plan/review/test never see secrets).
+    review prompt says read-only). test keeps shell AND its edits are allowed:
+    the test stage authors live tests and commits them (PAB pushes) — the
+    "test files only, never product code" scope is prompt-enforced.
+    ``.env`` reads are allowed for the stages that need them (implement/pr run
+    in the sandbox worktree) and denied for the others (plan/review are pure
+    reading; the test stage's committed tests must never embed secrets).
 
     The pr session's shell/edit access serves the merge-conflict resolution
     path (round 2+: local merge, ``make test``, commit); its drafting round
@@ -276,7 +307,10 @@ def permissions_for(kind: str) -> list[dict] | None:
         # Shell allowed (the reviewer runs git diff itself); edits denied.
         return [deny_edit, *deny_env, *no_questions]
     if kind == "test":
-        return [deny_edit, *deny_env, *no_questions]
+        # Edits ALLOWED — the test stage authors live tests and commits them
+        # (PAB pushes); the "test files only, never product code" scope is
+        # prompt-enforced. Secrets stay out: .env reads remain denied.
+        return [*deny_env, *no_questions]
     if kind in ("implement", "pr"):
         return [*allow_env, *no_questions]
     return None  # default policy

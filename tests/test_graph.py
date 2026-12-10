@@ -813,8 +813,10 @@ def test_review_findings_bounce_to_implement_then_clean():
             if rounds["n"] == 1:
                 return (
                     "VERDICT: findings\n\n"
-                    "The change is close, but the limiter has an off-by-one error.\n"
-                    "- [correctness] off-by-one in the limiter"
+                    "The change is close, but the limiter has an off-by-one error.\n\n"
+                    "<findings>\n"
+                    "[correctness] off-by-one in the limiter\n"
+                    "</findings>"
                 )
             return (
                 "VERDICT: clean\n\n"
@@ -852,8 +854,10 @@ TEST_FAIL_RESPONSE = (
     "## Checked\n"
     "Boot ok — the health endpoint responds.\n\n"
     "## Conclusion\n"
-    "The changed endpoint is broken.\n"
-    "- [api] POST /api/build returned 500 (exit 1) — expected 200"
+    "The changed endpoint is broken.\n\n"
+    "<failed_checks>\n"
+    "[api] POST /api/build returned 500 (exit 1) — expected 200\n"
+    "</failed_checks>"
 )
 
 
@@ -921,7 +925,7 @@ def test_test_failure_bounces_once_then_passes():
     # The failure is parked for the panels while the fix round runs.
     assert result["test_status"] == "fail"
     assert result["test_findings"] == [
-        "- [api] POST /api/build returned 500 (exit 1) — expected 200"
+        "[api] POST /api/build returned 500 (exit 1) — expected 200"
     ]
 
     result = graph.invoke(_approve(), cfg)  # -> test(pass) -> gate3
@@ -971,6 +975,55 @@ def test_test_prompt_without_ci_output_omits_the_evidence():
     assert result["status"] == "done"
     prompt = mock.prompts_for(result["sessions"]["t"])[0]
     assert "<ci_evidence>" not in prompt
+
+
+def test_test_stage_pushes_the_tests_it_committed():
+    """The test stage authors live tests and commits them; PAB pushes those
+    commits exactly like the implement stage's (the agent never pushes
+    itself) — the branch is the history the NEXT run's testing stage
+    inherits the live suite from."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
+    )
+    g = build_graph(config=config, services=services)
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)  # the dev stage would have pushed it
+    result = g.invoke(
+        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "t-push"}}
+    )
+    assert result["status"] == "done"
+    commands = [s["command"] for s in mock.shells.values()]
+    # The node counted the agent's commits against origin, then pushed them.
+    assert any(
+        "git rev-list --count" in c and f"origin/{branch}..HEAD" in c for c in commands
+    )
+    assert any(
+        c.startswith("git push") and f"HEAD:refs/heads/{branch}" in c for c in commands
+    )
+
+
+def test_test_stage_without_commits_does_not_push():
+    """Zero commits is a valid test outcome (a clean pass needs no new
+    tests): the node skips the push — no pointless origin write (no artifact
+    guard, unlike the implement stage)."""
+    services, mock, gh = mock_services()
+    mock.commit_count = 0  # the agent committed nothing
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
+    )
+    g = build_graph(config=config, services=services)
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)  # the dev stage would have pushed it
+    result = g.invoke(
+        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "t-nopush"}}
+    )
+    assert result["status"] == "done"
+    commands = [s["command"] for s in mock.shells.values()]
+    # No HEAD push (the terminal cleanup's `git push --delete` is unrelated).
+    assert not any(
+        c.startswith("git push") and "HEAD:refs/heads" in c for c in commands
+    )
 
 
 def test_merge_conflict_loops_pr_session_then_caps():
@@ -1214,9 +1267,8 @@ def test_review_prompt_has_the_agent_run_the_diff_itself():
 
 def test_test_prompt_requires_teardown():
     """The test environment is EPHEMERAL: the template boots the system,
-    runs the checklist, tears everything down before reporting (nobody pokes
-    it after the agent), and the report contract carries a ## Teardown
-    section — the gate's evidence that the testing server was left clean."""
+    probes it, and tears everything down before reporting (nobody pokes it
+    after the agent) — the report carries the teardown confirmation."""
     from plan_approve_build.nodes import prompts
 
     text = prompts.render(
@@ -1231,9 +1283,60 @@ def test_test_prompt_requires_teardown():
         ci_evidence_section="",
     )
     assert "keeps running after you finish" not in text  # no keep-alive
-    assert "Tear down" in text
-    assert "## Teardown" in text
+    assert "EPHEMERAL" in text
+    assert "tear down" in text
     assert "VERDICT: pass" in text and "VERDICT: fail" in text
+
+
+def test_test_prompt_carries_the_gap_and_commit_contract():
+    """The TEST prompt's mission: prove what only a RUNNING system can prove
+    (CI's blind spot) while staying free to explore — start from the diff,
+    not bound by it; run the ENTIRE inherited live suite; commit every test
+    worth keeping (PAB pushes); route coverage gaps ([ci-gap] on changed
+    surfaces bounce, advisory gaps elsewhere never fail). The machine-read
+    contract is the verdict line + the <failed_checks> block — the report
+    around it is free-form markdown (no per-line format rules)."""
+    from plan_approve_build.nodes import prompts
+
+    text = prompts.render(
+        None,
+        prompts.TEST,
+        issue="I",
+        plan="P",
+        implement_summary="S",
+        branch="issue/x",
+        base="main",
+        command_section="",
+        ci_evidence_section="",
+    )
+    assert "coverage auditor" in text and "test author" in text  # the roles
+    assert "not bound by it" in text  # exploration is a mandate, not a menu
+    assert "ENTIRE inherited suite" in text  # no filtered subsets
+    assert "[ci-gap]" in text  # coverage findings bounce to implement
+    assert "## CI gaps" in text  # the advisory tier
+    assert "<failed_checks>" in text  # the block contract
+    assert "do NOT push" in text  # the pipeline pushes the agent's commits
+    assert "[api|frontend|db|logs|boot|ci-gap|other]" in text
+    # No brittle line conventions left: the report must NOT constrain bullets.
+    assert 'NEVER "- "' not in text
+    # The <ci_evidence> TAG only appears via the injected section — the prose
+    # must not claim it when no CI ran (the omission test above).
+    assert "<ci_evidence>" not in text
+
+
+def test_permissions_test_stage_allows_edits_but_denies_env():
+    """The test stage authors live tests and commits them (PAB pushes): its
+    ruleset allows edits — the "test files only, never product code" scope is
+    prompt-enforced — while .env reads stay denied: committed tests must
+    never embed secrets."""
+    from plan_approve_build.nodes.agents import permissions_for
+
+    rules = permissions_for("test")
+    pairs = {(r["action"], r["effect"]) for r in rules}
+    assert ("edit", "deny") not in pairs
+    assert ("read", "deny") in pairs  # *.env / *.env.*
+    assert ("question", "deny") in pairs
+    assert ("shell", "deny") not in pairs
 
 
 def test_max_rounds_config_caps_the_verify_loop():
@@ -2147,9 +2250,11 @@ def test_parse_review_missing_verdict_is_findings():
 
 
 def test_parse_review_structured_summary_sections():
-    """The structured contract (## Reviewed / ## Conclusion + tagged findings
-    lines) parses: the markdown sections stay in the summary (the panel renders
-    them as readable sections), the '- ' lines become the findings list."""
+    """An OLD-contract answer (## Reviewed / ## Conclusion sections + tagged
+    `- ` findings lines — what a user prompt override may still produce)
+    parses via the legacy fallback: the markdown sections stay in the summary
+    (the panel renders them as readable sections), the `- ` lines become the
+    findings list."""
     from plan_approve_build.nodes.agents import parse_review
 
     verdict, findings, summary = parse_review(
@@ -2225,3 +2330,86 @@ def test_parse_test_missing_verdict_is_fail():
     assert len(findings) == 1
     assert findings[0].startswith("(verdict missing)")
     assert summary == ""
+
+
+def test_parse_review_findings_block():
+    """The block contract: findings inside <findings> are the items (no
+    `- ` prefix needed); the report around them — prose bullets INCLUDED —
+    stays summary. (The old `- ` convention turned every stray markdown
+    bullet into a finding and bounced the loop.)"""
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review(
+        "VERDICT: findings\n\n"
+        "## Reviewed\n"
+        "- The limiter change, end to end.\n"
+        "- The touched files.\n\n"
+        "<findings>\n"
+        "[correctness] off-by-one in the limiter\n"
+        "[security] unvalidated input\n"
+        "</findings>"
+    )
+    assert verdict == "findings"
+    assert findings == [
+        "[correctness] off-by-one in the limiter",
+        "[security] unvalidated input",
+    ]
+    assert "## Reviewed" in summary
+    assert "- The limiter change, end to end." in summary
+    assert "off-by-one in the limiter" not in summary
+    assert "<findings>" not in summary
+
+
+def test_parse_review_block_strips_bullet_habit():
+    """A `- ` habit INSIDE the block degrades cosmetically: the prefix is
+    stripped, the item still lands."""
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, _ = parse_review(
+        "VERDICT: findings\n<findings>\n- [style] naming nit\n</findings>"
+    )
+    assert verdict == "findings"
+    assert findings == ["[style] naming nit"]
+
+
+def test_parse_test_fail_block_ignores_prose_bullets():
+    """Only the block's lines are failed checks — `- ` bullets in a FAIL
+    report's prose stay prose."""
+    from plan_approve_build.nodes.agents import parse_test
+
+    verdict, findings, summary = parse_test(
+        "VERDICT: fail\n\n"
+        "## Checked\n"
+        "- Boot ok — the health endpoint responds.\n"
+        "- Inherited suite: 12 passed.\n\n"
+        "<failed_checks>\n"
+        "[api] POST /api/build returned 500 (exit 1) — expected 200\n"
+        "</failed_checks>"
+    )
+    assert verdict == "fail"
+    assert findings == ["[api] POST /api/build returned 500 (exit 1) — expected 200"]
+    assert "- Boot ok" in summary
+    assert "<failed_checks>" not in summary
+
+
+def test_parse_test_fail_without_block_falls_back_to_legacy_lines():
+    """Legacy `- ` reports (old contract-shaped answers, user prompt
+    overrides) still parse — items keep their prefix, as before."""
+    from plan_approve_build.nodes.agents import parse_test
+
+    verdict, findings, _ = parse_test(
+        "VERDICT: fail\n\nThe endpoint is broken.\n- [api] POST /api/build 500"
+    )
+    assert verdict == "fail"
+    assert findings == ["- [api] POST /api/build 500"]
+
+
+def test_parse_test_fail_without_items_is_safe():
+    """A fail verdict whose report yields no items bounces with the whole
+    text — the safe side, as ever."""
+    from plan_approve_build.nodes.agents import parse_test
+
+    verdict, findings, _ = parse_test("VERDICT: fail\n\nThe endpoint is broken.")
+    assert verdict == "fail"
+    assert len(findings) == 1
+    assert "The endpoint is broken." in findings[0]

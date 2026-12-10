@@ -56,11 +56,12 @@ class PipelineState(TypedDict, total=False):
     title: str  # human-readable title for lists/headers (optional; falls back to issue's first line)
     repo: str | None  # the issue's repo: workspace-relative path, picked on the new-issue page
     plan: str  # plan-stage output (agent-written)
-    test_output: str  # test-stage report: verdict, checklist, how to reach the booted system
+    test_output: str  # test-stage report: verdict, checklist, advisory CI gaps, committed tests, teardown
     verify_output: str  # latest CI output (evidence for the PR)
     verify_command: str | None  # the CI command verify ran (panel evidence)
     verify_exit: int | None  # the CI command's exit code (the test stage shows
-    # it as evidence of what CI already covered — it never re-runs CI)
+    # it as its gap-audit reference — its own unit-suite run only proves its
+    # committed tests stayed excluded, never to re-judge CI)
     implement_summary: str | None  # implement stage's final agent message (what changed)
     review_summary: str | None  # reviewers' summary prose (verdict contract + summary)
     review_findings: list[str]  # aggregated reviewer findings (empty = clean)

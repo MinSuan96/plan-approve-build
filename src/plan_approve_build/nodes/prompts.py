@@ -10,9 +10,12 @@ short :data:`CONTINUE` prompt instead — only what is new — not a re-brief.
 Injected content (issue, plan, feedback, evidence, commands) is wrapped in
 XML tags (``<issue>``, ``<plan>``, ``<feedback>``, ``<evidence>``, …) so
 markdown headings inside the content can't be confused with the prompt's own
-structure. The templates' own sections stay plain markdown (``## Your task``)
-and so do output contracts (``## Reviewed`` / ``## Conclusion``). The review
-diff is NOT injected — the reviewer runs ``git diff`` in its worktree.
+structure. The templates' own sections stay plain markdown (``## Your task``).
+The machine-read part of a verdict contract is a tagged OUTPUT block
+(``<findings>`` / ``<failed_checks>``, one item per line); the report around
+it is free-form markdown — ``- `` lines survive only as a legacy fallback for
+overridden prompts. The review diff is NOT injected — the reviewer runs
+``git diff`` in its worktree.
 """
 
 from __future__ import annotations
@@ -44,6 +47,9 @@ Implement the plan in this worktree.
 
 Rules:
 - Run the test suite (make test) before finishing; fix failures.
+- Feedback lines tagged [ci-gap] are missing-coverage findings, not broken
+  behavior: add the tests they name to the repo's suite (check the branch
+  first — the test stage may have committed some already).
 - Commit your work with a descriptive message. Do NOT push — the pipeline
   pushes your commits.
 - Do NOT create a pull request.
@@ -67,11 +73,14 @@ The diff is NOT in this prompt — this worktree is already checked out to
 
     git diff {base}...HEAD
 
-(`git diff {base}...HEAD --stat` first for an overview of the touched files.)
-Review the diff for correctness, safety, and adherence to the plan. Run read
-commands only — never modify files.
+(`--stat` first for an overview of the touched files.) Review the diff for
+correctness, safety, and adherence to the plan — read commands only, never
+modify files. Report only findings that genuinely matter (bugs, security
+issues, plan violations) — no nitpicks. If the diff is fine, output
+VERDICT: clean.
 
-Output contract — your FINAL message must start with exactly one verdict line:
+## Output contract
+Your FINAL message starts with exactly one verdict line:
 
 VERDICT: clean
 
@@ -79,27 +88,20 @@ or
 
 VERDICT: findings
 
-After the verdict line, write a readable review summary in markdown with
-these two sections:
+Then a readable report — the structure is yours (suggested: what you
+covered, your conclusion). The only machine-read parts are the verdict line
+and, when the verdict is "findings", the findings in a block at the end —
+one per line, tagged [security|correctness|performance|style|plan-drift],
+each carrying enough detail to act on (the implement stage reads these
+lines; the dashboard renders the list itself):
 
-## Reviewed
-What you covered: the scope, the files/areas you looked at, and the aspects
-you checked (correctness, safety, adherence to the plan). 2-4 sentences.
-
-## Conclusion
-Your overall assessment, and why it backs the verdict. 1-3 sentences.
-
-When the verdict is "findings", list them AFTER those sections — one per
-line, each prefixed with "- " and tagged
-[security|correctness|performance|style|plan-drift]. Do NOT add a findings
-header or list title; the dashboard renders the findings list itself.
-
-Report only findings that genuinely matter (bugs, security issues, plan
-violations) — no nitpicks. If the diff is fine, output VERDICT: clean."""
+<findings>
+[security] session token logged in plaintext at app.py:42
+</findings>"""
 
 TEST = """You are the TESTING stage of an autonomous coding pipeline.
-You are on the testing server. Your working directory is a git worktree that
-is ALREADY checked out to the issue branch {branch} — do not switch branches.
+You are on the testing server, in a git worktree already checked out to the
+issue branch {branch} — do not switch branches.
 
 <issue>
 {issue}
@@ -115,42 +117,42 @@ is ALREADY checked out to the issue branch {branch} — do not switch branches.
 {command_section}{ci_evidence_section}
 
 ## Your task
-Test this change as an INTEGRATION and REGRESSION tester: boot the system
-from this worktree and verify it behaves as the issue and plan promise.
+Test this change as an INTEGRATION and REGRESSION tester, coverage auditor,
+and test author. The pipeline's verify stage already ran the repo's unit
+suite — your job is what only a RUNNING system proves: the behaviors CI
+cannot see. Start from the diff ({base}), not bound by it — probe
+end-to-end, around the change, and wherever a running system exposes more
+(a browser for UI flows if Playwright is available). Leave every test worth
+keeping in the repo, so the next issue's testing stage inherits it.
 
-## Scope
-The pipeline's verify stage already ran the repo's unit test suite (CI) —
-your job is what only a RUNNING system can prove:
-- Integration: exercise the changed area end-to-end and check the side
-  effects they leave.
-- Regression: probe the behavior AROUND the changed area — it must still work.
-- Exception: test suites that REQUIRE the booted system (e2e/integration
-  markers, docker-compose test setups) are yours to run.
+## Policy
+- Product code is off-limits. Test files and the minimal wiring to run them
+  (markers, conftest, Makefile targets) are yours to write — never embed
+  secrets.
+- Commit the tests you ran; the pipeline pushes — you do NOT push and do NOT
+  open a PR. Zero commits is a valid outcome. New tests must stay excluded
+  from the unit suite (the repo's markers/profiles) — after committing,
+  re-run the suite once to prove it.
+- The repo may carry live-system tests from earlier testing stages: run the
+  ENTIRE inherited suite, never a subset.
+- A FAILED check is broken behavior, a red unit suite, or a coverage gap on
+  a CHANGED surface — the latter tagged [ci-gap] (the implement stage adds
+  the missing test; the behavior itself may be fine). Gaps found elsewhere
+  are advisory — list them under ## CI gaps; they never fail the verdict.
+- The system is EPHEMERAL: tear down everything you booted (processes,
+  containers, ports) and leave the worktree clean — everything committed.
+- On a re-run: previous findings must now be addressed ([ci-gap] lines need
+  a covering test in the repo), then re-run everything against the new head.
 
-## How to test
-1. See what changed: `git diff {base}...HEAD --stat`, then read the diff.
-   A docs-only change needs no boot — report VERDICT: pass with a note.
-2. Derive a checklist: the behaviors the issue and plan promise, plus a probe
-   for every surface the diff touches. Work out how to boot/run the system
-   from the repo itself (Makefile, CI config, README, manifests).
-3. Boot the system. Pick a FREE port (do not assume 8080 — check what is
-   listening, or try successive ports until one binds). Verify it responds
-   (curl the health endpoint or similar).
-4. Run the checklist against the booted system. For UI changes, drive the
-   changed flows in the browser (Playwright MCP if available).
-5. Tear down: stop every process/container you started and free the port —
-   the system is EPHEMERAL, nobody pokes it after you, and the testing
-   server must be left as you found it.
-6. Report every check with its result and evidence. A check that cannot run
-   (the system won't boot, the surface is unobservable) is a FAILURE — never
-   a silent pass.
+## How to run it
+Read the diff first (`git diff {base}...HEAD`) — a docs-only change needs no
+boot (report VERDICT: pass with a note). Boot the system from this worktree
+(pick a free port; the boot command is above if configured), then probe.
+Report every check with its evidence; a check you could not run is a
+FAILURE, never a silent pass.
 
-Rules:
-- Do NOT modify the code — you test, you never change.
-- Report: how you booted and where (the URL/port you probed), the checklist
-  results, the teardown confirmation, and any caveats.
-
-Output contract — your FINAL message must start with exactly one verdict line:
+## Output contract
+Your FINAL message starts with exactly one verdict line:
 
 VERDICT: pass
 
@@ -158,26 +160,18 @@ or
 
 VERDICT: fail
 
-After the verdict line, write a readable report in markdown with these three
-sections:
+Then a readable report — the structure is yours (suggested: what you
+checked, CI gaps, conclusion, committed tests, teardown). The only
+machine-read parts are the verdict line and, when the verdict is "fail",
+the failed checks in a block at the end — one per line, tagged
+[api|frontend|db|logs|boot|ci-gap|other], carrying its error/exit code and
+the key output (the implement stage debugs from these lines; the dashboard
+renders the list itself):
 
-## Checked
-The checklist: each check, what it exercised, and its result — with the
-evidence (commands, responses, exit codes, screenshots). Use prose or
-numbered items here — the pipeline parses "- " lines as failed checks.
-
-## Conclusion
-Your overall assessment, and why it backs the verdict. 1-3 sentences.
-
-## Teardown
-One line: what you stopped and freed (or "nothing booted — docs-only change").
-
-When the verdict is "fail", list the failed checks AFTER those sections — one
-per line, each prefixed with "- " and tagged
-[api|frontend|db|logs|boot|other], each carrying its ERROR CODE / exit code
-and the key output (the implement stage reads these lines to debug). Do NOT
-add a findings header or list title; the dashboard renders the failed-checks
-list itself."""
+<failed_checks>
+[api] POST /api/build returned 500 (exit 1) — expected 200
+[ci-gap] 429 headers unproven at runtime — no test covers /api/build rate limiting
+</failed_checks>"""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
 Draft the pull request body — the pipeline creates the PR itself. You never

@@ -318,7 +318,7 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
 | 4 | `verify` | verify | dev shell (`make test`) | red → `implement`, ≤ `max_rounds` |
 | 5 | `review` | review | dev agents (read-only) | findings → `implement`, ≤ `max_rounds` |
 | 6 | `gate2` | gate | — | reject → `implement`; offers **skip** (`test` is optional) |
-| 7 | `test` | test | testing agent | optional; integration+regression against the booted system; fail → `implement`, ≤ `max_rounds`; skipped via gate2's skip → past gate3 → `pr` |
+| 7 | `test` | test | testing agent | optional; integration+regression against the booted system + coverage audit; authors live tests and commits them (the node pushes); fail → `implement`, ≤ `max_rounds`; skipped via gate2's skip → past gate3 → `pr` |
 | 8 | `gate3` | gate | — | reject → `implement` (nearest preceding implement) |
 | 9 | `pr` | pr | dev agent | creates the PR; conflict resolutions return here |
 | 10 | `gate4` | gate | — | **release**: `merge` / `merge_and_deploy` / reject → `implement` / escalate |
@@ -351,14 +351,14 @@ carries its own payload.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `plan` | `str` | plan-stage agent output |
-| `test_output` | `str` | test-stage report: verdict, checklist, evidence, teardown confirmation |
+| `test_output` | `str` | test-stage report: verdict, checklist, advisory CI gaps, committed tests, teardown confirmation |
 | `verify_output` | `str` | latest CI output tail (the FULL output goes to a store side item, [§9](#9-store-layout)) |
 | `verify_command` | `str \| None` | the CI command that ran |
-| `verify_exit` | `int \| None` | the CI command's exit code — the test stage shows it as display-only `<ci_evidence>` (what CI already covered; it never re-runs CI) |
+| `verify_exit` | `int \| None` | the CI command's exit code — the test stage shows it as display-only `<ci_evidence>` (its gap-audit reference; its own unit-suite run only proves its committed tests stayed excluded, never to re-judge CI) |
 | `implement_summary` | `str \| None` | the implement agent's final message (what changed) |
 | `review_summary` | `str \| None` | reviewers' summary prose |
 | `review_findings` | `list[str]` | aggregated findings (empty = clean) |
-| `test_findings` | `list[str]` | failed test checks (empty = pass); each line carries its error code / exit code — they ride `feedback` into implement when a failure bounces |
+| `test_findings` | `list[str]` | failed test checks (empty = pass); each line carries its error code / exit code — broken behaviors and `[ci-gap]` coverage findings alike — they ride `feedback` into implement when a failure bounces |
 | `pr_number`, `pr_url`, `pr_description` | `int?`, `str?`, `str?` | PR identity + its body as created on GitHub |
 | `deploy_output`, `deploy_command` | `str?` | deploy evidence |
 | `stage_history` | `dict[str, list[dict]]` | per-stage superseded outputs — a rerun archives the current output here the moment it starts (`{at, output}`, capped) |
@@ -507,23 +507,34 @@ worktree fails loudly (stage escalation) — never a silent merge.
   (capped → escalation, reason `review_findings`).
 - **test** (`test.py:make_test_node`) — an agent on the **testing** server in
   its OWN worktree (`ensure_worktree(role="test")`): an **integration and
-  regression tester** — the unit CI already ran in verify, and its command +
-  exit code ride the prompt as display-only `<ci_evidence>` (never re-run).
-  It boots the system from the branch (boot command resolved **repo override
-  → `work.command` → the agent's own judgement**), picks a free port, derives
-  a checklist from the issue/plan + `git diff <base>...HEAD` (the issue's
-  explicit base, validated against origin, else auto-detected), and probes
-  the changed surfaces: end-to-end flows, side effects (DB/files/queues),
-  clean logs; browser flows via Playwright MCP when the testing server has
-  it. It answers with a verdict contract (`VERDICT: pass` / `VERDICT: fail` +
-  failed-check lines carrying their error codes — `parse_test`): pass → the
-  gate; fail → bounce to the implement stage with the failed checks as
-  `feedback`, capped → escalation (reason `test_failed`). A check that cannot
-  run (system unbootable, surface unobservable) is a FAILURE, never a silent
-  pass. Edits denied by its ruleset. The test environment is EPHEMERAL: the
-  agent tears down everything it booted before reporting (the report's
-  `## Teardown` section is the evidence) — nothing is left running on the
-  testing server; the gate reviews the report, not a live system.
+  regression tester, coverage auditor, and test author** — the unit CI already
+  ran in verify, and its command + exit code ride the prompt as display-only
+  `<ci_evidence>` (the gap audit's reference). It boots the system from the
+  branch (boot command resolved **repo override → `work.command` → the agent's
+  own judgement**), picks a free port, runs the repo's **entire inherited live
+  suite** (the tests earlier testing stages left behind — never a filtered
+  subset), plus a checklist derived from the issue/plan + `git diff
+  <base>...HEAD` (the issue's explicit base, validated against origin, else
+  auto-detected) — the prompt mandates exploration ("start from the diff, not
+  bound by it"), not a category menu. Failed checks are: broken behavior, a
+  red unit suite, and `[ci-gap]`s on CHANGED surfaces (a regression CI would
+  not catch there); gaps found OUTSIDE the changed areas are advisory
+  (`## CI gaps` — they never fail the verdict). It answers with the verdict
+  contract (`VERDICT: pass` / `VERDICT: fail` + a `<failed_checks>` block
+  carrying the error codes — `parse_test`; legacy `- ` lines still parse):
+  pass → the gate; fail → bounce to the implement stage with the failed
+  checks as `feedback`, capped → escalation (reason `test_failed`). A check
+  that cannot run (system unbootable, surface unobservable) is a FAILURE,
+  never a silent pass. Every test worth keeping is COMMITTED (test files +
+  minimal wiring — product code stays off-limits, prompt-enforced; `.env`
+  reads stay denied so tests never embed secrets); new tests stay excluded
+  from the unit suite (the agent re-runs it once after committing to prove
+  it); the NODE pushes those commits exactly like the implement stage's (zero
+  commits is valid), so the next issue's testing stage inherits the suite.
+  The test environment is EPHEMERAL: the agent tears down everything it
+  booted and leaves the worktree clean before reporting (the report carries
+  the teardown confirmation) — nothing is left running on the testing
+  server; the gate reviews the report, not a live system.
 - **pr** (`pr.py:make_pr_node`) — the merge target resolves as
   `state.target_branch` → `work.base` → auto-detect (main/master), and is
   validated against origin before anything depends on it (a typo fails loudly
@@ -578,23 +589,30 @@ worktree fails loudly (stage escalation) — never a silent merge.
 
 ### The verdict contracts (`parse_review` / `parse_test`)
 
-Reviewers must answer with a contract (the `REVIEW` template states it): a
-final message starting with exactly one `VERDICT: clean` /
-`VERDICT: findings` line, then `## Reviewed` / `## Conclusion` sections, with
-findings as tagged `- ` lines after. `agents.py:parse_review` extracts
-`("clean"|"findings", findings list, summary)`:
+Both contracts are deliberately minimal — the machine-read parts are exactly
+two: the verdict line and a tagged OUTPUT block. The report around them is
+free-form markdown (suggested structure only) — the `- `-line convention
+that used to make every stray prose bullet a "finding" is gone:
 
-- No verdict line → **findings** with a `(verdict missing)` pseudo-finding —
-  the safe side: the loop bounces rather than shipping an unreviewed change.
-- Findings = the `- ` lines; summary = everything that is not a findings line
-  (old contract-shaped answers simply yield an empty summary).
-
-The test stage answers with the same shape (`agents.py:parse_test`):
-`VERDICT: pass` / `VERDICT: fail`, then `## Checked` / `## Conclusion`, with
-the failed checks as tagged `- ` lines carrying their error codes after.
-Missing verdict → **fail** (the safe side: the loop bounces rather than
-shipping an untested change); the `- ` lines become `test_findings` and ride
-`feedback` into the implement stage.
+- Reviewers (`REVIEW` template): `VERDICT: clean` / `VERDICT: findings`, then
+  a readable report; findings — when the verdict is "findings" — live in a
+  `<findings>` block, one per line, tagged. `agents.py:parse_review` extracts
+  `("clean"|"findings", findings list, summary)`; no verdict line →
+  **findings** with a `(verdict missing)` pseudo-finding — the safe side: the
+  loop bounces rather than shipping an unreviewed change.
+- Test stage (`TEST` template): `VERDICT: pass` / `VERDICT: fail`, then a
+  readable report; failed checks — broken behaviors and `[ci-gap]` coverage
+  findings alike, carrying their error codes — live in a `<failed_checks>`
+  block. Missing verdict → **fail** (the safe side: the loop bounces rather
+  than shipping an untested change); the block's lines become `test_findings`
+  and ride `feedback` into the implement stage.
+- Both parsers (`agents.py:_report_items`): a leading `- ` inside the block
+  is stripped (a bullet habit degrades cosmetically, not structurally); the
+  summary is the report prose with the block removed. **Legacy fallback**:
+  with no block present, `- ` lines are the items — old contract-shaped
+  answers and user `work.prompt` overrides keep parsing. Nothing parseable on
+  a fail/findings verdict → the whole text as one pseudo-item (the safe
+  side, as ever).
 
 ### The session model (`run_stage_agent`)
 
@@ -742,7 +760,7 @@ Applied on top of the agent's own rules at session creation:
 | --- | --- |
 | `plan` | deny edit, deny shell, deny `.env` reads, deny questions |
 | `review` | deny edit, deny `.env` reads, deny questions (shell allowed — the reviewer runs `git diff` itself) |
-| `test` | deny edit, deny `.env` reads, deny questions (shell allowed — it boots and probes things) |
+| `test` | allow edit (authors live tests and commits them — "test files only, never product code" is prompt-enforced), deny `.env` reads, deny questions (shell allowed — it boots and probes things) |
 | `implement`, `pr` | allow `.env` reads (sandbox worktree), deny questions |
 | `verify`, `deploy` | no ruleset — the stages run no agent; their command runs in a session created without permissions (nothing is ever prompted) |
 
@@ -892,9 +910,10 @@ fail safe to "findings", test answers fail safe to "fail".
 present (empty string otherwise). Injected content (issue, plan, feedback,
 evidence) is wrapped in XML tags (``<issue>``, ``<plan>``, ``<feedback>``, …)
 so markdown headings inside the content can't be confused with the prompt's
-own structure; the templates' own sections (``## Your task``) and output
-contracts (``## Reviewed`` / ``## Conclusion``) stay plain markdown. The
-review diff is NOT injected — the reviewer runs ``git diff`` itself. The
+own structure; the templates' own sections (``## Your task``) stay plain
+markdown, and a verdict contract's machine-read part is a tagged OUTPUT block
+(``<findings>`` / ``<failed_checks>``) — the report around it is free-form.
+The review diff is NOT injected — the reviewer runs ``git diff`` itself. The
 `REVIEW` and `TEST` templates state the
 verdict contracts ([§6](#6-stage-execution)); the pr stage's `work.prompt`
 overrides the PR-BODY-DRAFTING prompt only — conflict resolution keeps the

@@ -199,8 +199,10 @@ with the server password). The stage kind fixes the server role:
   best-effort. The **test stage gets its own worktree on the testing server**
   (fetched from origin, already on the issue branch) so two issues on the same
   repo never share a checkout; the agent boots from it on a free port,
-  integration-tests the change, and tears everything down before reporting —
-  failed checks (with their error codes) bounce back to implementation.
+  integration-tests the change, commits the live tests it authors (the
+  pipeline pushes them — the next run inherits the suite), and tears
+  everything down before reporting — failed checks (with their error codes,
+  `[ci-gap]` coverage findings included) bounce back to implementation.
   Fresh clones have no OpenCode project registration (there is no register
   API), so they fall back to plain `git worktree add` under
   `<workspace>/.worktrees/` — sessions don't need registration, only the
@@ -240,9 +242,9 @@ with the server password). The stage kind fixes the server role:
 - **Panel evidence**: what each stage shows on the thread page is stored in
   state — implement keeps the agent's final message (`implement_summary`),
   review keeps the reviewers' summary (`review_summary`; the verdict contract
-  asks for a verdict line then structured `## Reviewed` / `## Conclusion`
-  sections, with findings as tagged `- ` lines — the panel renders the summary
-  and a "Findings (N)" list), pr keeps the PR's GitHub body (`pr_description`,
+  asks for a verdict line, a free-form report, and the findings in a
+  `<findings>` block — the panel renders the summary and a "Findings (N)"
+  list), pr keeps the PR's GitHub body (`pr_description`,
   shown under the link — a SHORT summary of the plan, not the full plan), and
   verify/deploy keep the command that ran (`verify_command` /
   `deploy_command`, shown as `$ <command>` above the output). A RERUN archives
@@ -255,8 +257,10 @@ with the server password). The stage kind fixes the server role:
   gate never echoes an earlier gate's. While the pr stage resolves a merge
   conflict, `conflict` is set and the pr panel shows a warning.
 - **Permissions**: per-session rulesets — plan denies edits and shell;
-  review/test deny edits (shell allowed — reviewers run `git diff`, the test
-  stage boots things); `.env` reads denied for read-only stages. **No session
+  review denies edits (shell allowed — reviewers run `git diff`); test keeps
+  shell AND edits (it authors live tests and commits them — "test files only"
+  is prompt-enforced); `.env` reads denied for plan/review/test (committed
+  tests must never embed secrets). **No session
   ever receives the GitHub token**: PAB alone does network git (one-shot
   authenticated URLs for clone/fetch/push — never persisted in `.git/config`
   or the session env) and creates the PR itself. Trade-off: those one-shot

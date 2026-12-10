@@ -4,7 +4,7 @@
 
 ## What this is
 
-You describe a change as an issue. The agent proposes a plan. You approve it, or reject it with a note and it tries again. Only then does it write code, in a disposable sandbox on its own branch. CI then runs, and one or more read-only reviewers check the work — red CI and findings bounce back to implementation automatically, capped at three rounds before an escalation lands on you. You step in three times: the plan, the clean review, and the merge, where you also decide whether the change ships to the live system — plus one optional stop: a live-test stage where an agent boots the system on a dedicated VM and integration-tests it itself, failed checks bouncing back to implementation with their error codes. Each PR carries the plan, the diff, and the proof, so you approve evidence, not claims.
+You describe a change as an issue. The agent proposes a plan. You approve it, or reject it with a note and it tries again. Only then does it write code, in a disposable sandbox on its own branch. CI then runs, and one or more read-only reviewers check the work — red CI and findings bounce back to implementation automatically, capped at three rounds before an escalation lands on you. You step in three times: the plan, the clean review, and the merge, where you also decide whether the change ships to the live system — plus one optional stop: a live-test stage where an agent boots the system on a dedicated VM, integration-tests it itself, and commits the live tests it writes so future runs inherit them — failed checks bouncing back to implementation with their error codes. Each PR carries the plan, the diff, and the proof, so you approve evidence, not claims.
 
 ## High-level architecture
 
