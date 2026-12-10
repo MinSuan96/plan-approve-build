@@ -172,6 +172,9 @@ def make_escalation_node(first_stage: str, services=None):
                     "gate": None,
                     "feedback": None,
                     "gate_note": None,
+                    # Full reset: a shell retry's command override must not
+                    # leak into the restarted pipeline's verify/deploy.
+                    "retry_command": None,
                     "gate_attempts": {},
                 }
             )
