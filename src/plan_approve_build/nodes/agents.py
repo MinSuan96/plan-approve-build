@@ -1193,10 +1193,11 @@ def _interrupt_stage_sessions(
     session keeps generating (and may keep editing files). Stopping should
     stop the work, so the stage's sessions — ``stage_id`` itself plus any
     ``stage_id:<reviewer>`` parallel keys — get an interrupt. Shell stages
-    (verify/deploy) run their command in a session too, so it is interrupted
-    like any other — but a RUNNING direct shell command runs to completion or
-    its timeout regardless (OpenCode's interrupt stops agent runs, not the
-    session shell's process; verified against v2.5.0).
+    (verify/deploy) run their command in a session too: the interrupt pass
+    also KILLS the session's running shell commands (``kill_running_session_
+    shells``) — OpenCode's interrupt stops agent runs but not a session
+    shell's process (verified against v2.5.0), so without the kill a stopped
+    deploy's command would run to completion.
 
     Candidates come from BOTH ``state.sessions`` and the store-side tracking
     (``pipeline/sessions/<thread_id>``): a run cancelled mid-stage never
@@ -1235,10 +1236,19 @@ def _interrupt_stage_sessions(
     for session_id in candidates:
         for role in roles:
             try:
-                services.client_for(role).interrupt_session(session_id)
-                break
+                client = services.client_for(role)
+                client.interrupt_session(session_id)
             except Exception:  # noqa: BLE001 — best effort; the stop still escalates
                 continue
+            # The session lives on THIS server: kill any RUNNING shell command
+            # of it too — the interrupt alone cannot stop a session shell
+            # (verified against v2.5.0), so a stopped shell stage's CI/deploy
+            # command would otherwise run to completion.
+            try:
+                client.kill_running_session_shells(session_id)
+            except Exception:  # noqa: BLE001 — best effort; the interrupt landed
+                pass
+            break
 
 
 def work_node(

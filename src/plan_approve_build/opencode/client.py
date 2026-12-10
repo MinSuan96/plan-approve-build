@@ -376,7 +376,8 @@ class OpenCodeClient:
         Raises :class:`OpenCodeTimeout` when the command outlives ``timeout``
         — the shell is then killed (``DELETE /api/shell/{id}`` also kills a
         session shell) so nothing keeps running. Note: ``interrupt_session``
-        does NOT kill a running session shell (verified against v2.5.0).
+        does NOT kill a running session shell (verified against v2.5.0) — the
+        stop path kills it via :meth:`kill_running_session_shells` instead.
         """
         message_id = f"msg_shell_{uuid4().hex}"
         try:
@@ -392,11 +393,19 @@ class OpenCodeClient:
         message = self._unwrap(
             self._request("GET", f"/api/session/{session_id}/message/{message_id}")
         ) or {}
-        exit_code = int(message.get("exit") or 0)
         shell_id = message.get("shellID")
-        if shell_id:
-            return exit_code, self.shell_output_full(shell_id, location=cwd)
-        return exit_code, ((message.get("output") or {}).get("output") or "")
+        status = message.get("status")
+        if shell_id and status != "killed":
+            return int(message.get("exit") or 0), self.shell_output_full(
+                shell_id, location=cwd
+            )
+        output = (message.get("output") or {}).get("output") or ""
+        if status == "killed":
+            # Killed (the stop path, or a manual kill): the shell resource is
+            # GONE (its output route 404s) — the message carries the note
+            # instead. A killed command did not complete: non-zero exit.
+            return 1, output
+        return int(message.get("exit") or 0), output
 
     def _kill_session_shell(
         self, session_id: str, message_id: str, cwd: str | None = None
@@ -423,6 +432,35 @@ class OpenCodeClient:
                 )
         except Exception:  # noqa: BLE001 — best effort; the timeout still raises
             pass
+
+    def kill_running_session_shells(self, session_id: str) -> int:
+        """Kill the session's RUNNING shell commands; returns how many died.
+
+        ``interrupt_session`` stops agent runs but NOT a session shell's
+        process (verified against v2.5.0), so the stop path needs this: the
+        session's history carries every shell message; a ``running`` one's
+        ``shellID`` goes to ``DELETE /api/shell/{id}`` (location-scoped to
+        the session's working directory, like :meth:`shell_output`), which
+        kills it — the message then reads "killed". Best-effort PER shell (one
+        failure never masks the rest); raises only when the session itself is
+        unreachable, so the caller can use that to try the next server role.
+        """
+        sess = self._unwrap(self._request("GET", f"/api/session/{session_id}")) or {}
+        directory = str((sess.get("location") or {}).get("directory") or "")
+        location = f"?location[directory]={quote(directory, safe='')}" if directory else ""
+        killed = 0
+        for message in self.get_messages(session_id):
+            if message.get("type") != "shell" or message.get("status") != "running":
+                continue
+            shell_id = message.get("shellID")
+            if not shell_id:
+                continue
+            try:
+                self._request("DELETE", f"/api/shell/{shell_id}{location}")
+                killed += 1
+            except OpenCodeError:
+                pass  # best effort per shell — keep killing the rest
+        return killed
 
     def delete_shell(self, shell_id: str) -> None:
         self._request("DELETE", f"/api/shell/{shell_id}")

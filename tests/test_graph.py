@@ -1717,6 +1717,39 @@ def test_shell_stage_session_is_reused_across_rounds():
     assert {s.get("session") for s in ran} == {result["sessions"]["verify"]}
 
 
+def test_stop_kills_a_running_shell_stage_command():
+    """Stop on a shell stage actually kills the running command: the follow-up
+    run's interrupt pass finds the session (store-tracked BEFORE the command
+    ran — the state copy died with the cancelled run) and kills its RUNNING
+    shell. OpenCode's interrupt alone does NOT stop a session shell's process
+    (verified against v2.5.0), so without the kill the command would run to
+    completion."""
+    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("production")
+    session_id = client.create_session(title="deploy")
+    # One command has run in the session; flip it to "running" (the mock's
+    # shells exit at once) — the stop path must find and kill it.
+    client.run_session_shell_command(session_id, "make ship")
+    shid = next(k for k, s in mock.shells.items() if s.get("command") == "make ship")
+    mock.shells[shid]["status"] = "running"
+    message = next(m for m in mock.shell_messages.values() if m["shellID"] == shid)
+    message["status"] = "running"
+    # Tracked the way run_stage_shell tracks it (only in the store: the
+    # cancel lost the state copy).
+    store.put(
+        SESSIONS_NS + ("tid-stop",), "deploy", {"session": session_id, "role": "production"}
+    )
+
+    _interrupt_stage_sessions(services, {"sessions": {}}, "deploy", "tid-stop")
+    assert session_id in mock.interrupts
+    assert mock.shells[shid]["status"] == "killed"
+
+
 def test_worktree_branch_naming_and_collision():
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)

@@ -321,6 +321,15 @@ class MockOpenCode:
                 )
             for i, prompt in enumerate(sess.get("prompts", [])):
                 messages.append({"id": f"msg_u{i}", "type": "user", "text": prompt})
+            # The session's shell messages (what the shell stages ran) are
+            # part of the history too — the stop path scans it for RUNNING
+            # shells to kill (the real API lists them alongside the rest).
+            sid = m.group(1)
+            messages.extend(
+                msg
+                for msg in self.shell_messages.values()
+                if msg.get("session") == sid
+            )
             return self._json({"data": messages})
         m = re.fullmatch(r"/api/session/([^/]+)/environment", path)
         if m and method == "PUT":
@@ -360,6 +369,7 @@ class MockOpenCode:
             }
             self.shell_messages[message_id] = {
                 "id": message_id,
+                "session": sid,
                 "type": "shell",
                 "shellID": shid,
                 "command": command,
@@ -424,13 +434,18 @@ class MockOpenCode:
                 }
             )
         if m and method == "DELETE":
-            # Kill a shell (the client's timeout path). The real API also
-            # kills SESSION shells this way — their message then reads
-            # "killed" and the output goes away.
+            # Kill a shell (the client's timeout path and the stop path). The
+            # real API also kills SESSION shells this way — their message then
+            # reads "killed", the shell resource is gone (its output route
+            # 404s), and the message carries a "no longer available" note.
             shell = self.shells.get(m.group(1))
             if shell is not None:
                 shell["status"] = "killed"
                 shell["output"] = "Shell command output is no longer available."
+                for msg in self.shell_messages.values():
+                    if msg.get("shellID") == m.group(1):
+                        msg["status"] = "killed"
+                        msg.pop("exit", None)
             return self._json(None, 204)
 
         # projects
