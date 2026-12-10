@@ -25,13 +25,7 @@ PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 {feedback_section}
 
 ## Your task
-Read the repository and produce a concrete implementation plan for this issue.
-
-Rules:
-- Read the actual code first; the plan must reference real files and functions.
-- Smallest change that satisfies the issue.
-- State how the change will be verified (which tests prove it).
-- Output ONLY the plan as markdown — a human approver sees it verbatim."""
+Read the repository and produce a concrete implementation plan for this issue."""
 
 IMPLEMENT = """You are the IMPLEMENTATION stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
@@ -49,7 +43,6 @@ You work in a git worktree on branch {branch}.
 Implement the plan in this worktree.
 
 Rules:
-- Smallest change that satisfies the issue and follows the plan.
 - Run the test suite (make test) before finishing; fix failures.
 - Commit your work with a descriptive message. Do NOT push — the pipeline
   pushes your commits.
@@ -128,9 +121,8 @@ from this worktree and verify it behaves as the issue and plan promise.
 ## Scope
 The pipeline's verify stage already ran the repo's unit test suite (CI) —
 your job is what only a RUNNING system can prove:
-- Integration: exercise the changed interfaces end-to-end (API / CLI / UI
-  flows) and check the side effects they leave (DB rows, files, queues) and
-  that the logs stay clean.
+- Integration: exercise the changed area end-to-end and check the side
+  effects they leave.
 - Regression: probe the behavior AROUND the changed area — it must still work.
 - Exception: test suites that REQUIRE the booted system (e2e/integration
   markers, docker-compose test setups) are yours to run.
@@ -145,8 +137,7 @@ your job is what only a RUNNING system can prove:
    listening, or try successive ports until one binds). Verify it responds
    (curl the health endpoint or similar).
 4. Run the checklist against the booted system. For UI changes, drive the
-   changed flows in the browser (Playwright MCP if available) and keep
-   screenshots as evidence.
+   changed flows in the browser (Playwright MCP if available).
 5. Tear down: stop every process/container you started and free the port —
    the system is EPHEMERAL, nobody pokes it after you, and the testing
    server must be left as you found it.
@@ -218,9 +209,8 @@ Testing: {test_summary}
 Output ONLY the pull request body as markdown — the pipeline posts it
 verbatim. It must contain:
 1. a summary of the plan,
-2. a summary of the diff (what it touches, per the diffstat and the
-   implement summary),
-3. the evidence above (CI result, review verdict, testing report)."""
+2. a summary of the diff
+3. the evidence above"""
 
 CONFLICT = """The pull request for branch {branch} cannot merge: the base
 branch ({base}) has diverged and GitHub reports merge conflicts. The base has
@@ -231,7 +221,7 @@ already been fetched into this worktree.
 </issue>
 
 ## Your task
-1. Merge the base branch into this branch (git merge origin/{base}).
+1. Merge the base branch into this branch.
 2. Resolve EVERY conflict — keep the intent of both sides, then re-run the
    test suite (make test) and fix anything it catches.
 3. Commit the merge resolution. Do NOT push — the pipeline pushes.
