@@ -50,9 +50,6 @@ Implement the plan in this worktree.
 
 Rules:
 - Run the test suite (make test) before finishing; fix failures.
-- Feedback lines tagged [ci-gap] are missing-coverage findings, not broken
-  behavior: add the tests they name to the repo's suite (check the branch
-  first — the test stage may have committed some already).
 - Commit your work with a descriptive message. Do NOT push — the pipeline
   pushes your commits.
 - Do NOT create a pull request.
