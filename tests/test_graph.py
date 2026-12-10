@@ -1598,6 +1598,158 @@ def test_store_tracking_does_not_interrupt_other_stages():
     assert impl_session not in mock.interrupts
 
 
+# --------------------------------------------------------------------------
+# Shell stages (verify/deploy) run their command in a TRACKED OpenCode
+# session — visible in the web UI, reused across rounds, no agent involved.
+# --------------------------------------------------------------------------
+
+
+def test_verify_runs_its_command_in_a_tracked_session():
+    """The verify node runs its command through the session-scoped shell route
+    (so the command + its live progress show in the OpenCode web UI) and
+    tracks the session in the store BEFORE the command runs — the dashboard's
+    link is live while CI is in flight, and a cancelled run's session stays
+    findable."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    seen: dict = {}
+
+    def handler(cmd, cwd):
+        if (cmd or "").strip() == "make test":
+            # Snapshot the store WHILE the command runs: the tracking write
+            # must already have happened.
+            seen["items"] = dict(store.items)
+            return (0, "ok")
+        return mock.default_shell(cmd, cwd)
+
+    mock.shell_handler = handler
+    graph = build_graph(
+        checkpointer=MemorySaver(),
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "verify", "kind": "verify"}]}
+        ),
+        services=services,
+    )
+    result = graph.invoke(_initial(), {"configurable": {"thread_id": "ses-verify"}})
+    assert result["status"] == "done"
+
+    session_id = result["sessions"]["verify"]
+    item = store.items.get((SESSIONS_NS + ("ses-verify",), "verify"))
+    assert item == {"session": session_id, "role": "dev"}
+    # Tracked BEFORE the command ran (the snapshot was taken mid-command).
+    assert seen["items"].get((SESSIONS_NS + ("ses-verify",), "verify")) == item
+    # The command ran through the SESSION-scoped route — in the worktree (the
+    # session's working directory; the route takes no cwd of its own).
+    ran = [s for s in mock.shells.values() if s.get("command") == "make test"]
+    assert len(ran) == 1
+    assert ran[0].get("session") == session_id
+    # The session was created in the issue's worktree (the mock's first
+    # worktree — the done node already cleared state.worktree).
+    assert mock.sessions[session_id]["directory"] == "/wt/0"
+
+
+def test_deploy_runs_its_command_in_a_tracked_session():
+    """Same for deploy: the command runs on the target server's role through a
+    tracked session (role = the deploy target), tracked before it runs."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(
+        checkpointer=MemorySaver(),
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "deploy", "kind": "deploy"}]}
+        ),
+        services=services,
+    )
+    result = graph.invoke(_initial(), {"configurable": {"thread_id": "ses-deploy"}})
+    assert result["status"] == "done"
+
+    session_id = result["sessions"]["deploy"]
+    item = store.items.get((SESSIONS_NS + ("ses-deploy",), "deploy"))
+    assert item == {"session": session_id, "role": "production"}
+    ran = [s for s in mock.shells.values() if s.get("session") == session_id]
+    assert len(ran) == 1
+    assert ran[0]["command"] == result["deploy_command"]
+
+
+def test_shell_stage_session_is_reused_across_rounds():
+    """CI red -> bounce -> CI green: both verify rounds run in the SAME
+    session — the shell stage follows the agent stages' resume model, so every
+    round's command accumulates in one session (visible together in the web
+    UI)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "reuse",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "verify", "kind": "verify"},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    rounds = {"n": 0}
+
+    def handler(cmd, cwd):
+        if (cmd or "").strip() == "make test":
+            rounds["n"] += 1
+            return (1, "FAIL: tests failed") if rounds["n"] == 1 else (0, "ok")
+        return mock.default_shell(cmd, cwd)
+
+    mock.shell_handler = handler
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "ses-reuse"}}
+    g.invoke(_initial(), cfg)
+    # implement -> verify(red) -> implement -> verify(green) -> gate2
+    result = g.invoke(_approve(), cfg)
+
+    assert rounds["n"] == 2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["verify_status"] == "pass"
+    ran = [s for s in mock.shells.values() if s.get("command") == "make test"]
+    assert len(ran) == 2
+    # Both rounds' commands landed in ONE session — the one state tracks.
+    assert {s.get("session") for s in ran} == {result["sessions"]["verify"]}
+
+
+def test_stop_kills_a_running_shell_stage_command():
+    """Stop on a shell stage actually kills the running command: the follow-up
+    run's interrupt pass finds the session (store-tracked BEFORE the command
+    ran — the state copy died with the cancelled run) and kills its RUNNING
+    shell. OpenCode's interrupt alone does NOT stop a session shell's process
+    (verified against v2.5.0), so without the kill the command would run to
+    completion."""
+    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("production")
+    session_id = client.create_session(title="deploy")
+    # One command has run in the session; flip it to "running" (the mock's
+    # shells exit at once) — the stop path must find and kill it.
+    client.run_session_shell_command(session_id, "make ship")
+    shid = next(k for k, s in mock.shells.items() if s.get("command") == "make ship")
+    mock.shells[shid]["status"] = "running"
+    message = next(m for m in mock.shell_messages.values() if m["shellID"] == shid)
+    message["status"] = "running"
+    # Tracked the way run_stage_shell tracks it (only in the store: the
+    # cancel lost the state copy).
+    store.put(
+        SESSIONS_NS + ("tid-stop",), "deploy", {"session": session_id, "role": "production"}
+    )
+
+    _interrupt_stage_sessions(services, {"sessions": {}}, "deploy", "tid-stop")
+    assert session_id in mock.interrupts
+    assert mock.shells[shid]["status"] == "killed"
+
+
 def test_worktree_branch_naming_and_collision():
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
