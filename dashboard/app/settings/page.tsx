@@ -627,7 +627,7 @@ export default function SettingsPage() {
         variant: "success",
         title: "Defaults saved",
         description: defaultModel.trim() || defaultTimeout.trim() || defaultShellTimeout.trim()
-          ? `Model: ${defaultModel.trim() || "(server default)"} · Node: ${defaultTimeout.trim() || "(1800)"}s · Shell: ${defaultShellTimeout.trim() || "(600)"}s`
+          ? `Model: ${defaultModel.trim() || "(server default)"} · Node: ${defaultTimeout.trim() || "(6000)"}s · Shell: ${defaultShellTimeout.trim() || "(900)"}s`
           : "Stages fall back to the server default model and built-in timeouts.",
       });
     } catch (e) {
@@ -1148,26 +1148,26 @@ export default function SettingsPage() {
             <Field
               label="Default node timeout (seconds)"
               htmlFor="default-timeout"
-              hint="Wait cap for agent stages — empty = the client's 1800s cap"
+              hint="Wait cap for agent stages — empty = the client's 6000s cap"
             >
               <TextInput
                 id="default-timeout"
                 value={defaultTimeout}
                 onChange={setDefaultTimeout}
-                placeholder="e.g. 900"
+                placeholder="e.g. 6000"
                 mono
               />
             </Field>
             <Field
               label="Default shell timeout (seconds)"
               htmlFor="default-shell-timeout"
-              hint="Timeout for shell commands (verify / deploy) — empty = 600s"
+              hint="Timeout for shell commands (verify / deploy) — empty = 900s"
             >
               <TextInput
                 id="default-shell-timeout"
                 value={defaultShellTimeout}
                 onChange={setDefaultShellTimeout}
-                placeholder="e.g. 300"
+                placeholder="e.g. 900"
                 mono
               />
             </Field>

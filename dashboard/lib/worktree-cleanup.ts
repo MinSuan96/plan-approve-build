@@ -1,7 +1,8 @@
-// Delete an issue's worktrees when the issue goes away OUTSIDE the graph:
-// thread/issue deletion and config-deletion cancellation. The graph cleans up
-// at its own terminal states (done / cancelled / the terminal escalated stage)
-// — these exits bypass the graph, so the dashboard does it here.
+// Delete an issue's worktrees AND branch when the issue goes away OUTSIDE the
+// graph: thread/issue deletion and config-deletion cancellation. The graph
+// cleans up at its own terminal states (done / cancelled / the terminal
+// escalated stage) — these exits bypass the graph, so the dashboard does it
+// here.
 //
 // Best-effort: never throws. The caller reports failures (toasts) if it wants
 // to — a cleanup problem must never block a deletion or a cancellation.
@@ -16,8 +17,14 @@ interface ServerInfo {
 
 interface IssueValues {
   repo?: string;
+  branch?: string;
   worktree?: string;
   test_worktree?: string;
+}
+
+interface GithubConfig {
+  owner?: string;
+  token?: string;
 }
 
 export interface CleanupResult {
@@ -26,16 +33,17 @@ export interface CleanupResult {
 }
 
 /**
- * Delete the issue's dev + test worktrees. Reads the thread state (BEFORE the
- * thread goes away — it names the worktree dirs) and the server registry,
- * then delegates the OpenCode calls to /api/worktrees/cleanup. Returns null
- * when there was nothing to clean (no state / no worktrees / thread gone);
- * a CleanupResult otherwise (check `failed` for partial failures).
+ * Delete the issue's dev + test worktrees and its branch. Reads the thread
+ * state (BEFORE the thread goes away — it names the worktree dirs and the
+ * branch) and the server registry + GitHub config, then delegates the
+ * OpenCode calls to /api/worktrees/cleanup. Returns null when there was
+ * nothing to clean (no state / no worktrees and no branch / thread gone); a
+ * CleanupResult otherwise (check `failed` for partial failures).
  */
 export async function cleanupIssueWorktrees(
   threadId: string,
 ): Promise<CleanupResult | null> {
-  // 1. The thread's state: repo + worktree dirs.
+  // 1. The thread's state: repo + branch + worktree dirs.
   let values: IssueValues = {};
   try {
     const res = await fetch(`/api/aegra/threads/${threadId}/state`, {
@@ -47,7 +55,8 @@ export async function cleanupIssueWorktrees(
   } catch {
     return null; // state unreadable (thread gone?): nothing to do
   }
-  if (!values.worktree && !values.test_worktree) return null; // never worked
+  const branch = values.branch?.trim() || "";
+  if (!values.worktree && !values.test_worktree && !branch) return null; // never worked
 
   // 2. The server registry (pipeline/servers — Aegra scopes it per user).
   const servers: Record<string, ServerInfo> = {};
@@ -62,12 +71,30 @@ export async function cleanupIssueWorktrees(
     // Server info unreadable: the route reports every target as failed.
   }
 
-  // 3. The cleanup route (server-side OpenCode calls, Basic auth).
+  // 3. The GitHub config (pipeline/github -> config -> {owner, token}) — the
+  // route builds the one-shot authenticated remote URL for the branch
+  // deletion (same trust model as /api/github/test: the token rides the
+  // request body, never the browser).
+  let github: GithubConfig | null = null;
+  try {
+    const items = await storeSearch(["pipeline", "github"], 5);
+    for (const item of items) {
+      if (item.key === "config" && item.value && typeof item.value === "object") {
+        github = item.value as GithubConfig;
+      }
+    }
+  } catch {
+    // Config unreadable: the route falls back to the neutral "origin" remote.
+  }
+
+  // 4. The cleanup route (server-side OpenCode calls, Basic auth).
   const res = await fetch("/api/worktrees/cleanup", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       repo: values.repo ?? "",
+      branch: branch || null,
+      github: github && github.owner && github.token ? github : null,
       worktree: values.worktree ?? null,
       testWorktree: values.test_worktree ?? null,
       dev: servers.dev ?? null,

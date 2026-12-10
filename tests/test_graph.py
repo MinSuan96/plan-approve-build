@@ -1286,11 +1286,44 @@ def test_stage_error_escalates_and_continue_retries():
     assert intr["node"] == "implement"
     assert intr["reason"] == "stage_error"
     assert "agent exploded" in (intr.get("error") or "")
+    error = intr["error"]
 
     # Continue retries the failing node; it succeeds -> pipeline proceeds.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["stage_error"] is None  # cleared on success
+
+    # The failure's error reaches the retried node: its prompt (the CONTINUE
+    # continuation when the session survives, the full brief when the failed
+    # run lost it) carries the error — no user feedback here.
+    prompts = mock.prompts_for(result["sessions"]["implement"])
+    assert len(prompts) == 1
+    assert "agent exploded" in prompts[0]
+    # ...and the reviewers see it too (the gate_note channel).
+    assert error in (result["gate_note"] or "")
+
+
+def test_stage_error_continue_combines_error_with_user_feedback():
+    """Continue with user feedback: the retried node's prompt carries BOTH
+    the failure's error and the human's guidance — error first."""
+    graph, cfg, mock, gh = _full_graph("stage-error-feedback")
+    graph.invoke(_initial(), cfg)
+    mock.fail_prompts_remaining = 1
+    result = graph.invoke(_approve(), cfg)
+    error = result["__interrupt__"][0].value["error"]
+
+    result = graph.invoke(
+        Command(resume={"action": "continue", "feedback": "keep the diff small"}),
+        cfg,
+    )
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    prompts = mock.prompts_for(result["sessions"]["implement"])
+    assert len(prompts) == 1
+    assert "agent exploded" in prompts[0]
+    assert "keep the diff small" in prompts[0]
+    assert prompts[0].index("agent exploded") < prompts[0].index("keep the diff small")
+    assert error in (result["gate_note"] or "")
+    assert "keep the diff small" in (result["gate_note"] or "")
 
 
 def test_implement_no_commits_escalates():
@@ -1606,16 +1639,25 @@ def test_worktree_is_created_once_and_reused():
 
 def test_done_deletes_worktree():
     """Reaching `done` removes the issue's worktree (via the worktree API —
-    the project is registered), clears the state field, and records it on
-    the timeline."""
+    the project is registered), clears the state field, deletes the issue's
+    branch (local + origin), and records both on the timeline."""
     graph, cfg, mock, gh = _new_graph("cleanup-done")
     graph.invoke(_initial(), cfg)
     result = graph.invoke(_approve(), cfg)  # gate1 -> done
     assert result["status"] == "done"
     assert "/wt/0" in mock.removed_worktrees
     assert result["worktree"] is None
+    # The branch goes too (same best-effort logic): local + origin.
+    assert BRANCH in mock.removed_branches
+    assert BRANCH not in mock.remote_branches
+    # state.branch stays (the dashboard's PR panel renders it after done).
+    assert result["branch"] == BRANCH
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
-    assert done_events[-1]["delta"] == {"status": "done", "worktrees": "removed dev"}
+    assert done_events[-1]["delta"] == {
+        "status": "done",
+        "worktrees": "removed dev",
+        "branches": "removed dev + origin",
+    }
 
 
 def test_done_deletes_dev_and_test_worktrees():
@@ -1648,8 +1690,13 @@ def test_done_deletes_dev_and_test_worktrees():
     assert test_wt in mock.removed_worktrees
     assert result["worktree"] is None
     assert result["test_worktree"] is None
+    assert BRANCH in mock.removed_branches
+    assert BRANCH not in mock.remote_branches
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
     assert done_events[-1]["delta"]["worktrees"] == "removed dev + test"
+    # The branch goes with them: dev local + origin, and the testing
+    # server's local copy (already gone there — idempotent success).
+    assert done_events[-1]["delta"]["branches"] == "removed dev + origin + test"
 
 
 def test_done_deletes_shell_worktree():
@@ -1689,7 +1736,7 @@ def test_done_deletes_shell_worktree():
 
 
 def test_escalation_cancel_deletes_worktree():
-    """Cancel is terminal: the worktree goes with the issue."""
+    """Cancel is terminal: the worktree AND the branch go with the issue."""
     graph, cfg, mock, gh = _new_graph("cleanup-cancel")
     graph.invoke(_initial(), cfg)
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
@@ -1697,13 +1744,19 @@ def test_escalation_cancel_deletes_worktree():
     assert result["status"] == "cancelled"
     assert "/wt/0" in mock.removed_worktrees
     assert result["worktree"] is None
+    assert BRANCH in mock.removed_branches
+    assert BRANCH not in mock.remote_branches
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
-    assert esc[-1]["delta"] == {"status": "cancelled", "worktrees": "removed dev"}
+    assert esc[-1]["delta"] == {
+        "status": "cancelled",
+        "worktrees": "removed dev",
+        "branches": "removed dev + origin",
+    }
 
 
 def test_escalation_continue_keeps_worktree():
     """The escalated PAUSE is not terminal: continue/restart retry the issue,
-    so the worktree must survive the decision point."""
+    so the worktree AND the branch must survive the decision point."""
     graph, cfg, mock, gh = _new_graph("cleanup-continue")
     graph.invoke(_initial(), cfg)
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
@@ -1711,6 +1764,8 @@ def test_escalation_continue_keeps_worktree():
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["worktree"] == "/wt/0"
     assert mock.removed_worktrees == []
+    assert mock.removed_branches == []
+    assert BRANCH in mock.remote_branches  # origin untouched too
 
 
 def test_cancel_without_worktree_is_a_noop():
@@ -1739,6 +1794,24 @@ def test_cleanup_failure_is_best_effort():
     assert mock.removed_worktrees == []
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
     assert done_events[-1]["delta"]["worktrees"].startswith("failed: dev (/wt/0)")
+
+
+def test_branch_cleanup_failure_is_best_effort():
+    """A refused branch removal (locked branch, push rejected) never breaks
+    the terminal transition either: the run still ends `done`, the worktree
+    cleanup is unaffected, and the timeline records the branch failures."""
+    graph, cfg, mock, gh = _new_graph("branch-cleanup-fail")
+    mock.fail_branch_removal = True
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)  # gate1 -> done
+    assert result["status"] == "done"
+    assert "/wt/0" in mock.removed_worktrees  # worktree cleanup unaffected
+    assert mock.removed_branches == []  # branch removals refused
+    assert BRANCH in mock.remote_branches  # origin branch survives
+    done_events = [e for e in result["timeline"] if e["node"] == "done"]
+    branches = done_events[-1]["delta"]["branches"]
+    assert branches.startswith("failed: dev: git branch -D")
+    assert "origin: origin branch deletion failed" in branches
 
 
 # --------------------------------------------------------------------------

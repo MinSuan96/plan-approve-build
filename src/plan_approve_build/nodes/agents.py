@@ -64,11 +64,11 @@ def effective_timeout(
 
 
 def effective_shell_timeout(
-    value: int | None, services: Any, fallback: float = 600
+    value: int | None, services: Any, fallback: float = 900
 ) -> float:
     """Timeout resolution for SHELL command stages (verify/deploy):
     ``work.timeout`` -> the services' default shell timeout (pipeline/meta ->
-    default_shell_timeout) -> ``fallback`` (600s). Always a number — shell
+    default_shell_timeout) -> ``fallback`` (900s). Always a number — shell
     commands never run uncapped."""
     if value:
         return float(value)
@@ -806,11 +806,12 @@ def _remove_worktree(
 def cleanup_worktrees(services: Any, state: PipelineState) -> tuple[dict, str]:
     """Delete the issue's dev + test worktrees — called at terminal states.
 
-    The worktrees are disposable (the BRANCH is the record — it stays): when
-    an issue ends (done / cancelled / terminal escalated) its checkout on the
-    dev server and on the testing server is removed, so the VMs don't
-    accumulate one per issue forever. Removal is FORCED: uncommitted edits
-    are lost by design — committed+pushed work lives on the branch.
+    The worktrees are disposable: when an issue ends (done / cancelled /
+    terminal escalated) its checkout on the dev server and on the testing
+    server is removed, so the VMs don't accumulate one per issue forever.
+    (``cleanup_branches`` deletes the issue's branch next — the merged PR is
+    the record.) Removal is FORCED: uncommitted edits are lost by design —
+    committed+pushed work lives on the branch.
 
     Best-effort — never raises: failures come back in the outcome string
     (the terminal node puts it on the timeline), so a cleanup problem can
@@ -843,6 +844,108 @@ def cleanup_worktrees(services: Any, state: PipelineState) -> tuple[dict, str]:
     if failed:
         parts.append("failed: " + "; ".join(failed))
     return updates, "; ".join(parts)
+
+
+def _delete_local_branch(client: Any, services: Any, repo: str, branch: str) -> None:
+    """``git branch -D`` in the repo dir; raises on a real failure.
+
+    Idempotent: a branch that no longer exists counts as deleted (a prior
+    cleanup or a manual delete got there first) — mirrors the worktree
+    cleanup's "already gone == removed" check (``_branch_exists`` via
+    ``git show-ref``)."""
+    code, out = client.run_shell_command(f"git branch -D {branch}", cwd=repo)
+    if code == 0:
+        return
+    if not _branch_exists(client, repo, branch):
+        return  # already gone — idempotent success
+    raise RuntimeError(
+        f"git branch -D {branch} failed (exit {code}): {tail(_scrub(out, services), 200)}"
+    )
+
+
+def cleanup_branches(services: Any, state: PipelineState) -> tuple[dict, str]:
+    """Delete the issue's branch — called at terminal states, AFTER
+    :func:`cleanup_worktrees` (the worktrees are gone, so the branch is not
+    checked out anywhere and deletes cleanly).
+
+    Same best-effort contract as the worktree cleanup — never raises,
+    failures come back in the outcome string (the terminal node puts it on
+    the timeline). The record of a finished issue is the MERGED PR, not the
+    branch: the local branch goes on the dev server (plus its origin branch,
+    when the remote still lists it — never pushed / already auto-deleted
+    counts as gone) and on the testing server (local only — origin is the
+    same GitHub repo, so dev already deleted it).
+
+    ``state.branch`` is deliberately NOT cleared: the dashboard's PR panel
+    renders it after the issue is done. Returns ``(updates, outcome)`` —
+    ``updates`` is always empty (nothing to clear).
+    """
+    if services is None:
+        return {}, "none (no OpenCode services configured)"
+    branch = (state.get("branch") or "").strip()
+    if not branch:
+        return {}, "none"
+    removed: list[str] = []
+    failed: list[str] = []
+
+    # dev: the local branch + the origin branch (independent best-effort
+    # steps — a locked worktree holding the local branch must not spare the
+    # remote one).
+    try:
+        repo = repo_dir(services, "dev", state)
+        client = services.client_for("dev")
+        try:
+            _delete_local_branch(client, services, repo, branch)
+            removed.append("dev")
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"dev: {exc}")
+        try:
+            url = _github_url(services, state, auth=True) or "origin"
+            code, out = client.run_shell_command(
+                f'git ls-remote --heads "{url}" refs/heads/{branch}', cwd=repo
+            )
+            if code != 0:
+                raise RuntimeError(
+                    f"git ls-remote failed (exit {code}): {tail(_scrub(out, services), 200)}"
+                )
+            if (out or "").strip():
+                # The remote still lists the branch — delete it there too.
+                # Empty output = already gone (never pushed, or GitHub
+                # auto-deleted after merge): idempotent success.
+                code, out = client.run_shell_command(
+                    f'git push "{url}" --delete refs/heads/{branch}', cwd=repo
+                )
+                if code != 0:
+                    raise RuntimeError(
+                        f"origin branch deletion failed (exit {code}): "
+                        f"{tail(_scrub(out, services), 200)}"
+                    )
+            removed.append("origin")
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"origin: {exc}")
+    except Exception as exc:  # noqa: BLE001 - missing repo/workspace/server: report
+        failed.append(f"dev: {exc}")
+
+    # test: the LOCAL branch only. It exists only when the test stage ran —
+    # guarded by the test worktree field, like cleanup_worktrees (the field
+    # is still set here: callers pass the pre-cleanup state).
+    if state.get("test_worktree"):
+        try:
+            repo = repo_dir(services, "test", state)
+            client = services.client_for("test")
+            _delete_local_branch(client, services, repo, branch)
+            removed.append("test")
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"test: {exc}")
+
+    if not removed and not failed:
+        return {}, "none"
+    parts: list[str] = []
+    if removed:
+        parts.append("removed " + " + ".join(removed))
+    if failed:
+        parts.append("failed: " + "; ".join(failed))
+    return {}, "; ".join(parts)
 
 
 # -- agent runs ---------------------------------------------------------------------

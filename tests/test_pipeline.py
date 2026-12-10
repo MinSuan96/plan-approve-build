@@ -277,7 +277,7 @@ def test_effective_timeout_resolution():
 
 
 def test_effective_shell_timeout_resolution():
-    """Shell commands: work.timeout -> services.default_shell_timeout -> 600s.
+    """Shell commands: work.timeout -> services.default_shell_timeout -> 900s.
     Always a number (shell commands never run uncapped), and the node default
     does NOT leak into shell stages."""
     from plan_approve_build.nodes.agents import effective_shell_timeout
@@ -290,8 +290,8 @@ def test_effective_shell_timeout_resolution():
     without = PipelineServices(registry=ServerRegistry({}))
     assert effective_shell_timeout(120, both) == 120.0  # stage wins
     assert effective_shell_timeout(None, both) == 300.0  # shell default
-    assert effective_shell_timeout(None, node_only) == 600.0  # node default ignored
-    assert effective_shell_timeout(None, without) == 600.0  # built-in fallback
+    assert effective_shell_timeout(None, node_only) == 900.0  # node default ignored
+    assert effective_shell_timeout(None, without) == 900.0  # built-in fallback
 
 
 # --------------------------------------------------------------------------

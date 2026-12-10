@@ -8,15 +8,18 @@ The decision arrives as ``Command(resume=...)``:
   pr for merge conflicts, the failed stage for hard errors); manual gate
   escalations carry ``gate`` and go back to the gate itself. The retry gets a
   FRESH bounce budget (attempts reset — the cap that triggered this escalation
-  must not re-fire immediately), and may carry ``feedback`` (written to
-  ``state.feedback`` for the retried node, like a gate-reject note);
+  must not re-fire immediately), and the escalation's ``error`` (when it
+  carries one — a hard failure) is injected into ``state.feedback`` FIRST,
+  then any user ``feedback`` (like a gate-reject note), so the retried node
+  sees why it is retried;
 - ``restart`` — full pipeline restart from the first stage (rounds, plan,
   gate, feedback, attempts reset); optionally carries a rewritten ``issue``
   and/or ``title``, the ``repo``, and the base/target branch selections (the
   dashboard's edit-issue page collects them);
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
   kept, excluded from needs-attention). The terminal cancel branch also
-  deletes the issue's worktrees (disposable — the branch is the record).
+  deletes the issue's worktrees AND branch (disposable — the merged PR is
+  the record).
 
 The compiler's post-escalation router reads ``state["escalation_choice"]``
 (+ ``escalation.node`` / ``gate`` / ``previous``) to pick the target.
@@ -28,7 +31,7 @@ from __future__ import annotations
 
 from langgraph.types import interrupt
 
-from plan_approve_build.nodes.agents import cleanup_worktrees
+from plan_approve_build.nodes.agents import cleanup_branches, cleanup_worktrees
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
@@ -38,9 +41,9 @@ VALID_ACTIONS = ("continue", "restart", "cancel")
 def make_escalation_node(first_stage: str, services=None):
     """Build the escalation decision executor. ``first_stage`` is the restart
     target (the pipeline's first stage); ``services`` lets the terminal
-    ``cancel`` branch delete the issue's worktrees (disposable — the branch is
-    the record). ``continue``/``restart`` keep them: the retry needs the
-    checkout."""
+    ``cancel`` branch delete the issue's worktrees and branch (disposable —
+    the merged PR is the record). ``continue``/``restart`` keep them: the
+    retry needs the checkout."""
 
     def escalation(state: PipelineState) -> dict:
         context = state.get("escalation") or {}
@@ -69,17 +72,26 @@ def make_escalation_node(first_stage: str, services=None):
             )
 
         if action == "cancel":
-            # Terminal: the issue's worktrees are disposable (the branch is
-            # the record) — delete them so the VMs don't keep the checkout.
-            # Best-effort: a cleanup failure rides the timeline, never blocks
-            # the cancellation.
+            # Terminal: the issue's worktrees and branch are disposable (the
+            # merged PR is the record) — delete them so the VMs don't keep the
+            # checkout / the branch doesn't linger. Best-effort: a cleanup
+            # failure rides the timeline, never blocks the cancellation.
             updates, outcome = cleanup_worktrees(services, state)
+            branch_updates, branch_outcome = cleanup_branches(services, state)
             return {
                 "status": "cancelled",
                 "escalation_choice": action,
                 **updates,
+                **branch_updates,
                 "timeline": [
-                    timeline_event("escalated", {"status": "cancelled", "worktrees": outcome})
+                    timeline_event(
+                        "escalated",
+                        {
+                            "status": "cancelled",
+                            "worktrees": outcome,
+                            "branches": branch_outcome,
+                        },
+                    )
                 ],
             }
 
@@ -105,14 +117,25 @@ def make_escalation_node(first_stage: str, services=None):
             "timeline": [timeline_event("escalated", {"status": status})],
         }
         if action == "continue":
-            # Optional feedback for the retried node (the implement stage
-            # consumes state.feedback like a gate-reject note). It ALSO rides
-            # the gate_note channel so the review stage sees the human's
-            # guidance when it runs.
+            # The retried node must see WHY it is retried: a stage-error (or
+            # stopped) escalation carries the failure's error text — it joins
+            # the feedback channel FIRST, then the user's own guidance. Both
+            # channels ride as today: ``feedback`` is what the retried agent
+            # stages render (the CONTINUE retry prompt), ``gate_note`` is what
+            # the review stage consumes. Gate escalations carry no ``error``
+            # (their continue path is unchanged); an escalation with neither
+            # error nor feedback writes nothing.
+            parts: list[str] = []
+            error = context.get("error")
+            if isinstance(error, str) and error.strip():
+                parts.append(error.strip())
             new_feedback = decision.get("feedback")
             if isinstance(new_feedback, str) and new_feedback.strip():
-                updates["feedback"] = new_feedback.strip()
-                updates["gate_note"] = new_feedback.strip()
+                parts.append(new_feedback.strip())
+            if parts:
+                combined = "\n\n".join(parts)
+                updates["feedback"] = combined
+                updates["gate_note"] = combined
         if action == "restart":
             updates.update(
                 {

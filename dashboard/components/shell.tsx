@@ -90,7 +90,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         Skip to content
       </a>
       <header className="sticky top-0 z-10 border-b border-border bg-card/85 backdrop-blur">
-        <div className="mx-auto flex max-w-5xl items-center gap-6 px-4 py-3">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-3 px-4 py-3 sm:gap-6">
           <Link
             href="/issues"
             className="flex items-center gap-2 font-semibold tracking-tight"

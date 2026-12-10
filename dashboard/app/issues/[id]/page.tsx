@@ -615,7 +615,7 @@ export default function ThreadDetailPage() {
           </h1>
           <p className="font-mono text-xs text-muted-foreground">{threadId}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           {values.repo && (
             <span
               className="text-xs text-muted-foreground"

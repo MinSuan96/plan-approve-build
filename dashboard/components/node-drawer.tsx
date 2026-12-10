@@ -310,7 +310,7 @@ export function NodeDrawer({
                   min={1}
                   value={timeout}
                   onChange={(e) => setTimeoutVal(e.target.value)}
-                  placeholder="empty = default timeout (Settings), then 600"
+                  placeholder="empty = default timeout (Settings), then 900"
                   className={inputCls}
                 />
               </div>
