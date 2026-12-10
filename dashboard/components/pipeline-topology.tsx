@@ -30,6 +30,9 @@ function stageSummary(stage: StageConfig): string {
   if (w?.prompt) parts.push("prompt override");
   if (w?.command) parts.push(w.command);
   if (w?.reviewers) parts.push(`${w.reviewers} reviewer${w.reviewers > 1 ? "s" : ""}`);
+  if (w?.review_target && w.review_target !== "diff") {
+    parts.push(`reviews: ${w.review_target}`);
+  }
   if (w?.timeout) parts.push(`${w.timeout}s`);
   if (w?.server) parts.push(`server: ${w.server}`);
   if (stage.gate?.release) parts.push("release");

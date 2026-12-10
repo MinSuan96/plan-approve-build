@@ -233,6 +233,16 @@ export default function PipelinePage() {
     });
   }
 
+  /** The config name — ONE input for both flows: a new unsaved draft
+   * (editingName === null — "Create config" stores it under this name) and
+   * an existing config (editingName !== null — saving renames the config,
+   * the store/default/pin repointing handled by save()). Topology mode
+   * only: in JSON mode the name is edited inside the JSON (its source of
+   * truth — re-serializing from an input would reformat the user's JSON). */
+  function onNameChange(name: string) {
+    mutateDraft((cfg) => ({ ...cfg, name }));
+  }
+
   // -- save / validate -----------------------------------------------------------
 
   /** The config the Save/Validate buttons act on: the parsed JSON text in
@@ -764,9 +774,52 @@ export default function PipelinePage() {
       {draft && (
         <section aria-labelledby="editor-heading" className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="editor-heading" className="text-xs font-semibold text-muted-foreground">
-              {editingName !== null ? `Editing: ${editingName}` : "New config"}
-            </h2>
+            {/* The ONE config-name input — identical for a new unsaved draft
+                (editingName === null: "Create config" stores it under this
+                name) and an existing config (editingName !== null: editing
+                it renames the config). The section keeps its accessible name
+                via the label / heading id. JSON mode edits the name inside
+                the JSON (its source of truth), so it keeps the static
+                heading there. */}
+            <div className="w-full sm:min-w-0 sm:flex-1">
+              {mode === "topology" ? (
+                <>
+                  <label
+                    id="editor-heading"
+                    htmlFor="config-name"
+                    className="mb-1 block text-xs font-semibold text-muted-foreground"
+                  >
+                    Config name
+                  </label>
+                  <input
+                    id="config-name"
+                    type="text"
+                    value={draft.name}
+                    onChange={(e) => onNameChange(e.target.value)}
+                    disabled={readOnly}
+                    placeholder="my-pipeline"
+                    spellCheck={false}
+                    aria-describedby="config-name-hint"
+                    className="w-full rounded border border-border-strong bg-background px-2.5 py-2 font-mono text-sm focus:border-accent focus:outline-none disabled:opacity-60 sm:w-64"
+                  />
+                  <p
+                    id="config-name-hint"
+                    className="mt-1 text-xs text-muted-foreground/80"
+                  >
+                    The name is the config&apos;s identity — changing it on an
+                    existing config renames it; threads in flight keep their
+                    pinned snapshot.
+                  </p>
+                </>
+              ) : (
+                <h2
+                  id="editor-heading"
+                  className="text-xs font-semibold text-muted-foreground"
+                >
+                  {editingName !== null ? `Editing: ${editingName}` : "New config"}
+                </h2>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               {/* Mode toggle */}
               <div

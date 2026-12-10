@@ -174,7 +174,7 @@ validation, not at run time:
 | `plan` | `model`, `prompt`, `timeout` |
 | `implement` | `model`, `prompt`, `timeout` |
 | `verify` | `command`, `cwd`, `timeout` |
-| `review` | `model`, `prompt`, `timeout`, `reviewers` |
+| `review` | `model`, `prompt`, `timeout`, `reviewers`, `review_target` |
 | `test` | `model`, `prompt`, `command`, `timeout` |
 | `pr` | `model`, `prompt`, `timeout`, `base` |
 | `deploy` | `command`, `cwd`, `timeout`, `server` |
@@ -188,7 +188,11 @@ resolved **repo override (Settings → Repo commands,
 `pipeline/repo_commands`) → this field → the built-in default**, so a
 repo-specific command beats the config's), `cwd`,
 `timeout` (agent stages: the wait-for-idle cap; shell stages: the command
-timeout), `reviewers` (parallel read-only reviewers, default 1), `server`
+timeout), `reviewers` (parallel read-only reviewers, default 1),
+`review_target` (review: what the reviewers review — unset / `"diff"` = the
+implement stage's diff, the reviewers run `git diff` themselves; `"plan"` /
+`"test"` = that stage's output, injected into the prompt — an empty or
+missing artifact is itself a finding), `server`
 (deploy target: `testing`/`production`, default production), `base` (pr: the
 merge target for issues that don't pick one on the new-issue page — the
 issue's `target_branch` wins when set; auto-detect main/master when neither
@@ -298,9 +302,12 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
   a `command`: it rides as `state.retry_command` and the retried shell stage
   runs it (consumed on its success).
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
-  attempts); may carry a rewritten `issue` and/or `title`, the `repo`, and the
-  `base_branch`/`target_branch` selections (an empty value clears back to
-  auto-detect).
+  attempts, **sessions** — every stage starts a fresh session with the full
+  template — plus the **worktrees and the issue branch**, deleted with the
+  terminals' best-effort helpers so the restarted run cuts a fresh branch
+  from the freshly fetched base); may carry a rewritten `issue` and/or
+  `title`, the `repo`, and the `base_branch`/`target_branch` selections (an
+  empty value clears back to auto-detect).
 - **`cancel`** — terminal `cancelled` status; history kept.
 - **`done`** — mark the issue done from the escalation: terminal `done`
   status (the pipeline counts it COMPLETE); the worktrees are deleted, the
@@ -494,17 +501,30 @@ worktree fails loudly (stage escalation) — never a silent merge.
   `attempts[bounce_target] >= max_rounds` → `"fail_capped"` + escalation. The
   FULL output goes to a store side item (`store_full_output`, best-effort);
   state keeps a 20k tail.
-- **review** (`review.py:make_review_node`) — the diff is NOT pasted into the
-  prompt: the prompt tells each reviewer to run `git diff <base>...HEAD` in
-  the worktree itself (the node only resolves the base), so reviewer sessions
-  allow shell but deny edits. The diff base is the issue's **target** branch
-  (`origin/<target_branch>`, validated — when base ≠ target the reviewers see
-  exactly the PR diff, `target...HEAD`); auto-detected when unset. **N
-  parallel reviewer sessions** (`work.reviewers`, default 1; `run_parallel`;
-  session keys `<stage>:<i>`). The prompt includes the human `gate_note`
-  channel. Each answer goes through `parse_review` (below); findings are
-  aggregated and tagged `[reviewer N]`. Clean → next; findings → bounce
-  (capped → escalation, reason `review_findings`).
+- **review** (`review.py:make_review_node`) — what is reviewed is
+  `work.review_target`. The default (`"diff"`): the diff is NOT pasted into
+  the prompt: the prompt tells each reviewer to run `git diff <base>...HEAD`
+  themselves in the worktree (the node only resolves the base), so reviewer
+  sessions allow shell but deny edits. The diff base is the issue's
+  **target** branch (`origin/<target_branch>`, validated — when base ≠ target
+  the reviewers see exactly the PR diff, `target...HEAD`); auto-detected when
+  unset. An **artifact target** (`"plan"` / `"test"`): that stage's OUTPUT is
+  injected into the prompt (`REVIEW_ARTIFACT`, tagged like every injected
+  block) — no diff to run, so no base resolution at all; an empty or missing
+  artifact gets a placeholder the prompt turns into a finding (the bounce
+  re-runs the artifact's producer, which fills it — capped like every loop).
+  The retry of a resumed session carries the CURRENT artifact content (a
+  diff-target retry says "re-run git diff" — the reviewer fetches new code
+  itself; an artifact review would otherwise re-review a stale copy). The
+  verdict contract is identical for both targets, so `parse_review` and the
+  loop mechanics are target-agnostic. **N parallel reviewer sessions**
+  (`work.reviewers`, default 1; `run_parallel`; session keys `<stage>:<i>`).
+  The prompt includes the human `gate_note` channel. Each answer goes through
+  `parse_review` (below); findings are aggregated and tagged `[reviewer N]`.
+  Clean → next; findings → bounce (capped → escalation, reason
+  `review_findings`). Bounce routing is unchanged: the nearest preceding
+  implement stage, else the previous stage — so a review after `plan`
+  (`plan → review`) bounces its findings back to `plan`.
 - **test** (`test.py:make_test_node`) — an agent on the **testing** server in
   its OWN worktree (`ensure_worktree(role="test")`): an **integration and
   regression tester, coverage auditor, and test author** — the unit CI already
@@ -628,6 +648,10 @@ that used to make every stray prose bullet a "finding" is gone:
   FULL template** — a fresh run, or a model change that recreated it, would
   otherwise be contextless. `run_stage_agent` owns that choice via its
   `retry_prompt` argument (README: "retries resume the old session").
+- **An escalation `restart` wipes `state.sessions`** — the restarted
+  pipeline is a FRESH start, not a retry: every stage creates a new session
+  and gets the full template (the old run's sessions are orphaned, never
+  resumed); the worktrees and branch go with them ([§7](#7-git--workspace-lifecycle)).
 - **Model change recreates the session**: OpenCode pins a session's model at
   creation and ignores patches, so before resuming, `_session_model_matches`
   compares the resolved model against the session's pinned model — a mismatch
@@ -747,8 +771,11 @@ Idempotent; returns state updates (`branch` + `worktree` / `test_worktree`).
   worktrees clear (a later re-run recreates instead of syncing to a dead
   directory), and an already-gone worktree/branch counts as removed
   (idempotent re-runs). Removal is FORCED: uncommitted edits are lost by
-  design. The `escalated` PAUSE keeps the worktrees and branch
-  (continue/restart need them). The exits that bypass the graph — issue /
+  design. The `escalated` PAUSE splits the two decisions: **continue** keeps
+  the worktrees and branch (the retry needs the checkout), **restart**
+  deletes them with these same helpers (plus clears `state.branch`) so the
+  restarted run cuts a fresh branch from the base — a restart is a fresh
+  start, not a retry. The exits that bypass the graph — issue /
   thread deletion and config-deletion cancellation — delete them through the
   dashboard's `/api/worktrees/cleanup` route (a TS mirror of the helpers).
 
@@ -891,9 +918,9 @@ computation settles (≤ 60s; `"unknown"` past that).
 
 ### Prompts (`nodes/prompts.py`)
 
-Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `TEST`, `PR`,
-`CONFLICT`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part of the
-engine, not the topology. `work.prompt` overrides a stage's template via
+Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `REVIEW_ARTIFACT`,
+`TEST`, `PR`, `CONFLICT`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part
+of the engine, not the topology. `work.prompt` overrides a stage's template via
 `render(override, default, **variables)`: variables interpolate when the
 template contains them (unused variables are fine); an override with stray
 braces (e.g. a JSON example) that would crash `str.format` is used
@@ -913,8 +940,11 @@ so markdown headings inside the content can't be confused with the prompt's
 own structure; the templates' own sections (``## Your task``) stay plain
 markdown, and a verdict contract's machine-read part is a tagged OUTPUT block
 (``<findings>`` / ``<failed_checks>``) — the report around it is free-form.
-The review diff is NOT injected — the reviewer runs ``git diff`` itself. The
-`REVIEW` and `TEST` templates state the
+The review DIFF is not injected — the reviewer runs ``git diff`` itself; the
+exception is an artifact review (``work.review_target`` = ``plan`` / ``test``):
+``REVIEW_ARTIFACT`` injects that stage's output (tagged) instead — there is no
+diff to run, and an empty artifact is itself a finding. The
+`REVIEW`, `REVIEW_ARTIFACT`, and `TEST` templates state the
 verdict contracts ([§6](#6-stage-execution)); the pr stage's `work.prompt`
 overrides the PR-BODY-DRAFTING prompt only — conflict resolution keeps the
 built-in `CONFLICT` template.
@@ -1014,7 +1044,7 @@ Pages and the store namespaces they edit:
 | `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes the issue's worktrees + a thread's pins + checkpoints on issue delete |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
 | `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, full shell output, live SSE timeline. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
-| `/pipeline` | named configs: topology view (node chain, per-node settings drawer, reorder/add/remove), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
+| `/pipeline` | named configs: topology view (node chain, per-node settings drawer — including the review stage's **Review target** (diff / plan / test) — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands` |
 
 Other API routes: `/api/login`, `/api/logout`, `/api/github/repos` (the repo
@@ -1083,7 +1113,7 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget), the automatic loops (verify red, review findings, merge conflict — bounce then cap), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue/restart keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review targets (`work.review_target`: plan/test artifact injected into the prompt, findings bounce to the artifact's producer with the UPDATED artifact, missing-artifact placeholder, the `REVIEW_ARTIFACT` template), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |

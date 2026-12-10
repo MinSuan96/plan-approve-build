@@ -217,12 +217,20 @@ export default function NewIssuePage() {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!issue.trim()) return; // `required` blocks empty natively; belt & braces
+    // Validation failures reveal the offending field: the pickers are hidden
+    // in preview mode, so switch to Write before surfacing the error (the
+    // `required` textarea is only rendered in Write mode too).
+    if (!issue.trim()) {
+      setMode("write"); // `required` blocks empty natively; belt & braces
+      return;
+    }
     if (!repo) {
+      setMode("write");
       setError("Pick a repo for this issue.");
       return;
     }
     if (configNames.length > 0 && !configChoice) {
+      setMode("write");
       setError("Pick a pipeline config.");
       return;
     }
@@ -356,7 +364,7 @@ export default function NewIssuePage() {
     <form
       onSubmit={submit}
       aria-label="New issue"
-      className="flex h-[calc(100dvh-6.25rem)] min-h-[24rem] flex-col gap-3"
+      className="flex min-h-[max(24rem,calc(100dvh-6.25rem))] flex-col gap-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -409,117 +417,124 @@ export default function NewIssuePage() {
         />
       </div>
 
-      <div>
-        <label htmlFor="issue-repo" className="mb-1 block text-sm font-medium">
-          Repo{" "}
-          <span className="text-danger" aria-hidden="true">
-            *
-          </span>
-        </label>
-        <select
-          id="issue-repo"
-          name="repo"
-          value={repo}
-          onChange={(e) => setRepo(e.target.value)}
-          className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
-        >
-          <option value="">
-            {repoNames.length > 0 ? "Pick a repo…" : "No repos selected"}
-          </option>
-          {repoNames.map((name) => (
-            <option key={name} value={name}>
-              {name}
-            </option>
-          ))}
-          {repo !== "" && !repoNames.includes(repo) && (
-            <option value={repo}>
-              {repo.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? repo}
-            </option>
-          )}
-        </select>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Repos curated in Settings → Issue picker repos. Missing repos are
-          cloned into the workspace on the first run.
-          {reposError && <span className="text-danger"> · {reposError}</span>}
-        </p>
-      </div>
-
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div>
-          <label htmlFor="base-branch" className="mb-1 block text-sm font-medium">
-            Base branch
-          </label>
-          <input
-            id="base-branch"
-            name="base_branch"
-            value={baseBranch}
-            onChange={(e) => setBaseBranch(e.target.value)}
-            placeholder="Auto (main/master)"
-            spellCheck={false}
-            className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
-          />
-          <p className="mt-1 text-xs text-muted-foreground">
-            Where the issue branch is cut from.
-          </p>
-        </div>
-        <div>
-          <label htmlFor="target-branch" className="mb-1 block text-sm font-medium">
-            Target branch
-          </label>
-          <input
-            id="target-branch"
-            name="target_branch"
-            value={targetBranch}
-            onChange={(e) => setTargetBranch(e.target.value)}
-            placeholder="Auto (main/master)"
-            spellCheck={false}
-            className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
-          />
-          <p className="mt-1 text-xs text-muted-foreground">
-            What the PR merges into — review diffs against it. Empty = auto.
-          </p>
-        </div>
-      </div>
-
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div>
-          <label htmlFor="config-choice" className="mb-1 block text-sm font-medium">
-            Pipeline config
-          </label>
-          <select
-            id="config-choice"
-            name="config"
-            value={configChoice}
-            onChange={(e) => setConfigChoice(e.target.value)}
-            className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
-          >
-            {configNames.map((name) => (
-              <option key={name} value={name}>
-                {name}
-                {name === defaultName ? " (default)" : ""}
+      {/* Preview mode shows only the title + the description/preview: the
+          pickers below stay mounted in React state either way (values are
+          kept when toggling back to Write; submit() re-validates them). */}
+      {mode === "write" && (
+        <>
+          <div>
+            <label htmlFor="issue-repo" className="mb-1 block text-sm font-medium">
+              Repo{" "}
+              <span className="text-danger" aria-hidden="true">
+                *
+              </span>
+            </label>
+            <select
+              id="issue-repo"
+              name="repo"
+              value={repo}
+              onChange={(e) => setRepo(e.target.value)}
+              className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+            >
+              <option value="">
+                {repoNames.length > 0 ? "Pick a repo…" : "No repos selected"}
               </option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label htmlFor="model-choice" className="mb-1 block text-sm font-medium">
-            Model
-          </label>
-          <CuratedModelSelect
-            id="model-choice"
-            value={modelChoice}
-            onChange={setModelChoice}
-            currentModel={currentModel ?? undefined}
-            suffix="default"
-            selectClassName="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
-          />
-          <p className="mt-1 text-xs text-muted-foreground">
-            Models curated in Settings → Issue model picker. The default is the
-            model in use now; picking one overrides this issue&apos;s agent
-            stages.
-          </p>
-        </div>
-      </div>
+              {repoNames.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+              {repo !== "" && !repoNames.includes(repo) && (
+                <option value={repo}>
+                  {repo.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? repo}
+                </option>
+              )}
+            </select>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Repos curated in Settings → Issue picker repos. Missing repos are
+              cloned into the workspace on the first run.
+              {reposError && <span className="text-danger"> · {reposError}</span>}
+            </p>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="base-branch" className="mb-1 block text-sm font-medium">
+                Base branch
+              </label>
+              <input
+                id="base-branch"
+                name="base_branch"
+                value={baseBranch}
+                onChange={(e) => setBaseBranch(e.target.value)}
+                placeholder="Auto (main/master)"
+                spellCheck={false}
+                className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+              />
+              <p className="mt-1 text-xs text-muted-foreground">
+                Where the issue branch is cut from.
+              </p>
+            </div>
+            <div>
+              <label htmlFor="target-branch" className="mb-1 block text-sm font-medium">
+                Target branch
+              </label>
+              <input
+                id="target-branch"
+                name="target_branch"
+                value={targetBranch}
+                onChange={(e) => setTargetBranch(e.target.value)}
+                placeholder="Auto (main/master)"
+                spellCheck={false}
+                className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+              />
+              <p className="mt-1 text-xs text-muted-foreground">
+                What the PR merges into — review diffs against it. Empty = auto.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="config-choice" className="mb-1 block text-sm font-medium">
+                Pipeline config
+              </label>
+              <select
+                id="config-choice"
+                name="config"
+                value={configChoice}
+                onChange={(e) => setConfigChoice(e.target.value)}
+                className="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+              >
+                {configNames.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                    {name === defaultName ? " (default)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="model-choice" className="mb-1 block text-sm font-medium">
+                Model
+              </label>
+              <CuratedModelSelect
+                id="model-choice"
+                value={modelChoice}
+                onChange={setModelChoice}
+                currentModel={currentModel ?? undefined}
+                suffix="default"
+                selectClassName="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
+              />
+              <p className="mt-1 text-xs text-muted-foreground">
+                Models curated in Settings → Issue model picker. The default is the
+                model in use now; picking one overrides this issue&apos;s agent
+                stages.
+              </p>
+            </div>
+          </div>
+        </>
+      )}
 
       <div className="flex min-h-0 flex-1 flex-col">
         <label htmlFor="issue" className="mb-1 block text-sm font-medium">
@@ -533,12 +548,12 @@ export default function NewIssuePage() {
             onChange={(e) => setIssue(e.target.value)}
             placeholder={"What should change, and why?\n\n- Acceptance criteria\n- Constraints"}
             required
-            className="w-full flex-1 resize-vertical rounded-lg border border-border-strong bg-card px-3 py-2 text-sm leading-relaxed outline-none focus:border-accent"
+            className="w-full min-h-64 flex-1 resize-vertical rounded-lg border border-border-strong bg-card px-3 py-2 text-base leading-relaxed outline-none focus:border-accent"
           />
         ) : (
           <div
             aria-label="Markdown preview"
-            className="w-full flex-1 overflow-auto rounded-lg border border-border bg-card px-4 py-3"
+            className="w-full min-h-64 flex-1 overflow-auto rounded-lg border border-border bg-card px-4 py-3"
           >
             {issue.trim() ? (
               <Markdown content={issue} />
