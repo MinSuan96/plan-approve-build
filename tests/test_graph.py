@@ -1754,6 +1754,120 @@ def test_escalation_cancel_deletes_worktree():
     }
 
 
+def test_escalation_mark_done_keeps_branch_and_deletes_worktree():
+    """Mark-done is terminal as COMPLETE: the worktree is cleaned up, but the
+    BRANCH is retained (unlike cancel — the work may be wanted)."""
+    graph, cfg, mock, gh = _new_graph("cleanup-done")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "done"}), cfg)
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+    assert result["escalation_choice"] == "done"
+    assert "/wt/0" in mock.removed_worktrees
+    assert result["worktree"] is None
+    # The branch SURVIVES: no local deletion, origin untouched.
+    assert BRANCH not in mock.removed_branches
+    assert BRANCH in mock.remote_branches
+    done_events = [e for e in result["timeline"] if e["node"] == "done"]
+    assert done_events[-1]["delta"] == {"status": "done", "worktrees": "removed dev"}
+
+
+def test_escalation_continue_carries_command_for_shell_retry():
+    """A shell-stage escalation (verify) continues with a command override:
+    it rides ``retry_command`` into state, the retried verify runs THAT
+    command (not the configured default), and consumes it on success."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "shell-retry",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "verify", "kind": "verify"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "shell-retry-1"}}
+    g.invoke(_initial(), cfg)  # plan runs -> gate1 interrupt
+    _stop_via_update_state(g, cfg, "verify")
+
+    result = g.invoke(_approve(), cfg)  # gate1 -> verify bails (stopped)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "verify"
+    assert intr["reason"] == "stopped"
+
+    # Continue with a command: the retry runs the override, not "make test".
+    result = g.invoke(
+        Command(resume={"action": "continue", "command": "custom ci"}), cfg
+    )
+    assert result["verify_command"] == "custom ci"
+    assert any(s["command"] == "custom ci" for s in mock.shells.values())
+    assert result["retry_command"] is None  # consumed on success
+    assert result["status"] == "done"
+
+
+def test_escalation_restart_clears_stale_retry_command():
+    """Restart is a full reset: a retry command left over from a FAILED shell
+    retry (the failure deliberately keeps it) must not leak into the
+    restarted pipeline — its deploy runs the configured command, not the
+    stale override."""
+    from plan_approve_build.nodes.prompts import DEPLOY_PLACEHOLDER
+
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "restart-retry-cmd",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "deploy", "kind": "deploy"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "restart-retry-cmd-1"}}
+
+    # The override command fails on the server; everything else is default.
+    def handler(cmd, cwd):
+        if (cmd or "").strip() == "custom ci":
+            return (1, "boom")
+        return mock.default_shell(cmd, cwd)
+
+    mock.shell_handler = handler
+    g.invoke(_initial(), cfg)  # plan runs -> gate1 interrupt
+    _stop_via_update_state(g, cfg, "deploy")
+
+    result = g.invoke(_approve(), cfg)  # gate1 -> deploy bails (stopped)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "deploy"
+    assert intr["reason"] == "stopped"
+
+    # Continue with the override: the retried deploy runs it and FAILS again —
+    # the failure escalates and (deliberately) keeps retry_command set.
+    result = g.invoke(
+        Command(resume={"action": "continue", "command": "custom ci"}), cfg
+    )
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "deploy"
+    assert result["retry_command"] == "custom ci"  # survived the failure
+
+    # Restart: full reset — the stale override must not ride along.
+    result = g.invoke(Command(resume={"action": "restart"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["retry_command"] is None
+
+    # The restarted deploy runs the CONFIGURED command, not the stale one.
+    result = g.invoke(_approve(), cfg)
+    assert result["deploy_command"] == DEPLOY_PLACEHOLDER
+    assert result["status"] == "done"
+    assert sum(1 for s in mock.shells.values() if s["command"] == "custom ci") == 1
+
+
 def test_escalation_continue_keeps_worktree():
     """The escalated PAUSE is not terminal: continue/restart retry the issue,
     so the worktree AND the branch must survive the decision point."""

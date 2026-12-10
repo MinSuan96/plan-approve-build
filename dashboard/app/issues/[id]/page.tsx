@@ -294,13 +294,16 @@ export default function ThreadDetailPage() {
   }, [threadId]);
 
   // One resume channel for both interrupt kinds: gate decisions
-  // ({action, note}) and escalation decisions ({action, issue?, feedback?}).
+  // ({action, note}) and escalation decisions ({action, feedback?, model?,
+  // command?}). ``command`` (a shell-stage retry override) passes through to
+  // the resume payload untouched — the backend consumes it from state.
   async function decide(decision: {
     action: string;
     note?: string | null;
     issue?: string;
     feedback?: string;
     model?: string;
+    command?: string;
   }) {
     setActing(true);
     actingRef.current = true;
@@ -525,6 +528,18 @@ export default function ThreadDetailPage() {
   const escalationId = escalationValue
     ? escalationValue.node ?? escalationValue.gate ?? null
     : null;
+  // The escalation's source stage — its kind decides the card's retry UI
+  // (shell stages verify/deploy offer a command override, agent stages the
+  // model picker + feedback), and the resolved command prefills it.
+  const escalationSourceStage = escalationId
+    ? stageList.find((s) => s.id === escalationId)
+    : undefined;
+  const escalationSourceCommand =
+    escalationSourceStage?.kind === "verify"
+      ? values.verify_command
+      : escalationSourceStage?.kind === "deploy"
+        ? values.deploy_command
+        : undefined;
   const status = values.status ?? "";
   const runningId =
     interrupts.length === 0 && status !== "done" && status !== "cancelled"
@@ -701,7 +716,8 @@ export default function ThreadDetailPage() {
       />
 
       {/* Escalation decision point: the pipeline paused waiting for the
-          human's call (continue / restart / edit+restart / cancel). */}
+          human's call (continue / restart / edit+restart / mark done /
+          cancel). */}
       {interrupt &&
         (interrupt.value as { kind?: string }).kind === "escalation" && (
           <EscalationCard
@@ -712,10 +728,11 @@ export default function ThreadDetailPage() {
               node?: string;
               reason?: string;
               error?: string;
-              issue?: string;
               round?: number;
             }}
             currentModel={currentModel ?? undefined}
+            sourceKind={escalationSourceStage?.kind}
+            sourceCommand={escalationSourceCommand}
             onDecide={decide}
             onEditIssue={() => router.push(`/issues/new?edit=${threadId}`)}
           />

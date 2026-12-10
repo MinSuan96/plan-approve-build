@@ -16,7 +16,7 @@ Topology rules (deliberately narrow):
 - a work node's hard failure escalates (``stage_error``) instead of crashing
   the run — "continue" retries exactly the triggering node;
 - escalate -> the built-in ``escalated`` decision point: continue (back to
-  the triggering node/gate), restart (first stage), cancel (END).
+  the triggering node/gate), restart (first stage), cancel / done (END).
 
 ``services`` (OpenCode clients + GitHub config) is injected by the graph
 factory; without it, work nodes fail per-thread at the escalation decision
@@ -190,7 +190,8 @@ def _work_router(kind: str, next_id: str, bounce_target: str | None = None):
 
 
 def _escalation_router(stages: list[StageConfig]):
-    """Routing after the escalation decision point: cancel -> END,
+    """Routing after the escalation decision point: cancel / done -> END
+    (terminal — done completes the pipeline, cancel soft-closes it),
     continue -> the TRIGGERING node (escalation.node) or the gate it came
     from, restart -> the first stage."""
     first = stages[0].id
@@ -198,7 +199,7 @@ def _escalation_router(stages: list[StageConfig]):
 
     def route(state: PipelineState) -> str:
         choice = state.get("escalation_choice")
-        if choice == "cancel":
+        if choice in ("cancel", "done"):
             return END
         if choice == "continue":
             context = state.get("escalation") or {}

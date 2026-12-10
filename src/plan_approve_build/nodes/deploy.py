@@ -38,11 +38,15 @@ def make_deploy_node(
         role = "test" if work.server == "testing" else "production"
         client = services.client_for(role)
 
-        # Command resolution: repo override (Settings) -> work.command ->
+        # Command resolution: an escalation retry's explicit command
+        # (``retry_command``) -> repo override (Settings) -> work.command ->
         # the placeholder. The resolved command is what the evidence
         # (deploy_command + the store side item) shows.
         command = (
-            repo_command(services, state, "deploy") or work.command or DEPLOY_PLACEHOLDER
+            state.get("retry_command")
+            or repo_command(services, state, "deploy")
+            or work.command
+            or DEPLOY_PLACEHOLDER
         )
         cwd = work.cwd or ensure_checkout(services, role, state)
         exit_code, output = client.run_shell_command(
@@ -64,6 +68,9 @@ def make_deploy_node(
         return {
             "deploy_output": tail(output, OUTPUT_TRUNCATE_CHARS),
             "deploy_command": command,
+            # Consumed: the override ran once (a FAILURE raises before this,
+            # so it survives for a later retry without a new command).
+            "retry_command": None,
             "status": status,
             "attempts": _bump(state, stage_id),
             "timeline": [
