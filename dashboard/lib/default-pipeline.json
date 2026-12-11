@@ -1,0 +1,50 @@
+{
+  "name": "base",
+  "stages": [
+    {
+      "id": "plan",
+      "kind": "plan"
+    },
+    {
+      "id": "gate1",
+      "kind": "gate",
+      "gate": {}
+    },
+    {
+      "id": "implement",
+      "kind": "implement"
+    },
+    {
+      "id": "verify",
+      "kind": "verify"
+    },
+    {
+      "id": "test",
+      "kind": "test"
+    },
+    {
+      "id": "review",
+      "kind": "review"
+    },
+    {
+      "id": "gate2",
+      "kind": "gate",
+      "gate": {}
+    },
+    {
+      "id": "pr",
+      "kind": "pr"
+    },
+    {
+      "id": "gate3",
+      "kind": "gate",
+      "gate": {
+        "release": true
+      }
+    },
+    {
+      "id": "deploy",
+      "kind": "deploy"
+    }
+  ]
+}

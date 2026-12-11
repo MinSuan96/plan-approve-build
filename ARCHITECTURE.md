@@ -214,6 +214,24 @@ is set).
 stage table is in [§4](#4-the-compiler--routing). With an empty store, every
 run uses it.
 
+The dashboard mirrors the default as a **generated fixture**
+(`dashboard/lib/default-pipeline.json`, written by `uv run python -m
+plan_approve_build.export_default`; `tests/test_default_fixture.py` fails on
+drift), so the Python schema is the single source of truth. Because the
+pipeline is store data, a deploy that changes the baseline would otherwise
+leave an already-seeded store stale. The dashboard therefore **syncs the
+stored `base` on page load** (`/pipeline`, `/issues/new` — `lib/base-sync.ts`):
+it diffs the stored base's TOPOLOGY (stage id/kind/order/optional + the
+gate's release role — exactly the fields the base editor locks) against the
+mirror and, only when it differs, rewrites the stored base with the new
+topology, carrying the user's node settings over by stage id (work settings
+filtered to the kind's valid fields; gate tuning only while the gate's
+release role is unchanged; `max_rounds`). It never creates a missing `base`
+(the empty-store seed button owns that), never touches pins, duplicates,
+`pipeline/meta`, `pipeline/servers`, or outputs, and pinned in-flight threads
+keep their snapshots. Known gap: an issue created via the raw API between a
+deploy and the first dashboard open still resolves the stale `base`.
+
 ## 4. The compiler & routing
 
 `compile_pipeline(config, checkpointer=None, services=None)`
@@ -1068,9 +1086,16 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
   (status + body) instead — a genuine rejection the caller must surface,
   distinct from mid-stream disconnect noise.
 - **Schema mirror** (`lib/pipeline.ts`): a client-side mirror of the Python
-  schema (`validatePipelineConfig` + `DEFAULT_PIPELINE_CONFIG` + a new-config
-  template) for editor validation; the server re-validates at run time, so a
-  bad save fails loudly on the next run rather than corrupting runs.
+  schema (`validatePipelineConfig` + a new-config template) for editor
+  validation; the server re-validates at run time, so a bad save fails loudly
+  on the next run rather than corrupting runs. `DEFAULT_PIPELINE_CONFIG` is
+  no longer hand-mirrored — it is the generated `lib/default-pipeline.json`
+  fixture of the Python default (see §3 "The built-in baseline"; regenerate
+  with `uv run python -m plan_approve_build.export_default`, drift-guarded by
+  `tests/test_default_fixture.py`).
+- **Base sync** (`lib/base-sync.ts`): page-load refresh of the stored `base`
+  config — topology-only diff against the fixture, merge that keeps the
+  user's node settings, one PUT, never touches anything else (see §3).
 - **Store helpers** (`lib/store.ts`): search/put/delete over
   `/api/aegra/store/items` (the HTTP API auto user-scopes; search requires
   `namespace_prefix`).

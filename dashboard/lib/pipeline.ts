@@ -2,6 +2,8 @@
 // editor validation. The server re-validates at run time, so a bad save can
 // never silently corrupt runs — it fails loudly on the next run.
 
+import defaultPipelineFixture from "./default-pipeline.json";
+
 export type StageKind =
   | "plan"
   | "implement"
@@ -80,7 +82,7 @@ export const STAGE_KINDS: StageKind[] = [
 ];
 
 // Which work-setting fields each kind may set (mirrors the Python validator).
-const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
+export const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
   plan: ["model", "prompt", "timeout"],
   implement: ["model", "prompt", "timeout"],
   verify: ["command", "cwd", "timeout"],
@@ -240,25 +242,14 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
   return { ok: errors.length === 0, errors };
 }
 
-// Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG — the full README
+// The built-in baseline pipeline — a GENERATED fixture of the Python
+// DEFAULT_PIPELINE_CONFIG (the single source of truth): the full README
 // pipeline (test runs BEFORE review: the test report rides into the review as
-// evidence; every stage required — nothing is optional). Used when the store
-// is empty and to seed the "base" config.
-export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
-  name: "base",
-  stages: [
-    { id: "plan", kind: "plan" },
-    { id: "gate1", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "implement", kind: "implement" },
-    { id: "verify", kind: "verify", work: { command: "make test" } },
-    { id: "test", kind: "test" },
-    { id: "review", kind: "review", work: { reviewers: 1 } },
-    { id: "gate2", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "pr", kind: "pr" },
-    { id: "gate3", kind: "gate", gate: { round_cap: 3, note_required: true, release: true } },
-    { id: "deploy", kind: "deploy" },
-  ],
-};
+// evidence; every stage required — nothing is optional). Regenerate with
+// `uv run python -m plan_approve_build.export_default`; the drift guard is
+// tests/test_default_fixture.py. Used when the store is empty, to seed the
+// "base" config, and by lib/base-sync.ts to refresh a stale stored base.
+export const DEFAULT_PIPELINE_CONFIG = defaultPipelineFixture as PipelineConfig;
 
 // Starter template for "new config" drafts (name is edited by the user).
 export const NEW_CONFIG_TEMPLATE: PipelineConfig = {
