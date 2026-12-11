@@ -310,11 +310,18 @@ export default function NewIssuePage() {
         return;
       }
 
-      // 1. create the thread
+      // 1. create the thread — WITH the graph association: Aegra writes
+      //    `graph_id` into the thread's metadata only when a RUN is
+      //    created, and a direct state write on a never-run thread then
+      //    fails 400 ("has no associated graph") — the draft write below
+      //    needs the graph associated at CREATION time. (`graph` stays the
+      //    dashboard's own search key for the issues list.)
       const tRes = await fetch("/api/aegra/threads", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ metadata: { graph: "pipeline" } }),
+        body: JSON.stringify({
+          metadata: { graph: "pipeline", graph_id: "pipeline" },
+        }),
       });
       if (!tRes.ok) throw new Error(`thread create failed: ${tRes.status}`);
       const thread = await tRes.json();

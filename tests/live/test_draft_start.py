@@ -18,15 +18,14 @@ The mock OpenCode server is the only fake (same pattern as the rest of
 ``tests/live``).
 
 NOTE — ``test_new_issue_submit_sequence_drafts_the_thread`` replays the
-new-issue page's CURRENT call sequence verbatim (thread created with
-metadata ``{"graph": "pipeline"}``, then a direct state write). It FAILS
-against a real Aegra server: a thread is only associated with a graph once
-a RUN has been created (Aegra writes ``graph_id`` into the thread metadata
-in run preparation), so a state write on a never-run thread is a 400
-"has no associated graph". The draft flow must therefore create the thread
-with ``graph_id`` in its metadata (the other tests here use that shape and
-pass). This test is the regression anchor: it goes green when the
-new-issue flow associates the graph at creation time.
+new-issue page's call sequence verbatim. It originally FAILED against a
+real Aegra server: a thread is only associated with a graph once a RUN has
+been created (Aegra writes ``graph_id`` into the thread metadata in run
+preparation), so a state write on a never-run thread was a 400 "has no
+associated graph". The draft flow now creates the thread with ``graph_id``
+in its metadata (the other tests here use that shape and pass), and the
+anchor replays the FIXED sequence — it stays the regression anchor: drop
+``graph_id`` from the creation metadata and it turns red again.
 """
 
 from __future__ import annotations
@@ -104,19 +103,20 @@ def _wait_paused(stack, tid: str, timeout: float = 90.0) -> dict:
 
 def test_new_issue_submit_sequence_drafts_the_thread(stack):
     """REGRESSION ANCHOR for the new-issue flow: the page's EXACT call
-    sequence — create the thread with metadata ``{"graph": "pipeline"}``,
-    then write the draft state with NO run in between — must produce a
-    draft thread.
+    sequence — create the thread WITH the graph association (``graph`` +
+    ``graph_id`` metadata), then write the draft state with NO run in
+    between — must produce a draft thread.
 
-    This fails against a real Aegra server today: the state write is a 400
-    "Thread ... has no associated graph" because Aegra only writes
-    ``graph_id`` into the thread metadata when a run is created. The fix
-    is to associate the graph at creation time (``graph_id`` metadata);
-    this test then goes green unchanged."""
+    The ``graph_id`` key is load-bearing: Aegra only writes it into the
+    thread metadata when a run is created, and a state write on a
+    never-run thread without it is a 400 "Thread ... has no associated
+    graph" — the original bug this anchor caught. Dropping it from the
+    creation metadata turns this test red again."""
     config = stack.put_config("it-draft-submit", _minimal("it-draft-submit"))
     # EXACTLY the dashboard's sequence (new/page.tsx submit()):
     t = stack.client.post(
-        f"{STACK}/threads", json={"metadata": {"graph": "pipeline"}}
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
     )
     assert t.status_code < 300, t.text
     tid = t.json()["thread_id"]
