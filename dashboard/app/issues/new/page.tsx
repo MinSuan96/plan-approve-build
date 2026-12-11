@@ -319,38 +319,53 @@ export default function NewIssuePage() {
       if (!tRes.ok) throw new Error(`thread create failed: ${tRes.status}`);
       const thread = await tRes.json();
 
-      // 2. pin the chosen config + model BEFORE the run starts, so the
-      //    factory snapshots exactly this config (with the model override on
-      //    the agent stages) for the thread's whole life.
-      //    "" config = no pin: follow whatever the store default is at run time.
-      if (configChoice) {
-        await pinIssueConfig(thread.thread_id, configChoice, modelChoice);
-      }
+      // 2-3. Pin the config + draft the issue — NO run is created: the
+      //    thread stays a draft until the user starts it on the thread page
+      //    (Start button), so no stage runs and no branch/worktree is cut
+      //    for a submitted-but-unstarted issue. Any failure after the thread
+      //    exists cleans the orphan up (best effort) so a failed submit
+      //    never litters the issues list.
+      try {
+        // 2. pin the chosen config + model now, so the factory snapshots
+        //    exactly this config (with the model override on the agent
+        //    stages) when the thread IS started.
+        //    "" config = no pin: follow whatever the store default is at run time.
+        if (configChoice) {
+          await pinIssueConfig(thread.thread_id, configChoice, modelChoice);
+        }
 
-      // 3. start the run in the background and navigate immediately — the
-      //    issue page polls state and shows the stage indicator while it runs
-      //    (runs/wait would block here until the gate interrupts).
-      const rRes = await fetch(`/api/aegra/threads/${thread.thread_id}/runs`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          assistant_id: "pipeline",
-          input: {
-            title: title.trim(),
-            issue: issue.trim(),
-            repo: repo || undefined,
-            base_branch: baseBranch.trim() || undefined,
-            target_branch: targetBranch.trim() || undefined,
-            plan: "",
-            gate: null,
-            feedback: null,
-            round: 0,
-            status: "planning",
-          },
-        }),
-      });
-      if (!rRes.ok)
-        throw new Error(`run start failed: ${rRes.status} ${(await rRes.text()).slice(0, 200)}`);
+        // 3. draft the issue: write the state directly (the same shape the
+        //    run input used to carry, minus the run) with status "draft".
+        const sRes = await fetch(`/api/aegra/threads/${thread.thread_id}/state`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            values: {
+              title: title.trim(),
+              issue: issue.trim(),
+              repo: repo || undefined,
+              base_branch: baseBranch.trim() || undefined,
+              target_branch: targetBranch.trim() || undefined,
+              plan: "",
+              gate: null,
+              feedback: null,
+              round: 0,
+              status: "draft",
+            },
+          }),
+        });
+        if (!sRes.ok)
+          throw new Error(
+            `draft save failed: ${sRes.status} ${(await sRes.text()).slice(0, 200)}`,
+          );
+      } catch (err) {
+        try {
+          await fetch(`/api/aegra/threads/${thread.thread_id}`, { method: "DELETE" });
+        } catch {
+          /* best effort — the original error is what the user sees */
+        }
+        throw err;
+      }
 
       router.push(`/issues/${thread.thread_id}`);
     } catch (err) {

@@ -9,7 +9,7 @@ import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
-import { IconAlertTriangle, IconCheckCircle, IconPause, IconTrash, IconX } from "@/components/icons";
+import { IconAlertTriangle, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
@@ -168,6 +168,11 @@ export default function ThreadDetailPage() {
   // seen). Reset to null when nothing is running, so the same node maximizes
   // again on each of its later runs.
   const autoOpenedRunRef = useRef<{ thread: string; id: string | null } | null>(null);
+  // "Node finished" toasts: the timeline length last seen for a thread.
+  // Seeded SILENTLY on the first fetch / a thread switch (pre-existing
+  // history must not toast); every poll that grows the timeline toasts the
+  // new events. Per-thread keying, like autoOpenedRunRef.
+  const lastTimelineRef = useRef<{ thread: string; len: number } | null>(null);
   // The thread the CURRENT `state` was fetched for — on a switch, `state` still
   // holds the previous thread's data for a moment while `threadId` is already
   // the new one; the auto-maximize effect only acts when these match, so it
@@ -176,13 +181,16 @@ export default function ThreadDetailPage() {
   // OpenCode session links for the agent stages: per-thread store tracking
   // (session ids + role servers) and the LAN IP for loopback rewrites. Kept
   // fresh while a run is in flight so a stage's link appears the moment its
-  // session is created.
+  // session is created. A DRAFT thread never counts as running: its state
+  // write leaves `next` populated (like a direct close), but no run exists —
+  // polling/session-tracking must not start for an unstarted issue.
   const runActive =
     state !== null &&
     state.next.length > 0 &&
     state.interrupts.length === 0 &&
     (state.values?.status ?? "") !== "done" &&
-    (state.values?.status ?? "") !== "cancelled";
+    (state.values?.status ?? "") !== "cancelled" &&
+    (state.values?.status ?? "") !== "draft";
   const sessionData = useThreadSessions(threadId, runActive);
 
   const refresh = useCallback(async () => {
@@ -207,7 +215,10 @@ export default function ThreadDetailPage() {
   // would otherwise freeze the poller (and the stage indicator) for the whole
   // reject-loop run. Terminal statuses stop the poller even with a phantom
   // ``next`` (a direct close's state update leaves the pending node listed —
-  // the issue is closed; nothing will ever run for it again).
+  // the issue is closed; nothing will ever run for it again). A DRAFT thread
+  // likewise stops the poller despite the phantom ``next`` (no run exists
+  // until the user starts it — the Start button's own wait loop covers the
+  // handover to the run's first poll).
   useEffect(() => {
     refresh();
     pollRef.current = setInterval(() => {
@@ -219,7 +230,8 @@ export default function ThreadDetailPage() {
             cur.next.length > 0 &&
             cur.interrupts.length === 0 &&
             curStatus !== "done" &&
-            curStatus !== "cancelled");
+            curStatus !== "cancelled" &&
+            curStatus !== "draft");
         if (running) refresh();
         return cur;
       });
@@ -228,6 +240,48 @@ export default function ThreadDetailPage() {
       if (pollRef.current) clearInterval(pollRef.current);
     };
   }, [refresh]);
+
+  /** Start a DRAFT issue: create the thread's first run. Plain ``input``
+   * (not a Command resume) restarts from the first stage — the issue's
+   * fields already live in the checkpointed state, and the plan node cuts
+   * the branch/worktree on its first execution. The run starts
+   * asynchronously, so wait briefly for the state to stop showing "draft"
+   * (the input checkpoint lands within a poll or two) — otherwise the
+   * poller's draft exclusion would freeze the page on the stale state.
+   * Failures surface in the error banner; the Start button stays available
+   * (the ``acting`` flag covers double-clicks). */
+  async function startThread() {
+    setActing(true);
+    actingRef.current = true;
+    setError(null);
+    try {
+      const res = await fetch(`/api/aegra/threads/${threadId}/runs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          assistant_id: "pipeline",
+          input: { status: "planning" },
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`start failed: ${res.status} ${(await res.text()).slice(0, 200)}`);
+      }
+      // Hand the page over to the run: poll until the status flips off
+      // "draft" (bounded — a run that died before its first checkpoint
+      // leaves the draft banner + Start button in place for a retry).
+      for (let i = 0; i < 5; i++) {
+        await new Promise((r) => setTimeout(r, 600));
+        const next = await refresh();
+        if (!next || (next.values?.status ?? "") !== "draft") break;
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setActing(false);
+      actingRef.current = false;
+      await refresh();
+    }
+  }
 
   // The thread's pipeline config, mirroring the server's resolution order:
   // pinned snapshot > pinned name > legacy version pin > default pointer >
@@ -735,8 +789,10 @@ export default function ThreadDetailPage() {
         ? values.deploy_command
         : undefined;
   const status = values.status ?? "";
+  // A draft never shows a "running" node (its phantom `next` names the first
+  // stage, but no run exists until the user starts it).
   const runningId =
-    interrupts.length === 0 && status !== "done" && status !== "cancelled"
+    interrupts.length === 0 && status !== "done" && status !== "cancelled" && status !== "draft"
       ? (state?.next?.[0] ?? null)
       : null;
   // Stoppable: a WORK stage is running (gates pause with an interrupt;
@@ -794,6 +850,46 @@ export default function ThreadDetailPage() {
     const el = document.getElementById(`panel-${runningId}`) as HTMLDetailsElement | null;
     if (el) el.open = true;
   }, [state, stages, threadId, runningId, stageList]);
+
+  // "Node finished" toasts: while a run is in flight the poller delivers new
+  // timeline events — toast each one that lands (capped per poll, with a
+  // summary toast for the rest). The first fetch — and every thread switch —
+  // seeds the marker SILENTLY: pre-existing history never toasts. Escalated
+  // events go red (carrying the error); everything else is a success toast.
+  useEffect(() => {
+    if (!state) return; // wait for the first load
+    // Skip while `state` is stale (a thread switch happened but the new
+    // state hasn't been fetched yet) — same guard as the auto-maximize.
+    if (stateThreadRef.current !== threadId) return;
+    const timeline = state.values?.timeline ?? [];
+    if (lastTimelineRef.current === null || lastTimelineRef.current.thread !== threadId) {
+      lastTimelineRef.current = { thread: threadId, len: timeline.length };
+      return;
+    }
+    const seen = lastTimelineRef.current.len;
+    if (timeline.length <= seen) return; // no new events (the timeline is append-only)
+    lastTimelineRef.current = { thread: threadId, len: timeline.length };
+    const fresh = timeline.slice(seen);
+    const CAP = 3;
+    for (const ev of fresh.slice(0, CAP)) {
+      const delta = (ev.delta ?? {}) as { status?: string; error?: string };
+      const escalated = delta.status === "escalated";
+      toast({
+        variant: escalated ? "error" : "success",
+        title: `${ev.node} finished`,
+        description: escalated
+          ? delta.error || "the pipeline needs your decision"
+          : undefined,
+      });
+    }
+    if (fresh.length > CAP) {
+      toast({
+        variant: "info",
+        title: `${fresh.length - CAP} more run updates`,
+        description: "See Run activity below.",
+      });
+    }
+  }, [state, threadId, toast]);
 
   if (!state && !error) {
     return (
@@ -907,6 +1003,8 @@ export default function ThreadDetailPage() {
         acting={acting}
         stopTarget={stopTarget}
         onStop={() => stopTarget && stopNode(stopTarget)}
+        draft={status === "draft"}
+        onStart={() => void startThread()}
       />
 
       {/* Escalation decision point: the pipeline paused waiting for the
@@ -1573,7 +1671,9 @@ function FullOutputSection({
  * Current-stage banner: what the pipeline is doing right now, so the page
  * never needs to swap layouts or "jump" when the gate interrupts. A running
  * WORK stage carries the Stop button (two-step confirm — stopping interrupts
- * the node's agent session and escalates to the decision point).
+ * the node's agent session and escalates to the decision point). A DRAFT
+ * issue carries the Start button instead: nothing runs until the user starts
+ * it (no branch/worktree exists before then).
  */
 function StageIndicator({
   values,
@@ -1582,6 +1682,8 @@ function StageIndicator({
   acting,
   stopTarget,
   onStop,
+  draft,
+  onStart,
 }: {
   values: ThreadState["values"];
   next: string[];
@@ -1589,6 +1691,8 @@ function StageIndicator({
   acting: boolean;
   stopTarget: string | null;
   onStop: () => void;
+  draft: boolean;
+  onStart: () => void;
 }) {
   const stage = next?.[0];
   const stopButton = stopTarget ? (
@@ -1609,6 +1713,23 @@ function StageIndicator({
           Running…
         </span>
         {stopButton}
+      </div>
+    );
+  }
+
+  if (draft) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+        <IconClock size={14} className="shrink-0" />
+        <span className="min-w-0">Not started — the pipeline runs when you start it.</span>
+        <button
+          type="button"
+          onClick={onStart}
+          title="Start the pipeline — the first stage cuts the issue branch and worktree"
+          className="ms-auto inline-flex min-h-10 shrink-0 items-center rounded bg-accent px-4 text-sm font-medium text-accent-foreground hover:opacity-90"
+        >
+          Start
+        </button>
       </div>
     );
   }
