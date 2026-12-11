@@ -263,74 +263,79 @@ def _store_run_output(
     )
 
 
-def _report_items(rest: str, tag: str) -> tuple[list[str], str]:
-    """Split a stage report into machine-read items and human prose.
+# A verdict contract's machine-read feedback lives in a ``# Feedback``
+# section: the header (any level, case-insensitive) GATES the machine-read
+# region — the content runs to the next header or the end of the message.
+# Stray bullets in the report prose are the old ``- ``-line convention's
+# failure mode; the header makes them inert. BOTH contracts share it: a
+# review's (clean/findings) and a test's (pass/fail) — one parser
+# (_parse_verdict below), one section shape.
+_FEEDBACK_SECTION = re.compile(
+    r"^#{1,6}[ \t]*feedback[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
 
-    The contract: items live in a tagged block (``<tag>`` … one per line —
-    block extraction replaces the brittle ``- ``-line convention, where any
-    stray markdown bullet in the prose masqueraded as a finding). LEGACY
-    answers — old contract-shaped reports and user prompt overrides — still
-    parse: with no block present, ``- `` lines are the items. Within a
-    block, a leading ``- `` is stripped (a bullet habit degrades
-    cosmetically, not structurally). The summary is everything that is not
-    an item, with the block removed."""
-    block = re.search(rf"<{tag}>(.*?)</{tag}>", rest or "", re.DOTALL | re.IGNORECASE)
-    if block:
-        items = [
-            line.strip().removeprefix("- ").strip()
-            for line in block.group(1).splitlines()
-            if line.strip()
-        ]
-        summary = (rest[: block.start()] + "\n" + rest[block.end() :]).strip()
-        return items, summary
-    items = [
-        line.strip()
-        for line in (rest or "").splitlines()
-        if line.strip().startswith("- ")
-    ]
-    summary = "\n".join(
-        line for line in (rest or "").splitlines() if not line.strip().startswith("- ")
-    ).strip()
-    return items, summary
+
+def _feedback_items(section_body: str) -> list[str]:
+    """Split a ``# Feedback`` section body into items.
+
+    ``- `` bullets start items (the prefix stripped — the bullet IS the
+    contract's item marker); a following non-bullet line folds into the item
+    above it (an explanation may span lines); text before any bullet becomes
+    an item of its own. Forgiving by design: nothing inside the section is
+    dropped, and nothing outside it ever reaches here."""
+    items: list[str] = []
+    for line in section_body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("- "):
+            items.append(stripped[2:].strip())
+        elif items:
+            items[-1] = f"{items[-1]} {stripped}"
+        else:
+            items.append(stripped)
+    return [item for item in items if item]
+
+
+def _parse_verdict(text: str, clean: str, findings: str) -> tuple[str, list[str], str]:
+    """ONE verdict-contract parser, shared by both stages — review
+    (``clean``/``findings``) and test (``pass``/``fail``) differ ONLY in the
+    verdict words. The contract: the verdict line, then the items in a
+    ``# Feedback`` section (bullets = items; explanations fold into the item
+    above); the summary is the report prose with the section removed.
+
+    The safe side, twice over: an unparseable verdict takes the ``findings``
+    answer (the loop bounces rather than shipping an unreviewed change or an
+    untested one), and a ``findings`` verdict with no (or an empty) section
+    falls back to a snippet of the whole answer — the loop still bounces,
+    and the raw text still reaches the stage the items go to."""
+    match = re.search(rf"VERDICT:\s*({clean}|{findings})", text or "", re.IGNORECASE)
+    if not match:
+        return findings, [f"(verdict missing) {(text or '').strip()[:800]}"], ""
+    rest = (text or "")[match.end() :]
+    if match.group(1).lower() == clean:
+        return clean, [], rest.strip()
+    section = _FEEDBACK_SECTION.search(rest)
+    if not section:
+        return findings, [(text or "").strip()[:800]], ""
+    items = _feedback_items(section.group(1))
+    summary = (rest[: section.start()] + "\n" + rest[section.end() :]).strip()
+    return findings, items or [(text or "").strip()[:800]], summary
 
 
 def parse_review(text: str) -> tuple[str, list[str], str]:
-    """Reviewer output contract -> ("clean"|"findings", findings list, summary).
-
-    Unparseable verdicts are treated as findings (the safe side: the loop
-    bounces rather than shipping an unreviewed change). Findings live in a
-    ``<findings>`` block (one per line, tagged); legacy ``- `` lines still
-    parse via the fallback. The summary is the reviewer's PROSE — with a
-    block, everything outside it; without, everything that is not a ``- ``
-    line (old contract-shaped answers simply yield "")."""
-    match = re.search(r"VERDICT:\s*(clean|findings)", text or "", re.IGNORECASE)
-    if not match:
-        return "findings", [f"(verdict missing) {(text or '').strip()[:800]}"], ""
-    rest = (text or "")[match.end() :]
-    if match.group(1).lower() == "clean":
-        return "clean", [], rest.strip()
-    findings, summary = _report_items(rest, "findings")
-    return "findings", findings or [(text or "").strip()[:800]], summary
+    """Reviewer output contract -> ("clean"|"findings", feedback items, summary)."""
+    return _parse_verdict(text, "clean", "findings")
 
 
 def parse_test(text: str) -> tuple[str, list[str], str]:
     """Test-stage output contract -> ("pass"|"fail", failed checks, summary).
 
-    Unparseable verdicts are treated as failures (the safe side: the loop
-    bounces rather than shipping an untested change). Failed checks live in
-    a ``<failed_checks>`` block (one per line, tagged, carrying their error
-    /exit code — they ride ``feedback`` into the implement stage); legacy
-    ``- `` lines still parse via the fallback. The summary is the report's
-    PROSE — with a block, everything outside it; without, everything that is
-    not a ``- `` line."""
-    match = re.search(r"VERDICT:\s*(pass|fail)", text or "", re.IGNORECASE)
-    if not match:
-        return "fail", [f"(verdict missing) {(text or '').strip()[:800]}"], ""
-    rest = (text or "")[match.end() :]
-    if match.group(1).lower() == "pass":
-        return "pass", [], rest.strip()
-    findings, summary = _report_items(rest, "failed_checks")
-    return "fail", findings or [(text or "").strip()[:800]], summary
+    The failed checks ride ``feedback`` into the implement stage — each
+    carrying its error/exit code and the key output (the contract's content
+    requirement; the implement stage debugs from them)."""
+    return _parse_verdict(text, "pass", "fail")
 
 
 # -- permissions ------------------------------------------------------------------

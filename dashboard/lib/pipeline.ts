@@ -39,10 +39,6 @@ export interface WorkSettings {
   timeout?: number;
   /** review: parallel reviewer count. */
   reviewers?: number;
-  /** review: what the reviewers review. Unset / "diff" (default) = the
-   * implement stage's diff (reviewers run git diff themselves); "plan" /
-   * "test" review that stage's output (injected into the prompt). */
-  review_target?: "diff" | "plan" | "test";
   /** deploy: target server role. */
   server?: "testing" | "production";
   /** pr: base branch. */
@@ -88,7 +84,7 @@ const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
   plan: ["model", "prompt", "timeout"],
   implement: ["model", "prompt", "timeout"],
   verify: ["command", "cwd", "timeout"],
-  review: ["model", "prompt", "timeout", "reviewers", "review_target"],
+  review: ["model", "prompt", "timeout", "reviewers"],
   test: ["model", "prompt", "command", "timeout"],
   pr: ["model", "prompt", "timeout", "base"],
   deploy: ["command", "cwd", "timeout", "server"],
@@ -156,6 +152,20 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
     if (typeof kind !== "string" || !STAGE_KINDS.includes(kind as StageKind)) {
       errors.push(
         `stages[${i}]: kind must be one of ${STAGE_KINDS.join(", ")}`,
+      );
+    }
+
+    // A review stage needs a producer to review (mirrors the Python schema):
+    // its subject is DERIVED from the topology — an implement stage precedes
+    // -> the implement diff; else a plan precedes -> the plan's output.
+    if (
+      kind === "review" &&
+      !stages
+        .slice(0, i)
+        .some((p) => ["plan", "implement"].includes((p as Record<string, unknown>).kind as string))
+    ) {
+      errors.push(
+        `stages[${i}]: review '${String(id)}' has nothing to review — a 'plan' or 'implement' stage must precede it`,
       );
     }
 
@@ -231,7 +241,9 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
 }
 
 // Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG — the full README
-// pipeline. Used when the store is empty and to seed the "base" config.
+// pipeline (test runs BEFORE review: the test report rides into the review as
+// evidence; every stage required — nothing is optional). Used when the store
+// is empty and to seed the "base" config.
 export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
   name: "base",
   stages: [
@@ -239,12 +251,11 @@ export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
     { id: "gate1", kind: "gate", gate: { round_cap: 3, note_required: true } },
     { id: "implement", kind: "implement" },
     { id: "verify", kind: "verify", work: { command: "make test" } },
+    { id: "test", kind: "test" },
     { id: "review", kind: "review", work: { reviewers: 1 } },
     { id: "gate2", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "test", kind: "test", optional: true },
-    { id: "gate3", kind: "gate", gate: { round_cap: 3, note_required: true } },
     { id: "pr", kind: "pr" },
-    { id: "gate4", kind: "gate", gate: { round_cap: 3, note_required: true, release: true } },
+    { id: "gate3", kind: "gate", gate: { round_cap: 3, note_required: true, release: true } },
     { id: "deploy", kind: "deploy" },
   ],
 };

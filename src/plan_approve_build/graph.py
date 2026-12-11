@@ -18,8 +18,8 @@ threads pinned before the rename keep working; the dashboard offers an
 explicit migration to named configs.
 
 With an empty store the built-in ``DEFAULT_PIPELINE_CONFIG`` is used (the full
-pipeline: plan → gates → implement → verify → review → test → pr → release →
-deploy); work stages need OpenCode servers configured in
+pipeline: plan → gate → implement → verify → test → review → gate → pr →
+release gate → deploy); work stages need OpenCode servers configured in
 ``pipeline/servers`` (without them, a run fails per-thread at the escalation
 decision point with an actionable message).
 """

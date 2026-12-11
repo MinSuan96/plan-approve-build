@@ -164,8 +164,8 @@ For running the pipeline you only need three things:
   name; `pipeline/meta` → `default` names the config new runs use.
 - **Empty store → the built-in baseline**: `DEFAULT_PIPELINE_CONFIG`, named
   `base` — the full README pipeline (`plan → gate1 → implement → verify →
-  review → gate2 → test → gate3 → pr → gate4 (release) → deploy`, with `test`
-  marked optional — gate 2 can skip it and its gate, straight to pr). The
+  test → review → gate2 → pr → gate3 (release) → deploy`; test runs BEFORE
+  review, so its report rides into the review as evidence). The
   `base` config on the dashboard is a read-only baseline; **Duplicate** it to
   customize.
 - **Pinning**: each thread pins its resolved config (name + snapshot) on its
@@ -202,7 +202,7 @@ with the server password). The stage kind fixes the server role:
   integration-tests the change, commits the live tests it authors (the
   pipeline pushes them — the next run inherits the suite), and tears
   everything down before reporting — failed checks (with their error codes,
-  `[ci-gap]` coverage findings included) bounce back to implementation.
+  coverage gaps included) bounce back to implementation.
   Fresh clones have no OpenCode project registration (there is no register
   API), so they fall back to plain `git worktree add` under
   `<workspace>/.worktrees/` — sessions don't need registration, only the
@@ -242,8 +242,8 @@ with the server password). The stage kind fixes the server role:
 - **Panel evidence**: what each stage shows on the thread page is stored in
   state — implement keeps the agent's final message (`implement_summary`),
   review keeps the reviewers' summary (`review_summary`; the verdict contract
-  asks for a verdict line, a free-form report, and the findings in a
-  `<findings>` block — the panel renders the summary and a "Findings (N)"
+  asks for a verdict line, a free-form report, and the feedback in a
+  `# Feedback` section — the panel renders the summary and a "Findings (N)"
   list), pr keeps the PR's GitHub body (`pr_description`,
   shown under the link — a SHORT summary of the plan, not the full plan), and
   verify/deploy keep the command that ran (`verify_command` /

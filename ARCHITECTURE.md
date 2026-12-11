@@ -174,7 +174,7 @@ validation, not at run time:
 | `plan` | `model`, `prompt`, `timeout` |
 | `implement` | `model`, `prompt`, `timeout` |
 | `verify` | `command`, `cwd`, `timeout` |
-| `review` | `model`, `prompt`, `timeout`, `reviewers`, `review_target` |
+| `review` | `model`, `prompt`, `timeout`, `reviewers` |
 | `test` | `model`, `prompt`, `command`, `timeout` |
 | `pr` | `model`, `prompt`, `timeout`, `base` |
 | `deploy` | `command`, `cwd`, `timeout`, `server` |
@@ -188,11 +188,7 @@ resolved **repo override (Settings → Repo commands,
 `pipeline/repo_commands`) → this field → the built-in default**, so a
 repo-specific command beats the config's), `cwd`,
 `timeout` (agent stages: the wait-for-idle cap; shell stages: the command
-timeout), `reviewers` (parallel read-only reviewers, default 1),
-`review_target` (review: what the reviewers review — unset / `"diff"` = the
-implement stage's diff, the reviewers run `git diff` themselves; `"plan"` /
-`"test"` = that stage's output, injected into the prompt — an empty or
-missing artifact is itself a finding), `server`
+timeout), `reviewers` (parallel read-only reviewers, default 1), `server`
 (deploy target: `testing`/`production`, default production), `base` (pr: the
 merge target for issues that don't pick one on the new-issue page — the
 issue's `target_branch` wins when set; auto-detect main/master when neither
@@ -202,6 +198,10 @@ is set).
 
 - Duplicate stage ids → error; ids in `RESERVED_IDS` → error.
 - A `gate` may not be the **first** stage (nothing to loop back to).
+- A `review` stage needs a producer: a `plan` or `implement` stage must
+  precede it — the review's subject is **derived from the topology** (an
+  implement precedes → the implement diff; else the plan's output; see
+  [§6](#6-stage-execution)).
 - Only work stages can be `optional`.
 - `gate.reject_target` must name a **preceding** stage (a reject loops back).
 - An `escalated` stage must be the **last** stage.
@@ -323,15 +323,14 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
 | 2 | `gate1` | gate | — | reject → `plan` (no implement precedes it) |
 | 3 | `implement` | implement | dev agent | artifact guard: must have committed |
 | 4 | `verify` | verify | dev shell (`make test`) | red → `implement`, ≤ `max_rounds` |
-| 5 | `review` | review | dev agents (read-only) | findings → `implement`, ≤ `max_rounds` |
-| 6 | `gate2` | gate | — | reject → `implement`; offers **skip** (`test` is optional) |
-| 7 | `test` | test | testing agent | optional; integration+regression against the booted system + coverage audit; authors live tests and commits them (the node pushes); fail → `implement`, ≤ `max_rounds`; skipped via gate2's skip → past gate3 → `pr` |
-| 8 | `gate3` | gate | — | reject → `implement` (nearest preceding implement) |
-| 9 | `pr` | pr | dev agent | creates the PR; conflict resolutions return here |
-| 10 | `gate4` | gate | — | **release**: `merge` / `merge_and_deploy` / reject → `implement` / escalate |
-| 11 | `deploy` | deploy | production shell | runs only after `merge_and_deploy` |
+| 5 | `test` | test | testing agent | integration+regression against the booted system + coverage audit; authors live tests and commits them (the node pushes); fail → `implement`, ≤ `max_rounds` |
+| 6 | `review` | review | dev agents (read-only) | reviews the implement diff — with the test report (stage 5) injected as **evidence**; findings → `implement`, ≤ `max_rounds` |
+| 7 | `gate2` | gate | — | reject → `implement` |
+| 8 | `pr` | pr | dev agent | creates the PR; conflict resolutions return here |
+| 9 | `gate3` | gate | — | **release**: `merge` / `merge_and_deploy` / reject → `implement` / escalate |
+| 10 | `deploy` | deploy | production shell | runs only after `merge_and_deploy` |
 
-Compiler-internal nodes alongside: `merge` (present because of gate4), `done`,
+Compiler-internal nodes alongside: `merge` (present because of gate3), `done`,
 `escalated`.
 
 ## 5. State
@@ -365,7 +364,7 @@ carries its own payload.
 | `implement_summary` | `str \| None` | the implement agent's final message (what changed) |
 | `review_summary` | `str \| None` | reviewers' summary prose |
 | `review_findings` | `list[str]` | aggregated findings (empty = clean) |
-| `test_findings` | `list[str]` | failed test checks (empty = pass); each line carries its error code / exit code — broken behaviors and `[ci-gap]` coverage findings alike — they ride `feedback` into implement when a failure bounces |
+| `test_findings` | `list[str]` | failed test checks (empty = pass); each item carries its error code / exit code — broken behaviors and coverage gaps alike — they ride `feedback` into implement when a failure bounces |
 | `pr_number`, `pr_url`, `pr_description` | `int?`, `str?`, `str?` | PR identity + its body as created on GitHub |
 | `deploy_output`, `deploy_command` | `str?` | deploy evidence |
 | `stage_history` | `dict[str, list[dict]]` | per-stage superseded outputs — a rerun archives the current output here the moment it starts (`{at, output}`, capped) |
@@ -501,23 +500,31 @@ worktree fails loudly (stage escalation) — never a silent merge.
   `attempts[bounce_target] >= max_rounds` → `"fail_capped"` + escalation. The
   FULL output goes to a store side item (`store_full_output`, best-effort);
   state keeps a 20k tail.
-- **review** (`review.py:make_review_node`) — what is reviewed is
-  `work.review_target`. The default (`"diff"`): the diff is NOT pasted into
-  the prompt: the prompt tells each reviewer to run `git diff <base>...HEAD`
+- **review** (`review.py:make_review_node`) — the review's SUBJECT is
+  derived from the TOPOLOGY (the compiler passes `review_kind`; the schema
+  guarantees a `plan` or `implement` stage precedes every review): an
+  `implement` stage precedes → the implement diff; else a `plan` precedes →
+  the plan's output. **Diff review** (`REVIEW`): the diff is NOT pasted into
+  the prompt — the prompt tells each reviewer to run `git diff <base>...HEAD`
   themselves in the worktree (the node only resolves the base), so reviewer
   sessions allow shell but deny edits. The diff base is the issue's
   **target** branch (`origin/<target_branch>`, validated — when base ≠ target
   the reviewers see exactly the PR diff, `target...HEAD`); auto-detected when
-  unset. An **artifact target** (`"plan"` / `"test"`): that stage's OUTPUT is
-  injected into the prompt (`REVIEW_ARTIFACT`, tagged like every injected
-  block) — no diff to run, so no base resolution at all; an empty or missing
-  artifact gets a placeholder the prompt turns into a finding (the bounce
-  re-runs the artifact's producer, which fills it — capped like every loop).
-  The retry of a resumed session carries the CURRENT artifact content (a
-  diff-target retry says "re-run git diff" — the reviewer fetches new code
-  itself; an artifact review would otherwise re-review a stale copy). The
-  verdict contract is identical for both targets, so `parse_review` and the
-  loop mechanics are target-agnostic. **N parallel reviewer sessions**
+  unset. When a **test** stage also precedes the review (the base flow:
+  implement → verify → test → review), the test stage's report is injected
+  into the prompt (tagged `<test_report>`) as **evidence** — the reviewers
+  judge test quality and blind spots against it, never speculating without
+  it. **Plan review** (`PLAN_REVIEW`): the plan stage's OUTPUT is injected
+  into the prompt (tagged like every injected block) — no diff to run, so no
+  base resolution at all; an empty or missing plan gets a placeholder the
+  prompt turns into a finding (the bounce re-runs the plan stage, which
+  fills it — capped like every loop). The retry of a resumed session carries
+  what is NEW: a diff review's retry says "re-run git diff" (the reviewer
+  fetches new code itself) plus the current test evidence; a plan review's
+  retry carries the CURRENT plan content (otherwise it would re-review a
+  stale copy). Both kinds answer with the SAME verdict contract (ONE shared
+  template constant), so `parse_review` and the loop mechanics are
+  kind-agnostic. **N parallel reviewer sessions**
   (`work.reviewers`, default 1; `run_parallel`; session keys `<stage>:<i>`).
   The prompt includes the human `gate_note` channel. Each answer goes through
   `parse_review` (below); findings are aggregated and tagged `[reviewer N]`.
@@ -537,13 +544,13 @@ worktree fails loudly (stage escalation) — never a silent merge.
   <base>...HEAD` (the issue's explicit base, validated against origin, else
   auto-detected) — the prompt mandates exploration ("start from the diff, not
   bound by it"), not a category menu. Failed checks are: broken behavior, a
-  red unit suite, and `[ci-gap]`s on CHANGED surfaces (a regression CI would
-  not catch there); gaps found OUTSIDE the changed areas are advisory
+  red unit suite, and coverage gaps on CHANGED surfaces (a regression CI
+  would not catch there); gaps found OUTSIDE the changed areas are advisory
   (`## CI gaps` — they never fail the verdict). It answers with the verdict
-  contract (`VERDICT: pass` / `VERDICT: fail` + a `<failed_checks>` block
-  carrying the error codes — `parse_test`; legacy `- ` lines still parse):
-  pass → the gate; fail → bounce to the implement stage with the failed
-  checks as `feedback`, capped → escalation (reason `test_failed`). A check
+  contract (`VERDICT: pass` / `VERDICT: fail` + a `# Feedback` section
+  carrying the error codes — the SAME shape the review contracts have, one
+  parser): pass → the gate; fail → bounce to the implement stage with the
+  failed checks as `feedback`, capped → escalation (reason `test_failed`). A check
   that cannot run (system unbootable, surface unobservable) is a FAILURE,
   never a silent pass. Every test worth keeping is COMMITTED (test files +
   minimal wiring — product code stays off-limits, prompt-enforced; `.env`
@@ -610,29 +617,35 @@ worktree fails loudly (stage escalation) — never a silent merge.
 ### The verdict contracts (`parse_review` / `parse_test`)
 
 Both contracts are deliberately minimal — the machine-read parts are exactly
-two: the verdict line and a tagged OUTPUT block. The report around them is
-free-form markdown (suggested structure only) — the `- `-line convention
-that used to make every stray prose bullet a "finding" is gone:
+two: the verdict line and the feedback region. The report around them is
+free-form markdown (suggested structure only):
 
-- Reviewers (`REVIEW` template): `VERDICT: clean` / `VERDICT: findings`, then
-  a readable report; findings — when the verdict is "findings" — live in a
-  `<findings>` block, one per line, tagged. `agents.py:parse_review` extracts
-  `("clean"|"findings", findings list, summary)`; no verdict line →
+- Reviewers (`REVIEW` / `PLAN_REVIEW` templates — ONE shared contract
+  constant, so both kinds parse identically): `VERDICT: clean` /
+  `VERDICT: findings`, then a readable report; the feedback — when the
+  verdict is "findings" — lives in a `# Feedback` section (a markdown header,
+  any level, case-insensitive, running to the next header or the end of the
+  message): `- ` bullets are the items and an explanation may span lines (a
+  non-bullet line folds into the item above it). The HEADER gates the
+  machine-read region — stray bullets in the report prose are ignored (the
+  failure mode the old tagged `<findings>` block existed to avoid).
+  `agents.py:parse_review` extracts
+  `("clean"|"findings", feedback list, summary)`; no verdict line →
   **findings** with a `(verdict missing)` pseudo-finding — the safe side: the
-  loop bounces rather than shipping an unreviewed change.
+  loop bounces rather than shipping an unreviewed change. A "findings"
+  verdict with no (or an empty) section → the whole text as one pseudo-item:
+  old contract-shaped answers and user `work.prompt` overrides degrade to
+  that, never silently passing.
 - Test stage (`TEST` template): `VERDICT: pass` / `VERDICT: fail`, then a
-  readable report; failed checks — broken behaviors and `[ci-gap]` coverage
-  findings alike, carrying their error codes — live in a `<failed_checks>`
-  block. Missing verdict → **fail** (the safe side: the loop bounces rather
-  than shipping an untested change); the block's lines become `test_findings`
-  and ride `feedback` into the implement stage.
-- Both parsers (`agents.py:_report_items`): a leading `- ` inside the block
-  is stripped (a bullet habit degrades cosmetically, not structurally); the
-  summary is the report prose with the block removed. **Legacy fallback**:
-  with no block present, `- ` lines are the items — old contract-shaped
-  answers and user `work.prompt` overrides keep parsing. Nothing parseable on
-  a fail/findings verdict → the whole text as one pseudo-item (the safe
-  side, as ever).
+  readable report; failed checks — carrying their error/exit codes and the
+  key output — live in a `# Feedback` section, the SAME shape the reviewers'
+  contract has. Missing verdict → **fail** (the safe side: the loop bounces
+  rather than shipping an untested change); the section's items become
+  `test_findings` and ride `feedback` into the implement stage.
+- ONE parser (`agents.py:_parse_verdict`): `parse_review` and `parse_test`
+  are thin wrappers over it — the verdict words are the only difference
+  (`clean`/`findings` vs `pass`/`fail`); the section mechanics, the summary
+  rule, and the safe sides are identical.
 
 ### The session model (`run_stage_agent`)
 
@@ -964,7 +977,7 @@ computation settles (≤ 60s; `"unknown"` past that).
 
 ### Prompts (`nodes/prompts.py`)
 
-Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `REVIEW_ARTIFACT`,
+Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `PLAN_REVIEW`,
 `TEST`, `PR`, `CONFLICT`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part
 of the engine, not the topology. `work.prompt` overrides a stage's template via
 `render(override, default, **variables)`: variables interpolate when the
@@ -984,16 +997,19 @@ present (empty string otherwise). Injected content (issue, plan, feedback,
 evidence) is wrapped in XML tags (``<issue>``, ``<plan>``, ``<feedback>``, …)
 so markdown headings inside the content can't be confused with the prompt's
 own structure; the templates' own sections (``## Your task``) stay plain
-markdown, and a verdict contract's machine-read part is a tagged OUTPUT block
-(``<findings>`` / ``<failed_checks>``) — the report around it is free-form.
-The review DIFF is not injected — the reviewer runs ``git diff`` itself; the
-exception is an artifact review (``work.review_target`` = ``plan`` / ``test``):
-``REVIEW_ARTIFACT`` injects that stage's output (tagged) instead — there is no
-diff to run, and an empty artifact is itself a finding. The
-`REVIEW`, `REVIEW_ARTIFACT`, and `TEST` templates state the
-verdict contracts ([§6](#6-stage-execution)); the pr stage's `work.prompt`
-overrides the PR-BODY-DRAFTING prompt only — conflict resolution keeps the
-built-in `CONFLICT` template.
+markdown. BOTH verdict contracts share ONE shape — the verdict line plus a
+``# Feedback`` markdown section (bullets = items — the header gates the
+machine-read region, so stray prose bullets are inert) — parsed by ONE
+helper; the report around them is free-form. The review DIFF is not injected — the reviewer runs
+``git diff`` itself; the exceptions are a PLAN review (``PLAN_REVIEW``: the
+plan IS the subject, injected tagged — an empty plan is itself a finding) and
+the test evidence that rides into an implement review when a test stage
+precedes it (injected tagged as ``<test_report>``). The `REVIEW`,
+`PLAN_REVIEW`, and `TEST` templates state the verdict contracts
+([§6](#6-stage-execution)) — the two review templates compose the SAME
+contract constant, so `parse_review` is kind-agnostic; the pr stage's
+`work.prompt` overrides the PR-BODY-DRAFTING prompt only — conflict resolution
+keeps the built-in `CONFLICT` template.
 
 ## 9. Store layout
 
@@ -1090,7 +1106,7 @@ Pages and the store namespaces they edit:
 | `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes the issue's worktrees + a thread's pins + checkpoints on issue delete |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
 | `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, full shell output, live SSE timeline. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
-| `/pipeline` | named configs: topology view (node chain, per-node settings drawer — including the review stage's **Review target** (diff / plan / test) — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
+| `/pipeline` | named configs: topology view (node chain, per-node settings drawer — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands` |
 
 Other API routes: `/api/login`, `/api/logout`, `/api/github/repos` (the repo
@@ -1159,7 +1175,7 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review targets (`work.review_target`: plan/test artifact injected into the prompt, findings bounce to the artifact's producer with the UPDATED artifact, missing-artifact placeholder, the `REVIEW_ARTIFACT` template), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant; the `# Feedback` section parse incl. multiline folding, header gating, and the snippet fallback), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review`/`parse_test` variant |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |

@@ -11,13 +11,15 @@ Injected content (issue, plan, feedback, evidence, commands) is wrapped in
 XML tags (``<issue>``, ``<plan>``, ``<feedback>``, ``<evidence>``, …) so
 markdown headings inside the content can't be confused with the prompt's own
 structure. The templates' own sections stay plain markdown (``## Your task``).
-The machine-read part of a verdict contract is a tagged OUTPUT block
-(``<findings>`` / ``<failed_checks>``, one item per line); the report around
-it is free-form markdown — ``- `` lines survive only as a legacy fallback for
-overridden prompts. The review DIFF is NOT injected — the reviewer runs
-``git diff`` in its worktree; the exception is an artifact review
-(``work.review_target`` = ``plan`` / ``test``): :data:`REVIEW_ARTIFACT`
-injects the stage's output instead (there is no diff to run).
+BOTH verdict contracts share ONE shape (and ONE parser): a verdict line
+plus a ``# Feedback`` markdown section (bullets = items — the header gates
+the machine-read region, so stray bullets in the report prose are ignored);
+the report around them is free-form markdown. Review verdicts:
+``clean``/``findings``; test verdicts: ``pass``/``fail``. The review DIFF
+is NOT injected — the reviewer runs ``git diff`` in its worktree. The
+exceptions: a PLAN review (:data:`PLAN_REVIEW` — the plan IS the subject,
+injected tagged) and the test evidence that rides into an implement review
+when a test stage precedes it (also injected tagged).
 """
 
 from __future__ import annotations
@@ -57,8 +59,95 @@ Rules:
 - Do NOT create a pull request.
 - End with a short summary of what you changed."""
 
+# The review output contract — ONE constant, composed into BOTH review
+# templates (:data:`REVIEW` and :data:`PLAN_REVIEW`): the verdict contract
+# is identical for both kinds so parse_review is kind-agnostic, and a shared
+# constant is what keeps it that way (the two templates used to duplicate it
+# and police the duplication with a comment).
+_REVIEW_CONTRACT = """## Output contract
+Your FINAL message starts with exactly one verdict line:
+
+VERDICT: clean
+
+or
+
+VERDICT: findings
+
+Then a readable report — the structure is yours (suggested: what you
+covered, your conclusion). The only machine-read parts are the verdict
+line and a section headed exactly:
+
+# Feedback
+
+placed at the end, one bullet (`- `) per feedback item, each carrying
+enough detail to act on — what is wrong, why it matters, and what to
+change (the implement stage reads these; the dashboard renders the list).
+An item may span lines: a line that does not start a bullet folds into
+the item above it. Everything outside the section is the human-facing
+report — stray bullets in it are ignored. If the verdict is clean, omit
+the section.
+
+# Feedback
+- app.py:42 logs the session token in plaintext — redact it before the log sink"""
+
+# Implement review — the common kind (an implement stage precedes the
+# review, so the compiler derives this one): the subject is the implement
+# diff, which the reviewer fetches itself. ``test_evidence_section`` carries
+# the test stage's report when a test stage ALSO precedes the review (the
+# base flow: implement -> verify -> test -> review) — evidence about the
+# change, not the subject; empty when there is none.
 REVIEW = """You are a READ-ONLY code reviewer in an autonomous coding pipeline.
 Your session is denied file edits — you review, you never change code.
+
+<issue>
+{issue}
+</issue>
+
+<plan>
+{plan}
+</plan>
+{test_evidence_section}{gate_feedback_section}
+
+## Your task
+The diff is NOT in this prompt — this worktree is already checked out to
+{branch}, so get the changes against the base branch ({base}) yourself:
+
+    git diff {base}...HEAD
+
+(`--stat` first for an overview of the touched files.) Review the diff —
+read commands only, never modify files. Judge it on:
+
+- Plan adherence — does the diff implement the approved plan: no scope
+  drift, no skipped steps, no unplanned changes?
+- Issue resolution — does the change actually SOLVE the issue, not just
+  follow the plan?
+- Architecture and design fit — does the code respect the repo's existing
+  architecture, layering, and patterns?
+- Security, data integrity, and risk — injection, authz gaps, plaintext
+  secrets, races, corruption paths, unbounded operations.
+- Operational readiness and observability — error handling, logging and
+  metrics, resource safety, failure modes — where the change warrants.
+- Readability and maintainability — substantive complexity traps, not
+  style preferences.
+- Test quality and blind spots — ONLY against the test report attached
+  above, if one is: are the gaps it reports covered by the diff, and is
+  any behavior of the change left unprobed? Never speculate about test
+  coverage when no report is attached.
+
+Report only findings that genuinely matter — no nitpicks. If the diff is
+fine, output VERDICT: clean.
+
+""" + _REVIEW_CONTRACT
+
+# Plan review — derived when NO implement stage precedes the review (the
+# review sits after plan): the plan stage's OUTPUT is the subject, injected
+# into the prompt (there is no diff to run). Same output contract as
+# REVIEW's (the shared constant above — parse_review is kind-agnostic); an
+# empty/missing plan is itself a finding (the node injects a placeholder the
+# reviewer must report).
+PLAN_REVIEW = """You are a READ-ONLY plan reviewer in an autonomous coding
+pipeline. Your session is denied file edits — you review, you never change
+code.
 
 <issue>
 {issue}
@@ -70,82 +159,26 @@ Your session is denied file edits — you review, you never change code.
 {gate_feedback_section}
 
 ## Your task
-The diff is NOT in this prompt — this worktree is already checked out to
-{branch}, so get the changes against the base branch ({base}) yourself:
+The plan above IS what is under review — there is no diff here, and an
+empty or missing plan is itself a finding. You may run read commands in
+the worktree (the repo as it stands) to check the plan against reality —
+never modify files. Judge the plan on:
 
-    git diff {base}...HEAD
+- Requirement coverage — does every requirement of the issue have a
+  corresponding plan step? Nothing missed, nothing extra (scope creep).
+- Architecture and design fit — is the proposed approach a fit for the
+  repo's existing architecture, layering, and patterns?
+- Security and data implications — does the plan account for the
+  security / data-integrity implications the change carries (auth,
+  secrets, migrations and rollback, PII)? A silent omission is a finding.
+- Operational thinking — where the change warrants it, does the plan
+  address rollout, rollback, and monitoring? Not demanded of trivial
+  changes.
 
-(`--stat` first for an overview of the touched files.) Review the diff for
-correctness, safety, and adherence to the plan — read commands only, never
-modify files. Report only findings that genuinely matter (bugs, security
-issues, plan violations) — no nitpicks. If the diff is fine, output
-VERDICT: clean.
+Report only findings that genuinely matter — no nitpicks. If the plan is
+fine, output VERDICT: clean.
 
-## Output contract
-Your FINAL message starts with exactly one verdict line:
-
-VERDICT: clean
-
-or
-
-VERDICT: findings
-
-Then a readable report — the structure is yours (suggested: what you
-covered, your conclusion). The only machine-read parts are the verdict line
-and, when the verdict is "findings", the findings in a block at the end —
-one per line, tagged [security|correctness|performance|style|plan-drift],
-each carrying enough detail to act on (the implement stage reads these
-lines; the dashboard renders the list itself):
-
-<findings>
-[security] session token logged in plaintext at app.py:42
-</findings>"""
-
-# Artifact review (work.review_target = "plan" / "test"): there is no diff to
-# run — the stage's OUTPUT is injected into the prompt (tagged, like every
-# injected block) and reviewed as-is. The output contract is IDENTICAL to
-# REVIEW's (same verdict lines, same <findings> block) so parse_review and
-# the loop mechanics are unchanged; an empty/missing artifact is itself a
-# finding (the node injects a placeholder the reviewer must report).
-REVIEW_ARTIFACT = """You are a READ-ONLY reviewer in an autonomous coding pipeline.
-Your session is denied file edits — you review, you never change code.
-
-<issue>
-{issue}
-</issue>
-
-<{artifact_tag}>
-{artifact}
-</{artifact_tag}>
-{gate_feedback_section}
-
-## Your task
-Review the {artifact_label} above for completeness, correctness, and
-adherence to the issue — read commands only, never modify files. There is
-no diff here: the {artifact_label} IS what is under review, and an empty or
-missing {artifact_label} is itself a finding. Report only findings that
-genuinely matter (bugs, security issues, plan violations) — no nitpicks. If
-the {artifact_label} is fine, output VERDICT: clean.
-
-## Output contract
-Your FINAL message starts with exactly one verdict line:
-
-VERDICT: clean
-
-or
-
-VERDICT: findings
-
-Then a readable report — the structure is yours (suggested: what you
-covered, your conclusion). The only machine-read parts are the verdict line
-and, when the verdict is "findings", the findings in a block at the end —
-one per line, tagged [security|correctness|performance|style|plan-drift],
-each carrying enough detail to act on (the stage the findings bounce to
-reads these lines; the dashboard renders the list itself):
-
-<findings>
-[security] session token logged in plaintext at app.py:42
-</findings>"""
+""" + _REVIEW_CONTRACT
 
 TEST = """You are the TESTING stage of an autonomous coding pipeline.
 You are on the testing server, in a git worktree already checked out to the
@@ -184,13 +217,13 @@ keeping in the repo, so the next issue's testing stage inherits it.
 - The repo may carry live-system tests from earlier testing stages: run the
   ENTIRE inherited suite, never a subset.
 - A FAILED check is broken behavior, a red unit suite, or a coverage gap on
-  a CHANGED surface — the latter tagged [ci-gap] (the implement stage adds
-  the missing test; the behavior itself may be fine). Gaps found elsewhere
-  are advisory — list them under ## CI gaps; they never fail the verdict.
+  a CHANGED surface (the implement stage adds the missing test — the
+  behavior itself may be fine). Gaps found elsewhere are advisory — list
+  them under ## CI gaps; they never fail the verdict.
 - The system is EPHEMERAL: tear down everything you booted (processes,
   containers, ports) and leave the worktree clean — everything committed.
-- On a re-run: previous findings must now be addressed ([ci-gap] lines need
-  a covering test in the repo), then re-run everything against the new head.
+- On a re-run: previous findings must now be addressed, then re-run
+  everything against the new head.
 
 ## How to run it
 Read the diff first (`git diff {base}...HEAD`) — a docs-only change needs no
@@ -210,16 +243,19 @@ VERDICT: fail
 
 Then a readable report — the structure is yours (suggested: what you
 checked, CI gaps, conclusion, committed tests, teardown). The only
-machine-read parts are the verdict line and, when the verdict is "fail",
-the failed checks in a block at the end — one per line, tagged
-[api|frontend|db|logs|boot|ci-gap|other], carrying its error/exit code and
-the key output (the implement stage debugs from these lines; the dashboard
-renders the list itself):
+machine-read parts are the verdict line and a section headed exactly:
 
-<failed_checks>
-[api] POST /api/build returned 500 (exit 1) — expected 200
-[ci-gap] 429 headers unproven at runtime — no test covers /api/build rate limiting
-</failed_checks>"""
+# Feedback
+
+placed at the end when the verdict is "fail" — one bullet (`- `) per
+failed check, carrying its error/exit code and the key output (the
+implement stage debugs from these; the dashboard renders the list). An
+item may span lines: a line that does not start a bullet folds into the
+item above it. Everything outside the section is the human-facing report —
+stray bullets in it are ignored. If the verdict is pass, omit the section.
+
+# Feedback
+- POST /api/build returned 500 (exit 1) — expected 200"""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
 Draft the pull request body — the pipeline creates the PR itself. You never

@@ -1,21 +1,27 @@
 """REVIEW stage — N parallel READ-ONLY reviewer sessions, findings aggregated.
 
-What the reviewers review is ``work.review_target``:
+WHAT is reviewed is derived from the TOPOLOGY (the compiler passes
+``review_kind`` — the review's question follows its subject):
 
-- ``"diff"`` (default): the implement stage's diff. The reviewers run
-  ``git diff`` in the issue worktree themselves (the prompt tells them which
-  command; the diff is NOT pasted into the prompt), so their sessions allow
-  shell but deny edits.
-- ``"plan"`` / ``"test"``: a stage's OUTPUT (the plan / the test report) —
+- ``"diff"`` (an implement stage precedes): the implement stage's diff. The
+  reviewers run ``git diff`` in the issue worktree themselves (the prompt
+  tells them which command; the diff is NOT pasted into the prompt), so
+  their sessions allow shell but deny edits. When a TEST stage ALSO precedes
+  the review (the base flow: implement -> verify -> test -> review), the
+  test report is injected into the prompt as evidence — the reviewers judge
+  test quality and blind spots against it, never speculating without it.
+- ``"plan"`` (no implement, a plan precedes): the plan stage's output —
   injected into the prompt (there is no diff to run); an empty or missing
-  artifact is itself a finding.
+  plan is itself a finding. PLAN_REVIEW asks whether the plan satisfies the
+  issue; REVIEW asks whether the implementation followed the plan AND
+  solves the issue.
 
-Each reviewer must answer with the verdict contract (``VERDICT: clean`` /
-``VERDICT: findings`` + tagged lines) — identical for both targets, so
-``parse_review`` is target-agnostic; unparseable answers count as findings
-(the safe side). Findings bounce back to the nearest preceding implement
-stage (else the previous stage — a plan-review sits after plan, so its
-findings bounce to plan), then escalate. A clean review proceeds onward.
+Both kinds answer with the SAME verdict contract (``VERDICT: clean`` /
+``VERDICT: findings`` + a ``# Feedback`` section — one shared template
+constant), so ``parse_review`` is kind-agnostic; unparseable answers count
+as findings (the safe side). Findings bounce back to the nearest preceding
+implement stage (else the previous stage — a plan review sits after plan, so
+its findings bounce to plan), then escalate. A clean review proceeds onward.
 """
 
 from __future__ import annotations
@@ -47,6 +53,8 @@ def make_review_node(
     *,
     next_is_gate: bool,
     bounce_target: str,
+    review_kind: str,
+    test_evidence: bool = False,
     max_rounds: int = MAX_ROUNDS,
 ) -> RunnableLambda:
     def review(state: PipelineState, config: dict) -> dict:
@@ -65,7 +73,7 @@ def make_review_node(
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
         # Fresh code first: the reviewer diffs what origin now has (a human
-        # may have pushed between nodes). Artifact reviews keep the sync too
+        # may have pushed between nodes). Plan reviews keep the sync too
         # (idempotent; sessions still run IN the worktree).
         sync_worktree(
             services,
@@ -75,10 +83,11 @@ def make_review_node(
             wt_updates.get("branch") or state.get("branch", ""),
         )
 
-        # What is under review (work.review_target): the implement diff
-        # (default) or a stage's output (plan / test report — injected into
-        # the prompt; no diff to run, so no base resolution at all).
-        target = work.review_target or "diff"
+        # What is under review is derived from the TOPOLOGY (the compiler
+        # resolved it from the stage list): the implement diff, or — when no
+        # implement precedes — the plan's output (no diff to run, so no base
+        # resolution at all).
+        target = review_kind
         gate_feedback_section = prompts.feedback_section(
             state.get("gate_note"),
             "Human gate feedback — verify it is addressed",
@@ -102,6 +111,21 @@ def make_review_node(
             else:
                 base = detect_base_branch(client, repo_dir(services, "dev", state))
 
+            # Test evidence (the base flow reviews AFTER testing): the test
+            # stage's report rides into the prompt as evidence about the
+            # change — labeled as of its last run (the diff is what the
+            # reviewer reviews). Empty when no test stage preceded the review
+            # or the report is missing.
+            test_evidence_section = ""
+            if test_evidence:
+                report = (state.get("test_output") or "").strip()
+                if report:
+                    test_evidence_section = (
+                        "\n<test_report>\n" + report + "\n</test_report>\n"
+                        "The report above is the test stage's evidence about "
+                        "this change from its last run — the diff may have "
+                        "moved since; the diff is what you review.\n"
+                    )
             prompt = prompts.render(
                 work.prompt,
                 prompts.REVIEW,
@@ -109,52 +133,42 @@ def make_review_node(
                 plan=state.get("plan", ""),
                 branch=state.get("branch", ""),
                 base=base,
+                test_evidence_section=test_evidence_section,
                 # The latest human gate-reject note (own channel — implement
                 # consumes/clears ``feedback`` before review runs): the reviewers
                 # check the concern is addressed in the diff, not just the plan.
                 gate_feedback_section=gate_feedback_section,
             )
             # A retry RESUMES the reviewer sessions (they already carry the brief)
-            # — what is new: the code moved since their last round (re-diff!) and
-            # the human gate note, if any. A (re)created session gets the full prompt.
+            # — what is new: the code moved since their last round (re-diff!),
+            # the human gate note (if any) and the test evidence (if any). A
+            # (re)created session gets the full prompt.
             retry_prompt = prompts.continue_prompt(
                 f"the code changed since your last round — re-run "
                 f"`git diff {base}...HEAD` and re-review",
-                gate_feedback_section,
+                gate_feedback_section + test_evidence_section,
             )
         else:
-            # Artifact target: the stage's OUTPUT is the review subject —
-            # injected into the prompt (the diff target's retry says "re-run
+            # Plan review: the plan stage's OUTPUT is the review subject —
+            # injected into the prompt (the diff review's retry says "re-run
             # git diff"; a resumed session here would otherwise re-review a
-            # STALE artifact, so the continuation carries the CURRENT content).
-            # An empty/missing artifact gets a placeholder the prompt turns
-            # into a finding — the bounce re-runs the artifact's producer
-            # (plan / test), which fills it; capped by max_rounds like every
-            # loop.
-            if target == "plan":
-                artifact_label, artifact_tag = "plan", "plan"
-                artifact = (state.get("plan") or "").strip() or (
-                    "(no plan produced — the plan stage returned nothing)"
-                )
-            else:  # "test"
-                artifact_label, artifact_tag = "test report", "test_report"
-                artifact = (state.get("test_output") or "").strip() or (
-                    "(no test report produced — the test stage returned nothing)"
-                )
+            # STALE plan, so the continuation carries the CURRENT content).
+            # An empty/missing plan gets a placeholder the prompt turns
+            # into a finding — the bounce re-runs the plan stage, which
+            # fills it; capped by max_rounds like every loop.
+            plan = (state.get("plan") or "").strip() or (
+                "(no plan produced — the plan stage returned nothing)"
+            )
             prompt = prompts.render(
                 work.prompt,
-                prompts.REVIEW_ARTIFACT,
+                prompts.PLAN_REVIEW,
                 issue=state.get("issue", ""),
-                artifact_label=artifact_label,
-                artifact_tag=artifact_tag,
-                artifact=artifact,
+                plan=plan,
                 gate_feedback_section=gate_feedback_section,
             )
             retry_prompt = prompts.continue_prompt(
-                f"the {artifact_label} was revised since your last round — "
-                "re-review it",
-                gate_feedback_section
-                + f"\n<{artifact_tag}>\n{artifact}\n</{artifact_tag}>\n",
+                "the plan was revised since your last round — re-review it",
+                gate_feedback_section + f"\n<plan>\n{plan}\n</plan>\n",
             )
 
         count = work.reviewers or 1

@@ -50,7 +50,7 @@ _WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
     "plan": frozenset({"model", "prompt", "timeout"}),
     "implement": frozenset({"model", "prompt", "timeout"}),
     "verify": frozenset({"command", "cwd", "timeout"}),
-    "review": frozenset({"model", "prompt", "timeout", "reviewers", "review_target"}),
+    "review": frozenset({"model", "prompt", "timeout", "reviewers"}),
     "test": frozenset({"model", "prompt", "command", "timeout"}),
     "pr": frozenset({"model", "prompt", "timeout", "base"}),
     "deploy": frozenset({"command", "cwd", "timeout", "server"}),
@@ -111,12 +111,6 @@ class WorkSettings(BaseModel):
     timeout: int | None = Field(default=None, ge=1)
     # review: how many parallel read-only reviewers (default 1).
     reviewers: int | None = Field(default=None, ge=1)
-    # review: what the reviewers review. Unset / "diff" (default) = the
-    # implement stage's diff (target...HEAD — the reviewers run git diff
-    # themselves). "plan" reviews the plan stage's output; "test" reviews
-    # the test stage's report — the artifact is injected into the prompt
-    # (nothing to diff), and an empty/missing artifact is itself a finding.
-    review_target: Literal["diff", "plan", "test"] | None = None
     # deploy: target server role (default "production").
     server: Literal["testing", "production"] | None = None
     # pr: base branch for the PR (default: the repo's default branch).
@@ -130,8 +124,9 @@ class StageConfig(BaseModel):
     work: WorkSettings | None = None
     # An optional stage can be SKIPPED from the gate before it: that gate's
     # decision offers a "skip" action that jumps past this stage AND its gate
-    # (the gate that reviews it) to the next work stage. E.g. `test` optional
-    # -> gate2 offers "Skip test" -> straight to pr.
+    # (the gate that reviews it) to the next work stage. E.g. an optional
+    # `test` behind a gate: that gate offers "Skip test", jumping past both.
+    # (The base pipeline's stages are all required — test runs before review.)
     optional: bool = False
 
     @model_validator(mode="after")
@@ -182,6 +177,17 @@ class PipelineConfig(BaseModel):
                 raise ValueError(
                     "gate stages must follow a work stage (nothing to loop back to)"
                 )
+            if stage.kind == "review" and not any(
+                s.kind in ("plan", "implement") for s in self.stages[:i]
+            ):
+                # The review's subject is DERIVED from the topology (the
+                # compiler passes the kind to the node): an implement stage
+                # precedes -> the implement diff; else a plan precedes -> the
+                # plan's output. A review with neither has nothing to review.
+                raise ValueError(
+                    f"review stage '{stage.id}' has nothing to review — a 'plan' "
+                    "or 'implement' stage must precede it"
+                )
             if stage.optional and stage.kind not in WORK_KINDS:
                 raise ValueError(
                     f"stage '{stage.id}' (kind={stage.kind}) cannot be optional — "
@@ -219,12 +225,13 @@ class PipelineConfig(BaseModel):
 
 
 # The built-in baseline: the full README pipeline (the store's "base" config).
-#   plan -> gate1 -> implement -> verify -> review -> gate2 -> test -> gate3
-#        -> pr -> gate4 (release) -> deploy
-# `test` is OPTIONAL: gate2 offers "Skip test", jumping past test AND gate3
-# straight to pr. Automatic loops (verify red / review findings / test
-# failures / merge conflict) bounce to the implement stage (pr for conflicts)
-# up to MAX_ROUNDS, then escalate.
+#   plan -> gate1 -> implement -> verify -> test -> review -> gate2
+#        -> pr -> gate3 (release) -> deploy
+# The review stage comes AFTER testing: its subject is the implement diff
+# (derived from the topology), with the test stage's report injected as
+# evidence. Automatic loops (verify red / review findings / test failures /
+# merge conflict) bounce to the implement stage (pr for conflicts) up to
+# MAX_ROUNDS, then escalate.
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
     name="base",
     stages=[
@@ -232,12 +239,11 @@ DEFAULT_PIPELINE_CONFIG = PipelineConfig(
         StageConfig(id="gate1", kind="gate"),
         StageConfig(id="implement", kind="implement"),
         StageConfig(id="verify", kind="verify"),
+        StageConfig(id="test", kind="test"),
         StageConfig(id="review", kind="review"),
         StageConfig(id="gate2", kind="gate"),
-        StageConfig(id="test", kind="test", optional=True),
-        StageConfig(id="gate3", kind="gate"),
         StageConfig(id="pr", kind="pr"),
-        StageConfig(id="gate4", kind="gate", gate=GateSettings(release=True)),
+        StageConfig(id="gate3", kind="gate", gate=GateSettings(release=True)),
         StageConfig(id="deploy", kind="deploy"),
     ],
 )

@@ -92,9 +92,9 @@ class MockOpenCode:
         if "IMPLEMENTATION stage" in marker:
             return "Implemented the change and committed."
         if "READ-ONLY" in marker:
-            # Reviewer sessions — the diff target ("READ-ONLY code reviewer")
-            # AND the artifact target ("READ-ONLY reviewer", work.review_target
-            # = plan/test): both answer with the verdict contract.
+            # Reviewer sessions — the implement-diff reviewer ("READ-ONLY
+            # code reviewer") AND the plan reviewer ("READ-ONLY plan
+            # reviewer"): both answer with the verdict contract.
             return (
                 "VERDICT: clean\n\n"
                 "## Reviewed\n"

@@ -214,11 +214,11 @@ def test_release_gate_reject_loops_to_implement():
     """The release gate's reject takes the same fix-and-reship route: the
     nearest preceding implement stage. The old target (the pr stage) just
     re-found the existing PR and returned straight to the gate."""
-    graph, cfg, mock, gh = _full_graph("gate4-reject")
+    graph, cfg, mock, gh = _full_graph("gate3-reject")
     graph.invoke(_initial(), cfg)
-    for _ in range(3):  # gate1, gate2, gate3
+    for _ in range(2):  # gate1, gate2
         result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
 
     result = graph.invoke(
         Command(resume={"action": "reject", "note": "not ready to ship"}), cfg
@@ -229,23 +229,43 @@ def test_release_gate_reject_loops_to_implement():
 
 
 def test_gate_skip_optional_stage_goes_to_pr():
-    """gate2's next stage (test) is optional in the base config: the gate
-    offers "skip", which jumps past test AND its gate (gate3) straight to pr —
-    the test stage never runs."""
-    graph, cfg, mock, gh = _full_graph("skip-test")
+    """A gate whose NEXT stage is optional offers "skip": it jumps past the
+    optional stage AND its gate (the gate that reviews it) straight to the
+    next work stage — the optional stage never runs. (The base config has no
+    optional stages — test runs before review — so this exercises the
+    mechanism on a custom config.)"""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "skip-optional",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "verify", "kind": "verify"},
+                {"id": "gate2", "kind": "gate"},
+                {"id": "test", "kind": "test", "optional": True},
+                {"id": "gate3", "kind": "gate"},
+                {"id": "pr", "kind": "pr"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "skip-optional"}}
     graph.invoke(_initial(), cfg)  # plan -> gate1
-    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> review -> gate2
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> gate2
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     # The payload offers skipping the optional next stage.
     assert result["__interrupt__"][0].value["skip"] == "test"
 
-    # Skip: past test + gate3 -> pr -> gate4 (release).
+    # Skip: past test + gate3 -> pr -> done (no release gate in this config).
     result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert "__interrupt__" not in result
     # The decision records WHICH stage was skipped (a skip is an approval that
     # jumps past it) — the dashboard renders "approve and skip test", not "skip".
     assert result["gate"] == {"action": "skip", "note": None, "skip": "test"}
-    # test never ran.
+    # pr ran; test never did.
+    assert result["pr_number"] == 1
     assert "test" not in result.get("attempts", {})
     assert result.get("test_output") is None
 
@@ -584,28 +604,28 @@ def test_full_pipeline_happy_path_merge_only():
     result = graph.invoke(_initial(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
 
-    # approve gate1 -> implement -> verify (pass) -> review (clean) -> gate2
+    # approve gate1 -> implement -> verify (pass) -> test (pass) -> review
+    # (clean) -> gate2
     result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["verify_status"] == "pass"
+    assert result["test_status"] == "pass"
     assert result["review_status"] == "clean"
-    assert result["attempts"] == {"plan": 1, "implement": 1, "verify": 1, "review": 1}
+    assert result["attempts"] == {
+        "plan": 1, "implement": 1, "verify": 1, "test": 1, "review": 1,
+    }
     # Stage outputs the panels render: implement's summary, the CI command,
-    # and the reviewer's summary prose.
+    # the test report, and the reviewer's summary prose.
     assert result["implement_summary"] == "Implemented the change and committed."
     assert result["verify_command"] == "make test"
+    assert "localhost:8080" in result["test_output"]
     assert "small and follows the plan" in result["review_summary"]
 
-    # approve gate2 -> test -> gate3
-    result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert "localhost:8080" in result["test_output"]
-
-    # approve gate3 -> pr (agent drafts the body, the NODE creates the PR)
-    # -> gate4 (release)
+    # approve gate2 -> pr (agent drafts the body, the NODE creates the PR)
+    # -> gate3 (release)
     result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "gate4"
+    assert intr["kind"] == "gate3"
     assert intr["release"] is True
     assert result["pr_number"] == 1
     assert result["pr_url"] == "https://github.com/octo/demo/pull/1"
@@ -625,9 +645,9 @@ def test_full_pipeline_happy_path_merge_only():
 def test_full_pipeline_merge_and_deploy_runs_deploy():
     graph, cfg, mock, gh = _full_graph("full-deploy")
     graph.invoke(_initial(), cfg)
-    for _ in range(3):  # gate1, gate2, gate3
+    for _ in range(2):  # gate1, gate2
         result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
 
     result = graph.invoke(Command(resume={"action": "merge_and_deploy", "note": None}), cfg)
     assert "__interrupt__" not in result
@@ -644,9 +664,9 @@ def test_full_pipeline_merge_and_deploy_runs_deploy():
 def test_release_gate_rejects_plain_approve():
     graph, cfg, mock, gh = _full_graph("full-bad")
     graph.invoke(_initial(), cfg)
-    for _ in range(3):
+    for _ in range(2):
         result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
     with pytest.raises(ValueError, match="Invalid gate action"):
         graph.invoke(Command(resume={"action": "approve", "note": None}), cfg)
 
@@ -654,10 +674,10 @@ def test_release_gate_rejects_plain_approve():
 def test_pr_without_github_config_escalates():
     graph, cfg, mock, gh = _full_graph("full-no-gh", github=False)
     graph.invoke(_initial(), cfg)  # gate1
-    graph.invoke(_approve(), cfg)  # gate2
-    result = graph.invoke(_approve(), cfg)  # gate3
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    # The pr stage itself fails without the github config -> escalation.
+    result = graph.invoke(_approve(), cfg)  # implement -> verify -> test -> review -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    # Approve gate2 -> the pr stage itself fails without the github config ->
+    # escalation.
     result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
@@ -671,7 +691,7 @@ def test_github_calls_target_the_issue_repo():
     never a repo pinned in the github config (there is none anymore)."""
     graph, cfg, mock, gh = _full_graph("gh-repo")
     graph.invoke(_initial(), cfg)
-    for _ in range(3):  # gate1..gate3
+    for _ in range(2):  # gate1, gate2
         graph.invoke(_approve(), cfg)
     graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
     assert gh.repo_calls, "no GitHub calls recorded"
@@ -689,7 +709,7 @@ def test_agents_never_see_the_github_token():
     and the NODE creates the PR (the drafted body is posted verbatim)."""
     graph, cfg, mock, gh = _full_graph("no-token")
     graph.invoke(_initial(), cfg)
-    for _ in range(3):
+    for _ in range(2):
         result = graph.invoke(_approve(), cfg)
     pr_session = result["sessions"]["pr"]
     assert mock.sessions[pr_session]["env"] == {}
@@ -705,7 +725,7 @@ def test_implement_node_pushes_and_work_nodes_sync():
     says don't push); work nodes fetch origin before running."""
     graph, cfg, mock, gh = _full_graph("push-sync")
     graph.invoke(_initial(), cfg)  # plan
-    result = graph.invoke(_approve(), cfg)  # implement -> verify -> review -> gate2
+    result = graph.invoke(_approve(), cfg)  # implement -> verify -> test -> review -> gate2
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     commands = [s["command"] for s in mock.shells.values()]
     assert any(
@@ -818,9 +838,9 @@ def test_issue_target_branch_drives_review_and_pr():
     cfg = {"configurable": {"thread_id": "target"}}
     result = graph.invoke({**_initial(), "target_branch": "release/1.x"}, cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
-    for _ in range(3):  # gate1, gate2, gate3 -> pr -> gate4
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3 (release)
         result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
     review_prompts = mock.prompts_for(result["sessions"]["review:0"])
     assert "git diff origin/release/1.x...HEAD" in review_prompts[0]
     assert gh.create_calls[-1]["base"] == "release/1.x"
@@ -951,9 +971,9 @@ def test_review_findings_bounce_to_implement_then_clean():
                 return (
                     "VERDICT: findings\n\n"
                     "The change is close, but the limiter has an off-by-one error.\n\n"
-                    "<findings>\n"
-                    "[correctness] off-by-one in the limiter\n"
-                    "</findings>"
+                    "# Feedback\n"
+                    "- off-by-one in the limiter — the window check uses > instead "
+                    "of >=, so the last request of each window slips through"
                 )
             return (
                 "VERDICT: clean\n\n"
@@ -987,27 +1007,30 @@ def test_review_findings_bounce_to_implement_then_clean():
 
 
 # --------------------------------------------------------------------------
-# Review targets: work.review_target (diff default / plan / test artifact)
+# Review subjects: derived from the topology (a plan review when no
+# implement precedes; the implement diff review otherwise — with the test
+# report riding in as evidence when a test stage precedes)
 # --------------------------------------------------------------------------
 
 
-def test_review_target_plan_reviews_the_plan_output():
-    """work.review_target="plan": the plan stage's output IS the review
-    subject — injected into the prompt (tagged), no diff instructions, the
-    verdict contract unchanged. Clean -> the gate."""
+def test_plan_review_reviews_the_plan_output():
+    """A review placed after plan (no implement precedes it) reviews the
+    PLAN: the plan stage's output IS the review subject — injected into the
+    prompt (tagged), no diff instructions, the verdict contract unchanged.
+    Clean -> the gate."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
-            "name": "review-plan-target",
+            "name": "review-plan",
             "stages": [
                 {"id": "plan", "kind": "plan"},
-                {"id": "review", "kind": "review", "work": {"review_target": "plan"}},
+                {"id": "review", "kind": "review"},
                 {"id": "gate1", "kind": "gate"},
             ],
         }
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "review-plan-target-1"}}
+    cfg = {"configurable": {"thread_id": "review-plan-1"}}
     result = graph.invoke(_initial(), cfg)
 
     # The plan ran; the reviewer's FIRST prompt carries the plan text inside
@@ -1020,25 +1043,25 @@ def test_review_target_plan_reviews_the_plan_output():
     assert plan_text in review_prompt
     assert "<plan>" in review_prompt and "</plan>" in review_prompt
     assert "VERDICT: clean" in review_prompt and "VERDICT: findings" in review_prompt
-    assert "<findings>" in review_prompt  # the machine-read block contract
+    assert "# Feedback" in review_prompt  # the machine-read section contract
     assert "git diff" not in review_prompt  # nothing to diff
     # The timeline records what was reviewed.
     review_events = [e for e in result["timeline"] if e["node"] == "review"]
     assert review_events[-1]["delta"]["target"] == "plan"
 
 
-def test_review_target_plan_findings_bounce_to_plan_with_the_updated_plan():
-    """Findings on a plan-target review bounce to PLAN (the artifact's
-    producer — the nearest preceding stage), the plan re-runs, and the
-    reviewer's retry is a CONTINUE continuation carrying the UPDATED plan
-    content (a resumed session would otherwise re-review a stale artifact)."""
+def test_plan_review_findings_bounce_to_plan_with_the_updated_plan():
+    """Findings on a plan review bounce to PLAN (the subject's producer),
+    the plan re-runs, and the reviewer's retry is a CONTINUE continuation
+    carrying the UPDATED plan (a resumed session would otherwise re-review
+    a stale artifact)."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
             "name": "review-plan-bounce",
             "stages": [
                 {"id": "plan", "kind": "plan"},
-                {"id": "review", "kind": "review", "work": {"review_target": "plan"}},
+                {"id": "review", "kind": "review"},
                 {"id": "gate1", "kind": "gate"},
             ],
         }
@@ -1059,9 +1082,9 @@ def test_review_target_plan_findings_bounce_to_plan_with_the_updated_plan():
                 return (
                     "VERDICT: findings\n\n"
                     "The plan misses the rate-limit window.\n\n"
-                    "<findings>\n"
-                    "[plan-drift] no 429 window specified\n"
-                    "</findings>"
+                    "# Feedback\n"
+                    "- no 429 window specified — the plan never says how long "
+                    "the limiter window is, so the implement stage would guess"
                 )
             return "VERDICT: clean\n\nThe plan now specifies the 429 window."
         return mock.default_respond(text, sid)
@@ -1089,18 +1112,18 @@ def test_review_target_plan_findings_bounce_to_plan_with_the_updated_plan():
     assert "git diff" not in review_prompts[1]
 
 
-def test_review_target_plan_missing_artifact_is_injected_as_a_placeholder():
+def test_plan_review_missing_plan_is_injected_as_a_placeholder():
     """A plan stage that produced no content (whitespace-only — the client
     rejects a fully empty reply, so nothing lands in state): the review
-    prompt carries the placeholder (the template turns an empty artifact
-    into a finding)."""
+    prompt carries the placeholder (the template turns an empty plan into
+    a finding)."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
             "name": "review-plan-empty",
             "stages": [
                 {"id": "plan", "kind": "plan"},
-                {"id": "review", "kind": "review", "work": {"review_target": "plan"}},
+                {"id": "review", "kind": "review"},
                 {"id": "gate1", "kind": "gate"},
             ],
         }
@@ -1118,24 +1141,28 @@ def test_review_target_plan_missing_artifact_is_injected_as_a_placeholder():
     assert "(no plan produced — the plan stage returned nothing)" in review_prompt
 
 
-def test_review_target_test_reviews_the_test_report():
-    """work.review_target="test": the test stage's report is injected into
-    the reviewer's prompt (tagged <test_report>) — no diff instructions."""
+def test_review_after_test_injects_the_test_report_as_evidence():
+    """An implement review placed AFTER a test stage (the base flow:
+    implement -> test -> review) still reviews the DIFF — the reviewer is
+    told to run git diff itself — but the test report is injected into the
+    prompt (tagged <test_report>) as evidence: the reviewers judge test
+    quality and blind spots against it."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
-            "name": "review-test-target",
+            "name": "review-test-evidence",
             "stages": [
                 {"id": "plan", "kind": "plan"},
                 {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
                 {"id": "test", "kind": "test"},
-                {"id": "review", "kind": "review", "work": {"review_target": "test"}},
+                {"id": "review", "kind": "review"},
                 {"id": "gate2", "kind": "gate"},
             ],
         }
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "review-test-target-1"}}
+    cfg = {"configurable": {"thread_id": "review-test-evidence-1"}}
 
     test_report = (
         "VERDICT: pass\n\n"
@@ -1149,7 +1176,7 @@ def test_review_target_test_reviews_the_test_report():
         else mock.default_respond(text, sid)
     )
     result = graph.invoke(_initial(), cfg)  # plan -> gate1
-    result = graph.invoke(_approve(), cfg)  # gate1 -> test -> review -> gate2
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> test -> review -> gate2
 
     assert result["test_status"] == "pass"
     assert result["__interrupt__"][0].value["kind"] == "gate2"
@@ -1157,32 +1184,78 @@ def test_review_target_test_reviews_the_test_report():
     review_prompt = mock.prompts_for(result["sessions"]["review:0"])[0]
     assert "429s past the limit" in review_prompt  # the test report's content
     assert "<test_report>" in review_prompt and "</test_report>" in review_prompt
+    assert "git diff" in review_prompt  # the SUBJECT is still the diff
     assert "VERDICT: clean" in review_prompt  # the contract, unchanged
-    assert "git diff" not in review_prompt
+    review_events = [e for e in result["timeline"] if e["node"] == "review"]
+    assert review_events[-1]["delta"]["target"] == "diff"
 
 
-def test_review_artifact_prompt_template():
-    """REVIEW_ARTIFACT renders the artifact tagged, states the IDENTICAL
-    verdict contract (parse_review is target-agnostic), and carries no diff
-    instructions (there is no diff)."""
+def test_diff_review_without_a_test_stage_gets_no_evidence():
+    """No test stage before the review: the reviewer is told to run
+    git diff itself and NO <test_report> is injected (nothing to show)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "review-no-evidence",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "review", "kind": "review"},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "review-no-evidence-1"}}
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> review -> gate2
+
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    review_prompt = mock.prompts_for(result["sessions"]["review:0"])[0]
+    assert "git diff" in review_prompt
+    assert "<test_report>" not in review_prompt
+    review_events = [e for e in result["timeline"] if e["node"] == "review"]
+    assert review_events[-1]["delta"]["target"] == "diff"
+
+
+def test_review_prompt_templates():
+    """Both review templates render with the SAME output contract (ONE
+    shared constant composed into both — parse_review is kind-agnostic);
+    the diff template carries the git-diff instructions, the plan template
+    carries none (there is no diff)."""
     from plan_approve_build.nodes import prompts
 
-    text = prompts.render(
+    diff_text = prompts.render(
         None,
-        prompts.REVIEW_ARTIFACT,
+        prompts.REVIEW,
         issue="I",
-        artifact_label="test report",
-        artifact_tag="test_report",
-        artifact="- Booted the system; probes pass.",
+        plan="P",
+        branch="issue/x",
+        base="main",
+        test_evidence_section="",
         gate_feedback_section="",
     )
-    assert "- Booted the system; probes pass." in text
-    assert "<test_report>" in text and "</test_report>" in text
-    assert "test report" in text  # the label reaches the task section
-    assert "VERDICT: clean" in text and "VERDICT: findings" in text
-    assert "<findings>" in text and "[security|correctness|performance|style|plan-drift]" in text
-    assert "git diff" not in text
-    assert "READ-ONLY" in text  # the reviewer role line, as REVIEW's
+    assert "git diff main...HEAD" in diff_text
+    assert "issue/x" in diff_text
+    assert "READ-ONLY" in diff_text  # the reviewer role line
+
+    plan_text = prompts.render(
+        None,
+        prompts.PLAN_REVIEW,
+        issue="I",
+        plan="P",
+        gate_feedback_section="",
+    )
+    assert "git diff" not in plan_text
+    assert "<plan>" in plan_text and "\nP\n</plan>" in plan_text
+    assert "READ-ONLY" in plan_text
+
+    # The contract is ONE constant composed into both templates.
+    assert diff_text.endswith(prompts._REVIEW_CONTRACT)
+    assert plan_text.endswith(prompts._REVIEW_CONTRACT)
+    assert "# Feedback" in diff_text and "# Feedback" in plan_text
+    assert "<findings>" not in diff_text and "<findings>" not in plan_text
 
 
 TEST_FAIL_RESPONSE = (
@@ -1191,17 +1264,17 @@ TEST_FAIL_RESPONSE = (
     "Boot ok — the health endpoint responds.\n\n"
     "## Conclusion\n"
     "The changed endpoint is broken.\n\n"
-    "<failed_checks>\n"
-    "[api] POST /api/build returned 500 (exit 1) — expected 200\n"
-    "</failed_checks>"
+    "# Feedback\n"
+    "- POST /api/build returned 500 (exit 1) — expected 200"
 )
 
 
 def test_test_failure_bounces_to_implement_then_caps():
     """A failed test bounces to implement with the failed checks (error codes
     included) as feedback; at the round cap it escalates (test_failed) — the
-    same loop shape as CI red / review findings. Each retry round passes
-    gate2 on the way back (the bounce goes straight to implement)."""
+    same loop shape as CI red / review findings. In the base flow NO gate
+    sits between implement and test (test runs BEFORE review), so the whole
+    fail-bounce-fix chain runs inside ONE approve."""
     graph, cfg, mock, gh = _full_graph("test-loop")
     mock.respond = lambda text, sid: (
         TEST_FAIL_RESPONSE
@@ -1210,9 +1283,9 @@ def test_test_failure_bounces_to_implement_then_caps():
     )
 
     result = graph.invoke(_initial(), cfg)  # plan -> gate1
-    for _ in range(3):  # gate2 -> test(fail -> bounce) -> implement -> verify -> review -> gate2
-        result = graph.invoke(_approve(), cfg)
-    # The 4th round caps: test fails again with implement at max_rounds.
+    # ONE approve: implement -> verify -> test(fail -> bounce) -> implement ->
+    # verify -> test(fail -> bounce) -> implement -> verify -> test(fail ->
+    # CAP: implement at max_rounds) -> escalation.
     result = graph.invoke(_approve(), cfg)
 
     intr = result["__interrupt__"][0].value
@@ -1240,8 +1313,11 @@ def test_test_failure_bounces_to_implement_then_caps():
 
 
 def test_test_failure_bounces_once_then_passes():
-    """Fail -> bounce -> implement fixes -> the re-test passes: gate3 sees
-    the passing report and the failed-check list clears."""
+    """Fail -> bounce -> implement fixes -> the re-test passes -> review ->
+    gate2: the failure rides the feedback into the implement session, the
+    retry test prompt carries the previous failed check, and by the gate the
+    report is passing (the whole chain runs inside ONE approve — no gate sits
+    between implement and test)."""
     graph, cfg, mock, gh = _full_graph("test-once")
     rounds = {"n": 0}
 
@@ -1254,22 +1330,21 @@ def test_test_failure_bounces_once_then_passes():
 
     mock.respond = respond
     result = graph.invoke(_initial(), cfg)  # plan -> gate1
-    result = graph.invoke(_approve(), cfg)  # -> implement -> verify -> review -> gate2
-    result = graph.invoke(_approve(), cfg)  # -> test(fail) -> bounce -> implement -> ... -> gate2
+    # implement -> verify -> test(fail) -> bounce -> implement -> verify ->
+    # test(pass) -> review -> gate2 — all inside ONE approve.
+    result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["attempts"]["implement"] == 2
-    # The failure is parked for the panels while the fix round runs.
-    assert result["test_status"] == "fail"
-    assert result["test_findings"] == [
-        "[api] POST /api/build returned 500 (exit 1) — expected 200"
-    ]
-
-    result = graph.invoke(_approve(), cfg)  # -> test(pass) -> gate3
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["attempts"]["test"] == 2
+    # The failure cleared once the re-test passed.
     assert result["test_status"] == "pass"
     assert result["test_findings"] == []
     assert result["feedback"] is None
-    # The retry was a CONTINUE continuation carrying the previous failed check.
+    # The implement retry carried the failed check as feedback.
+    implement_prompts = mock.prompts_for(result["sessions"]["implement"])
+    assert len(implement_prompts) == 2
+    assert "POST /api/build returned 500" in implement_prompts[1]
+    # The test retry was a CONTINUE continuation carrying the previous failed check.
     test_prompts = mock.prompts_for(result["sessions"]["test"])
     assert len(test_prompts) == 2
     assert "TESTING stage" not in test_prompts[1]
@@ -1282,9 +1357,10 @@ def test_test_prompt_carries_the_ci_evidence_from_state():
     display-only evidence, plus the diff base and the verdict contract."""
     graph, cfg, mock, gh = _full_graph("ci-evidence")
     graph.invoke(_initial(), cfg)  # plan -> gate1
-    graph.invoke(_approve(), cfg)  # implement -> verify(make test, exit 0) -> review -> gate2
-    result = graph.invoke(_approve(), cfg)  # test -> gate3
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    result = graph.invoke(
+        _approve(), cfg
+    )  # implement -> verify(make test, exit 0) -> test -> review -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["verify_exit"] == 0  # the verify node recorded its real exit
     prompt = mock.prompts_for(result["sessions"]["test"])[0]
     assert "<ci_evidence>" in prompt
@@ -1368,18 +1444,18 @@ def test_merge_conflict_loops_pr_session_then_caps():
     gh.merge_state_script = lambda n, i: "dirty"
 
     result = graph.invoke(_initial(), cfg)
-    for _ in range(3):  # gate1..gate3
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3 (release)
         result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
 
-    # merge -> dirty -> pr resolves -> BACK TO gate4 (re-approve, NOT auto-
+    # merge -> dirty -> pr resolves -> BACK TO gate3 (re-approve, NOT auto-
     # merged). Each resolution re-pauses at the release gate.
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 2  # create + 1 resolution
 
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 3  # create + 2 resolutions
 
     # The next merge hits the round cap -> escalate (no further pr round).
@@ -1401,25 +1477,25 @@ def test_merge_conflict_loops_pr_session_then_caps():
     # Continue retries the conflict resolution with a FRESH bounce budget:
     # attempts reset, the pr node re-runs, and it lands back at the gate.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 1  # budget reset, one resolution so far
     prompts = mock.prompts_for(pr_session)
     assert "merge conflicts" in prompts[3]
 
 
 def test_merge_conflict_recovery_after_resolution():
-    """First merge check dirty (conflict -> pr resolves -> BACK TO gate4 for
+    """First merge check dirty (conflict -> pr resolves -> BACK TO gate3 for
     re-approval), then clean: merging at the gate succeeds and the pipeline is
     done — the resolution is never auto-merged."""
     graph, cfg, mock, gh = _full_graph("conflict-ok")
     gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
 
     result = graph.invoke(_initial(), cfg)
-    for _ in range(3):
+    for _ in range(2):
         result = graph.invoke(_approve(), cfg)
-    # merge -> dirty -> pr resolves -> re-paused at gate4 (NOT auto-merged).
+    # merge -> dirty -> pr resolves -> re-paused at gate3 (NOT auto-merged).
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate4"
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 2  # create + 1 resolution
     # Merge again at the gate: now clean -> merged -> done.
     result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
@@ -1594,6 +1670,7 @@ def test_review_prompt_has_the_agent_run_the_diff_itself():
         plan="P",
         branch="issue/x",
         base="main",
+        test_evidence_section="",
         gate_feedback_section="",
     )
     assert "git diff main...HEAD" in text
@@ -1628,10 +1705,11 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     """The TEST prompt's mission: prove what only a RUNNING system can prove
     (CI's blind spot) while staying free to explore — start from the diff,
     not bound by it; run the ENTIRE inherited live suite; commit every test
-    worth keeping (PAB pushes); route coverage gaps ([ci-gap] on changed
-    surfaces bounce, advisory gaps elsewhere never fail). The machine-read
-    contract is the verdict line + the <failed_checks> block — the report
-    around it is free-form markdown (no per-line format rules)."""
+    worth keeping (PAB pushes); route coverage gaps (a gap on a CHANGED
+    surface fails the verdict, advisory gaps elsewhere never fail). The
+    machine-read contract is the verdict line + the # Feedback section — the
+    SAME shape the review contracts have — and the report around it is
+    free-form markdown (no taxonomy, no per-line format rules)."""
     from plan_approve_build.nodes import prompts
 
     text = prompts.render(
@@ -1648,11 +1726,15 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     assert "coverage auditor" in text and "test author" in text  # the roles
     assert "not bound by it" in text  # exploration is a mandate, not a menu
     assert "ENTIRE inherited suite" in text  # no filtered subsets
-    assert "[ci-gap]" in text  # coverage findings bounce to implement
+    assert "coverage gap on" in text and "CHANGED surface" in text  # the failing tier
     assert "## CI gaps" in text  # the advisory tier
-    assert "<failed_checks>" in text  # the block contract
+    assert "# Feedback" in text  # the section contract, as review's
+    assert "VERDICT: pass" in text and "VERDICT: fail" in text
     assert "do NOT push" in text  # the pipeline pushes the agent's commits
-    assert "[api|frontend|db|logs|boot|ci-gap|other]" in text
+    # No taxonomy, no block contract: the old tag vocabulary is gone.
+    assert "[ci-gap]" not in text
+    assert "<failed_checks>" not in text
+    assert "[api|frontend|db|logs|boot|ci-gap|other]" not in text
     # No brittle line conventions left: the report must NOT constrain bullets.
     assert 'NEVER "- "' not in text
     # The <ci_evidence> TAG only appears via the injected section — the prose
@@ -3091,7 +3173,7 @@ def test_branch_cleanup_failure_is_best_effort():
 
 
 # --------------------------------------------------------------------------
-# parse_review: verdict + findings + the summary prose (panel display)
+# parse_review: verdict + # Feedback items + the summary prose (panel display)
 # --------------------------------------------------------------------------
 
 
@@ -3107,7 +3189,7 @@ def test_parse_review_clean_with_summary():
 
 
 def test_parse_review_clean_without_summary():
-    """Old contract-shaped answers (verdict only) still parse — empty summary."""
+    """Verdict-only answers still parse — empty summary."""
     from plan_approve_build.nodes.agents import parse_review
 
     verdict, findings, summary = parse_review("VERDICT: clean")
@@ -3121,16 +3203,14 @@ def test_parse_review_findings_with_summary():
 
     verdict, findings, summary = parse_review(
         "VERDICT: findings\n\n"
-        "The change is close, but the limiter has an off-by-one error.\n"
-        "- [correctness] off-by-one in the limiter\n"
-        "- [security] unvalidated input"
+        "The change is close, but the limiter has an off-by-one error.\n\n"
+        "# Feedback\n"
+        "- off-by-one in the limiter\n"
+        "- unvalidated input"
     )
     assert verdict == "findings"
-    assert findings == [
-        "- [correctness] off-by-one in the limiter",
-        "- [security] unvalidated input",
-    ]
-    # The summary is the prose, WITHOUT the findings lines.
+    assert findings == ["off-by-one in the limiter", "unvalidated input"]
+    # The summary is the prose, WITHOUT the feedback section.
     assert summary == "The change is close, but the limiter has an off-by-one error."
 
 
@@ -3138,10 +3218,10 @@ def test_parse_review_findings_without_summary():
     from plan_approve_build.nodes.agents import parse_review
 
     verdict, findings, summary = parse_review(
-        "VERDICT: findings\n- [style] naming nit"
+        "VERDICT: findings\n\n# Feedback\n- naming nit"
     )
     assert verdict == "findings"
-    assert findings == ["- [style] naming nit"]
+    assert findings == ["naming nit"]
     assert summary == ""
 
 
@@ -3156,12 +3236,11 @@ def test_parse_review_missing_verdict_is_findings():
     assert summary == ""
 
 
-def test_parse_review_structured_summary_sections():
-    """An OLD-contract answer (## Reviewed / ## Conclusion sections + tagged
-    `- ` findings lines — what a user prompt override may still produce)
-    parses via the legacy fallback: the markdown sections stay in the summary
-    (the panel renders them as readable sections), the `- ` lines become the
-    findings list."""
+def test_parse_review_legacy_answers_degrade_to_a_snippet():
+    """OLD-contract answers (tagged ``- `` lines, no ``# Feedback`` section —
+    what a user prompt override may still produce) hit the safe side: the
+    whole answer becomes ONE snippet item — the loop still bounces, and the
+    raw text still reaches the implement stage."""
     from plan_approve_build.nodes.agents import parse_review
 
     verdict, findings, summary = parse_review(
@@ -3170,19 +3249,13 @@ def test_parse_review_structured_summary_sections():
         "The limiter change end to end — the diff and the touched files.\n\n"
         "## Conclusion\n"
         "The change is close, but the limiter has an off-by-one error.\n"
-        "- [correctness] off-by-one in the limiter\n"
-        "- [security] unvalidated input"
+        "- [correctness] off-by-one in the limiter"
     )
     assert verdict == "findings"
-    assert findings == [
-        "- [correctness] off-by-one in the limiter",
-        "- [security] unvalidated input",
-    ]
-    # The summary keeps both markdown sections, WITHOUT the findings lines.
-    assert "## Reviewed" in summary
-    assert "## Conclusion" in summary
-    assert "[correctness]" not in summary
-    assert "[security]" not in summary
+    assert len(findings) == 1
+    assert findings[0].startswith("VERDICT: findings")
+    assert "[correctness] off-by-one" in findings[0]
+    assert summary == ""
 
 
 # --------------------------------------------------------------------------
@@ -3214,18 +3287,19 @@ def test_parse_test_fail_with_findings_and_summary():
         "## Checked\n"
         "Boot ok — the health endpoint responds.\n\n"
         "## Conclusion\n"
-        "The changed endpoint is broken.\n"
-        "- [api] POST /api/build returned 500 (exit 1) — expected 200\n"
-        "- [frontend] the checkout flow shows an error toast"
+        "The changed endpoint is broken.\n\n"
+        "# Feedback\n"
+        "- POST /api/build returned 500 (exit 1) — expected 200\n"
+        "- the checkout flow shows an error toast"
     )
     assert verdict == "fail"
     assert findings == [
-        "- [api] POST /api/build returned 500 (exit 1) — expected 200",
-        "- [frontend] the checkout flow shows an error toast",
+        "POST /api/build returned 500 (exit 1) — expected 200",
+        "the checkout flow shows an error toast",
     ]
-    # The summary keeps the prose sections, WITHOUT the failed-check lines.
+    # The summary keeps the prose sections, WITHOUT the feedback section.
     assert "## Conclusion" in summary
-    assert "[api]" not in summary
+    assert "POST /api/build" not in summary
 
 
 def test_parse_test_missing_verdict_is_fail():
@@ -3239,11 +3313,12 @@ def test_parse_test_missing_verdict_is_fail():
     assert summary == ""
 
 
-def test_parse_review_findings_block():
-    """The block contract: findings inside <findings> are the items (no
-    `- ` prefix needed); the report around them — prose bullets INCLUDED —
-    stays summary. (The old `- ` convention turned every stray markdown
-    bullet into a finding and bounced the loop.)"""
+def test_parse_review_feedback_section():
+    """The section contract: bullets under ``# Feedback`` are the items; the
+    report around them — prose bullets INCLUDED — stays summary. The header
+    GATES the machine-read region (the old ``- ``-line convention's failure
+    mode: every stray markdown bullet became a finding and bounced the
+    loop)."""
     from plan_approve_build.nodes.agents import parse_review
 
     verdict, findings, summary = parse_review(
@@ -3251,37 +3326,57 @@ def test_parse_review_findings_block():
         "## Reviewed\n"
         "- The limiter change, end to end.\n"
         "- The touched files.\n\n"
-        "<findings>\n"
-        "[correctness] off-by-one in the limiter\n"
-        "[security] unvalidated input\n"
-        "</findings>"
+        "# Feedback\n"
+        "- off-by-one in the limiter\n"
+        "- unvalidated input"
     )
     assert verdict == "findings"
-    assert findings == [
-        "[correctness] off-by-one in the limiter",
-        "[security] unvalidated input",
-    ]
+    assert findings == ["off-by-one in the limiter", "unvalidated input"]
     assert "## Reviewed" in summary
     assert "- The limiter change, end to end." in summary
     assert "off-by-one in the limiter" not in summary
-    assert "<findings>" not in summary
+    assert "# Feedback" not in summary
 
 
-def test_parse_review_block_strips_bullet_habit():
-    """A `- ` habit INSIDE the block degrades cosmetically: the prefix is
-    stripped, the item still lands."""
+def test_parse_review_feedback_multiline_items():
+    """An item may span lines: a non-bullet line folds into the item above
+    it (the explanation carries the detail). Plain text before any bullet
+    becomes an item of its own — nothing inside the section is dropped."""
     from plan_approve_build.nodes.agents import parse_review
 
     verdict, findings, _ = parse_review(
-        "VERDICT: findings\n<findings>\n- [style] naming nit\n</findings>"
+        "VERDICT: findings\n\n# Feedback\n"
+        "- off-by-one in the limiter\n"
+        "  The window check uses > instead of >=, so the last request of each\n"
+        "  window slips through.\n"
     )
     assert verdict == "findings"
-    assert findings == ["[style] naming nit"]
+    assert findings == [
+        "off-by-one in the limiter The window check uses > instead of >=, "
+        "so the last request of each window slips through."
+    ]
 
 
-def test_parse_test_fail_block_ignores_prose_bullets():
-    """Only the block's lines are failed checks — `- ` bullets in a FAIL
-    report's prose stay prose."""
+def test_parse_review_feedback_section_ends_at_the_next_header():
+    """The section runs to the NEXT header: whatever follows it is report
+    prose, not feedback."""
+    from plan_approve_build.nodes.agents import parse_review
+
+    verdict, findings, summary = parse_review(
+        "VERDICT: findings\n\n# Feedback\n- item one\n\n"
+        "## Conclusion\n"
+        "Everything else is fine."
+    )
+    assert verdict == "findings"
+    assert findings == ["item one"]
+    assert "## Conclusion" in summary
+    assert "item one" not in summary
+
+
+def test_parse_test_feedback_section_ignores_prose_bullets():
+    """Only the section's bullets are failed checks — `- ` bullets in a FAIL
+    report's prose stay prose (the header GATES the machine-read region, the
+    same contract shape review's has)."""
     from plan_approve_build.nodes.agents import parse_test
 
     verdict, findings, summary = parse_test(
@@ -3289,26 +3384,35 @@ def test_parse_test_fail_block_ignores_prose_bullets():
         "## Checked\n"
         "- Boot ok — the health endpoint responds.\n"
         "- Inherited suite: 12 passed.\n\n"
+        "# Feedback\n"
+        "- POST /api/build returned 500 (exit 1) — expected 200"
+    )
+    assert verdict == "fail"
+    assert findings == ["POST /api/build returned 500 (exit 1) — expected 200"]
+    assert "- Boot ok" in summary
+    assert "# Feedback" not in summary
+
+
+def test_parse_test_legacy_answers_degrade_to_a_snippet():
+    """OLD-contract answers (a ``<failed_checks>`` block or bare ``- `` lines,
+    no ``# Feedback`` section — what a user prompt override may still
+    produce) hit the safe side: the whole answer becomes ONE snippet item —
+    the loop still bounces, and the raw text still reaches the implement
+    stage."""
+    from plan_approve_build.nodes.agents import parse_test
+
+    verdict, findings, summary = parse_test(
+        "VERDICT: fail\n\n"
+        "The endpoint is broken.\n\n"
         "<failed_checks>\n"
         "[api] POST /api/build returned 500 (exit 1) — expected 200\n"
         "</failed_checks>"
     )
     assert verdict == "fail"
-    assert findings == ["[api] POST /api/build returned 500 (exit 1) — expected 200"]
-    assert "- Boot ok" in summary
-    assert "<failed_checks>" not in summary
-
-
-def test_parse_test_fail_without_block_falls_back_to_legacy_lines():
-    """Legacy `- ` reports (old contract-shaped answers, user prompt
-    overrides) still parse — items keep their prefix, as before."""
-    from plan_approve_build.nodes.agents import parse_test
-
-    verdict, findings, _ = parse_test(
-        "VERDICT: fail\n\nThe endpoint is broken.\n- [api] POST /api/build 500"
-    )
-    assert verdict == "fail"
-    assert findings == ["- [api] POST /api/build 500"]
+    assert len(findings) == 1
+    assert findings[0].startswith("VERDICT: fail")
+    assert "[api] POST /api/build returned 500" in findings[0]
+    assert summary == ""
 
 
 def test_parse_test_fail_without_items_is_safe():
