@@ -1,8 +1,8 @@
-# Dashboard service — merged automatically by plain `docker compose up`
-# (compose reads docker-compose.override.yml next to the generated
-# docker-compose.yml). NOTE: `aegra up` passes -f explicitly and does NOT
-# merge overrides — for the full stack use `docker compose up -d --build`
-# from the repo root.
+# Dashboard + queue-worker services — merged automatically by plain
+# `docker compose up` (compose reads docker-compose.override.yml next to
+# the generated docker-compose.yml). NOTE: `aegra up` passes -f explicitly
+# and does NOT merge overrides — for the full stack use
+# `docker compose up -d --build` from the repo root.
 services:
   dashboard:
     build:
@@ -16,5 +16,22 @@ services:
       - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-change-me}
       # Compose-internal address of the Aegra API container.
       - AEGRA_URL=http://plan_approve_build:2026
+    depends_on:
+      - plan_approve_build
+
+  # Queue worker — the FIFO dispatcher that starts queued issues (the
+  # dashboard's Start button enqueues; this service dequeues). Stateless:
+  # everything is re-derived from the store + Aegra each tick.
+  queue_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: plan_approve_build-queue-worker
+    restart: unless-stopped
+    command: ["python", "-m", "plan_approve_build.queue_worker"]
+    environment:
+      - AEGRA_URL=http://plan_approve_build:2026
+      - QUEUE_POLL_INTERVAL=${QUEUE_POLL_INTERVAL:-5}
+      - QUEUE_USER_ID=${QUEUE_USER_ID:-anonymous}
     depends_on:
       - plan_approve_build

@@ -125,10 +125,18 @@ class PipelineState(TypedDict, total=False):
     # ``draft``: the issue was submitted but NOT started — no run was
     # created, so no stage ran and no branch/worktree exists. The
     # dashboard's new-issue flow writes this status directly; the thread
-    # page's Start button creates the first run (plain input, which restarts
-    # from the first stage) and the pipeline proceeds as usual.
+    # page's Start button enqueues the issue (status -> ``queued``), and
+    # the queue dispatcher creates the first run (plain input, which
+    # restarts from the first stage) when a slot frees — the pipeline
+    # proceeds as usual.
+    # ``queued``: Start was pressed — the issue awaits a dispatcher slot
+    # in the FIFO queue (``pipeline/queue``); no run exists yet, so no
+    # stage has run and no branch/worktree exists. The graph never
+    # branches on it: by the time a run starts, the status is
+    # ``planning`` (the run's input).
     status: Literal[
         "draft",
+        "queued",
         "planning",
         "running",
         "awaiting_gate",

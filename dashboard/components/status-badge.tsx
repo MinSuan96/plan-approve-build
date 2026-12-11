@@ -12,6 +12,7 @@ const STATUS_META: Record<
   { icon: (p: { size?: number }) => React.ReactElement; style: string; label: string }
 > = {
   draft: { icon: IconClock, style: "bg-muted text-muted-foreground", label: "draft" },
+  queued: { icon: IconClock, style: "bg-accent/15 text-accent", label: "queued" },
   planning: { icon: IconClock, style: "bg-muted text-muted-foreground", label: "planning" },
   running: { icon: IconClock, style: "bg-muted text-muted-foreground", label: "running" },
   awaiting_gate: {
@@ -42,6 +43,7 @@ const UNKNOWN = {
 /** Status filter options for the issues list (labels match the badges). */
 export const STATUS_FILTER_OPTIONS: { value: string; label: string }[] = [
   { value: "draft", label: "draft" },
+  { value: "queued", label: "queued" },
   { value: "planning", label: "planning" },
   { value: "running", label: "running" },
   { value: "awaiting_gate", label: "waiting" },

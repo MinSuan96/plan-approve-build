@@ -17,6 +17,10 @@ const SERVERS_NS = ["pipeline", "servers"]; // key: role -> ServerInfo
 const GITHUB_NS = ["pipeline", "github"]; // key "config" -> {owner, repo, token}
 const META_NS = ["pipeline", "meta"]; // key "default_model" -> "provider/model-id"
 const REPO_COMMANDS_NS = ["pipeline", "repo_commands"]; // key: repo name -> {verify, test, deploy}
+// The FIFO issue queue (keyed by thread id) — read here only for the
+// "queued right now" count; the concurrency limit lives in
+// pipeline/meta -> queue_concurrency.
+const QUEUE_NS = ["pipeline", "queue"];
 
 type Role = "dev" | "test" | "production";
 
@@ -92,20 +96,28 @@ function TextInput({
   placeholder,
   id,
   mono = false,
+  type = "text",
+  min,
+  max,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   id: string;
   mono?: boolean;
+  type?: "text" | "number";
+  min?: number;
+  max?: number;
 }) {
   return (
     <input
       id={id}
-      type="text"
+      type={type}
       value={value}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
+      min={min}
+      max={max}
       autoComplete="off"
       spellCheck={false}
       className={`w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-sm focus:border-accent focus:outline-none ${
@@ -205,13 +217,19 @@ export default function SettingsPage() {
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
 
+  // Queue: the concurrency limit (pipeline/meta -> queue_concurrency,
+  // default 1) + how many issues are waiting right now (the queue's items).
+  const [concurrency, setConcurrency] = useState("1");
+  const [queuedCount, setQueuedCount] = useState<number | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const [serverItems, ghItems, metaItems, repoCmdItems] = await Promise.all([
+      const [serverItems, ghItems, metaItems, repoCmdItems, queueItems] = await Promise.all([
         storeSearch(SERVERS_NS, 10),
         storeSearch(GITHUB_NS, 5),
         storeSearch(META_NS, 50),
         storeSearch(REPO_COMMANDS_NS, 100),
+        storeSearch(QUEUE_NS, 500),
       ]);
       const nextServers: Record<Role, ServerForm> = {
         dev: EMPTY_SERVER,
@@ -293,6 +311,17 @@ export default function SettingsPage() {
         };
       }
       setRepoCommands(nextRepoCommands);
+
+      // Queue: the saved concurrency (missing/malformed -> 1, the worker's
+      // own default) + the current waiting count.
+      const concItem = metaItems.find((i) => i.key === "queue_concurrency");
+      const cv = (concItem?.value ?? {}) as { concurrency?: unknown };
+      setConcurrency(
+        typeof cv.concurrency === "number" && cv.concurrency >= 1
+          ? String(Math.floor(cv.concurrency))
+          : "1",
+      );
+      setQueuedCount(queueItems.length);
     } catch (e) {
       toast({
         variant: "error",
@@ -562,6 +591,30 @@ export default function SettingsPage() {
         variant: "success",
         title: "Model picker saved",
         description: `${modelSelection.length} model(s) will show up on the gate and escalation cards and in the default model picker.`,
+      });
+    } catch (e) {
+      toast({ variant: "error", title: "Save failed", description: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // -- queue ---------------------------------------------------------------------
+
+  /** Save the queue concurrency (pipeline/meta -> queue_concurrency). The
+   * worker re-reads it every tick: raising it starts more queued issues on
+   * the next tick; lowering it below the active count just pauses starts. */
+  async function saveQueue() {
+    setBusy(true);
+    try {
+      const parsed = Math.round(Number(concurrency));
+      const n = Number.isFinite(parsed) ? Math.min(20, Math.max(1, parsed)) : 1;
+      await storePut(META_NS, "queue_concurrency", { concurrency: n });
+      setConcurrency(String(n));
+      toast({
+        variant: "success",
+        title: "Queue saved",
+        description: `${n} issue${n === 1 ? "" : "s"} run concurrently.`,
       });
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
@@ -1094,6 +1147,66 @@ export default function SettingsPage() {
             <span className="text-xs text-muted-foreground">
               {modelSelection.length} selected
             </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Section: the issue queue — FIFO dispatch + concurrency */}
+      <section aria-labelledby="queue-heading" className="space-y-3">
+        <h2
+          id="queue-heading"
+          className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
+        >
+          <IconInfo size={13} />
+          Queue
+        </h2>
+        <p className="text-sm text-muted-foreground">
+          Pressing <strong>Start</strong> on an issue queues it (first in,
+          first out — ordered by when Start was pressed); the queue worker
+          starts queued issues as slots free. An issue holds a slot from its
+          first run until it&apos;s <strong>done</strong> or{" "}
+          <strong>cancelled</strong> — issues waiting at a gate or an
+          escalation hold theirs too. Drafts and queued issues hold nothing.{" "}
+          <strong>Start now</strong> on a queued issue bypasses the queue.
+        </p>
+        <div className="rounded-lg border border-border bg-card p-4">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field
+              label="Concurrent issues"
+              htmlFor="queue-concurrency"
+              hint="How many issues run at once (1–20). 1 = strictly serial: one issue fully processed before the next starts."
+            >
+              <TextInput
+                id="queue-concurrency"
+                type="number"
+                min={1}
+                max={20}
+                value={concurrency}
+                onChange={setConcurrency}
+                placeholder="1"
+                mono
+              />
+            </Field>
+            <div className="flex flex-col justify-end gap-1">
+              <span className="text-xs font-medium text-muted-foreground">
+                Queued right now
+              </span>
+              <span className="text-sm" role="status">
+                {queuedCount === null
+                  ? "…"
+                  : `${queuedCount} issue${queuedCount === 1 ? "" : "s"} waiting`}
+              </span>
+            </div>
+          </div>
+          <div className="mt-3">
+            <button
+              type="button"
+              onClick={() => void saveQueue()}
+              disabled={busy}
+              className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
+            >
+              Save queue
+            </button>
           </div>
         </div>
       </section>
