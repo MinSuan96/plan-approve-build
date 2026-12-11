@@ -1,0 +1,356 @@
+"""Queue worker — the FIFO dispatcher that starts queued issues.
+
+Pressing Start on a thread page does NOT run the pipeline directly: it
+flips the thread's status ``draft -> queued`` and drops one store item
+(``pipeline/queue/<thread_id>`` -> ``{"enqueued_at": <ISO-8601>}``). This
+worker polls Aegra and starts the oldest queued issue whenever a
+concurrency slot is free — the same run the Start button used to create
+(``POST /threads/<id>/runs`` with ``assistant_id: "pipeline"`` and
+``input: {"status": "planning"}``).
+
+Queue contract:
+
+- **FIFO by start time**: ``enqueued_at`` is literally the moment Start
+  was pressed; items sort by it (tie-break: thread id).
+- **Slots**: an issue holds one from its first run until a terminal
+  status (``done`` / ``cancelled``) — ``awaiting_gate`` and ``escalated``
+  hold theirs too. ``queued`` / ``draft`` issues hold nothing; ``error``
+  threads don't either (their run is dead — the queue keeps moving, and a
+  crashed issue is restartable by hand).
+- **Concurrency** is read from the store every tick
+  (``pipeline/meta`` key ``queue_concurrency`` -> ``{"concurrency": n}``;
+  missing/malformed -> 1; clamped to >= 1), so raising it starts more on
+  the next tick and lowering it just pauses starts.
+- **Stateless**: everything is re-derived from the store + Aegra each
+  tick — a restart mid-queue drains in start order, and an issue is never
+  started twice (the pre-start state check + Aegra's per-thread run mutex
+  — 409 on concurrent run creation — make a raced start a prune, not a
+  failure).
+
+Store namespaces are fully user-scoped here (``("users", <user_id>, …)``):
+the HTTP API auto-scoping the dashboard relies on doesn't apply to direct
+calls — the same prefix ``graph.py:user_scoped`` applies for factory
+reads/writes.
+
+Run it (compose service or locally)::
+
+    uv run python -m plan_approve_build.queue_worker
+
+Env: ``AEGRA_URL`` (default ``http://localhost:2026``),
+``QUEUE_POLL_INTERVAL`` seconds (default 5), ``QUEUE_USER_ID`` (default
+``anonymous`` — Aegra's no-auth mode shares that user).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from typing import Any
+
+import httpx
+
+from plan_approve_build.graph import DEFAULT_USER, user_scoped
+
+ASSISTANT = "pipeline"
+
+# Relative namespaces (user-scoped via ``user_scoped``): the queue itself
+# (one item per queued thread) + the settings item that carries the
+# concurrency limit.
+QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> {"enqueued_at": iso}
+META_NS = ("pipeline", "meta")  # key "queue_concurrency" -> {"concurrency": n}
+CONCURRENCY_KEY = "queue_concurrency"
+
+# Pipeline statuses that HOLD a slot — an issue in progress, gate pauses
+# and escalations included. A slot frees only at done/cancelled (the
+# thread leaves the busy/interrupted candidate sets entirely); ``error``
+# threads never hold one (their run is dead).
+ACTIVE_STATUSES = frozenset({"planning", "running", "awaiting_gate", "escalated"})
+
+# Aegra's search cap (one page is enough for live candidates) and the cap
+# on how many candidate thread states one tick fetches for the slot count:
+# candidates beyond it are counted as active WITHOUT fetching —
+# conservative, under- rather than over-starting.
+SEARCH_LIMIT = 1000
+MAX_ACTIVE_FETCH = 100
+
+# Poison-pill guard: after this many consecutive run-creation failures the
+# item is dequeued and the thread demoted to ``draft`` — the thread page's
+# Start button becomes the manual retry (pressing it re-enqueues).
+MAX_ATTEMPTS = 3
+
+log = logging.getLogger("plan_approve_build.queue_worker")
+
+
+class QueueWorker:
+    """One ``tick()`` = one dispatch pass. Stateless by design: every call
+    re-derives the queue, the limit, and the slot count from Aegra, so a
+    crash/restart mid-queue is safe (and tests drive ``tick()`` directly).
+    """
+
+    def __init__(self, client: httpx.AsyncClient, user_id: str = DEFAULT_USER):
+        self.client = client
+        self.queue_ns = list(user_scoped(user_id, QUEUE_NS))
+        self.meta_ns = list(user_scoped(user_id, META_NS))
+
+    # -- the dispatch pass ----------------------------------------------------
+
+    async def tick(self) -> None:
+        items = await self._queue_items()
+        if not items:
+            return
+        concurrency = await self._concurrency()
+        active = await self._count_active()
+        slots = concurrency - active
+        # FIFO by start time (the moment Start was pressed), tie-break id.
+        ordered = sorted(
+            items,
+            key=lambda i: (
+                str((i.get("value") or {}).get("enqueued_at") or ""),
+                str(i.get("key") or ""),
+            ),
+        )
+        for position, item in enumerate(ordered, start=1):
+            if slots <= 0:
+                break
+            slots -= await self._dispatch(item, position, active, concurrency)
+
+    async def _dispatch(
+        self, item: dict, position: int, active: int, concurrency: int
+    ) -> int:
+        """Try to start one queued item. Returns 1 when a slot was consumed
+        (the run started), 0 otherwise (prune / conflict / failure)."""
+        thread_id = str(item.get("key") or "")
+        if not thread_id:
+            return 0
+        state = await self._thread_state(thread_id)
+        if state is None:
+            # Thread deleted while queued — prune the stale entry.
+            await self._delete_item(item)
+            log.info("pruned queue item %s — thread no longer exists", thread_id)
+            return 0
+        status = (state.get("values") or {}).get("status")
+        if status != "queued":
+            # Started by hand ("Start now"), already running, or otherwise
+            # no longer queued — prune; the dispatcher never double-starts.
+            await self._delete_item(item)
+            log.info("pruned queue item %s — status is %r, not queued", thread_id, status)
+            return 0
+        outcome = await self._create_run(thread_id)
+        if outcome == "started":
+            await self._delete_item(item)
+            log.info(
+                "dispatched %s (queue position %d; %d active of %d allowed)",
+                thread_id,
+                position,
+                active + 1,
+                concurrency,
+            )
+            return 1
+        if outcome == "conflict":
+            # The thread is already busy — something else started it (the
+            # double-tick race, or a manual start whose delete was lost).
+            # A prune, never a failure.
+            await self._delete_item(item)
+            log.info("pruned queue item %s — thread already busy (409)", thread_id)
+            return 0
+        await self._record_failure(item, thread_id, outcome)
+        return 0
+
+    async def _record_failure(self, item: dict, thread_id: str, outcome: str) -> None:
+        """Bump the item's attempt counter; past the cap, dequeue + demote
+        to draft (loud log — the queue never wedges on one bad issue)."""
+        value = dict(item.get("value") or {})
+        attempts = int(value.get("attempts") or 0) + 1
+        value["attempts"] = attempts
+        value["last_error"] = outcome
+        if attempts < MAX_ATTEMPTS:
+            try:
+                await self._put_item(self.queue_ns, thread_id, value)
+            except Exception:  # noqa: BLE001 — best effort; next tick retries
+                log.exception("failed to record queue attempt %d for %s", attempts, thread_id)
+            log.warning(
+                "run creation for %s failed (%s) — attempt %d/%d, will retry",
+                thread_id,
+                outcome,
+                attempts,
+                MAX_ATTEMPTS,
+            )
+            return
+        await self._delete_item(item)
+        # Best-effort demote: the thread page's Start button (draft state)
+        # becomes the manual retry.
+        try:
+            r = await self.client.post(
+                f"/threads/{thread_id}/state", json={"values": {"status": "draft"}}
+            )
+            r.raise_for_status()
+        except Exception:  # noqa: BLE001 — the dequeue above is what matters
+            log.exception("failed to demote %s to draft after %d attempts", thread_id, attempts)
+        log.error(
+            "run creation for %s failed %d times (%s) — dequeued and demoted "
+            "to draft; press Start on its page to retry",
+            thread_id,
+            attempts,
+            outcome,
+        )
+
+    # -- Aegra / store surface -------------------------------------------------
+
+    async def _queue_items(self) -> list[dict]:
+        r = await self.client.post(
+            "/store/items/search",
+            json={"namespace_prefix": self.queue_ns, "limit": SEARCH_LIMIT},
+        )
+        r.raise_for_status()
+        return list((r.json() or {}).get("items") or [])
+
+    async def _concurrency(self) -> int:
+        """The setting, re-read every tick: missing/malformed -> 1, clamped
+        to at least 1 (lowering below the active count just pauses starts).
+        """
+        try:
+            r = await self.client.get(
+                "/store/items",
+                params={"namespace": ".".join(self.meta_ns), "key": CONCURRENCY_KEY},
+            )
+            if r.status_code == 404:
+                return 1
+            r.raise_for_status()
+            value = (r.json() or {}).get("value")
+        except Exception:  # noqa: BLE001 — a store blip must not wedge the queue
+            log.exception("failed to read queue concurrency — defaulting to 1")
+            return 1
+        if not isinstance(value, dict):
+            return 1
+        n = value.get("concurrency")
+        if isinstance(n, bool) or not isinstance(n, (int, float)):
+            return 1
+        return max(1, int(n))
+
+    async def _count_active(self) -> int:
+        """How many issues are in progress right now.
+
+        Candidates: pipeline threads whose THREAD status is ``busy`` or
+        ``interrupted`` (the search filters make the fan-out touch only
+        live threads, never the draft/terminal backlog). Their pipeline
+        status decides: ``ACTIVE_STATUSES`` hold a slot; ``done`` /
+        ``cancelled`` (a just-finished run) and ``draft``/``queued`` (not
+        in the candidate sets anyway) never do. ``error``-status threads
+        don't hold slots. Overflow beyond ``MAX_ACTIVE_FETCH`` candidates
+        counts as active without fetching (conservative).
+        """
+        candidates: dict[str, dict] = {}
+        for thread_status in ("busy", "interrupted"):
+            r = await self.client.post(
+                "/threads/search",
+                json={
+                    "metadata": {"graph": ASSISTANT},
+                    "status": thread_status,
+                    "limit": SEARCH_LIMIT,
+                },
+            )
+            r.raise_for_status()
+            for t in r.json() or []:
+                tid = t.get("thread_id")
+                if tid:
+                    candidates.setdefault(str(tid), t)
+        if not candidates:
+            return 0
+        # Most recently updated first (the overflow we don't fetch should be
+        # the stalest); ties fall back to id for a deterministic order.
+        ordered = sorted(
+            candidates.values(),
+            key=lambda t: (str(t.get("updated_at") or ""), str(t.get("thread_id") or "")),
+            reverse=True,
+        )
+        active = max(0, len(ordered) - MAX_ACTIVE_FETCH)
+        for t in ordered[:MAX_ACTIVE_FETCH]:
+            state = await self._thread_state(str(t["thread_id"]))
+            if state is None:
+                continue  # deleted between search and fetch — not active
+            if (state.get("values") or {}).get("status") in ACTIVE_STATUSES:
+                active += 1
+        return active
+
+    async def _thread_state(self, thread_id: str) -> dict | None:
+        """The thread's state, or None when it no longer exists. Any other
+        failure raises — the tick is skipped and retried next interval
+        (nothing is mutated speculatively)."""
+        r = await self.client.get(f"/threads/{thread_id}/state")
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        return r.json()
+
+    async def _create_run(self, thread_id: str) -> str:
+        """Start the thread's pipeline run. Returns ``"started"``,
+        ``"conflict"`` (409 — already busy), or ``"HTTP <status>"``."""
+        r = await self.client.post(
+            f"/threads/{thread_id}/runs",
+            json={
+                "assistant_id": ASSISTANT,
+                "input": {"status": "planning"},
+            },
+        )
+        if r.is_success:
+            return "started"
+        if r.status_code == 409:
+            return "conflict"
+        return f"HTTP {r.status_code}"
+
+    async def _delete_item(self, item: dict) -> None:
+        await self._delete_item_ns(self.queue_ns, str(item.get("key") or ""))
+
+    async def _delete_item_ns(self, namespace: list[str], key: str) -> None:
+        try:
+            r = await self.client.request(
+                "DELETE", "/store/items", json={"namespace": namespace, "key": key}
+            )
+            r.raise_for_status()
+        except Exception:  # noqa: BLE001 — a lost delete self-heals: the next
+            # tick sees the stale item and prunes it again (or the run's own
+            # state check refuses to double-start).
+            log.exception("failed to delete queue item %s/%s", namespace, key)
+
+    async def _put_item(self, namespace: list[str], key: str, value: dict[str, Any]) -> None:
+        r = await self.client.put(
+            "/store/items", json={"namespace": namespace, "key": key, "value": value}
+        )
+        r.raise_for_status()
+
+
+async def run(
+    url: str | None = None,
+    interval: float | None = None,
+    user_id: str | None = None,
+) -> None:
+    """The poll loop: ``tick()`` every ``interval`` seconds. A transient
+    Aegra outage logs and retries — it never kills the loop. Quiet when
+    idle; every dispatch/prune/demote is logged."""
+    url = url or os.environ.get("AEGRA_URL", "http://localhost:2026")
+    if interval is None:
+        interval = float(os.environ.get("QUEUE_POLL_INTERVAL", "5"))
+    user_id = user_id or os.environ.get("QUEUE_USER_ID", DEFAULT_USER)
+    async with httpx.AsyncClient(base_url=url, timeout=30.0) as client:
+        worker = QueueWorker(client, user_id)
+        while True:
+            try:
+                await worker.tick()
+            except Exception:  # noqa: BLE001 — a failed tick is retried, never fatal
+                log.exception("queue tick failed — retrying next interval")
+            await asyncio.sleep(interval)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s"
+    )
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

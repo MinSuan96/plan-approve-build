@@ -206,7 +206,8 @@ export default function IssuesPage() {
   }, [page, pageCount]);
 
   /** Delete one thread + its store side items (pin — else it orphans and
-   * blocks config deletes — plus session-tracking and full-output items).
+   * blocks config deletes — plus its queue item, session-tracking, and
+   * full-output items).
    * The issue's WORKTREES are deleted first (the thread state names them;
    * cleanup is best-effort and never blocks the deletion — failures come back
    * in the result for the caller to report). Side-item cleanup is best-effort
@@ -224,6 +225,13 @@ export default function IssuesPage() {
     if (!res.ok && res.status !== 404) throw new Error(`delete failed: ${res.status}`);
     try {
       await storeDelete(["pipeline", "pins"], threadId);
+    } catch {
+      /* best effort */
+    }
+    try {
+      // Queue item (if the issue was queued) — the worker prunes 404s
+      // anyway; this keeps the store clean immediately.
+      await storeDelete(["pipeline", "queue"], threadId);
     } catch {
       /* best effort */
     }

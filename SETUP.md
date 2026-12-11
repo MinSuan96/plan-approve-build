@@ -144,6 +144,26 @@ Note: `docker-compose.yml` and `Dockerfile` in the repo root are generated and
 maintained by the Aegra CLI (`aegra dev`/`aegra up`) — committed, but treat them
 as tool-managed.
 
+### Issue queue (queue worker)
+
+Pressing **Start** on an issue doesn't run it directly — the issue enters a
+FIFO queue (ordered by when Start was pressed) and a **queue worker** starts
+queued issues as concurrency slots free. The concurrency is set on the
+dashboard's Settings page (default 1 = strictly serial); an issue holds its
+slot from its first run until it's done or cancelled (gate pauses included).
+Run the worker locally against a dev server with:
+
+```sh
+uv run python -m plan_approve_build.queue_worker
+```
+
+Env: `AEGRA_URL` (default `http://localhost:2026`), `QUEUE_POLL_INTERVAL`
+(seconds between dispatch ticks, default 5), `QUEUE_USER_ID` (the store user
+whose queue it serves, default `anonymous`). The compose full stack
+(`docker compose up -d --build`) runs the worker as a service via
+`docker-compose.override.yml`. The CLI's `cli.py start` remains a direct,
+unqueued start.
+
 ## 5. Config-driven pipeline
 
 The pipeline is **data, not code**. `src/plan_approve_build/graph.py` is an
