@@ -55,6 +55,14 @@ function rowStatus(r: ThreadRow): string {
   return r.values?.status ?? (r.interrupted ? "awaiting_gate" : "error");
 }
 
+/** Toast description for a needs-attention item: the status in plain words
+ * (mirrors the attention section's badge). */
+function attentionDescription(status: string): string {
+  if (status === "awaiting_gate") return "waiting at a gate";
+  if (status === "escalated") return "escalated";
+  return status;
+}
+
 export default function IssuesPage() {
   const { toast } = useToast();
   const [rows, setRows] = useState<ThreadRow[] | null>(null);
@@ -79,6 +87,14 @@ export default function IssuesPage() {
   const reqSeq = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
   const [dismissed, setDismissed] = useState<DismissMap>({});
+  // "New needs-attention" toasts: the attention thread ids already reported.
+  // The FIRST successful fetch seeds the set silently (an existing backlog
+  // must not toast on page load); every later poll toasts the items that
+  // NEWLY entered the set. `dismissedRef` keeps the dismissal map fresh for
+  // the memoized refresh callback without re-memoizing it (dismissed items
+  // never re-toast).
+  const seenAttentionRef = useRef<Set<string> | null>(null);
+  const dismissedRef = useRef<DismissMap>({});
   // List filters: free-text title search + status. Live client-side (the
   // rows are already loaded) — no form submission involved.
   const [search, setSearch] = useState("");
@@ -92,6 +108,11 @@ export default function IssuesPage() {
   useEffect(() => {
     setDismissed(loadDismissed());
   }, []);
+
+  // Keep the dismissal map fresh for the polling toast diff.
+  useEffect(() => {
+    dismissedRef.current = dismissed;
+  }, [dismissed]);
 
   function dismiss(threadId: string, status: string) {
     setDismissed((prev) => {
@@ -122,7 +143,41 @@ export default function IssuesPage() {
       setRows(data.rows);
       setRowsPage(page);
       setTotal(data.total);
-      setAttentionRows(data.attention ?? []);
+      const attention = data.attention ?? [];
+      setAttentionRows(attention);
+      // "New needs-attention" toasts: diff the attention set against the
+      // seen-set. The first successful fetch seeds silently (an existing
+      // backlog must not toast on page load); every later poll toasts the
+      // items that NEWLY entered the set — skipping dismissed threads (the
+      // user silenced them) — then re-seeds: ids that left attention drop
+      // out of the seen-set, so a re-pause re-notifies. The toast mirrors
+      // exactly what the attention section shows (same data, same
+      // needsAttention semantics), so the two never disagree.
+      if (seenAttentionRef.current === null) {
+        seenAttentionRef.current = new Set(attention.map((r) => r.thread_id));
+      } else {
+        const seen = seenAttentionRef.current;
+        const fresh = attention.filter(
+          (r) =>
+            !seen.has(r.thread_id) &&
+            dismissedRef.current[r.thread_id] === undefined,
+        );
+        const CAP = 3;
+        for (const r of fresh.slice(0, CAP)) {
+          toast({
+            variant: "info",
+            title: `Needs attention: ${labelOf(r.values)}`,
+            description: attentionDescription(rowStatus(r)),
+          });
+        }
+        if (fresh.length > CAP) {
+          toast({
+            variant: "info",
+            title: `${fresh.length - CAP} more issues need attention`,
+          });
+        }
+        seenAttentionRef.current = new Set(attention.map((r) => r.thread_id));
+      }
       setError(null);
     } catch (e) {
       // Stale failures are ignored too — don't flash the error banner for a
@@ -130,7 +185,7 @@ export default function IssuesPage() {
       if (seq !== reqSeq.current) return;
       setError(String(e));
     }
-  }, [page]);
+  }, [page, toast]);
 
   useEffect(() => {
     refresh();
