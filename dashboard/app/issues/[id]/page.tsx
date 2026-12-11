@@ -254,6 +254,11 @@ export default function ThreadDetailPage() {
     setActing(true);
     actingRef.current = true;
     setError(null);
+    // Captured, not set directly: refresh() clears the error banner on
+    // success, so a failure set inside the catch would be wiped by the
+    // finally's refresh — decide()'s ordering (error AFTER the refresh) is
+    // what keeps a failed start visible.
+    let failure: string | null = null;
     try {
       const res = await fetch(`/api/aegra/threads/${threadId}/runs`, {
         method: "POST",
@@ -275,12 +280,15 @@ export default function ThreadDetailPage() {
         if (!next || (next.values?.status ?? "") !== "draft") break;
       }
     } catch (e) {
-      setError(String(e));
+      failure = String(e);
     } finally {
       setActing(false);
       actingRef.current = false;
+      // refresh() clears the error banner on success — the failure is set
+      // AFTER it (below), so a failed start is never silently swallowed.
       await refresh();
     }
+    if (failure) setError(failure);
   }
 
   // The thread's pipeline config, mirroring the server's resolution order:
@@ -621,6 +629,10 @@ export default function ThreadDetailPage() {
     setActing(true);
     actingRef.current = true;
     setError(null);
+    // Captured, not set directly: refresh() clears the error banner on
+    // success, so a failure set inside the catch would be wiped by the
+    // finally's refresh — the failure is set AFTER it (decide()'s ordering).
+    let failure: string | null = null;
     try {
       // The run to cancel: the only active one on this thread.
       const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
@@ -660,12 +672,15 @@ export default function ThreadDetailPage() {
         await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
       }
     } catch (e) {
-      setError(String(e));
+      failure = String(e);
     } finally {
       setActing(false);
       actingRef.current = false;
+      // refresh() clears the error banner on success — the failure is set
+      // AFTER it (below), so a failed stop is never silently swallowed.
       await refresh();
     }
+    if (failure) setError(failure);
   }
 
   /** Delete the issue for good: cancel any active run, delete its worktrees
