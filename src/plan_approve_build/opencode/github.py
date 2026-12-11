@@ -92,11 +92,16 @@ class GitHubClient:
         return self._request("GET", f"/repos/{self.owner}/{repo}/pulls/{number}")
 
     def mergeable_state(self, repo: str, number: int, *, settle_timeout: float = 60.0) -> str:
-        """``clean`` / ``dirty`` / ... — GitHub computes mergeability async;
-        ``mergeable`` is null until it settles. Poll until it does."""
+        """``clean`` / ``dirty`` / ``merged`` / ... — GitHub computes
+        mergeability async; ``mergeable`` is null until it settles. Poll
+        until it does. An ALREADY-MERGED PR answers ``merged`` (crash
+        recovery: the merge node must not merge a second time — GitHub 405s
+        it; a merged PR's ``mergeable`` stays null, so the check leads)."""
         deadline = time.monotonic() + settle_timeout
         while True:
             pull = self.get_pull(repo, number)
+            if pull.get("state") == "merged" or pull.get("merged"):
+                return "merged"
             if pull.get("mergeable") is not None:
                 return str(pull.get("mergeable_state") or ("clean" if pull["mergeable"] else "dirty"))
             if time.monotonic() > deadline:

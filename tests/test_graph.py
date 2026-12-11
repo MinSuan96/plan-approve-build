@@ -2189,6 +2189,577 @@ def test_stop_kills_a_running_shell_stage_command():
     assert mock.shells[shid]["status"] == "killed"
 
 
+# --------------------------------------------------------------------------
+# Crash recovery: a run that died mid-stage is re-enqueued by Aegra's lease
+# reaper and the graph resumes at the last checkpoint — the node runs again
+# and must RECOVER its in-flight OpenCode work (the session + the prompt/
+# command it started) instead of starting it twice. The run_id (stable
+# across the re-queue, new for a new run) + the store-side intent marker are
+# the discriminator.
+# --------------------------------------------------------------------------
+
+
+def test_agent_stage_recovers_its_in_flight_run_after_a_restart():
+    """A crash re-run (same run_id) of an agent stage whose prompt already
+    landed picks the agent's result up from the OLD session — it never
+    creates a new session and never sends the prompt twice."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    # The session the crashed run created — tracked before its wait, exactly
+    # as run_stage_agent does (intent: run "run-1", prompt message "msg-1").
+    client = services.client_for("dev")
+    session_id = client.create_session(title="plan")
+    client.send_prompt(session_id, "PLANNING stage: write the plan", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-crash",),
+        "plan",
+        {"session": session_id, "role": "dev", "run_id": "run-1", "message_id": "msg-1"},
+    )
+
+    state = {"sessions": {}}  # the crash never committed the session id
+    text, _outcome, updates = run_stage_agent(
+        state,
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        thread_id="tid-crash",
+        run_id="run-1",
+    )
+    # Picked up the in-flight run's result from the OLD session...
+    assert updates["sessions"]["plan"] == session_id
+    assert text  # the agent's reply came back
+    # ...without a second prompt: the session holds exactly the one.
+    assert len(mock.prompts_for(session_id)) == 1
+    # The intent was consumed (a later round of the run sends its own prompt).
+    item = store.items.get((SESSIONS_NS + ("tid-crash",), "plan"))
+    assert item == {"session": session_id, "role": "dev"}
+
+
+def test_agent_stage_sends_fresh_when_the_prompt_never_landed():
+    """The intent was written but the POST never landed (the crash hit
+    between the two): the re-run's GET finds no message and sends the prompt
+    fresh — in the RECOVERED session (no new session, no double work)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    session_id = client.create_session(title="plan")
+    # The intent names a message that does NOT exist (the send never landed).
+    store.put(
+        SESSIONS_NS + ("tid-never",),
+        "plan",
+        {"session": session_id, "role": "dev", "run_id": "run-1", "message_id": "msg-ghost"},
+    )
+
+    _text, _outcome, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        thread_id="tid-never",
+        run_id="run-1",
+    )
+    assert updates["sessions"]["plan"] == session_id  # the recovered session
+    assert mock.prompts_for(session_id) == ["PLANNING stage: write the plan"]
+
+
+def test_agent_stage_ignores_a_stale_intent_from_another_run():
+    """A NEW run (different run_id) never recovers the previous run's work
+    OR session — a stale marker (another run's intent; an escalation
+    `restart` wipes state.sessions on purpose) must not pull the old session
+    back: the new run starts its OWN session and sends its own prompt."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    old_session = client.create_session(title="plan")
+    client.send_prompt(old_session, "PLANNING stage: round 1", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-stale",),
+        "plan",
+        {"session": old_session, "role": "dev", "run_id": "run-OLD", "message_id": "msg-1"},
+    )
+
+    _text, _outcome, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: round 1",
+        retry_prompt="CONTINUE: the plan was sent back",
+        thread_id="tid-stale",
+        run_id="run-NEW",
+    )
+    new_session = updates["sessions"]["plan"]
+    assert new_session != old_session  # a FRESH session — the stale intent ignored
+    # The old session was left alone; the new one got the run's prompt.
+    assert len(mock.prompts_for(old_session)) == 1
+    assert mock.prompts_for(new_session) == ["PLANNING stage: round 1"]
+
+
+def test_agent_stage_recovers_a_session_gone_from_the_server():
+    """The tracked session was DELETED server-side: the recovery forgets it
+    and creates a fresh session instead of sending into a 404 (which would
+    escalate in a loop — every continue recovering the same dead id)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    dead_session = client.create_session(title="plan")
+    client.delete_session(dead_session)
+    store.put(
+        SESSIONS_NS + ("tid-gone",),
+        "plan",
+        {"session": dead_session, "role": "dev", "run_id": "run-1", "message_id": "msg-1"},
+    )
+
+    _text, _outcome, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        thread_id="tid-gone",
+        run_id="run-1",
+    )
+    session_id = updates["sessions"]["plan"]
+    assert session_id != dead_session  # a FRESH session
+    assert len(mock.prompts_for(session_id)) == 1  # the prompt went there
+
+
+def test_shell_stage_recovers_a_completed_command_without_rerunning():
+    """The self-deploy case: the command FINISHED during the outage (the
+    deploy recreated the orchestrator's own container mid-command). The
+    crash re-run (same run_id) recovers the result — exit 0 + the full
+    output — and the command never runs a second time."""
+    from plan_approve_build.nodes.agents import run_stage_shell
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("production")
+    session_id = client.create_session(title="deploy", directory="/repo/demo")
+    client.run_session_shell_command(
+        session_id, "docker compose up -d --build", cwd="/repo/demo", message_id="msg-1"
+    )
+    store.put(
+        SESSIONS_NS + ("tid-deploy",),
+        "deploy",
+        {"session": session_id, "role": "production", "run_id": "run-1", "message_id": "msg-1"},
+    )
+
+    exit_code, output, updates = run_stage_shell(
+        {"sessions": {}},
+        services,
+        stage_id="deploy",
+        role="production",
+        command="docker compose up -d --build",
+        cwd="/repo/demo",
+        timeout=30,
+        thread_id="tid-deploy",
+        run_id="run-1",
+    )
+    assert exit_code == 0
+    assert output  # the command's output came back
+    assert updates["sessions"]["deploy"] == session_id
+    # NO second execution: the command ran exactly once (the setup's POST).
+    ran = [s for s in mock.shells.values() if s.get("command") == "docker compose up -d --build"]
+    assert len(ran) == 1
+    # The intent was consumed.
+    item = store.items.get((SESSIONS_NS + ("tid-deploy",), "deploy"))
+    assert item == {"session": session_id, "role": "production"}
+
+
+def test_shell_stage_waits_out_a_command_still_running_after_a_restart():
+    """The crash was SHORT: the command is STILL RUNNING when the re-run
+    recovers — the re-run polls the shell message to completion instead of
+    starting the command twice, and the result is the command's own."""
+    import threading
+    import time
+
+    from plan_approve_build.nodes.agents import run_stage_shell
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("production")
+    session_id = client.create_session(title="deploy", directory="/repo/demo")
+    client.run_session_shell_command(session_id, "make ship", cwd="/repo/demo", message_id="msg-1")
+    # Flip the command to RUNNING (the mock's shells exit at once) — the
+    # re-run will find it mid-flight.
+    shid = next(k for k, s in mock.shells.items() if s.get("command") == "make ship")
+    message = next(m for m in mock.shell_messages.values() if m["shellID"] == shid)
+    message["status"] = "running"
+    store.put(
+        SESSIONS_NS + ("tid-run",),
+        "deploy",
+        {"session": session_id, "role": "production", "run_id": "run-1", "message_id": "msg-1"},
+    )
+
+    result: dict = {}
+
+    def recover():
+        result["out"] = run_stage_shell(
+            {"sessions": {}},
+            services,
+            stage_id="deploy",
+            role="production",
+            command="make ship",
+            cwd="/repo/demo",
+            timeout=30,
+            thread_id="tid-run",
+            run_id="run-1",
+        )
+
+    t = threading.Thread(target=recover)
+    t.start()
+    time.sleep(1.2)  # the poller (0.5s interval) is mid-loop
+    message["status"] = "exited"  # the command finishes during the wait
+    t.join(timeout=15)
+    assert not t.is_alive()
+    exit_code, output, updates = result["out"]
+    assert exit_code == 0
+    assert output
+    assert updates["sessions"]["deploy"] == session_id
+    # The command ran exactly ONCE — the recovery polled, it did not re-run.
+    ran = [s for s in mock.shells.values() if s.get("command") == "make ship"]
+    assert len(ran) == 1
+
+
+def test_shell_stage_ignores_a_stale_intent_from_another_run():
+    """A NEW run never recovers the previous run's command OR session — a
+    stale marker must not pull the old session back: the new run starts its
+    OWN session and runs the command there."""
+    from plan_approve_build.nodes.agents import run_stage_shell
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    old_session = client.create_session(title="verify", directory="/repo/demo")
+    client.run_session_shell_command(old_session, "make test", cwd="/repo/demo", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-stale",),
+        "verify",
+        {"session": old_session, "role": "dev", "run_id": "run-OLD", "message_id": "msg-1"},
+    )
+
+    exit_code, _output, updates = run_stage_shell(
+        {"sessions": {}},
+        services,
+        stage_id="verify",
+        role="dev",
+        command="make test",
+        cwd="/repo/demo",
+        timeout=30,
+        thread_id="tid-stale",
+        run_id="run-NEW",
+    )
+    assert exit_code == 0
+    new_session = updates["sessions"]["verify"]
+    assert new_session != old_session  # a FRESH session — the stale intent ignored
+    # The command ran twice overall: the old session's setup + the new run's.
+    ran = [s for s in mock.shells.values() if s.get("command") == "make test"]
+    assert len(ran) == 2
+    assert ran[-1].get("session") == new_session
+
+
+def test_agent_stage_recovers_later_round_work_with_the_session_in_state():
+    """Round 2+ of the SAME run: the session is in state (an earlier round
+    committed it), but THIS run's prompt is in flight — a crash re-run
+    recovers it (wait + pick up), never re-sending the prompt."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    session_id = client.create_session(title="implement")
+    client.send_prompt(session_id, "IMPLEMENTATION stage: round 1", message_id="msg-r1")
+    # Round 2's prompt landed and is in flight; the intent marker names it.
+    client.send_prompt(session_id, "CONTINUE: round 2", message_id="msg-r2")
+    store.put(
+        SESSIONS_NS + ("tid-round2",),
+        "implement",
+        {"session": session_id, "role": "dev", "run_id": "run-1", "message_id": "msg-r2"},
+    )
+    state = {"sessions": {"implement": session_id}}  # round 1 committed it
+
+    text, _outcome, updates = run_stage_agent(
+        state,
+        services,
+        role="dev",
+        stage_id="implement",
+        prompt="IMPLEMENTATION stage: round 1",
+        retry_prompt="CONTINUE: round 2",
+        thread_id="tid-round2",
+        run_id="run-1",
+    )
+    assert updates["sessions"]["implement"] == session_id
+    # Round 2's prompt was NOT re-sent: exactly the two prompts (r1 + r2).
+    assert len(mock.prompts_for(session_id)) == 2
+    assert text  # the recovered run's reply came back
+
+
+def test_shell_stage_recovers_later_round_work_with_the_session_in_state():
+    """Same for a shell stage: round 2's command FINISHED during the outage
+    (the marker names it) — the re-run reads the result back instead of
+    running a third time."""
+    from plan_approve_build.nodes.agents import run_stage_shell
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    session_id = client.create_session(title="verify", directory="/repo/demo")
+    client.run_session_shell_command(session_id, "make test", cwd="/repo/demo", message_id="msg-r1")
+    # Round 2's command ran and finished (exit 0); the intent names it.
+    client.run_session_shell_command(session_id, "make test", cwd="/repo/demo", message_id="msg-r2")
+    store.put(
+        SESSIONS_NS + ("tid-round2",),
+        "verify",
+        {"session": session_id, "role": "dev", "run_id": "run-1", "message_id": "msg-r2"},
+    )
+    state = {"sessions": {"verify": session_id}}
+
+    exit_code, output, updates = run_stage_shell(
+        state,
+        services,
+        stage_id="verify",
+        role="dev",
+        command="make test",
+        cwd="/repo/demo",
+        timeout=30,
+        thread_id="tid-round2",
+        run_id="run-1",
+    )
+    assert exit_code == 0
+    assert output
+    assert updates["sessions"]["verify"] == session_id
+    # The command ran exactly twice (r1 + r2 setups) — NOT a third time.
+    ran = [s for s in mock.shells.values() if s.get("command") == "make test"]
+    assert len(ran) == 2
+
+
+def test_shell_stage_intent_is_consumed_for_later_rounds():
+    """Defense in depth: a completed run consumes its intent marker — even
+    if a later visit of the SAME run finds no session in state, it runs the
+    command fresh instead of recovering the finished one."""
+    from plan_approve_build.nodes.agents import run_stage_shell
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    state: dict = {"sessions": {}}
+    for _ in range(2):
+        exit_code, _output, updates = run_stage_shell(
+            state,
+            services,
+            stage_id="verify",
+            role="dev",
+            command="make test",
+            cwd="/repo/demo",
+            timeout=30,
+            thread_id="tid-rounds",
+            run_id="run-1",
+        )
+        assert exit_code == 0
+        state = {"sessions": {}}  # deliberately WITHOUT the session (crash-like)
+    # Both visits ran the command (the first run's result was not recovered
+    # by the second — the marker was consumed).
+    ran = [s for s in mock.shells.values() if s.get("command") == "make test"]
+    assert len(ran) == 2
+
+
+def test_full_flow_stays_coherent_with_a_run_id():
+    """The production path: Aegra puts run_id in the node config — the whole
+    pipeline runs with the intent markers active (written before the work,
+    consumed after) and lands at gate with the tracking item clean."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
+    cfg = {"configurable": {"thread_id": "run-id-flow", "run_id": "run-42"}}
+    result = graph.invoke(_initial(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    item = store.items.get((SESSIONS_NS + ("run-id-flow",), "plan"))
+    assert item == {"session": result["sessions"]["plan"], "role": "dev"}
+    result = graph.invoke(_approve(), cfg)
+    assert result["status"] == "done"
+
+
+# --------------------------------------------------------------------------
+# Deploy sync: the deploy ships the target branch's latest code — fetch +
+# fast-forward BEFORE the command (a diverged checkout escalates; a non-git
+# cwd is skipped).
+# --------------------------------------------------------------------------
+
+
+def test_deploy_syncs_the_checkout_to_the_target_branch_before_running():
+    """fetch origin -> checkout the target -> fast-forward -> THEN the
+    deploy command: the checkout may trail the just-merged PR, and the
+    deploy must not ship stale code."""
+    services, mock, gh = mock_services()
+    mock.remote_branches.add("main")
+    seen: list[str] = []
+
+    def handler(cmd, cwd):
+        if cmd and cmd.strip():
+            seen.append(cmd.strip())
+        return mock.default_shell(cmd, cwd)
+
+    mock.shell_handler = handler
+    graph = build_graph(
+        checkpointer=MemorySaver(),
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "deploy", "kind": "deploy"}]}
+        ),
+        services=services,
+    )
+    result = graph.invoke(
+        {**_initial(), "target_branch": "main"},
+        {"configurable": {"thread_id": "sync-1"}},
+    )
+    assert result["status"] == "done"
+    fetch_i = next(i for i, c in enumerate(seen) if c.startswith("git fetch"))
+    merge_i = next(i for i, c in enumerate(seen) if c == "git merge --ff-only origin/main")
+    deploy_i = next(i for i, c in enumerate(seen) if c == result["deploy_command"])
+    assert fetch_i < merge_i < deploy_i
+    # The checkout landed on the target branch (the postcondition).
+    assert mock.worktree_branches.get("/repo/demo") == "main"
+
+
+def test_deploy_diverged_checkout_escalates_instead_of_merging():
+    """A diverged/dirty deploy checkout FAILS LOUDLY (escalation) — the
+    deploy never silently merges or resets a human's checkout."""
+    services, mock, gh = mock_services()
+    mock.remote_branches.add("main")
+
+    def handler(cmd, cwd):
+        if (cmd or "").startswith("git merge --ff-only"):
+            return (1, "fatal: Not possible to fast-forward, aborting")
+        return mock.default_shell(cmd, cwd)
+
+    mock.shell_handler = handler
+    graph = build_graph(
+        checkpointer=MemorySaver(),
+        config=PipelineConfig.model_validate(
+            {"name": "c", "stages": [{"id": "deploy", "kind": "deploy"}]}
+        ),
+        services=services,
+    )
+    result = graph.invoke(
+        {**_initial(), "target_branch": "main"},
+        {"configurable": {"thread_id": "sync-2"}},
+    )
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "deploy"
+    assert "diverged" in (intr.get("error") or "")
+    # The deploy command never ran.
+    assert result.get("deploy_output") is None
+
+
+def test_deploy_skips_the_sync_for_a_non_git_cwd():
+    """An explicit work.cwd that is not a git repo is skipped (the deploy
+    command handles its own checkout) — no fetch, the command still runs."""
+    services, mock, gh = mock_services()
+    seen: list[str] = []
+
+    def handler(cmd, cwd):
+        if cmd and cmd.strip():
+            seen.append(cmd.strip())
+        if (cmd or "").startswith("git rev-parse --is-inside-work-tree") and cwd == "/repo/deploy-scripts":
+            return (128, "fatal: not a git repository")
+        return mock.default_shell(cmd, cwd)
+
+    mock.shell_handler = handler
+    graph = build_graph(
+        checkpointer=MemorySaver(),
+        config=PipelineConfig.model_validate(
+            {
+                "name": "c",
+                "stages": [
+                    {"id": "deploy", "kind": "deploy", "work": {"cwd": "/repo/deploy-scripts"}}
+                ],
+            }
+        ),
+        services=services,
+    )
+    result = graph.invoke(_initial(), {"configurable": {"thread_id": "sync-3"}})
+    assert result["status"] == "done"
+    assert not any(c.startswith("git fetch") for c in seen)
+    assert result["deploy_command"] in seen
+    session_id = result["sessions"]["deploy"]
+    assert mock.sessions[session_id]["directory"] == "/repo/deploy-scripts"
+
+
+# --------------------------------------------------------------------------
+# Release-flow crash recovery: an already-merged PR is the merged outcome
+# (never merged twice); an already-opened PR is reused (never duplicated).
+# --------------------------------------------------------------------------
+
+
+def test_merge_node_accepts_an_already_merged_pr():
+    """The merge LANDED before the node committed — the re-enqueued run
+    reaches the merge node again; the already-merged PR is reported as the
+    merged outcome instead of being merged a second time (a GitHub 405)."""
+    from plan_approve_build.nodes.merge import make_merge_node
+
+    services, mock, gh = mock_services()
+    pull = gh.add_pull(1, "octo:issue/x")
+    pull["state"] = "merged"
+    pull["merged"] = True
+    node = make_merge_node(services, "pr", 3)
+    result = node.invoke({"pr_number": 1, "repo": "demo", "gate": {"action": "merge"}}, {})
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == []  # no second merge call
+
+
+def test_pr_node_reuses_an_existing_open_pr():
+    """The PR was OPENED before the node committed — the re-run finds the
+    open PR for the branch and reuses it instead of failing on GitHub's
+    duplicate-PR 422."""
+    services, mock, gh = mock_services()
+    existing = gh.add_pull(7, f"octo:{BRANCH}")
+    existing["state"] = "open"
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [{"id": "pr", "kind": "pr"}, {"id": "gate1", "kind": "gate"}],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = graph.invoke(
+        {**_initial(), "branch": BRANCH}, {"configurable": {"thread_id": "pr-reuse"}}
+    )
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["pr_number"] == 7
+    assert len(gh.create_calls) == 0  # no duplicate PR created
+
+
 def test_worktree_branch_naming_and_collision():
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)

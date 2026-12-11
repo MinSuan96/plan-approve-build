@@ -665,6 +665,21 @@ that used to make every stray prose bullet a "finding" is gone:
   graph state only commits when a node RETURNS, so a run cancelled mid-stage
   would otherwise lose the id and the Stop button could not interrupt the
   orphan (the agent would keep editing files).
+- **Crash recovery (the `run_id` intent marker)**: a run whose worker dies
+  (Aegra's `LeaseReaper` re-enqueues it — the `run_id` is stable across the
+  re-queue and new for a new run) resumes at the last checkpoint and the node
+  runs again — but its session id never reached `state.sessions` and its
+  prompt may still be generating (or have finished during the outage). The
+  tracking item doubles as the intent marker: with `run_id` + the prompt's
+  message id it is written BEFORE `send_prompt` (which is idempotent on that
+  id), and a re-run that finds the marker under the CURRENT `run_id` recovers
+  instead of restarting: it verifies the prompt landed (`get_message` — a 404
+  falls through to a fresh send), waits the in-flight agent out, and picks up
+  its final text. A marker under ANOTHER run is stale (a legitimate retry —
+  different `run_id` — sends its own prompt, unchanged behavior), and a
+  completed run consumes its marker (so a later round of the same run never
+  recovers the finished one). The recovered session is a dead end when the
+  server deleted it (a 404 recreates instead of sending into a void).
 - The run is `send_prompt` → `wait_until_idle` (timeout resolution:
   `work.timeout` → `services.default_timeout` → the client's own 6000s cap)
   → `get_final_text` (latest assistant text + the idle outcome).
@@ -691,6 +706,18 @@ the web UI like any agent stage:
   session's running shell commands (`kill_running_session_shells` —
   `DELETE /api/shell/{id}`, which does kill them); the node's own timeout
   kills the shell the same way.
+- **Crash recovery — the command never runs twice**: the same `run_id` intent
+  marker (`run_id` + the client-chosen shell message id, written BEFORE the
+  blocking POST) makes a re-run of a run that died mid-command recover the
+  command's result through `run_session_shell_command`'s GET-first path: the
+  message exists → a RUNNING command is polled to completion, a finished one
+  is read back (exit + full output — it may have completed during the
+  outage); 404 (the POST never landed) → a fresh POST under the same id.
+  That is what makes a **self-deploy survivable**: `docker compose up -d
+  --build` on the target recreates the orchestrator's own container mid-run,
+  and the re-enqueued run picks the finished deploy up (exit 0) instead of
+  starting it again — the thread reaches its terminal state with the deploy
+  output as evidence.
 
 ## 7. Git & workspace lifecycle
 
@@ -722,6 +749,23 @@ could read it. Network git runs through PAB's one-shot authenticated URLs
 instead (`_fetch_origin` / `push_branch`). An existing non-git folder is an
 error ("pick a repo, not a plain folder"); no GitHub config + no checkout is
 an error.
+
+### Deploy checkout sync (`sync_deploy_checkout`)
+
+The deploy runs its command on the target server's checkout — which may
+trail the just-merged PR. Before the command, the deploy node syncs it:
+
+- A directory that is NOT a git repo (an explicit `work.cwd` pointing
+  elsewhere) is skipped — the deploy command handles its own checkout.
+- `_fetch_origin` (one-shot authenticated URL, token never persisted), then
+  the target branch — the issue's `target_branch` selection, else auto-detect
+  (`main`/`master`), mirroring the pr stage's base resolution.
+- The branch lands on the checkout (`_ensure_checkout_branch` verifies /
+  repairs), then `git merge --ff-only origin/<branch>`: a **diverged or dirty
+  checkout fails loudly** (stage escalation — resolving it is a human
+  decision, the same contract as `sync_worktree`; never a silent merge or
+  reset). A target branch that is not on origin deploys the checkout as-is
+  (the fetch happened; there is simply nothing to pull).
 
 ### Worktrees (`ensure_worktree`)
 
@@ -832,9 +876,11 @@ trade-offs, in order of weight:
   divergence between the worktree and `origin/<branch>` (a human force-push,
   a failed earlier push) fails loudly at the next sync instead of auto-
   merging; resolving it is a human decision by design.
-- **Deploy is not synced.** `deploy` runs its command on the target server's
-  repo checkout as-is; which commit a deploy should check out is a separate
-  design question (the checkout may trail the just-merged PR).
+- **The deploy checkout is synced, but only fast-forward.** `deploy` fetches
+  origin and fast-forwards the target branch before running its command
+  ([§7 — deploy checkout sync](#deploy-checkout-sync-sync_deploy_checkout));
+  a diverged or dirty checkout escalates instead of being reset — a human
+  decides what the deploy server's checkout becomes.
 
 ## 8. OpenCode integration layer
 
@@ -850,7 +896,7 @@ timeouts raise `OpenCodeTimeout`. Routes used:
 | --- | --- |
 | sessions | `POST /api/session` (create — idempotent via a client-chosen id), `GET`/`DELETE /api/session/{id}`, `POST /api/session/{id}/prompt` (async agent run), `POST /api/experimental/session/{id}/wait` (block until idle), `GET /api/session/{id}/message` (history), `GET /api/session/{id}/message/{messageID}` (one message — the shell stages read their command's result back), `POST /api/session/{id}/interrupt`, `PUT /api/session/{id}/environment` |
 | shell | `POST /api/shell`, `GET /api/shell/{id}` (status), `GET /api/shell/{id}/output?cursor=` (≈64KB pages; `location[directory]=` scopes the lookup), `DELETE /api/shell/{id}` (kills — also a session shell's) |
-| session shell | `POST /api/session/{id}/shell` — run one command IN a session (the CI verify / deploy stages): executes in the session's working directory, BLOCKS until the command exits (204), and the run shows in the web UI as a session shell message |
+| session shell | `POST /api/session/{id}/shell` — run one command IN a session (the CI verify / deploy stages): executes in the session's working directory, BLOCKS until the command exits (204), and the run shows in the web UI as a session shell message. `run_session_shell_command` GETs the client-chosen message id FIRST — a crash re-run recovers the command's result (running → poll; finished → read back) instead of running it twice; a 404 POSTs fresh |
 | worktrees | `GET`/`POST`/`DELETE /api/worktree` |
 | projects | `GET /api/project` (`find_project` matches the canonical directory) |
 | permissions | `GET /api/permission/request`, `POST /api/session/{id}/permission/{rid}/reply` |
@@ -967,7 +1013,7 @@ reference for where everything lives.
 | `pipeline/repo_commands` | `<repo name>` | `{"verify", "test", "deploy"}` — per-repo command overrides curated on Settings → Repo commands; each beats the config's `work.command` for that repo (keyed by the repo basename — legacy slash paths match; empty/null field = fall back). Repo-keyed, shared across configs; **not pinned** — an edit takes effect from the next node run |
 | `pipeline/meta` | `models` | `{"models": [...]}` — the models curated on Settings → model picker (read by the dashboard's gate + escalation cards only) |
 | `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item — the graph state keeps only the truncated tail; collection cap 4MB, store cap ~2MB with a `truncated` marker) |
-| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` — the session id a stage created (agent stages AND the shell stages verify/deploy), recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state (and so the issue page can link the stage's session in the OpenCode web UI) |
+| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` (+ `"run_id"`, `"message_id"` while the run's work is in flight) — the session id a stage created (agent stages AND the shell stages verify/deploy), recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state (and so the issue page can link the stage's session in the OpenCode web UI). The intent fields double as the crash-recovery marker: written before the prompt/send or the command's POST, consumed when the result is in hand — a re-enqueued run (same `run_id`) recovers its in-flight work instead of starting it twice ([§6](#6-stage-execution)) |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, written by the factory on a thread's first RUN (never on state reads/updates); the new-issue page can pre-pin a thread before its first run |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
@@ -1113,7 +1159,7 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review targets (`work.review_target`: plan/test artifact injected into the prompt, findings bounce to the artifact's producer with the UPDATED artifact, missing-artifact placeholder, the `REVIEW_ARTIFACT` template), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review targets (`work.review_target`: plan/test artifact injected into the prompt, findings bounce to the artifact's producer with the UPDATED artifact, missing-artifact placeholder, the `REVIEW_ARTIFACT` template), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review` variant |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |

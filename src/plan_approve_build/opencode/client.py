@@ -349,6 +349,23 @@ class OpenCodeClient:
     # only covers server-side scheduling + the 204 that follows the command.
     SESSION_SHELL_TIMEOUT_MARGIN = 30.0
 
+    def get_message(self, session_id: str, message_id: str) -> dict | None:
+        """One message by id; ``None`` when it does not exist (404).
+
+        The shell stages read their command's result back through this route,
+        and the crash-recovery path checks a prompt message with it (did the
+        send land?). ``None`` means the message was never created — the POST
+        that would have created it did not land."""
+        try:
+            result = self._request(
+                "GET", f"/api/session/{session_id}/message/{message_id}"
+            )
+        except OpenCodeError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return self._unwrap(result) or {}
+
     def run_session_shell_command(
         self,
         session_id: str,
@@ -356,6 +373,7 @@ class OpenCodeClient:
         *,
         cwd: str | None = None,
         timeout: float = 900.0,
+        message_id: str | None = None,
     ) -> tuple[int, str]:
         """Run one shell command IN a session; returns ``(exit_code, output)``.
 
@@ -366,12 +384,21 @@ class OpenCodeClient:
         shell message of the session — that is the point: the CI verify /
         deploy stages get a visible, linkable session without an agent.
 
-        The result is read back from the shell message (chosen via the body's
-        ``id``): the exit code + the shell id; the FULL output comes from the
-        shell resource (same cursor pagination as :meth:`run_shell_command`).
-        Shell resources live under the location they were created in, so
-        ``cwd`` — the session's working directory — scopes the output lookup
-        (and the timeout kill); omit it for the server's default location.
+        ``message_id`` is the client-chosen shell message id. When given, the
+        message is checked FIRST (GET): if it already exists, the command is
+        NOT run again — a still-running command is polled to completion and a
+        finished one is read back (the crash-recovery path: Aegra's lease
+        reaper re-enqueues a run whose worker died mid-command, and the
+        command may have completed during the outage). A 404 (the POST that
+        would have created the message never landed) falls through to a fresh
+        POST under the same id.
+
+        The result is read back from the shell message: the exit code + the
+        shell id; the FULL output comes from the shell resource (same cursor
+        pagination as :meth:`run_shell_command`). Shell resources live under
+        the location they were created in, so ``cwd`` — the session's working
+        directory — scopes the output lookup (and the timeout kill); omit it
+        for the server's default location.
 
         Raises :class:`OpenCodeTimeout` when the command outlives ``timeout``
         — the shell is then killed (``DELETE /api/shell/{id}`` also kills a
@@ -379,7 +406,13 @@ class OpenCodeClient:
         does NOT kill a running session shell (verified against v2.5.0) — the
         stop path kills it via :meth:`kill_running_session_shells` instead.
         """
-        message_id = f"msg_shell_{uuid4().hex}"
+        if message_id:
+            existing = self.get_message(session_id, message_id)
+            if existing is not None:
+                return self._read_shell_message(
+                    session_id, message_id, existing, cwd=cwd, timeout=timeout
+                )
+        message_id = message_id or f"msg_shell_{uuid4().hex}"
         try:
             self._request(
                 "POST",
@@ -393,8 +426,42 @@ class OpenCodeClient:
         message = self._unwrap(
             self._request("GET", f"/api/session/{session_id}/message/{message_id}")
         ) or {}
+        return self._read_shell_message(
+            session_id, message_id, message, cwd=cwd, timeout=timeout
+        )
+
+    def _read_shell_message(
+        self,
+        session_id: str,
+        message_id: str,
+        message: dict,
+        *,
+        cwd: str | None,
+        timeout: float,
+    ) -> tuple[int, str]:
+        """The result a session shell's message carries.
+
+        A message still ``running`` (the recovery path found the command
+        mid-flight) is POLLED to completion under the same timeout a fresh
+        POST gets — on timeout the shell is killed and
+        :class:`OpenCodeTimeout` raised, like the fresh path."""
         shell_id = message.get("shellID")
         status = message.get("status")
+        if shell_id and status == "running":
+            deadline = time.monotonic() + timeout
+            while True:
+                time.sleep(0.5)
+                message = self.get_message(session_id, message_id) or message
+                status = message.get("status")
+                shell_id = message.get("shellID") or shell_id
+                if status != "running":
+                    break
+                if time.monotonic() > deadline:
+                    self._kill_session_shell(session_id, message_id, cwd)
+                    raise OpenCodeTimeout(
+                        f"session shell command timed out after {timeout:g}s "
+                        f"(message {message_id})"
+                    )
         if shell_id and status != "killed":
             return int(message.get("exit") or 0), self.shell_output_full(
                 shell_id, location=cwd

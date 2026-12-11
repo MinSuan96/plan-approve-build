@@ -35,7 +35,11 @@ def make_implement_node(
     next_is_gate: bool,
 ) -> RunnableLambda:
     def implement(state: PipelineState, config: dict) -> dict:
-        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        configurable = (config or {}).get("configurable", {})
+        thread_id = configurable.get("thread_id", "local")
+        # Aegra's run id (absent in bare/local invocations): the crash-
+        # recovery discriminator for the agent stage (see run_stage_agent).
+        run_id = configurable.get("run_id")
         wt_updates = ensure_worktree(
             state,
             services,
@@ -78,6 +82,7 @@ def make_implement_node(
             permissions=permissions_for("implement"),
             timeout=work.timeout,
             thread_id=thread_id,
+            run_id=run_id,
         )
 
         # Artifact guard: the agent must have COMMITTED its work. A stalled

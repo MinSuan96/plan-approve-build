@@ -66,6 +66,19 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
             }
 
         mergeable = gh.mergeable_state(repo_name(state), pr_number)
+        # Crash recovery: the merge may have LANDED before the run died (the
+        # node never committed its result — a re-enqueued run reaches it
+        # again). A merged PR cannot be merged a second time (GitHub 405s):
+        # an already-merged PR IS the merged outcome.
+        if mergeable == "merged":
+            return {
+                "merge_outcome": "merged",
+                "conflict": None,
+                "status": "running",
+                "timeline": [
+                    timeline_event("merge", {"status": "running", "merged": pr_number})
+                ],
+            }
         if mergeable == "dirty":
             return conflict_path()
 

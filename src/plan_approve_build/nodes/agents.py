@@ -20,6 +20,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable
+from uuid import uuid4
 
 from langchain_core.runnables import RunnableLambda
 
@@ -454,6 +455,49 @@ def sync_worktree(
             f"worktree at {directory} is diverged from or dirty against "
             f"origin/{branch} — resolve it manually (git fetch && git status "
             f"in the worktree): {tail(_scrub(out, services), 400)}"
+        )
+
+
+def sync_deploy_checkout(
+    services: Any, role: str, state: PipelineState, directory: str
+) -> None:
+    """Bring a deploy target's checkout up to date with its target branch.
+
+    The deploy runs its command on the target server's checkout — without
+    this sync the checkout may trail the just-merged PR (the deploy would
+    ship stale code). Fetch origin (one-shot authenticated, the same pattern
+    as every other network git op — the token never persists), then
+    fast-forward the target branch: ``git checkout <branch>`` +
+    ``git merge --ff-only origin/<branch>``. A diverged or dirty checkout
+    FAILS LOUDLY (stage escalation) instead of silently merging or resetting
+    — resolving it is a human decision (the same contract as
+    :func:`sync_worktree`).
+
+    The target branch resolves like the pr stage's base: the issue's
+    ``target_branch`` selection, then auto-detection (main/master). A
+    directory that is NOT a git repo (an explicit ``work.cwd`` pointing
+    elsewhere) is skipped — the deploy command handles its own checkout. A
+    target branch that is not on origin (yet) also deploys the checkout
+    as-is: the fetch happened, there is simply nothing to pull.
+    """
+    client = services.client_for(role)
+    if _is_git_repo(client, directory) is not True:
+        return
+    _fetch_origin(client, services, state, directory)
+    branch = (state.get("target_branch") or "").strip()
+    if not branch:
+        branch = detect_base_branch(client, directory)
+    if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
+        return  # the branch is not on origin (yet) — nothing to pull
+    _ensure_checkout_branch(client, directory, branch)
+    code, out = client.run_shell_command(
+        f"git merge --ff-only origin/{branch}", cwd=directory
+    )
+    if code != 0:
+        raise RuntimeError(
+            f"deploy checkout at {directory} is diverged from or dirty against "
+            f"origin/{branch} — resolve it manually (git fetch && git status "
+            f"in the checkout): {tail(_scrub(out, services), 400)}"
         )
 
 
@@ -1055,6 +1099,8 @@ def _track_session(
     stage_key: str,
     session_id: str,
     role: str,
+    run_id: str | None = None,
+    message_id: str | None = None,
 ) -> None:
     """Record a stage's session id in the store the moment it exists.
 
@@ -1063,20 +1109,65 @@ def _track_session(
     then could not interrupt the orphan: the agent kept working after Stop.
     The store copy (``pipeline/sessions/<thread_id>`` -> ``<stage_key>``) is
     written here, before the wait, so Stop can always find the session.
+
+    With ``run_id``/``message_id`` the item doubles as the run's IN-FLIGHT
+    intent marker: the work this run started (the agent prompt / shell
+    command, identified by its message id). A crash re-run of the SAME run
+    (Aegra's lease reaper re-enqueues a run whose worker died; the ``run_id``
+    is stable across the re-queue and new for a new run) reads the marker and
+    RECOVERS the work instead of starting it twice — see
+    :func:`run_stage_agent` / :func:`run_stage_shell`. Omitting ``run_id``
+    (re)writes the item WITHOUT the intent fields — that is also how a run
+    consumes its marker once the work is in hand.
     Best-effort: a store failure never breaks the agent run.
     """
     store = getattr(services, "store", None)
     ns = getattr(services, "sessions_ns", None)
     if store is None or ns is None or not thread_id:
         return
+    value: dict[str, Any] = {"session": session_id, "role": role}
+    if run_id:
+        value["run_id"] = run_id
+        value["message_id"] = message_id
     try:
-        store.put(
-            tuple(ns) + (str(thread_id),),
-            stage_key,
-            {"session": session_id, "role": role},
-        )
+        store.put(tuple(ns) + (str(thread_id),), stage_key, value)
     except Exception:  # noqa: BLE001 — best effort
         pass
+
+
+def _tracked_session(
+    services: Any, thread_id: str | None, stage_key: str
+) -> dict | None:
+    """The store-side tracking item for a stage key (None when untracked or
+    unavailable) — the read half of :func:`_track_session`. A crash re-run
+    uses it to find the session the died node created (its id never reached
+    ``state.sessions``). Best-effort: a store failure means no recovery,
+    never a broken run."""
+    store = getattr(services, "store", None)
+    ns = getattr(services, "sessions_ns", None)
+    if store is None or ns is None or not thread_id:
+        return None
+    try:
+        for item in store.search(tuple(ns) + (str(thread_id),), limit=50):
+            if (item.key or "") == stage_key:
+                value = item.value
+                return value if isinstance(value, dict) else None
+    except Exception:  # noqa: BLE001 — best effort
+        pass
+    return None
+
+
+def _session_alive(client: Any, session_id: str) -> bool:
+    """Whether the session still exists. A 404 means it is GONE (recreate);
+    transient errors conservatively count as alive (never churn on a flaky
+    server) — the send itself fails loudly if the session really is gone."""
+    try:
+        client.get_session(session_id)
+    except OpenCodeError as exc:
+        return exc.status != 404
+    except Exception:  # noqa: BLE001 — be conservative on unknown failures
+        return True
+    return True
 
 
 def run_stage_agent(
@@ -1094,6 +1185,7 @@ def run_stage_agent(
     timeout: float | None = None,
     thread_id: str | None = None,
     retry_prompt: str | None = None,
+    run_id: str | None = None,
 ) -> tuple[str, str | None, dict]:
     """Run (or resume) the stage's agent session; returns (text, outcome, updates).
 
@@ -1112,6 +1204,18 @@ def run_stage_agent(
 
     ``thread_id`` enables the store-side session tracking (see
     :func:`_track_session`) so a cancelled run's session stays interruptible.
+
+    CRASH RECOVERY (``run_id``): a run that died mid-stage is re-enqueued by
+    Aegra's lease reaper and the graph resumes at the last checkpoint — the
+    node runs again and must NOT start a second agent run for the stage: the
+    original prompt may still be generating (or have finished during the
+    outage). The store tracking doubles as the in-flight intent marker: when
+    it carries the CURRENT ``run_id`` (stable across the re-queue, new for a
+    new run) and the recorded prompt message exists, the run waits for the
+    in-flight agent and picks up its final text instead of sending anything.
+    A prompt that never landed (message 404) or an intent from ANOTHER run
+    falls through to the normal send. Without ``run_id`` the behavior is
+    exactly as before recovery existed.
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
@@ -1121,6 +1225,31 @@ def run_stage_agent(
         model = getattr(services, "default_model", None)
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
+    # The store tracking doubles as the in-flight intent marker — read it for
+    # every run that has an id: THIS run's work may be in flight in the
+    # session the state carries (a later round), or the session itself may
+    # be missing (the crash happened before the node committed).
+    tracked = (_tracked_session(services, thread_id, key) or {}) if run_id else {}
+    recovered = False
+    if (
+        not session_id
+        and run_id
+        and tracked.get("run_id") == run_id
+        and tracked.get("session")
+    ):
+        # Crash re-run: this run's session never reached the state — the
+        # intent marker (written BEFORE the wait) identifies it. ONLY a
+        # matching intent recovers: a stale marker (another run — e.g. an
+        # escalation `restart` wipes state.sessions ON PURPOSE) must not
+        # pull the old session back into a fresh start.
+        session_id = str(tracked["session"])
+        recovered = True
+    if recovered and not _session_alive(client, session_id):
+        # The tracked session is gone (deleted server-side): forget it — the
+        # normal flow below creates a fresh one.
+        session_id = None
+        recovered = False
+        tracked = {}
     resumed = session_id is not None
     if session_id and not _session_model_matches(client, session_id, model):
         # The resolved model changed since the session was created (settings
@@ -1133,6 +1262,7 @@ def run_stage_agent(
             pass
         session_id = None
         resumed = False
+        recovered = False
     if not session_id:
         session_id = client.create_session(
             title=stage_id,
@@ -1145,14 +1275,59 @@ def run_stage_agent(
         if env:
             client.set_session_environment(session_id, env)
         resumed = False
+        recovered = False
+    # A recovered session rides the result too: from the next round on it is
+    # tracked through the state (the store copy stays for the stop path).
+    sessions.setdefault(key, session_id)
+    wait_timeout = effective_timeout(timeout, services)
+    if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
+        # This run already sent its prompt (the intent marker carries the
+        # current run_id — the session may be the state's own (a later
+        # round) or the one just recovered): the agent run is in flight — or
+        # finished during the outage. Wait it out and pick the result up;
+        # never send twice.
+        message_id = str(tracked["message_id"])
+        try:
+            landed = client.get_message(session_id, message_id) is not None
+        except Exception:  # noqa: BLE001 — conservative: assume landed; never double-send
+            landed = True
+        if landed:
+            client.wait_until_idle(session_id, timeout=wait_timeout)
+            text, outcome = client.get_final_text(session_id)
+            # The marker is consumed: a later round of the SAME run must send
+            # its own prompt, not recover this one.
+            _track_session(services, thread_id, key, session_id, role)
+            return text, outcome, {"sessions": sessions}
+        # 404: the intent was written but the prompt never landed — fall
+        # through and send it fresh (the marker is rewritten below).
     # Track the session BEFORE the wait: a cancel during the wait would
-    # otherwise leave it untracked and unstoppable.
-    _track_session(services, thread_id, key, session_id, role)
-    client.send_prompt(session_id, (retry_prompt or prompt) if resumed else prompt)
+    # otherwise leave it untracked and unstoppable. With ``run_id`` the
+    # intent marker (this run + the prompt's message id) rides the same item
+    # — a crash re-run recovers THIS prompt instead of sending a second one.
+    # The send is idempotent on that message id (the client's contract): a
+    # re-run that somehow re-sends gets the original message back.
+    prompt_message_id = f"msg_pab_{uuid4().hex}" if run_id else None
+    _track_session(
+        services,
+        thread_id,
+        key,
+        session_id,
+        role,
+        run_id=run_id,
+        message_id=prompt_message_id,
+    )
+    client.send_prompt(
+        session_id,
+        (retry_prompt or prompt) if resumed else prompt,
+        message_id=prompt_message_id,
+    )
     # Timeout resolution: work.timeout -> services.default_timeout -> the
     # client's own cap (None).
-    client.wait_until_idle(session_id, timeout=effective_timeout(timeout, services))
+    client.wait_until_idle(session_id, timeout=wait_timeout)
     text, outcome = client.get_final_text(session_id)
+    if run_id:
+        # The work is in hand: clear the intent marker (see above).
+        _track_session(services, thread_id, key, session_id, role)
     return text, outcome, {"sessions": sessions}
 
 
@@ -1166,6 +1341,7 @@ def run_stage_shell(
     cwd: str | None,
     timeout: float,
     thread_id: str | None = None,
+    run_id: str | None = None,
 ) -> tuple[int, str, dict]:
     """Run a SHELL stage's (verify/deploy) command in a tracked OpenCode
     session; returns ``(exit_code, output, updates)``.
@@ -1185,14 +1361,39 @@ def run_stage_shell(
     dashboard shows the link while the command is in flight and a cancelled
     run's session stays findable. ``updates`` carries the ``sessions`` map
     for the node to merge into its result.
+
+    CRASH RECOVERY (``run_id``): same contract as :func:`run_stage_agent` —
+    a re-run of a run that died mid-command recovers the command's result
+    through the intent marker instead of running the command a second time:
+    a STILL-RUNNING command is polled to completion, one that FINISHED
+    during the outage is read back (exit code + full output). That is what
+    makes a self-deploy survivable: the deploy recreates the orchestrator's
+    own container, and the re-enqueued run picks the finished deploy up
+    instead of starting it again. Without ``run_id`` the behavior is exactly
+    as before recovery existed.
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
     client = services.client_for(role)
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(stage_id)
+    # The store tracking doubles as the in-flight intent marker — read it for
+    # every run that has an id (see run_stage_agent).
+    tracked = (_tracked_session(services, thread_id, stage_id) or {}) if run_id else {}
+    if (
+        not session_id
+        and run_id
+        and tracked.get("run_id") == run_id
+        and tracked.get("session")
+    ):
+        # Crash re-run: this run's session never reached the state — the
+        # intent marker identifies it. ONLY a matching intent recovers: a
+        # stale marker (another run — an escalation `restart` wipes
+        # state.sessions ON PURPOSE) must not pull the old session back.
+        session_id = str(tracked["session"])
     if session_id and not _session_directory_matches(client, session_id, cwd):
-        # The cwd changed under the stage (a work.cwd edit, a new worktree):
+        # The cwd changed under the stage (a work.cwd edit, a new worktree) —
+        # or the recovered session is GONE (a 404 reads as a mismatch):
         # resuming would run the command in the OLD directory.
         try:
             client.delete_session(session_id)
@@ -1206,12 +1407,43 @@ def run_stage_shell(
             metadata={"pipeline_stage": stage_id, "thread_id": thread_id},
         )
         sessions[stage_id] = session_id
-    # Track BEFORE the command runs: the link shows while CI/deploy is in
-    # flight, and a cancelled run's session stays interruptible.
-    _track_session(services, thread_id, stage_id, session_id, role)
+    # A recovered session rides the result too (as above).
+    sessions.setdefault(stage_id, session_id)
+    # Crash recovery: this run's command may already exist — the intent
+    # marker carries the current run_id + the shell message id (the session
+    # may be the state's own (a later round) or the one just recovered). The
+    # client GETs the message FIRST: it recovers the recorded command's
+    # result when the message exists (running -> poll; exited/killed -> read
+    # back) and only POSTs when it does not (the POST never landed).
+    message_id: str | None = None
+    if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
+        message_id = str(tracked["message_id"])
+    elif run_id:
+        message_id = f"msg_shell_{uuid4().hex}"
+        # The intent is written BEFORE the POST: a crash in between leaves
+        # the marker, and the re-run recovers (GET-first) instead of running
+        # the command twice.
+        _track_session(
+            services,
+            thread_id,
+            stage_id,
+            session_id,
+            role,
+            run_id=run_id,
+            message_id=message_id,
+        )
+    if not run_id:
+        # Track BEFORE the command runs (no intent marker without a run): the
+        # link shows while CI/deploy is in flight, and a cancelled run's
+        # session stays interruptible.
+        _track_session(services, thread_id, stage_id, session_id, role)
     exit_code, output = client.run_session_shell_command(
-        session_id, command, cwd=cwd, timeout=timeout
+        session_id, command, cwd=cwd, timeout=timeout, message_id=message_id
     )
+    if run_id:
+        # The result is in hand: clear the intent marker — a later round of
+        # the SAME run must run its own command, not recover this one.
+        _track_session(services, thread_id, stage_id, session_id, role)
     return exit_code, output, {"sessions": sessions}
 
 

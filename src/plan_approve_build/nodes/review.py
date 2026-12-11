@@ -50,7 +50,11 @@ def make_review_node(
     max_rounds: int = MAX_ROUNDS,
 ) -> RunnableLambda:
     def review(state: PipelineState, config: dict) -> dict:
-        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        configurable = (config or {}).get("configurable", {})
+        thread_id = configurable.get("thread_id", "local")
+        # Aegra's run id (absent in bare/local invocations): the crash-
+        # recovery discriminator for the agent stage (see run_stage_agent).
+        run_id = configurable.get("run_id")
         wt_updates = ensure_worktree(
             state,
             services,
@@ -173,6 +177,7 @@ def make_review_node(
                         session_key=key,
                         timeout=work.timeout,
                         thread_id=thread_id,
+                        run_id=run_id,
                     )
 
                 return fn

@@ -129,7 +129,11 @@ class PipelineServices:
     # session id here the moment it is created (``pipeline/sessions/
     # <thread_id>`` -> ``<stage_key>``), so a run cancelled mid-stage still
     # leaves an interruptible trail for the Stop button (the graph state only
-    # commits on node return). Unset in tests (tracking skipped).
+    # commits on node return). The items double as the crash-recovery intent
+    # marker (``run_id`` + ``message_id`` of the in-flight prompt/command):
+    # a run re-enqueued after a worker crash recovers its work instead of
+    # starting it twice (see nodes/agents.py run_stage_agent/run_stage_shell).
+    # Unset in tests (tracking skipped).
     sessions_ns: tuple[str, ...] | None = None
     client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
     github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
