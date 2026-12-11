@@ -122,8 +122,19 @@ class PipelineState(TypedDict, total=False):
     # implement stage when a failure bounces
     merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (merge node)
     stage_error: dict | None  # {node, error} set when a work node fails hard
+    # ``draft``: the issue was submitted but NOT started — no run was
+    # created, so no stage ran and no branch/worktree exists. The
+    # dashboard's new-issue flow writes this status directly; the thread
+    # page's Start button creates the first run (plain input, which restarts
+    # from the first stage) and the pipeline proceeds as usual.
     status: Literal[
-        "planning", "running", "awaiting_gate", "done", "escalated", "cancelled"
+        "draft",
+        "planning",
+        "running",
+        "awaiting_gate",
+        "done",
+        "escalated",
+        "cancelled",
     ]
     # Escalation decision point context: {gate, previous} for manual gate
     # escalations, {node, reason} for automatic ones (reason: verify_failed /

@@ -143,6 +143,58 @@ def test_invalid_action_is_rejected():
 
 
 # --------------------------------------------------------------------------
+# Draft threads: submitting an issue drafts it (no run); the dashboard's
+# Start button begins the pipeline with a plain input run.
+# --------------------------------------------------------------------------
+
+
+def test_draft_thread_runs_nothing_until_started():
+    """The start contract, end to end: a thread seeded as ``draft`` (the
+    dashboard's new-issue flow writes these values directly — no run is
+    created) executes NOTHING — no agent session, no worktree, no branch.
+    Starting it (the Start button's plain input run, which restarts from the
+    first stage) runs the pipeline as usual: the plan stage executes, cuts
+    the branch/worktree, and pauses at the first gate."""
+    graph, cfg, mock, gh = _new_graph("draft-start")
+
+    # Seed the draft state exactly like the dashboard's state write.
+    graph.update_state(
+        cfg,
+        {
+            "title": ISSUE,
+            "issue": ISSUE,
+            "repo": "demo",
+            "plan": "",
+            "gate": None,
+            "feedback": None,
+            "round": 0,
+            "status": "draft",
+        },
+    )
+
+    # Nothing ran: no sessions, no worktrees, no branch anywhere.
+    assert not mock.sessions
+    assert not mock.worktrees
+    assert BRANCH not in mock.branches
+    assert BRANCH not in mock.remote_branches
+
+    # Start: a plain input run (the Start button's POST) restarts from the
+    # first stage — the issue's fields already live in the checkpoint.
+    result = graph.invoke({"status": "planning"}, cfg)
+
+    # The plan stage ran and paused at the first gate, as any fresh run does.
+    assert "__interrupt__" in result
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["status"] == "awaiting_gate"
+    # ...and only NOW do the worktree/branch exist (ensure_worktree runs
+    # inside the work nodes — a draft never reaches them).
+    assert result["sessions"]["plan"] in mock.sessions
+    assert result["worktree"]
+    assert result["branch"] == BRANCH
+    assert BRANCH in mock.branches
+
+
+# --------------------------------------------------------------------------
 # Gate reject routing: the fix belongs in the code (README), not re-review
 # --------------------------------------------------------------------------
 
