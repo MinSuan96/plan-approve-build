@@ -24,6 +24,13 @@ the OpenCode API) drive the tests:
   AND the prompt being answered is the ``ordinal``-th (1-based) in that
   session. First match wins; no match falls through to
   ``MockOpenCode.default_respond``.
+- ``POST /_mock/shell``  — ``{"rules": [...]}`` replaces the SHELL
+  scripting (the verify/deploy stages' commands). A rule is
+  ``{"contains": str, "exit": int, "output": str}``: it fires when the
+  command contains ``contains``; first match wins, no match falls
+  through to ``MockOpenCode.default_shell``.
+- ``POST /_mock/fail_prompts``  — ``{"remaining": N}``: the next N
+  prompts raise (the agent hard-fails — the stage_error path).
 - ``POST /_mock/reset``  — clear all recorded state + rules (the
   per-test fixture calls it so tests never see each other's sessions).
 
@@ -50,6 +57,22 @@ if str(_TESTS_DIR) not in sys.path:
 from mock_opencode import MockOpenCode  # noqa: E402
 
 
+def build_shell_handler(rules: list[dict]):
+    """A ``shell_handler`` hook implementing the shell-rule matching (see
+    module doc): first rule whose ``contains`` appears in the command wins;
+    no match returns None so the mock's ``default_shell`` takes over."""
+
+    def handler(command: str, cwd) -> tuple[int, str] | None:
+        cmd = command or ""
+        for rule in rules:
+            needle = rule.get("contains") or ""
+            if needle and needle in cmd:
+                return (int(rule.get("exit", 1)), rule.get("output", ""))
+        return None
+
+    return handler
+
+
 def build_respond(mock: MockOpenCode, rules: list[dict]):
     """A ``respond`` hook implementing the rule matching (see module doc)."""
 
@@ -73,6 +96,7 @@ class MockServerApp:
     def __init__(self, mock: MockOpenCode):
         self.mock = mock
         self.rules: list[dict] = []
+        self.shell_rules: list[dict] = []
 
     # -- control endpoints ----------------------------------------------------
 
@@ -105,6 +129,8 @@ class MockServerApp:
             },
             "interrupts": list(m.interrupts),
             "rules": self.rules,
+            "shell_rules": self.shell_rules,
+            "fail_prompts_remaining": m.fail_prompts_remaining,
         }
 
     def _reset(self) -> None:
@@ -127,6 +153,7 @@ class MockServerApp:
         m.respond = None
         m.shell_handler = None
         self.rules = []
+        self.shell_rules = []
 
     def _set_rules(self, rules: list[dict]) -> None:
         self.rules = rules
@@ -150,6 +177,17 @@ class MockServerApp:
         if path == "/_mock/state" and method == "GET":
             await self._send_json(send, 200, self._state())
             return
+        if path == "/_mock/fail_prompts" and method == "POST":
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+                remaining = int(payload.get("remaining", 0))
+            except (json.JSONDecodeError, ValueError, TypeError):
+                await self._send_json(send, 400, {"error": "invalid JSON/remaining"})
+                return
+            self.mock.fail_prompts_remaining = max(0, remaining)
+            await self._send_json(send, 200, {"ok": True, "remaining": self.mock.fail_prompts_remaining})
+            return
         if path == "/_mock/reset" and method == "POST":
             self._reset()
             await self._send_json(send, 200, {"ok": True})
@@ -165,6 +203,20 @@ class MockServerApp:
                 await self._send_json(send, 400, {"error": "rules must be a list"})
                 return
             self._set_rules(rules)
+            await self._send_json(send, 200, {"ok": True, "rules": len(rules)})
+            return
+        if path == "/_mock/shell" and method == "POST":
+            body = await self._read_body(receive)
+            try:
+                rules = (json.loads(body) if body else {}).get("rules", [])
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            if not isinstance(rules, list):
+                await self._send_json(send, 400, {"error": "rules must be a list"})
+                return
+            self.mock.shell_handler = build_shell_handler(rules) if rules else None
+            self.shell_rules = rules
             await self._send_json(send, 200, {"ok": True, "rules": len(rules)})
             return
 
