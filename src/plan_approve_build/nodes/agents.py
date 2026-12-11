@@ -1597,7 +1597,7 @@ def work_node(
 
     A crashed agent (API error, timeout, missing config) must not kill the
     run — it lands at the escalation decision point with the triggering node
-    recorded, so "continue" retries exactly that node.
+    recorded, so "retry" retries exactly that node.
 
     A RERUN archives the stage's CURRENT output first (``kind`` names its
     output fields): the old output collapses into ``stage_history`` and the
@@ -1615,9 +1615,10 @@ def work_node(
     stop button on the follow-up run it starts after cancelling the running
     one) bails before any work: the stage's sessions are interrupted and the
     node escalates with reason "stopped" — the same decision point, so the
-    human gets continue (fresh budget) / restart / cancel as always. A flag
-    naming a DIFFERENT stage (a stop that raced past its node) is cleared so
-    it can never fire on an unrelated later run.
+    human gets retry (the node runs as the NEXT round — no counter reset) /
+    restart / cancel as always. A flag naming a DIFFERENT stage (a stop that
+    raced past its node) is cleared so it can never fire on an unrelated
+    later run.
     """
     archive_fields, clear_fields = stage_output_fields(kind) if kind else ((), ())
 
@@ -1628,7 +1629,15 @@ def work_node(
             error = "stopped by user"
             return {
                 "stage_error": {"node": stage_id, "error": error},
-                "escalation": {"node": stage_id, "reason": "stopped", "error": error},
+                "escalation": {
+                    "node": stage_id,
+                    "reason": "stopped",
+                    "error": error,
+                    # The SOURCE round: the round that was stopped (the node
+                    # card's "round N+1 running…" convention — the run that
+                    # bailed never bumped the counter).
+                    "round": (state.get("attempts") or {}).get(stage_id, 0) + 1,
+                },
                 "status": "escalated",
                 "stop_request": None,
                 "timeline": [
@@ -1646,7 +1655,15 @@ def work_node(
             error = f"{type(exc).__name__}: {exc}"
             return {
                 "stage_error": {"node": stage_id, "error": error},
-                "escalation": {"node": stage_id, "reason": "stage_error", "error": error},
+                "escalation": {
+                    "node": stage_id,
+                    "reason": "stage_error",
+                    "error": error,
+                    # The SOURCE round: the round that failed (same formula
+                    # as the stopped branch — the failed run never bumped
+                    # the counter).
+                    "round": (state.get("attempts") or {}).get(stage_id, 0) + 1,
+                },
                 "status": "escalated",
                 "stop_request": None,
                 "timeline": [

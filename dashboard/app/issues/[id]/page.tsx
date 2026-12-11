@@ -412,7 +412,7 @@ export default function ThreadDetailPage() {
     setError(
       stranded
         ? `Decision refused: ${rejectionText(rejection)} — this issue's pipeline is stranded (an earlier run errored while it was paused), so it can no longer accept decisions. ${
-            decision.action === "continue" || decision.action === "restart"
+            decision.action === "retry" || decision.action === "restart"
               ? "Cancel issue or Mark done close it directly; Delete removes it."
               : "Delete the issue to remove it."
           }`
@@ -561,7 +561,7 @@ export default function ThreadDetailPage() {
    * run carrying ``stop_request`` for the stage. The resumed work node bails
    * before any work (interrupting its OpenCode session) and escalates with
    * reason "stopped" — the SAME decision point as every escalation, so the
-   * card below offers continue (fresh budget) / restart / cancel as always.
+   * card below offers retry / restart / cancel as always.
    */
   async function stopNode(stageId: string) {
     setActing(true);
@@ -712,7 +712,7 @@ export default function ThreadDetailPage() {
       : -1;
   const pendingGateId = gateIdx >= 0 ? stageList[gateIdx].id : null;
   const pendingSubjectId = gateIdx > 0 ? stageList[gateIdx - 1].id : null;
-  // Escalation: the node the escalation came from (the stage "continue"
+  // Escalation: the node the escalation came from (the stage "retry"
   // retries; manual gate escalations point at the gate) gets the same
   // warning highlight + auto-open as a pending gate's panels.
   const escalationValue =
@@ -910,7 +910,7 @@ export default function ThreadDetailPage() {
       />
 
       {/* Escalation decision point: the pipeline paused waiting for the
-          human's call (continue / restart / edit+restart / mark done /
+          human's call (retry / restart / edit+restart / mark done /
           cancel). */}
       {interrupt &&
         (interrupt.value as { kind?: string }).kind === "escalation" && (

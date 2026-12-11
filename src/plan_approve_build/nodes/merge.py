@@ -5,7 +5,8 @@ not an agent). When GitHub reports the PR dirty (merge conflicts), the node
 routes back to the PR stage, whose SAME session resolves the conflicts; the
 merge is then retried. Conflict retries follow the round cap: at
 MAX_ROUNDS the merge escalates instead (reason ``merge_conflict``), and
-"continue" from escalation retries the pr node once more.
+"retry" from escalation retries the pr node once more (no round consumed —
+the retry runs as the next round).
 
 Only exists when the config has a release gate; the release-gate router and
 this node's router wire it in (merged -> deploy|done, conflict -> pr).
@@ -38,7 +39,7 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
             capped = bounce_attempts >= max_rounds
             timeline_delta = {"status": "escalated" if capped else "running", "pr": pr_number}
             # The conflict context is set on BOTH paths: when the cap is hit,
-            # "continue" from escalation must retry conflict RESOLUTION (not
+            # "retry" from escalation must retry conflict RESOLUTION (not
             # PR creation) — the pr node keys off this marker.
             conflict = (
                 f"PR #{pr_number} has merge conflicts with the base branch "
@@ -55,6 +56,10 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
                         "node": pr_stage_id,
                         "reason": "merge_conflict",
                         "pr": pr_number,
+                        # The SOURCE round: the pr stage's run count at cap
+                        # time (3 on first cap; the count continues after
+                        # retries).
+                        "round": bounce_attempts,
                     },
                     "timeline": [timeline_event("merge", timeline_delta)],
                 }

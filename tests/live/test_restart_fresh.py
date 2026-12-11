@@ -125,12 +125,12 @@ def test_restart_after_gate_reject_starts_fresh(stack):
     assert not (after.get("feedback") or "").strip()
 
 
-def test_escalation_continue_keeps_the_checkout(stack):
-    """The contract Issue 4 deliberately did NOT change: ``continue`` still
+def test_escalation_retry_keeps_the_checkout(stack):
+    """The contract Issue 4 deliberately did NOT change: ``retry`` still
     resumes the run where it paused — the worktree and branch are KEPT (the
     retry needs the checkout), and no cleanup runs. Live regression guard
-    for the restart/continue split in the escalation node."""
-    name = "it-continue-keeps"
+    for the restart/retry split in the escalation node."""
+    name = "it-retry-keeps"
     config = stack.put_config(name, _minimal(name))
     tid = stack.create_thread()
     stack.start(tid, ISSUE, config_name=name, config=config)
@@ -140,8 +140,8 @@ def test_escalation_continue_keeps_the_checkout(stack):
     assert wt and branch
 
     stack.resume(tid, {"action": "escalate", "note": None})
-    stack.resume(tid, {"action": "continue"})
-    # A manual gate escalation's continue returns to the gate ...
+    stack.resume(tid, {"action": "retry"})
+    # A manual gate escalation's retry returns to the gate ...
     assert stack.interrupt_kind(tid) == "gate1"
     after = stack.values(tid)
     # ... keeping the checkout: nothing was removed, the branch + worktree

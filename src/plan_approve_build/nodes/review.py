@@ -261,6 +261,9 @@ def make_review_node(
                 "node": bounce_target,
                 "reason": "review_findings",
                 "count": len(all_findings),
+                # The SOURCE round: the bounce target's run count at cap time
+                # (3 on first cap; 4, 5… after retries — the count continues).
+                "round": bounce_attempts,
             }
         return updates_out
 

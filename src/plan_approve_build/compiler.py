@@ -14,9 +14,10 @@ Topology rules (deliberately narrow):
 - a merge conflict bounces to the pr stage (its session resolves conflicts,
   round-capped the same way), then escalate;
 - a work node's hard failure escalates (``stage_error``) instead of crashing
-  the run — "continue" retries exactly the triggering node;
-- escalate -> the built-in ``escalated`` decision point: continue (back to
-  the triggering node/gate), restart (first stage), cancel / done (END).
+  the run — "retry" retries exactly the triggering node;
+- escalate -> the built-in ``escalated`` decision point: retry (back to
+  the triggering node/gate, no round consumed), restart (first stage),
+  cancel / done (END).
 
 ``services`` (OpenCode clients + GitHub config) is injected by the graph
 factory; without it, work nodes fail per-thread at the escalation decision
@@ -192,7 +193,7 @@ def _work_router(kind: str, next_id: str, bounce_target: str | None = None):
 def _escalation_router(stages: list[StageConfig]):
     """Routing after the escalation decision point: cancel / done -> END
     (terminal — done completes the pipeline, cancel soft-closes it),
-    continue -> the TRIGGERING node (escalation.node) or the gate it came
+    retry -> the TRIGGERING node (escalation.node) or the gate it came
     from, restart -> the first stage."""
     first = stages[0].id
     ids = {s.id for s in stages}
@@ -201,7 +202,9 @@ def _escalation_router(stages: list[StageConfig]):
         choice = state.get("escalation_choice")
         if choice in ("cancel", "done"):
             return END
-        if choice == "continue":
+        # The escalation node normalizes the legacy "continue" alias to
+        # "retry" before storing the choice, so only "retry" is matched.
+        if choice == "retry":
             context = state.get("escalation") or {}
             for key in ("node", "gate", "previous"):
                 target = context.get(key)

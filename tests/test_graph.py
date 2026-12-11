@@ -365,16 +365,49 @@ def test_gate_escalate_pauses_at_escalation_decision():
     assert intr.value["gate"] == "gate1"
     assert intr.value["previous"] == "plan"
     assert intr.value["reason"] is None  # manual escalation: no reason
+    # The SOURCE round: the gate's own pass count (first pause -> 1).
+    assert intr.value["round"] == 1
     assert result["status"] == "escalated"
 
 
-def test_escalation_continue_returns_to_the_gate():
-    """Continue resumes the decision: back to the gate itself, nothing re-run."""
-    graph, cfg, mock, gh = _new_graph("esc-continue")
+def test_manual_gate_escalation_round_follows_gate_passes():
+    """The manual escalation's source round is THIS GATE'S pass number: after
+    a reject re-pauses the gate at its second pass, the escalation carries
+    round 2 (not the plan pass counter)."""
+    graph, cfg, mock, gh = _new_graph("escalate-rounds")
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(
+        Command(resume={"action": "reject", "note": "rethink"}), cfg
+    )
+    assert result["__interrupt__"][0].value["kind"] == "gate1"  # second pass
+    result = graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["gate"] == "gate1"
+    assert intr["round"] == 2  # the gate's second pass
+
+
+def test_escalation_legacy_continue_alias_still_retries():
+    """The action was renamed continue -> retry. Threads checkpointed at an
+    escalation before the rename resume with the OLD name: the node accepts
+    it as a deprecated alias and stores the NORMALIZED choice ("retry") so
+    the router and dashboards only ever see the new one."""
+    graph, cfg, mock, gh = _new_graph("esc-legacy-alias")
     result = graph.invoke(_initial(), cfg)
     assert result["round"] == 1
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["escalation_choice"] == "retry"  # normalized, not "continue"
+    assert result["__interrupt__"][0].value["kind"] == "gate1"  # back at the gate
+
+
+def test_escalation_retry_returns_to_the_gate():
+    """Retry resumes the decision: back to the gate itself, nothing re-run."""
+    graph, cfg, mock, gh = _new_graph("esc-continue")
+    result = graph.invoke(_initial(), cfg)
+    assert result["round"] == 1
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "retry"}), cfg)
     assert "__interrupt__" in result
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"  # back at the gate
@@ -382,8 +415,8 @@ def test_escalation_continue_returns_to_the_gate():
     assert result["status"] == "awaiting_gate"
 
 
-def test_continue_after_work_node_escalation_marks_running():
-    """The status fix: continuing a WORK-node escalation (context carries
+def test_retry_after_work_node_escalation_marks_running():
+    """The status fix: retrying a WORK-node escalation (context carries
     "node" — stop / stage_error / retry cap) retries that node, which executes
     NOW. The escalation node marks the thread "running" (the gate's own
     pattern) so the dashboard never shows a stale "waiting" while the agent
@@ -397,33 +430,33 @@ def test_continue_after_work_node_escalation_marks_running():
     assert intr["kind"] == "escalation"
     assert intr["node"] == "implement"  # a work-node escalation
 
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    result = graph.invoke(Command(resume={"action": "retry"}), cfg)
     esc = [t for t in result["timeline"] if t["node"] == "escalated"]
     assert esc[-1]["delta"]["status"] == "running"  # NOT the stale awaiting_gate
 
 
-def test_continue_after_gate_escalation_stays_awaiting_gate():
-    """A MANUAL gate escalation (context carries "gate", no "node") continues
+def test_retry_after_gate_escalation_stays_awaiting_gate():
+    """A MANUAL gate escalation (context carries "gate", no "node") retries
     back to the gate, which pauses again — the status stays "awaiting_gate"
     (the work-node "running" fix must not leak into the gate path)."""
     graph, cfg, mock, gh = _new_graph("esc-gate-status")
     graph.invoke(_initial(), cfg)
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    result = graph.invoke(Command(resume={"action": "retry"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"  # back at the gate
     esc = [t for t in result["timeline"] if t["node"] == "escalated"]
     assert esc[-1]["delta"]["status"] == "awaiting_gate"
 
 
-def test_escalation_continue_carries_feedback():
-    """Continue may carry feedback for the retried node: it lands in
+def test_escalation_retry_carries_feedback():
+    """Retry may carry feedback for the retried node: it lands in
     state.feedback (the implement stage consumes it like a gate-reject note).
     """
     graph, cfg, mock, gh = _new_graph("esc-feedback")
     graph.invoke(_initial(), cfg)
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(
-        Command(resume={"action": "continue", "feedback": "focus on the retry path"}),
+        Command(resume={"action": "retry", "feedback": "focus on the retry path"}),
         cfg,
     )
     assert result["feedback"] == "focus on the retry path"
@@ -927,7 +960,10 @@ def test_restart_carries_repo_and_branch_selections():
 
 def test_verify_failure_bounces_to_implement_then_caps():
     """CI red bounces to implement (old session + error); at the round cap it
-    escalates, and Continue retries the triggering node once more."""
+    escalates (carrying the SOURCE round), and Retry retries the triggering
+    node — WITHOUT resetting the counters: the retry runs as the NEXT round
+    (round continuity: 3 -> 4), and the exhausted cap re-fires on its
+    failure, re-escalating with the continued count."""
     graph, cfg, mock, gh = _full_graph("verify-loop")
     mock.shell_handler = (
         lambda cmd, cwd: (1, "FAIL: tests failed") if "make test" in cmd else None
@@ -940,6 +976,8 @@ def test_verify_failure_bounces_to_implement_then_caps():
     assert intr["kind"] == "escalation"
     assert intr["node"] == "implement"
     assert intr["reason"] == "verify_failed"
+    # The SOURCE round: the bounce target's run count at cap time.
+    assert intr["round"] == 3
     assert result["verify_status"] == "fail_capped"
     # implement ran 3 times (initial + 2 retries), verify matched.
     assert result["attempts"]["implement"] == 3
@@ -951,13 +989,16 @@ def test_verify_failure_bounces_to_implement_then_caps():
     assert len(prompts) == 3
     assert "CI failed" in prompts[1]
 
-    # Continue gets a FRESH bounce budget: implement retries, the loop
-    # re-caps after max_rounds more rounds, then re-escalates.
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    # Retry does NOT reset the round budget: implement runs as round 4, fails
+    # again, and the already-exhausted cap re-fires -> re-escalation with the
+    # count CONTINUING (no reset to 1).
+    result = graph.invoke(Command(resume={"action": "retry"}), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["reason"] == "verify_failed"
-    assert result["attempts"]["implement"] == 3  # fresh budget, re-capped
+    assert result["attempts"]["implement"] == 4  # round 4 — count continues
+    assert intr["round"] == 4  # the re-escalation carries the continued round
+    assert len(mock.prompts_for(implement_session)) == 4
 
 
 def test_review_findings_bounce_to_implement_then_clean():
@@ -1464,6 +1505,8 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert intr["kind"] == "escalation"
     assert intr["node"] == "pr"
     assert intr["reason"] == "merge_conflict"
+    # The SOURCE round: the pr stage's run count at cap time.
+    assert intr["round"] == 3
     assert result["merge_outcome"] == "conflict_capped"
     assert result["attempts"]["pr"] == 3
 
@@ -1474,11 +1517,11 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert "merge conflicts" in prompts[1]
     assert "merge conflicts" in prompts[2]
 
-    # Continue retries the conflict resolution with a FRESH bounce budget:
-    # attempts reset, the pr node re-runs, and it lands back at the gate.
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    # Retry does NOT reset the counters: the pr node re-runs the resolution as
+    # round 4 (the count continues) and lands back at the gate.
+    result = graph.invoke(Command(resume={"action": "retry"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["attempts"]["pr"] == 1  # budget reset, one resolution so far
+    assert result["attempts"]["pr"] == 4  # round 4 — count continues
     prompts = mock.prompts_for(pr_session)
     assert "merge conflicts" in prompts[3]
 
@@ -1796,7 +1839,7 @@ def test_max_rounds_config_caps_the_verify_loop():
 # --------------------------------------------------------------------------
 
 
-def test_stage_error_escalates_and_continue_retries():
+def test_stage_error_escalates_and_retry_recovers():
     graph, cfg, mock, gh = _full_graph("stage-error")
     result = graph.invoke(_initial(), cfg)  # gate1
     mock.fail_prompts_remaining = 1  # the implement agent explodes
@@ -1806,11 +1849,14 @@ def test_stage_error_escalates_and_continue_retries():
     assert intr["kind"] == "escalation"
     assert intr["node"] == "implement"
     assert intr["reason"] == "stage_error"
+    # The SOURCE round: the run that failed (attempts + 1 — the failed run
+    # never bumped the counter; implement's first run was round 1).
+    assert intr["round"] == 1
     assert "agent exploded" in (intr.get("error") or "")
     error = intr["error"]
 
-    # Continue retries the failing node; it succeeds -> pipeline proceeds.
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    # Retry retries the failing node; it succeeds -> pipeline proceeds.
+    result = graph.invoke(Command(resume={"action": "retry"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["stage_error"] is None  # cleared on success
 
@@ -1824,8 +1870,8 @@ def test_stage_error_escalates_and_continue_retries():
     assert error in (result["gate_note"] or "")
 
 
-def test_stage_error_continue_combines_error_with_user_feedback():
-    """Continue with user feedback: the retried node's prompt carries BOTH
+def test_stage_error_retry_combines_error_with_user_feedback():
+    """Retry with user feedback: the retried node's prompt carries BOTH
     the failure's error and the human's guidance — error first."""
     graph, cfg, mock, gh = _full_graph("stage-error-feedback")
     graph.invoke(_initial(), cfg)
@@ -1834,7 +1880,7 @@ def test_stage_error_continue_combines_error_with_user_feedback():
     error = result["__interrupt__"][0].value["error"]
 
     result = graph.invoke(
-        Command(resume={"action": "continue", "feedback": "keep the diff small"}),
+        Command(resume={"action": "retry", "feedback": "keep the diff small"}),
         cfg,
     )
     assert result["__interrupt__"][0].value["kind"] == "gate2"
@@ -1929,12 +1975,12 @@ def _stop_via_update_state(graph, cfg, stage_id: str):
     graph.update_state(cfg, {"stop_request": stage_id})
 
 
-def test_stop_request_bails_node_to_escalation_and_continue_retries():
+def test_stop_request_bails_node_to_escalation_and_retry_recovers():
     """The stop flow end-to-end: a work node that runs with
     ``stop_request: <its own id>`` bails BEFORE any work — a "stopped"
     escalation at the same decision point as every other escalation —
-    consumes the flag, and "continue" retries the node (fresh budget) to
-    completion."""
+    consumes the flag, and "retry" retries the node (no counters reset —
+    the node never completed a run before the stop) to completion."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -1956,12 +2002,15 @@ def test_stop_request_bails_node_to_escalation_and_continue_retries():
     assert intr["kind"] == "escalation"
     assert intr["node"] == "implement"
     assert intr["reason"] == "stopped"
+    # The SOURCE round: the stopped run was implement's first (attempts + 1).
+    assert intr["round"] == 1
     assert "stopped by user" in (intr.get("error") or "")
     assert result["stop_request"] is None  # flag consumed
     assert result["stage_error"]["error"] == "stopped by user"
 
-    # Continue retries the stopped node (fresh budget); it runs to done.
-    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    # Retry retries the stopped node (the counters were never touched);
+    # it runs to done.
+    result = g.invoke(Command(resume={"action": "retry"}), cfg)
     assert result["status"] == "done"
     assert result["attempts"].get("implement") == 1
 
@@ -2877,7 +2926,7 @@ def test_worktree_is_created_once_and_reused():
 # --------------------------------------------------------------------------
 # Worktree cleanup at terminal states: the worktrees are disposable (the
 # branch is the record) — done / cancelled / the terminal escalated stage
-# delete them; the escalated PAUSE keeps them (continue/restart need them).
+# delete them; the escalated PAUSE keeps them (retry/restart need them).
 # --------------------------------------------------------------------------
 
 
@@ -3017,8 +3066,8 @@ def test_escalation_mark_done_keeps_branch_and_deletes_worktree():
     assert done_events[-1]["delta"] == {"status": "done", "worktrees": "removed dev"}
 
 
-def test_escalation_continue_carries_command_for_shell_retry():
-    """A shell-stage escalation (verify) continues with a command override:
+def test_escalation_retry_carries_command_for_shell_retry():
+    """A shell-stage escalation (verify) retries with a command override:
     it rides ``retry_command`` into state, the retried verify runs THAT
     command (not the configured default), and consumes it on success."""
     services, mock, gh = mock_services()
@@ -3043,9 +3092,9 @@ def test_escalation_continue_carries_command_for_shell_retry():
     assert intr["node"] == "verify"
     assert intr["reason"] == "stopped"
 
-    # Continue with a command: the retry runs the override, not "make test".
+    # Retry with a command: the retry runs the override, not "make test".
     result = g.invoke(
-        Command(resume={"action": "continue", "command": "custom ci"}), cfg
+        Command(resume={"action": "retry", "command": "custom ci"}), cfg
     )
     assert result["verify_command"] == "custom ci"
     assert any(s["command"] == "custom ci" for s in mock.shells.values())
@@ -3090,10 +3139,10 @@ def test_escalation_restart_clears_stale_retry_command():
     assert intr["node"] == "deploy"
     assert intr["reason"] == "stopped"
 
-    # Continue with the override: the retried deploy runs it and FAILS again —
+    # Retry with the override: the retried deploy runs it and FAILS again —
     # the failure escalates and (deliberately) keeps retry_command set.
     result = g.invoke(
-        Command(resume={"action": "continue", "command": "custom ci"}), cfg
+        Command(resume={"action": "retry", "command": "custom ci"}), cfg
     )
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
@@ -3112,13 +3161,13 @@ def test_escalation_restart_clears_stale_retry_command():
     assert sum(1 for s in mock.shells.values() if s["command"] == "custom ci") == 1
 
 
-def test_escalation_continue_keeps_worktree():
-    """The escalated PAUSE is not terminal: continue/restart retry the issue,
+def test_escalation_retry_keeps_worktree():
+    """The escalated PAUSE is not terminal: retry/restart retry the issue,
     so the worktree AND the branch must survive the decision point."""
     graph, cfg, mock, gh = _new_graph("cleanup-continue")
     graph.invoke(_initial(), cfg)
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    result = graph.invoke(Command(resume={"action": "retry"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["worktree"] == "/wt/0"
     assert mock.removed_worktrees == []

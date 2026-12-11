@@ -148,8 +148,14 @@ def make_gate_node(
             updates["gate_note"] = None
         if action == "escalate":
             # Hand over to the escalation decision point: record where we
-            # came from (its router loops back here for "continue").
-            updates["escalation"] = {"gate": stage_id, "previous": previous_stage}
+            # came from and THIS GATE'S pass number as the source round (the
+            # same formula as the interrupt payload above); the router loops
+            # back here for "retry".
+            updates["escalation"] = {
+                "gate": stage_id,
+                "previous": previous_stage,
+                "round": attempts.get(stage_id, 0) + 1,
+            }
             updates["status"] = "escalated"
         return updates
 

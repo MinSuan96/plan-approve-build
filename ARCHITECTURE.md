@@ -275,7 +275,7 @@ The routers:
 | `_merge_router` | the merge node | `stage_error` → `escalated`; `merge_outcome == "merged"` → deploy stage (if the decision was `merge_and_deploy`) else `done`; `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage. |
 | `_pr_router` | the release pr stage | `stage_error` → `escalated`; otherwise → the gate. BOTH a fresh PR and a conflict resolution go back to the gate — a resolved conflict is **not** auto-merged; the release gate re-approves it. |
 | `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target; test: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target. |
-| `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
+| `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `retry` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
 
 ### Targeting helpers
 
@@ -300,25 +300,34 @@ verify/review/test record `fail_capped` / `findings_capped` / `fail_capped`
 when `attempts[bounce_target] >= max_rounds`; the merge node records
 `conflict_capped` when `attempts[pr_stage_id] >= max_rounds`. All four
 escalate (reasons `verify_failed` / `review_findings` / `test_failed` /
-`merge_conflict`). "Continue" from escalation resets `attempts` to `{}` — the
-cap that triggered the escalation gets a **fresh budget** and never re-fires
-on the retry's first bounce. Manual gate rejects are unlimited human
+`merge_conflict`), each recording the **source round** (`round`: the bounce
+target's run count at cap time). "Retry" from escalation does **not** reset
+`attempts` — the retry does not consume a round, it RUNS as the next round
+(the count keeps climbing: 3 → 4 → 5…). If the retry fails, the
+already-exhausted cap re-fires and the human is asked again: each retry buys
+exactly one more round/cycle. Manual gate rejects are unlimited human
 decisions; `gate_attempts` is an informational per-gate tally only.
 
 ### The escalation decision point
 
 `nodes/escalation.py:make_escalation_node` interrupts with the escalation
-context (`{gate, previous}` for manual gate escalations; `{node, reason}` for
-automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
-`merge_conflict`, `stage_error`, `stopped`) and accepts:
+context (`{gate, previous, round}` for manual gate escalations;
+`{node, reason, round}` for automatic ones — reasons `verify_failed`,
+`review_findings`, `test_failed`, `merge_conflict`, `stage_error`, `stopped`;
+`round` is the source round the escalation came from, recorded at the
+escalation site) and accepts:
 
-- **`continue`** — retry the triggering node/gate with a fresh bounce budget;
-  the escalation's `error` (when it carries one — a hard failure or a stop)
-  is injected into `state.feedback` FIRST, then any user `feedback`, so the
-  retried node sees why it is retried (both ride the `gate_note` channel for
-  the reviewers too). A shell-stage escalation (verify/deploy) may also carry
-  a `command`: it rides as `state.retry_command` and the retried shell stage
-  runs it (consumed on its success).
+- **`retry`** — retry the triggering node/gate WITHOUT consuming a round (the
+  attempt counters are NOT reset — the retry runs as the next round, and the
+  exhausted cap re-fires if it fails); the escalation's `error` (when it
+  carries one — a hard failure or a stop) is injected into `state.feedback`
+  FIRST, then any user `feedback`, so the retried node sees why it is retried
+  (both ride the `gate_note` channel for the reviewers too). A shell-stage
+  escalation (verify/deploy) may also carry a `command`: it rides as
+  `state.retry_command` and the retried shell stage runs it (consumed on its
+  success). (The pre-rename action name `continue` is still accepted as a
+  deprecated alias — threads checkpointed at an escalation before the rename
+  resume with it.)
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
   attempts, **sessions** — every stage starts a fresh session with the full
   template — plus the **worktrees and the issue branch**, deleted with the
@@ -394,7 +403,7 @@ carries its own payload.
 | `gate` | `GateDecision \| None` | the last gate decision |
 | `feedback` | `str \| None` | the note/error/findings fed into the next work stage — **consumed and cleared by implement** |
 | `gate_note` | `str \| None` | the latest human gate-REJECT note on its own channel (see below) |
-| `retry_command` | `str \| None` | command override for the next verify/deploy run (set by an escalation's `continue`); **consumed on the shell stage's success** |
+| `retry_command` | `str \| None` | command override for the next verify/deploy run (set by an escalation's `retry`); **consumed on the shell stage's success** |
 | `verify_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
 | `review_status` | `str \| None` | `"clean"` / `"findings"` / `"findings_capped"` |
 | `test_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
@@ -411,7 +420,7 @@ carries its own payload.
 | `round` | `int` | plan-stage pass counter (informational; manual loops are uncapped) |
 | `gate_attempts` | `dict[str, int]` | per-gate reject tally, keyed by stage id |
 | `sessions` | `dict[str, str]` | OpenCode session id per stage key (`<stage>` or `<stage>:<reviewer>`) — agent stages AND the shell stages (verify/deploy run their command in a session; [§6](#6-stage-execution)) |
-| `attempts` | `dict[str, int]` | per-stage execution count — the automatic-loop cap reads this |
+| `attempts` | `dict[str, int]` | per-stage execution count — the automatic-loop cap reads this; an escalation `retry` does NOT reset it (the retry runs as the next round; only `restart` wipes it) |
 | `branch`, `worktree` | `str \| None` | the issue's branch + worktree on the dev server |
 | `test_worktree` | `str \| None` | the issue's worktree on the testing server |
 
@@ -419,8 +428,8 @@ carries its own payload.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, ...}` (automatic) |
-| `escalation_choice` | `str \| None` | the resume decision (`continue` / `restart` / `cancel` / `done`) |
+| `escalation` | `dict \| None` | decision context: `{gate, previous, round}` (manual) or `{node, reason, round, ...}` (automatic) — `round` is the source round the escalation came from |
+| `escalation_choice` | `str \| None` | the resume decision (`retry` / `restart` / `cancel` / `done`) |
 | `retry_command` | `str \| None` | command override for the next verify/deploy run (the escalation card's "command for the retry"); consumed on the shell stage's success |
 | `stop_request` | `str \| None` | the stage id the dashboard's Stop button targeted |
 
@@ -481,7 +490,8 @@ fn, services, kind=...)`, which turns a plain state→updates function into a
    before the rerun node even starts.)
 3. **Hard failure → escalation, never a crash** — any exception from the body
    becomes `stage_error: {node, error}` + `escalation: {node, reason:
-   "stage_error"}` + `status: "escalated"`, so "continue" from the escalation
+   "stage_error", round}` + `status: "escalated"` (the escalation records the
+   SOURCE round — the run that failed), so "retry" from the escalation
    decision point retries exactly the triggering node. On success the wrapper
    clears any stale `stage_error` / `stop_request` and merges the archived
    updates with the body's result.
@@ -623,7 +633,7 @@ worktree fails loudly (stage escalation) — never a silent merge.
   "conflict"` → the pr stage resolves in its session; when
   `attempts[pr_stage] >= max_rounds` → `"conflict_capped"` + escalation
   (reason `merge_conflict`) — and the conflict context is set on BOTH paths,
-  so "continue" retries conflict *resolution*, not PR creation.
+  so "retry" retries conflict *resolution*, not PR creation.
 - **done / escalated terminals** (`done.py`) — set `status`, append a
   timeline event, and delete the issue's worktrees (`cleanup_worktrees` —
   best-effort + forced; the outcome rides the timeline event). The
@@ -846,7 +856,7 @@ Idempotent; returns state updates (`branch` + `worktree` / `test_worktree`).
   worktrees clear (a later re-run recreates instead of syncing to a dead
   directory), and an already-gone worktree/branch counts as removed
   (idempotent re-runs). Removal is FORCED: uncommitted edits are lost by
-  design. The `escalated` PAUSE splits the two decisions: **continue** keeps
+  design. The `escalated` PAUSE splits the two decisions: **retry** keeps
   the worktrees and branch (the retry needs the checkout), **restart**
   deletes them with these same helpers (plus clears `state.branch`) so the
   restarted run cuts a fresh branch from the base — a restart is a fresh
@@ -1130,7 +1140,7 @@ Pages and the store namespaces they edit:
 | --- | --- | --- |
 | `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes the issue's worktrees + a thread's pins + checkpoints on issue delete |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
-| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, full shell output, live SSE timeline. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
+| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (retry / restart / rewrite / mark done / cancel), Stop button, full shell output, live SSE timeline. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins); gate/escalation decisions and stops go out as run commands |
 | `/pipeline` | named configs: topology view (node chain, per-node settings drawer — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands` |
 
@@ -1200,7 +1210,7 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant; the `# Feedback` section parse incl. multiline folding, header gating, and the snippet fallback), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review`/`parse_test` variant |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (retry/restart/rewrite/cancel, feedback carry, retry consumes no round — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant; the `# Feedback` section parse incl. multiline folding, header gating, and the snippet fallback), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, retry keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review`/`parse_test` variant |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |

@@ -4,14 +4,14 @@ import { useState } from "react";
 import { IconAlertTriangle } from "./icons";
 import { CuratedModelSelect } from "./model-select";
 
-export type EscalationAction = "continue" | "restart" | "cancel" | "done";
+export type EscalationAction = "retry" | "restart" | "cancel" | "done";
 
 interface EscalationCardProps {
   interruptId: string;
   payload: {
     gate?: string;
     previous?: string;
-    /** Stage "continue" retries (automatic escalations). */
+    /** Stage "retry" retries (automatic escalations). */
     node?: string;
     /** Why this escalated (automatic escalations). */
     reason?: string;
@@ -62,12 +62,13 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
  * hard, or the human STOPPED the running node (same decision point, same
  * options).
  * The card names the node the escalation came from. Ways out:
- * - continue: retry the triggering node (or return to the gate for manual
- *   escalations) with a FRESH bounce budget. A SHELL source (verify/deploy)
- *   offers a command override instead of the model + feedback block (the
- *   retried stage is a shell command, not an agent — prefilled with the
- *   command that ran); agent sources offer a model override (applied to the
- *   issue's pinned config) and feedback (written to state.feedback);
+ * - retry: retry the triggering node (or return to the gate for manual
+ *   escalations) — the retry does NOT consume a round: it runs as the next
+ *   round, and if it fails the exhausted cap re-fires. A SHELL source
+ *   (verify/deploy) offers a command override instead of the model + feedback
+ *   block (the retried stage is a shell command, not an agent — prefilled
+ *   with the command that ran); agent sources offer a model override (applied
+ *   to the issue's pinned config) and feedback (written to state.feedback);
  * - restart: full pipeline restart from the first stage;
  * - edit issue & restart: opens the issue editor (create page, edit mode);
  * - mark done: the pipeline counts the issue COMPLETE (terminal ``done`` —
@@ -94,10 +95,10 @@ export function EscalationCard({
   // Shell-stage sources (verify/deploy) retry with a COMMAND, not an agent:
   // they get the command input instead of the model + feedback block.
   const shellSource = sourceKind === "verify" || sourceKind === "deploy";
-  // Retry settings (agent sources): model override (applies to continue &
+  // Retry settings (agent sources): model override (applies to retry &
   // restart — the dashboard rewrites the thread's pinned config) and feedback
-  // (continue only — the retried node consumes state.feedback like a
-  // gate-reject note). Shell sources carry a command instead (continue only,
+  // (retry only — the retried node consumes state.feedback like a
+  // gate-reject note). Shell sources carry a command instead (retry only,
   // prefilled with the command that ran).
   const [model, setModel] = useState("");
   const [feedback, setFeedback] = useState("");
@@ -114,10 +115,10 @@ export function EscalationCard({
         command?: string;
       } = { action };
       // Only the fields the chosen path actually consumes ride along.
-      if (action === "continue" || action === "restart") {
+      if (action === "retry" || action === "restart") {
         if (!shellSource && model.trim()) decision.model = model.trim();
       }
-      if (action === "continue") {
+      if (action === "retry") {
         if (shellSource) {
           if (command.trim()) decision.command = command.trim();
         } else if (feedback.trim()) {
@@ -162,7 +163,7 @@ export function EscalationCard({
               htmlFor="esc-command"
               className="mb-1 block text-xs font-medium text-muted-foreground"
             >
-              Command for the retry <span className="font-normal">(continue)</span>
+              Command for the retry <span className="font-normal">(retry)</span>
             </label>
             <input
               id="esc-command"
@@ -194,7 +195,7 @@ export function EscalationCard({
                 currentModel={currentModel}
               />
               <p className="mt-1 text-xs text-muted-foreground">
-                Applied to the agent stages of this issue&apos;s config (continue &amp;
+                Applied to the agent stages of this issue&apos;s config (retry &amp;
                 restart); the retried session is recreated on it.
               </p>
             </div>
@@ -203,7 +204,7 @@ export function EscalationCard({
                 htmlFor="esc-feedback"
                 className="mb-1 block text-xs font-medium text-muted-foreground"
               >
-                Feedback for the retry <span className="font-normal">(continue)</span>
+                Feedback for the retry <span className="font-normal">(retry)</span>
               </label>
               <textarea
                 id="esc-feedback"
@@ -277,11 +278,11 @@ export function EscalationCard({
           <button
             type="button"
             disabled={busy}
-            onClick={() => void decide("continue")}
+            onClick={() => void decide("retry")}
             title="Retry the stage that triggered this escalation (manual escalations return to the gate)"
             className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
           >
-            Continue
+            Retry
           </button>
           <button
             type="button"

@@ -3,12 +3,14 @@
 Instead of dead-ending, the pipeline pauses here and asks how to proceed.
 The decision arrives as ``Command(resume=...)``:
 
-- ``continue`` — retry the TRIGGERING node: automatic escalations carry
+- ``retry`` — retry the TRIGGERING node: automatic escalations carry
   ``escalation.node`` (the stage to retry — implement for CI/findings caps,
   pr for merge conflicts, the failed stage for hard errors); manual gate
-  escalations carry ``gate`` and go back to the gate itself. The retry gets a
-  FRESH bounce budget (attempts reset — the cap that triggered this escalation
-  must not re-fire immediately), and the escalation's ``error`` (when it
+  escalations carry ``gate`` and go back to the gate itself. The retry does
+  NOT consume a round: the attempt counters are NOT reset, so the retried
+  node runs as the NEXT round (3 -> 4 -> 5…) — if it fails again the
+  already-exhausted cap re-fires and the human is asked again (each retry
+  buys exactly one more round/cycle). The escalation's ``error`` (when it
   carries one — a hard failure) is injected into ``state.feedback`` FIRST,
   then any user ``feedback`` (like a gate-reject note), so the retried node
   sees why it is retried. A shell-stage escalation (verify/deploy) may also
@@ -42,7 +44,12 @@ from plan_approve_build.nodes.agents import cleanup_branches, cleanup_worktrees
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
-VALID_ACTIONS = ("continue", "restart", "cancel", "done")
+VALID_ACTIONS = ("retry", "restart", "cancel", "done")
+# ``continue`` was renamed to ``retry`` (the action retries the triggering
+# node). Threads checkpointed at an escalation BEFORE the rename resume with
+# the old name — accept it as a deprecated alias, normalized to "retry" so
+# ``escalation_choice`` and the router only ever see the new one.
+_DEPRECATED_ALIASES = {"continue": "retry"}
 
 
 def make_escalation_node(first_stage: str, services=None):
@@ -50,8 +57,8 @@ def make_escalation_node(first_stage: str, services=None):
     target (the pipeline's first stage); ``services`` lets the terminal
     ``cancel`` branch delete the issue's worktrees AND branch (disposable —
     the merged PR is the record) and the terminal ``done`` branch delete the
-    worktrees while RETAINING the branch. ``continue`` keeps the worktrees
-    and branch (the retry needs the checkout); ``restart`` deletes them —
+    worktrees while RETAINING the branch. ``retry`` keeps the worktrees and
+    branch (the retry needs the checkout); ``restart`` deletes them —
     the restarted pipeline starts fresh."""
 
     def escalation(state: PipelineState) -> dict:
@@ -65,7 +72,11 @@ def make_escalation_node(first_stage: str, services=None):
                 "reason": context.get("reason"),
                 "error": context.get("error"),
                 "issue": state.get("issue", ""),
-                "round": state.get("round", 0),
+                # The SOURCE round: the round the escalation came from,
+                # recorded at the escalation site (the cap sites / work_node /
+                # gate). The plan pass counter (state.round) is only the
+                # legacy fallback — it sits at 1 through non-plan loops.
+                "round": context.get("round", state.get("round", 0)),
             }
         )
 
@@ -74,6 +85,9 @@ def make_escalation_node(first_stage: str, services=None):
                 f"Invalid escalation decision (expected an object): {decision!r}"
             )
         action = decision.get("action")
+        # Deprecated alias (pre-rename checkpoints resumed by old clients).
+        if isinstance(action, str):
+            action = _DEPRECATED_ALIASES.get(action, action)
         if action not in VALID_ACTIONS:
             raise ValueError(
                 f"Invalid escalation action: {action!r} "
@@ -120,35 +134,37 @@ def make_escalation_node(first_stage: str, services=None):
                 ],
             }
 
-        # Continue retries the triggering target with a FRESH bounce budget
-        # (the cap that triggered this escalation must not re-fire on the
-        # retry's first bounce). WHERE it lands decides the status:
+        # Retry retries the triggering target — WITHOUT resetting the attempt
+        # counters: the retry does not consume a round, it RUNS as the next
+        # round (the count keeps climbing: 3 -> 4 -> 5…). If the retry fails,
+        # the already-exhausted cap re-fires and the human is asked again —
+        # each retry click buys exactly one more round/cycle. WHERE it lands
+        # decides the status:
         # - a work-node escalation (context carries "node" — stop /
-        #   stage_error / verify / review / merge-conflict cap): continue runs
+        #   stage_error / verify / review / merge-conflict cap): retry runs
         #   that node NOW, so mark it "running" — the gate's own pattern — or
         #   the dashboard shows a stale "waiting" while the agent works (the
         #   node overwrites the status when it completes);
         # - a manual gate escalation (context carries "gate", no "node"):
-        #   continue returns to the gate, which pauses again — "awaiting_gate".
+        #   retry returns to the gate, which pauses again — "awaiting_gate".
         # Restart hands off to the first stage, which sets its own status.
-        if action == "continue":
+        if action == "retry":
             status = "awaiting_gate" if not context.get("node") else "running"
         else:
             status = "running"
         updates: dict = {
             "status": status,
             "escalation_choice": action,
-            "attempts": {},
             "timeline": [timeline_event("escalated", {"status": status})],
         }
-        if action == "continue":
+        if action == "retry":
             # The retried node must see WHY it is retried: a stage-error (or
             # stopped) escalation carries the failure's error text — it joins
             # the feedback channel FIRST, then the user's own guidance. Both
             # channels ride as today: ``feedback`` is what the retried agent
-            # stages render (the CONTINUE retry prompt), ``gate_note`` is what
+            # stages render (the retry prompt), ``gate_note`` is what
             # the review stage consumes. Gate escalations carry no ``error``
-            # (their continue path is unchanged); an escalation with neither
+            # (their retry path is unchanged); an escalation with neither
             # error nor feedback writes nothing.
             parts: list[str] = []
             error = context.get("error")
@@ -179,6 +195,9 @@ def make_escalation_node(first_stage: str, services=None):
                     # leak into the restarted pipeline's verify/deploy.
                     "retry_command": None,
                     "gate_attempts": {},
+                    # Full reset (unlike retry): the round budget starts over
+                    # with the fresh pipeline.
+                    "attempts": {},
                     # Fresh sessions: with no session ids the restarted
                     # pipeline's stages CREATE new sessions and get the FULL
                     # template — never a CONTINUE continuation of the old

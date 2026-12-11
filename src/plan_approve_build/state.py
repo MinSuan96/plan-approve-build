@@ -90,7 +90,7 @@ class PipelineState(TypedDict, total=False):
     gate_note: str | None
     # Command override for the next verify/deploy run: the escalation card's
     # "command for the retry" (shell-stage escalations) — set by the escalate
-    # node's ``continue`` decision, consumed (cleared) by the shell stage that
+    # node's ``retry`` decision, consumed (cleared) by the shell stage that
     # runs it. A shell failure leaves it set so a later retry without a new
     # command re-runs the same command.
     retry_command: str | None
@@ -125,12 +125,13 @@ class PipelineState(TypedDict, total=False):
     status: Literal[
         "planning", "running", "awaiting_gate", "done", "escalated", "cancelled"
     ]
-    # Escalation decision point context: {gate, previous} for manual gate
-    # escalations, {node, reason} for automatic ones (reason: verify_failed /
-    # review_findings / test_failed / merge_conflict / stage_error / stopped).
-    # ``node`` is
-    # the stage "continue" retries; ``escalation_choice`` is the resume
-    # decision.
+    # Escalation decision point context: {gate, previous, round} for manual
+    # gate escalations, {node, reason, round} for automatic ones (reason:
+    # verify_failed / review_findings / test_failed / merge_conflict /
+    # stage_error / stopped). ``round`` is the SOURCE round (the round the
+    # escalation came from — recorded at the escalation site). ``node`` is
+    # the stage "retry" retries; ``escalation_choice`` is the resume
+    # decision (retry / restart / cancel / done).
     escalation: dict | None
     escalation_choice: str | None
     # Stop request: the stage id a "stop" button targeted. The dashboard

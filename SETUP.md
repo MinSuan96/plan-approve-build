@@ -284,7 +284,7 @@ with the server password). The stage kind fixes the server role:
   created from the freshly fetched
   `origin/<base>` ref, so it never starts from a stale local base.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
-  config) escalates with `stage_error`; "continue" retries that node.
+  config) escalates with `stage_error`; "retry" retries that node.
 
 The technical detail — the OpenCode client's routes and envelope handling, the
 session model, the git/worktree lifecycle, and the per-session permission

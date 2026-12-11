@@ -151,6 +151,9 @@ def make_verify_node(
                 "node": bounce_target,
                 "reason": "verify_failed",
                 "exit": exit_code,
+                # The SOURCE round: the bounce target's run count at cap time
+                # (3 on first cap; 4, 5… after retries — the count continues).
+                "round": bounce_attempts,
             }
         return updates
 

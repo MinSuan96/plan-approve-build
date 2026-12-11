@@ -3,7 +3,7 @@ stage — both clean up the issue's worktrees AND branch first (the checkout is
 disposable and the branch's record is the merged PR).
 
 The built-in ``escalated`` DECISION point (nodes/escalation.py) is a separate
-node and not terminal — it interrupts for continue/restart/cancel; its cancel
+node and not terminal — it interrupts for retry/restart/cancel; its cancel
 branch runs the same cleanup.
 """
 

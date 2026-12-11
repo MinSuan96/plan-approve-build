@@ -88,7 +88,7 @@ def make_implement_node(
         # Artifact guard: the agent must have COMMITTED its work. A stalled
         # agent can "finish" with a sentence and zero changes — that sails
         # through CI and burns review rounds on an empty diff. Fail loudly
-        # instead (stage_error escalation: switch model + continue, or cancel).
+        # instead (stage_error escalation: switch model + retry, or cancel).
         client = services.client_for("dev")
         # The guard counts the agent's commits on top of the branch point:
         # the issue's explicit base (origin ref, validated at branch creation)
@@ -112,7 +112,7 @@ def make_implement_node(
                 f"{state.get('branch', '?')} (base {base}: "
                 f"{(count_out or '').strip()[:120]!r}) — the agent made no "
                 "changes; switch the model (Settings default, or the "
-                "escalation dialog) and continue"
+                "escalation dialog) and retry"
             )
 
         # PAB pushes the agent's commits (the agent never holds git
