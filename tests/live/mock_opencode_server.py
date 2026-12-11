@@ -112,6 +112,7 @@ class MockServerApp:
         m.sessions = {}
         m.shells = {}
         m.shell_messages = {}
+        m.prompt_messages = {}
         m.worktrees = []
         m.worktree_branches = {}
         m.removed_worktrees = []

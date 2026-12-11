@@ -239,11 +239,20 @@ def _executor_for(
             max_rounds=max_rounds,
         )
     if stage.kind == "review":
+        # The review's subject follows the TOPOLOGY (the schema guarantees a
+        # plan or implement precedes every review): an implement stage
+        # precedes -> the implement diff (REVIEW); else the plan's output
+        # (PLAN_REVIEW). A test stage before the review (the base flow:
+        # implement -> verify -> test -> review) -> the test report rides
+        # into the prompt as evidence.
+        prior_kinds = [s.kind for s in stages[:index]]
         return make_review_node(
             stage.id, services, work,
             next_is_gate=next_is_gate,
             bounce_target=_bounce_target(stages, index),
             max_rounds=max_rounds,
+            review_kind="diff" if "implement" in prior_kinds else "plan",
+            test_evidence="test" in prior_kinds,
         )
     if stage.kind == "test":
         return make_test_node(

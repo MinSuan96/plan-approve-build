@@ -13,6 +13,7 @@ import {
   type StageConfig,
 } from "@/lib/pipeline";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
+import { syncBaseConfig } from "@/lib/base-sync";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -74,11 +75,34 @@ export default function PipelinePage() {
   const load = useCallback(
     async (prefer?: string | null) => {
       try {
-        const [configItems, metaItems, legacyItems] = await Promise.all([
+        const [initialItems, metaItems, legacyItems] = await Promise.all([
           storeSearch(CONFIGS_NS, 300),
           storeSearch(META_NS, 50),
           storeSearch(VERSIONS_NS, 300),
         ]);
+
+        // The store's "base" may predate this build's pipeline default; the
+        // sync rewrites its topology (keeping the user's node settings — see
+        // lib/base-sync) so the page and NEW issues render/run the current
+        // pipeline. Steady state: one signature compare, no write.
+        const syncResult = await syncBaseConfig(initialItems);
+        let configItems = initialItems;
+        if (syncResult === "synced") {
+          toast({
+            variant: "success",
+            title: "Base config updated",
+            description:
+              "The topology was refreshed to the current pipeline — your node settings were kept.",
+          });
+          configItems = await storeSearch(CONFIGS_NS, 300);
+        } else if (syncResult === "error") {
+          toast({
+            variant: "error",
+            title: "Base sync failed",
+            description:
+              "The stored base config could not be refreshed; it will retry on the next load.",
+          });
+        }
 
         const cfgMap: Record<string, PipelineConfig> = {};
         for (const item of configItems) {

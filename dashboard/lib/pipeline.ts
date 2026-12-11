@@ -2,6 +2,8 @@
 // editor validation. The server re-validates at run time, so a bad save can
 // never silently corrupt runs — it fails loudly on the next run.
 
+import defaultPipelineFixture from "./default-pipeline.json";
+
 export type StageKind =
   | "plan"
   | "implement"
@@ -39,10 +41,6 @@ export interface WorkSettings {
   timeout?: number;
   /** review: parallel reviewer count. */
   reviewers?: number;
-  /** review: what the reviewers review. Unset / "diff" (default) = the
-   * implement stage's diff (reviewers run git diff themselves); "plan" /
-   * "test" review that stage's output (injected into the prompt). */
-  review_target?: "diff" | "plan" | "test";
   /** deploy: target server role. */
   server?: "testing" | "production";
   /** pr: base branch. */
@@ -84,11 +82,11 @@ export const STAGE_KINDS: StageKind[] = [
 ];
 
 // Which work-setting fields each kind may set (mirrors the Python validator).
-const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
+export const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
   plan: ["model", "prompt", "timeout"],
   implement: ["model", "prompt", "timeout"],
   verify: ["command", "cwd", "timeout"],
-  review: ["model", "prompt", "timeout", "reviewers", "review_target"],
+  review: ["model", "prompt", "timeout", "reviewers"],
   test: ["model", "prompt", "command", "timeout"],
   pr: ["model", "prompt", "timeout", "base"],
   deploy: ["command", "cwd", "timeout", "server"],
@@ -156,6 +154,20 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
     if (typeof kind !== "string" || !STAGE_KINDS.includes(kind as StageKind)) {
       errors.push(
         `stages[${i}]: kind must be one of ${STAGE_KINDS.join(", ")}`,
+      );
+    }
+
+    // A review stage needs a producer to review (mirrors the Python schema):
+    // its subject is DERIVED from the topology — an implement stage precedes
+    // -> the implement diff; else a plan precedes -> the plan's output.
+    if (
+      kind === "review" &&
+      !stages
+        .slice(0, i)
+        .some((p) => ["plan", "implement"].includes((p as Record<string, unknown>).kind as string))
+    ) {
+      errors.push(
+        `stages[${i}]: review '${String(id)}' has nothing to review — a 'plan' or 'implement' stage must precede it`,
       );
     }
 
@@ -230,24 +242,14 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
   return { ok: errors.length === 0, errors };
 }
 
-// Client-side mirror of the Python DEFAULT_PIPELINE_CONFIG — the full README
-// pipeline. Used when the store is empty and to seed the "base" config.
-export const DEFAULT_PIPELINE_CONFIG: PipelineConfig = {
-  name: "base",
-  stages: [
-    { id: "plan", kind: "plan" },
-    { id: "gate1", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "implement", kind: "implement" },
-    { id: "verify", kind: "verify", work: { command: "make test" } },
-    { id: "review", kind: "review", work: { reviewers: 1 } },
-    { id: "gate2", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "test", kind: "test", optional: true },
-    { id: "gate3", kind: "gate", gate: { round_cap: 3, note_required: true } },
-    { id: "pr", kind: "pr" },
-    { id: "gate4", kind: "gate", gate: { round_cap: 3, note_required: true, release: true } },
-    { id: "deploy", kind: "deploy" },
-  ],
-};
+// The built-in baseline pipeline — a GENERATED fixture of the Python
+// DEFAULT_PIPELINE_CONFIG (the single source of truth): the full README
+// pipeline (test runs BEFORE review: the test report rides into the review as
+// evidence; every stage required — nothing is optional). Regenerate with
+// `uv run python -m plan_approve_build.export_default`; the drift guard is
+// tests/test_default_fixture.py. Used when the store is empty, to seed the
+// "base" config, and by lib/base-sync.ts to refresh a stale stored base.
+export const DEFAULT_PIPELINE_CONFIG = defaultPipelineFixture as PipelineConfig;
 
 // Starter template for "new config" drafts (name is edited by the user).
 export const NEW_CONFIG_TEMPLATE: PipelineConfig = {

@@ -10,17 +10,17 @@ to re-litigate).
 
 It is also a TEST AUTHOR and COVERAGE AUDITOR: it runs the repo's ENTIRE
 inherited live suite plus its diff-derived checklist against the booted
-system, audits what the CI evidence would have silently missed ([ci-gap]
-findings on changed surfaces bounce to implement like any failure), and
+system, audits what the CI evidence would have silently missed (coverage
+gaps on changed surfaces bounce to implement like any failure), and
 commits every test worth keeping — PAB pushes those commits exactly like the
 implement stage's (zero commits is a valid outcome; the next issue's testing
 stage inherits the suite). New tests stay excluded from the unit suite — the
 agent re-runs it once after committing to prove it.
 
 It answers with the verdict contract (``VERDICT: pass`` / ``VERDICT: fail``
-+ a ``<failed_checks>`` block carrying the error codes; legacy ``- `` lines
-still parse); a failure bounces to the implement stage with those lines as
-feedback — up to MAX_ROUNDS, then escalate (reason ``test_failed``). The
++ a ``# Feedback`` section carrying the error codes); a failure bounces to
+the implement stage with those items as feedback — up to MAX_ROUNDS, then
+escalate (reason ``test_failed``). The
 report lands in ``test_output``; the gate after this stage is where the
 human reads the evidence. The test environment is EPHEMERAL: the agent tears
 down everything it booted and commits everything it wrote before reporting
@@ -61,7 +61,11 @@ def make_test_node(
     max_rounds: int = MAX_ROUNDS,
 ) -> RunnableLambda:
     def test(state: PipelineState, config: dict) -> dict:
-        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        configurable = (config or {}).get("configurable", {})
+        thread_id = configurable.get("thread_id", "local")
+        # Aegra's run id (absent in bare/local invocations): the crash-
+        # recovery discriminator for the agent stage (see run_stage_agent).
+        run_id = configurable.get("run_id")
         wt_updates = ensure_worktree(
             state,
             services,
@@ -130,8 +134,7 @@ def make_test_node(
         retry_prompt = prompts.continue_prompt(
             "the implement stage fixed the code since your last round — "
             "re-run the ENTIRE live suite and your checklist against the new "
-            "head, and confirm each previous finding is addressed ([ci-gap] "
-            "lines need a covering test in the repo)",
+            "head, and confirm each previous finding is addressed",
             injected,
         )
         text, _outcome, sess = run_stage_agent(
@@ -146,6 +149,7 @@ def make_test_node(
             permissions=permissions_for("test"),
             timeout=work.timeout,
             thread_id=thread_id,
+            run_id=run_id,
         )
 
         # The test agent authors live tests and commits them (test files are

@@ -41,6 +41,12 @@ class MockOpenCode:
         # Session shell messages (POST /api/session/{sid}/shell): message id ->
         # the shell message the real API exposes via the session's history.
         self.shell_messages: dict[str, dict] = {}
+        # Prompt messages (POST /api/session/{sid}/prompt with a client-chosen
+        # id): message id -> the user message. The send is IDEMPOTENT on the
+        # id (the real API's contract the crash-recovery path relies on):
+        # re-sending the same id returns the original message instead of
+        # queueing a second prompt.
+        self.prompt_messages: dict[str, dict] = {}
         self.worktrees: list[str] = []
         self.worktree_branches: dict[str, str | None] = {}
         # Worktrees the pipeline removed (DELETE /api/worktree or shell
@@ -86,9 +92,9 @@ class MockOpenCode:
         if "IMPLEMENTATION stage" in marker:
             return "Implemented the change and committed."
         if "READ-ONLY" in marker:
-            # Reviewer sessions — the diff target ("READ-ONLY code reviewer")
-            # AND the artifact target ("READ-ONLY reviewer", work.review_target
-            # = plan/test): both answer with the verdict contract.
+            # Reviewer sessions — the implement-diff reviewer ("READ-ONLY
+            # code reviewer") AND the plan reviewer ("READ-ONLY plan
+            # reviewer"): both answer with the verdict contract.
             return (
                 "VERDICT: clean\n\n"
                 "## Reviewed\n"
@@ -289,6 +295,16 @@ class MockOpenCode:
             sess = self.sessions.setdefault(
                 sid, {"prompts": [], "responses": [], "env": {}}
             )
+            # Generated ids are GLOBALLY unique (like the real API's): the
+            # dedup below is keyed on the id alone, so two sessions' default
+            # ids must never collide.
+            message_id = body.get("id") or f"msg_u{len(self.prompt_messages) + 1}"
+            # Idempotent send (the real API's contract): re-sending the SAME
+            # client-chosen id returns the original message instead of
+            # queueing a second prompt — a crash re-run must not double-send.
+            existing = self.prompt_messages.get(message_id)
+            if existing is not None:
+                return self._json({"data": existing})
             if self.fail_prompts_remaining > 0:
                 self.fail_prompts_remaining -= 1
                 raise RuntimeError("agent exploded (mock failure)")
@@ -296,17 +312,25 @@ class MockOpenCode:
             sess["prompts"].append(text)
             response = self.respond(text, sid) if self.respond else self.default_respond(text, sid)
             sess["responses"].append(response)
-            return self._json(
-                {"data": {"id": f"msg_u{len(sess['prompts'])}", "type": "user", "payload": {"text": text}}}
-            )
+            message = {
+                "id": message_id,
+                "session": sid,
+                "type": "user",
+                "payload": {"text": text},
+            }
+            self.prompt_messages[message_id] = message
+            return self._json({"data": message})
         m = re.fullmatch(r"/api/experimental/session/([^/]+)/wait", path)
         if m and method == "POST":
             return self._json({})
         m = re.fullmatch(r"/api/session/([^/]+)/message/([^/]+)", path)
         if m and method == "GET":
             # One message by id — the shell stages read their session shell's
-            # result (exit + shellID) back this way.
-            message = self.shell_messages.get(m.group(2))
+            # result (exit + shellID) back this way; the crash-recovery path
+            # checks a PROMPT message the same way (did the send land?).
+            message = self.shell_messages.get(m.group(2)) or self.prompt_messages.get(
+                m.group(2)
+            )
             if message is None:
                 return self._json({"error": "message not found"}, 404)
             return self._json({"data": message})
@@ -540,6 +564,12 @@ class MockGitHub:
             if state == "dirty":
                 return self._json({"message": "Merge conflict: the base branch has diverged"}, 405)
             self.merged.append(number)
+            # Like GitHub: the PR is now MERGED (a re-run of the merge node
+            # must recognize that — the crash-recovery path).
+            pull = self.pulls.get(number)
+            if pull is not None:
+                pull["state"] = "merged"
+                pull["merged"] = True
             return self._json({"sha": f"merge{number}", "merged": True})
         m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls", path)
         if m and method == "POST":
@@ -567,7 +597,13 @@ class MockGitHub:
             return self._json({**pull, "mergeable": state == "clean", "mergeable_state": state})
         if method == "GET" and re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls", path):
             head = request.url.params.get("head", "")
-            matches = [p for p in self.pulls.values() if p.get("head") == head]
+            # ``state`` filters like GitHub's (unset on a pull = "open").
+            state_filter = request.url.params.get("state") or "open"
+            matches = [
+                p
+                for p in self.pulls.values()
+                if p.get("head") == head and p.get("state", "open") == state_filter
+            ]
             return self._json(matches)
         return self._json({"message": f"unmocked route: {method} {path}"}, 404)
 

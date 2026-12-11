@@ -6,6 +6,7 @@ import { Markdown } from "@/components/markdown";
 import { IconAlertTriangle } from "@/components/icons";
 import { CuratedModelSelect } from "@/components/model-select";
 import { storePut, storeSearch } from "@/lib/store";
+import { syncBaseConfig } from "@/lib/base-sync";
 
 type EditorMode = "write" | "preview";
 
@@ -165,6 +166,12 @@ export default function NewIssuePage() {
           | { model?: string }
           | undefined)?.model;
         setCurrentModel(typeof dm === "string" && dm.trim() ? dm.trim() : null);
+        // Refresh the stored "base" to the current pipeline default so
+        // pinning it on submit resolves the fresh topology (runs read the
+        // config from the store at run time). Fire-and-forget: filling the
+        // form always takes longer than the sync lands. Silent here — the
+        // pipeline page is the surface that reports sync results.
+        void syncBaseConfig(cfgItems);
       } catch {
         // Store unreachable: the selector just offers "Default".
       }

@@ -60,12 +60,11 @@ def test_default_config_is_the_full_pipeline():
         "gate1",
         "implement",
         "verify",
+        "test",
         "review",
         "gate2",
-        "test",
-        "gate3",
         "pr",
-        "gate4",
+        "gate3",
         "deploy",
     ]
     assert [s.kind for s in DEFAULT_PIPELINE_CONFIG.stages] == [
@@ -73,18 +72,21 @@ def test_default_config_is_the_full_pipeline():
         "gate",
         "implement",
         "verify",
-        "review",
-        "gate",
         "test",
+        "review",
         "gate",
         "pr",
         "gate",
         "deploy",
     ]
+    # The review comes AFTER testing (the test report rides into the review
+    # as evidence); every base stage is required (test is not optional).
+    assert DEFAULT_PIPELINE_CONFIG.stages[4].kind == "test"
+    assert not any(s.optional for s in DEFAULT_PIPELINE_CONFIG.stages)
     # The release gate: merge / merge-and-deploy, followed by deploy.
-    gate4 = DEFAULT_PIPELINE_CONFIG.stages[9]
-    assert gate4.gate.release is True
-    assert DEFAULT_PIPELINE_CONFIG.stages[10].kind == "deploy"
+    gate3 = DEFAULT_PIPELINE_CONFIG.stages[8]
+    assert gate3.gate.release is True
+    assert DEFAULT_PIPELINE_CONFIG.stages[9].kind == "deploy"
     assert DEFAULT_PIPELINE_CONFIG.stages[1].gate.note_required is True
 
 
@@ -165,15 +167,17 @@ def test_default_config_is_the_full_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan", "work": {"reviewers": 2}}, {"id": "g", "kind": "gate"}]},
             "cannot set work settings",
         ),
-        # review_target is review-only (what the reviewers review)
+        # review_target is GONE (the review's subject is derived from the
+        # topology) — a known work field of ANOTHER kind still fails loudly
         (
-            {"name": "c", "stages": [{"id": "plan", "kind": "plan", "work": {"review_target": "plan"}}, {"id": "g", "kind": "gate"}]},
+            {"name": "c", "stages": [{"id": "p", "kind": "plan"}, {"id": "r", "kind": "review", "work": {"command": "x"}}]},
             "cannot set work settings",
         ),
-        # review_target must be diff / plan / test
+        # a review stage needs a producer to review: a plan or an implement
+        # stage must precede it (the subject is derived from the topology)
         (
-            {"name": "c", "stages": [{"id": "r", "kind": "review", "work": {"review_target": "nope"}}]},
-            "review_target",
+            {"name": "c", "stages": [{"id": "r", "kind": "review"}, {"id": "g", "kind": "gate"}]},
+            "nothing to review",
         ),
         # prompt override is agent-stage only (verify is plain CI)
         (
@@ -227,15 +231,16 @@ def test_work_settings_valid_per_kind():
         {
             "name": "c",
             "stages": [
+                {"id": "p", "kind": "plan"},
                 {"id": "v", "kind": "verify", "work": {"command": "make ci", "cwd": "/x", "timeout": 120}},
                 {"id": "r", "kind": "review", "work": {"reviewers": 3, "model": "p/m"}},
                 {"id": "d", "kind": "deploy", "work": {"server": "testing", "command": "make deploy"}},
             ],
         }
     )
-    assert config.stages[0].work.command == "make ci"
-    assert config.stages[1].work.reviewers == 3
-    assert config.stages[2].work.server == "testing"
+    assert config.stages[1].work.command == "make ci"
+    assert config.stages[2].work.reviewers == 3
+    assert config.stages[3].work.server == "testing"
 
 
 def test_work_settings_new_knobs_valid_per_kind():
@@ -262,29 +267,6 @@ def test_work_settings_new_knobs_valid_per_kind():
         {"name": "c", "stages": [{"id": "p", "kind": "plan"}]}
     )
     assert plain.max_rounds is None
-
-
-def test_review_target_valid_values():
-    """work.review_target (review kind only): diff / plan / test parse to
-    the stage's work settings; unset stays None (the node defaults to
-    "diff" — the implement diff, the pre-existing behavior)."""
-    for value in ("diff", "plan", "test"):
-        config = PipelineConfig.model_validate(
-            {
-                "name": "c",
-                "stages": [
-                    {"id": "r", "kind": "review", "work": {"review_target": value}},
-                ],
-            }
-        )
-        assert config.stages[0].work.review_target == value
-    unset = PipelineConfig.model_validate(
-        {
-            "name": "c",
-            "stages": [{"id": "r", "kind": "review", "work": {"reviewers": 2}}],
-        }
-    )
-    assert unset.stages[0].work.review_target is None
 
 
 def test_gate_settings_defaults():
@@ -433,8 +415,8 @@ def test_default_config_graph_nodes():
     services, mock, gh = mock_services()
     g = build_graph(checkpointer=MemorySaver(), services=services)
     assert {
-        "plan", "gate1", "implement", "verify", "review", "gate2",
-        "test", "gate3", "pr", "gate4", "deploy", "merge", "done", "escalated",
+        "plan", "gate1", "implement", "verify", "test", "review", "gate2",
+        "pr", "gate3", "deploy", "merge", "done", "escalated",
     } <= set(g.nodes)
 
 

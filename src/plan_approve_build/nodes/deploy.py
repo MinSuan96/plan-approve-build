@@ -6,6 +6,11 @@ repo directory) through a tracked OpenCode session (``run_stage_shell``), so
 the command and its progress are visible in the web UI. A non-zero exit is a
 hard failure -> escalation; the output is kept as evidence
 (``deploy_output``).
+
+Before the command, the checkout is synced to its target branch
+(``sync_deploy_checkout``): fetch origin, then fast-forward the branch — the
+deploy ships the latest merged code, never a stale checkout. A diverged or
+dirty checkout fails loudly (escalation); a non-git ``work.cwd`` is skipped.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from plan_approve_build.nodes.agents import (
     repo_command,
     run_stage_shell,
     store_full_output,
+    sync_deploy_checkout,
     tail,
     work_node,
 )
@@ -37,7 +43,11 @@ def make_deploy_node(
     next_is_gate: bool,
 ) -> RunnableLambda:
     def deploy(state: PipelineState, config: dict) -> dict:
-        thread_id = (config or {}).get("configurable", {}).get("thread_id", "local")
+        configurable = (config or {}).get("configurable", {})
+        thread_id = configurable.get("thread_id", "local")
+        # Aegra's run id (absent in bare/local invocations): the crash-
+        # recovery discriminator for the shell stage (see run_stage_shell).
+        run_id = configurable.get("run_id")
         role = "test" if work.server == "testing" else "production"
 
         # Command resolution: an escalation retry's explicit command
@@ -51,6 +61,10 @@ def make_deploy_node(
             or DEPLOY_PLACEHOLDER
         )
         cwd = work.cwd or ensure_checkout(services, role, state)
+        # Ship the target branch's latest code: fetch origin + fast-forward
+        # the checkout (a diverged/dirty checkout escalates — never a silent
+        # merge; a non-git cwd is skipped, the command handles itself).
+        sync_deploy_checkout(services, role, state, cwd)
         # Runs in a tracked OpenCode session (no agent — the session exists so
         # the command + its progress are visible in the web UI).
         exit_code, output, session_updates = run_stage_shell(
@@ -62,6 +76,7 @@ def make_deploy_node(
             cwd=cwd,
             timeout=effective_shell_timeout(work.timeout, services),
             thread_id=thread_id,
+            run_id=run_id,
         )
         attempts = _bump(state, stage_id)
         # Full output goes to store side items (best-effort) — also on failure,
