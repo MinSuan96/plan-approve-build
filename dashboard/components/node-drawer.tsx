@@ -64,6 +64,7 @@ export function NodeDrawer({
   const [reviewers, setReviewers] = useState(
     stage.work?.reviewers != null ? String(stage.work.reviewers) : "",
   );
+  const [reviewTarget, setReviewTarget] = useState(stage.work?.review_target ?? "");
   const [server, setServer] = useState(stage.work?.server ?? "");
   const [base, setBase] = useState(stage.work?.base ?? "");
   const [release, setRelease] = useState(stage.gate?.release ?? false);
@@ -102,6 +103,7 @@ export function NodeDrawer({
     if (kind === "review") {
       const r = numField(reviewers);
       if (r != null) work.reviewers = r;
+      if (reviewTarget) work.review_target = reviewTarget;
     }
     if (kind === "test" && command.trim()) work.command = command;
     if (kind === "pr" && base.trim()) work.base = base;
@@ -238,9 +240,10 @@ export function NodeDrawer({
                   className={`${inputCls} font-mono leading-relaxed`}
                 />
                 <p className="mt-1 text-xs text-warning/90">
-                  Warning: dropping a contract variable changes what the agent sees — e.g.
+                  Warning: dropping a contract variable changes what the agent sees —
                   review must keep its VERDICT contract (unparseable answers count as
-                  findings) and the instruction to run {`git diff {base}...HEAD`} itself.
+                  findings), for every review target; a diff-target review also keeps
+                  the instruction to run {`git diff {base}...HEAD`} itself.
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground/80">
                   Applies to the node&apos;s first round; a retry resumes the agent&apos;s
@@ -319,19 +322,42 @@ export function NodeDrawer({
 
           {/* review extras */}
           {kind === "review" && (
-            <div>
-              <label htmlFor="nd-reviewers" className={labelCls}>
-                Reviewers (parallel)
-              </label>
-              <input
-                id="nd-reviewers"
-                type="number"
-                min={1}
-                value={reviewers}
-                onChange={(e) => setReviewers(e.target.value)}
-                placeholder="empty = 1"
-                className={inputCls}
-              />
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="nd-reviewers" className={labelCls}>
+                  Reviewers (parallel)
+                </label>
+                <input
+                  id="nd-reviewers"
+                  type="number"
+                  min={1}
+                  value={reviewers}
+                  onChange={(e) => setReviewers(e.target.value)}
+                  placeholder="empty = 1"
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label htmlFor="nd-review-target" className={labelCls}>
+                  Review target
+                </label>
+                <select
+                  id="nd-review-target"
+                  value={reviewTarget}
+                  onChange={(e) => setReviewTarget(e.target.value)}
+                  className={inputCls}
+                >
+                  <option value="">implementation diff (default)</option>
+                  <option value="plan">plan</option>
+                  <option value="test">test report</option>
+                </select>
+                <p className="mt-1 text-xs text-muted-foreground/80">
+                  What the reviewers review: the implement stage&apos;s diff (they
+                  run &quot;git diff&quot; themselves), or the plan / test
+                  stage&apos;s output — injected into the prompt (an empty or
+                  missing artifact counts as a finding).
+                </p>
+              </div>
             </div>
           )}
 

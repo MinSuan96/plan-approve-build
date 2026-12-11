@@ -165,6 +165,16 @@ def test_default_config_is_the_full_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan", "work": {"reviewers": 2}}, {"id": "g", "kind": "gate"}]},
             "cannot set work settings",
         ),
+        # review_target is review-only (what the reviewers review)
+        (
+            {"name": "c", "stages": [{"id": "plan", "kind": "plan", "work": {"review_target": "plan"}}, {"id": "g", "kind": "gate"}]},
+            "cannot set work settings",
+        ),
+        # review_target must be diff / plan / test
+        (
+            {"name": "c", "stages": [{"id": "r", "kind": "review", "work": {"review_target": "nope"}}]},
+            "review_target",
+        ),
         # prompt override is agent-stage only (verify is plain CI)
         (
             {"name": "c", "stages": [{"id": "v", "kind": "verify", "work": {"prompt": "x"}}]},
@@ -252,6 +262,29 @@ def test_work_settings_new_knobs_valid_per_kind():
         {"name": "c", "stages": [{"id": "p", "kind": "plan"}]}
     )
     assert plain.max_rounds is None
+
+
+def test_review_target_valid_values():
+    """work.review_target (review kind only): diff / plan / test parse to
+    the stage's work settings; unset stays None (the node defaults to
+    "diff" — the implement diff, the pre-existing behavior)."""
+    for value in ("diff", "plan", "test"):
+        config = PipelineConfig.model_validate(
+            {
+                "name": "c",
+                "stages": [
+                    {"id": "r", "kind": "review", "work": {"review_target": value}},
+                ],
+            }
+        )
+        assert config.stages[0].work.review_target == value
+    unset = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [{"id": "r", "kind": "review", "work": {"reviewers": 2}}],
+        }
+    )
+    assert unset.stages[0].work.review_target is None
 
 
 def test_gate_settings_defaults():

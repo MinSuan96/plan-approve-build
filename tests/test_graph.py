@@ -441,6 +441,122 @@ def test_escalation_restart_with_rewritten_issue():
     assert "__interrupt__" in result
 
 
+def test_escalation_restart_starts_fresh_sessions_and_branch():
+    """Restart is a FRESH start, not a retry: the worktree and the branch are
+    deleted (the same best-effort helpers the terminals use), and the
+    restarted plan stage gets a BRAND-NEW session with the FULL template —
+    nothing is ever sent to the old run's sessions."""
+    graph, cfg, mock, gh = _new_graph("esc-restart-fresh")
+    result = graph.invoke(_initial(), cfg)  # plan runs in session S1 -> gate1
+    s1 = result["sessions"]["plan"]
+    old_wt = result["worktree"]
+    assert old_wt == "/wt/0"
+    assert BRANCH in mock.branches and BRANCH in mock.remote_branches
+
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    # The restarted pipeline re-ran the plan stage and paused at gate1 again.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+
+    # Fresh checkout: the old worktree + branch were removed ...
+    assert old_wt in mock.removed_worktrees
+    assert BRANCH in mock.removed_branches
+    # ... and the restarted plan stage re-materialized them (fresh branch cut
+    # from origin/main — same slug when the title is unchanged, re-pushed).
+    assert result["worktree"]
+    assert result["branch"] == BRANCH
+    assert BRANCH in mock.branches and BRANCH in mock.remote_branches
+
+    # Fresh sessions: the old session got NOTHING more; the new one starts
+    # with the full PLANNING template (not a CONTINUE continuation).
+    s2 = result["sessions"]["plan"]
+    assert s2 != s1
+    assert len(mock.prompts_for(s1)) == 1
+    prompts = mock.prompts_for(s2)
+    assert len(prompts) == 1
+    assert "PLANNING stage" in prompts[0]
+    assert "You are being re-run" not in prompts[0]
+    # The cleanup outcomes ride the escalation's timeline event.
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert esc[-1]["delta"]["worktrees"] == "removed dev"
+    assert esc[-1]["delta"]["branches"] == "removed dev + origin"
+
+
+def test_escalation_restart_after_reject_starts_fresh():
+    """A gate reject RESUMED the plan session with the note; a restart after
+    it still starts fresh: a brand-new session with the full template and
+    the reject's feedback cleared."""
+    graph, cfg, mock, gh = _new_graph("esc-restart-reject")
+    result = graph.invoke(_initial(), cfg)  # plan in S1 -> gate1
+    s1 = result["sessions"]["plan"]
+    graph.invoke(Command(resume={"action": "reject", "note": "fix the plan"}), cfg)
+    # The reject resumed S1 with the note (round 2) ...
+    assert len(mock.prompts_for(s1)) == 2
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["feedback"] is None
+
+    s2 = result["sessions"]["plan"]
+    assert s2 != s1
+    assert len(mock.prompts_for(s1)) == 2  # the old session got nothing more
+    prompts = mock.prompts_for(s2)
+    assert len(prompts) == 1
+    assert "PLANNING stage" in prompts[0]
+
+
+def test_escalation_restart_with_new_title_cuts_a_new_branch():
+    """Restart carrying a new title: the branch slug derives from the NEW
+    title (the old branch was deleted first, so the new slug is free)."""
+    graph, cfg, mock, gh = _new_graph("esc-restart-title")
+    graph.invoke(_initial(), cfg)  # plan -> gate1 (branch issue/<old slug>)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(
+        Command(resume={"action": "restart", "title": "Ship the widget"}), cfg
+    )
+    assert BRANCH in mock.removed_branches  # the old branch went
+    assert result["branch"] == "issue/ship-the-widget"
+    assert "issue/ship-the-widget" in mock.branches
+
+
+def test_escalation_restart_removes_test_worktree_too():
+    """Restart deletes BOTH checkouts (dev + test) and the branch — including
+    the testing server's local copy — with the terminals' cleanup."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "esc-restart-both",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "test", "kind": "test"},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "esc-restart-both-1"}}
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> test -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    dev_wt, test_wt = result["worktree"], result["test_worktree"]
+    assert dev_wt and test_wt
+
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert dev_wt in mock.removed_worktrees
+    assert test_wt in mock.removed_worktrees
+    assert BRANCH in mock.removed_branches
+    assert result["worktree"]  # the dev checkout is re-materialized
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert esc[-1]["delta"]["worktrees"] == "removed dev + test"
+    assert esc[-1]["delta"]["branches"] == "removed dev + origin + test"
+
+
 def test_escalation_cancel_terminates_as_cancelled():
     graph, cfg, mock, gh = _new_graph("esc-cancel")
     graph.invoke(_initial(), cfg)
@@ -868,6 +984,205 @@ def test_review_findings_bounce_to_implement_then_clean():
     assert len(review_prompts) == 2
     assert "READ-ONLY code reviewer" not in review_prompts[1]
     assert "git diff main...HEAD" in review_prompts[1]
+
+
+# --------------------------------------------------------------------------
+# Review targets: work.review_target (diff default / plan / test artifact)
+# --------------------------------------------------------------------------
+
+
+def test_review_target_plan_reviews_the_plan_output():
+    """work.review_target="plan": the plan stage's output IS the review
+    subject — injected into the prompt (tagged), no diff instructions, the
+    verdict contract unchanged. Clean -> the gate."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "review-plan-target",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "review", "kind": "review", "work": {"review_target": "plan"}},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "review-plan-target-1"}}
+    result = graph.invoke(_initial(), cfg)
+
+    # The plan ran; the reviewer's FIRST prompt carries the plan text inside
+    # <plan> tags + the verdict contract — and no git-diff instruction.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["review_status"] == "clean"
+    plan_text = result["plan"]
+    assert plan_text  # the mock's default plan answer
+    review_prompt = mock.prompts_for(result["sessions"]["review:0"])[0]
+    assert plan_text in review_prompt
+    assert "<plan>" in review_prompt and "</plan>" in review_prompt
+    assert "VERDICT: clean" in review_prompt and "VERDICT: findings" in review_prompt
+    assert "<findings>" in review_prompt  # the machine-read block contract
+    assert "git diff" not in review_prompt  # nothing to diff
+    # The timeline records what was reviewed.
+    review_events = [e for e in result["timeline"] if e["node"] == "review"]
+    assert review_events[-1]["delta"]["target"] == "plan"
+
+
+def test_review_target_plan_findings_bounce_to_plan_with_the_updated_plan():
+    """Findings on a plan-target review bounce to PLAN (the artifact's
+    producer — the nearest preceding stage), the plan re-runs, and the
+    reviewer's retry is a CONTINUE continuation carrying the UPDATED plan
+    content (a resumed session would otherwise re-review a stale artifact)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "review-plan-bounce",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "review", "kind": "review", "work": {"review_target": "plan"}},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "review-plan-bounce-1"}}
+
+    def respond(text, sid):
+        first = _stage_of(mock, sid)
+        if "PLANNING stage" in first:
+            round_n = len(mock.prompts_for(sid))
+            if round_n == 1:
+                return "PLAN-V1: add the limiter"
+            return "PLAN-V2: add the limiter with a 429 window"
+        if "READ-ONLY" in first:
+            round_n = len(mock.prompts_for(sid))
+            if round_n == 1:
+                return (
+                    "VERDICT: findings\n\n"
+                    "The plan misses the rate-limit window.\n\n"
+                    "<findings>\n"
+                    "[plan-drift] no 429 window specified\n"
+                    "</findings>"
+                )
+            return "VERDICT: clean\n\nThe plan now specifies the 429 window."
+        return mock.default_respond(text, sid)
+
+    mock.respond = respond
+    result = graph.invoke(_initial(), cfg)
+
+    # Findings bounced to plan (attempt 2); the re-review is clean -> gate1.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["review_status"] == "clean"
+    assert result["attempts"] == {"plan": 2, "review": 2}
+
+    # The findings reached the plan session as feedback (CONTINUE retry).
+    plan_prompts = mock.prompts_for(result["sessions"]["plan"])
+    assert len(plan_prompts) == 2
+    assert "no 429 window specified" in plan_prompts[1]
+
+    # The reviewer's second prompt: a CONTINUE continuation (no template
+    # re-injection) carrying the UPDATED plan content — not the stale one.
+    review_prompts = mock.prompts_for(result["sessions"]["review:0"])
+    assert len(review_prompts) == 2
+    assert "READ-ONLY" not in review_prompts[1]
+    assert "PLAN-V2" in review_prompts[1]
+    assert "PLAN-V1" not in review_prompts[1]
+    assert "git diff" not in review_prompts[1]
+
+
+def test_review_target_plan_missing_artifact_is_injected_as_a_placeholder():
+    """A plan stage that produced no content (whitespace-only — the client
+    rejects a fully empty reply, so nothing lands in state): the review
+    prompt carries the placeholder (the template turns an empty artifact
+    into a finding)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "review-plan-empty",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "review", "kind": "review", "work": {"review_target": "plan"}},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "review-plan-empty-1"}}
+    mock.respond = lambda text, sid: (
+        "   "  # whitespace-only: no plan content reaches the review stage
+        if "PLANNING stage" in _stage_of(mock, sid)
+        else mock.default_respond(text, sid)
+    )
+    result = graph.invoke(_initial(), cfg)
+    assert not (result["plan"] or "").strip()
+    review_prompt = mock.prompts_for(result["sessions"]["review:0"])[0]
+    assert "(no plan produced — the plan stage returned nothing)" in review_prompt
+
+
+def test_review_target_test_reviews_the_test_report():
+    """work.review_target="test": the test stage's report is injected into
+    the reviewer's prompt (tagged <test_report>) — no diff instructions."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "review-test-target",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "test", "kind": "test"},
+                {"id": "review", "kind": "review", "work": {"review_target": "test"}},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "review-test-target-1"}}
+
+    test_report = (
+        "VERDICT: pass\n\n"
+        "## Checked\n"
+        "- Booted the system; the health endpoint responds.\n"
+        "- The limiter holds under load — 429s past the limit.\n"
+    )
+    mock.respond = lambda text, sid: (
+        test_report
+        if "TESTING stage" in _stage_of(mock, sid)
+        else mock.default_respond(text, sid)
+    )
+    result = graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # gate1 -> test -> review -> gate2
+
+    assert result["test_status"] == "pass"
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["review_status"] == "clean"
+    review_prompt = mock.prompts_for(result["sessions"]["review:0"])[0]
+    assert "429s past the limit" in review_prompt  # the test report's content
+    assert "<test_report>" in review_prompt and "</test_report>" in review_prompt
+    assert "VERDICT: clean" in review_prompt  # the contract, unchanged
+    assert "git diff" not in review_prompt
+
+
+def test_review_artifact_prompt_template():
+    """REVIEW_ARTIFACT renders the artifact tagged, states the IDENTICAL
+    verdict contract (parse_review is target-agnostic), and carries no diff
+    instructions (there is no diff)."""
+    from plan_approve_build.nodes import prompts
+
+    text = prompts.render(
+        None,
+        prompts.REVIEW_ARTIFACT,
+        issue="I",
+        artifact_label="test report",
+        artifact_tag="test_report",
+        artifact="- Booted the system; probes pass.",
+        gate_feedback_section="",
+    )
+    assert "- Booted the system; probes pass." in text
+    assert "<test_report>" in text and "</test_report>" in text
+    assert "test report" in text  # the label reaches the task section
+    assert "VERDICT: clean" in text and "VERDICT: findings" in text
+    assert "<findings>" in text and "[security|correctness|performance|style|plan-drift]" in text
+    assert "git diff" not in text
+    assert "READ-ONLY" in text  # the reviewer role line, as REVIEW's
 
 
 TEST_FAIL_RESPONSE = (

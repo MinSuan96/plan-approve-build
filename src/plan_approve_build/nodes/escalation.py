@@ -14,8 +14,10 @@ The decision arrives as ``Command(resume=...)``:
   sees why it is retried. A shell-stage escalation (verify/deploy) may also
   carry a ``command``: it rides as ``state.retry_command`` and the retried
   shell stage runs it (the card's "command for the retry");
-- ``restart`` — full pipeline restart from the first stage (rounds, plan,
-  gate, feedback, attempts reset); optionally carries a rewritten ``issue``
+- ``restart`` — full pipeline restart from the first stage: rounds, plan,
+  gate, feedback, attempts, **sessions, worktrees, and the issue branch**
+  reset — the restarted pipeline cuts a fresh branch from the base and every
+  stage starts a fresh session; optionally carries a rewritten ``issue``
   and/or ``title``, the ``repo``, and the base/target branch selections (the
   dashboard's edit-issue page collects them);
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
@@ -48,8 +50,9 @@ def make_escalation_node(first_stage: str, services=None):
     target (the pipeline's first stage); ``services`` lets the terminal
     ``cancel`` branch delete the issue's worktrees AND branch (disposable —
     the merged PR is the record) and the terminal ``done`` branch delete the
-    worktrees while RETAINING the branch. ``continue``/``restart`` keep them:
-    the retry needs the checkout."""
+    worktrees while RETAINING the branch. ``continue`` keeps the worktrees
+    and branch (the retry needs the checkout); ``restart`` deletes them —
+    the restarted pipeline starts fresh."""
 
     def escalation(state: PipelineState) -> dict:
         context = state.get("escalation") or {}
@@ -176,8 +179,41 @@ def make_escalation_node(first_stage: str, services=None):
                     # leak into the restarted pipeline's verify/deploy.
                     "retry_command": None,
                     "gate_attempts": {},
+                    # Fresh sessions: with no session ids the restarted
+                    # pipeline's stages CREATE new sessions and get the FULL
+                    # template — never a CONTINUE continuation of the old
+                    # run's sessions (a restart is a fresh start, not a retry).
+                    "sessions": {},
                 }
             )
+            # Fresh checkout too: the worktrees and the issue branch go (the
+            # same best-effort helpers the terminals use — worktrees FIRST,
+            # then the branch, which is then not checked out anywhere), and
+            # ``branch`` clears as well (cleanup_branches never clears it —
+            # the terminals keep it for the PR panel — but a restart must:
+            # ``ensure_worktree`` keys its idempotency off branch+worktree,
+            # and with all three cleared the restarted plan stage cuts a
+            # fresh branch from the freshly fetched origin/<base>). Removal
+            # failures ride the timeline and never block the restart; a
+            # lingering worktree/branch degrades to ensure_worktree's
+            # existing collision/reuse logic. Runs after the interrupt, so a
+            # resume replay stops at the checkpointed interrupt and the
+            # side effect executes exactly once (the cancel branch's shape).
+            wt_updates, wt_outcome = cleanup_worktrees(services, state)
+            br_updates, br_outcome = cleanup_branches(services, state)
+            updates.update(wt_updates)
+            updates.update(br_updates)
+            updates["branch"] = None
+            updates["timeline"] = [
+                timeline_event(
+                    "escalated",
+                    {
+                        "status": status,
+                        "worktrees": wt_outcome,
+                        "branches": br_outcome,
+                    },
+                )
+            ]
             new_issue = decision.get("issue")
             if isinstance(new_issue, str) and new_issue.strip():
                 updates["issue"] = new_issue.strip()

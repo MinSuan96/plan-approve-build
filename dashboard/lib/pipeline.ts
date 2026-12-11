@@ -39,6 +39,10 @@ export interface WorkSettings {
   timeout?: number;
   /** review: parallel reviewer count. */
   reviewers?: number;
+  /** review: what the reviewers review. Unset / "diff" (default) = the
+   * implement stage's diff (reviewers run git diff themselves); "plan" /
+   * "test" review that stage's output (injected into the prompt). */
+  review_target?: "diff" | "plan" | "test";
   /** deploy: target server role. */
   server?: "testing" | "production";
   /** pr: base branch. */
@@ -84,7 +88,7 @@ const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
   plan: ["model", "prompt", "timeout"],
   implement: ["model", "prompt", "timeout"],
   verify: ["command", "cwd", "timeout"],
-  review: ["model", "prompt", "timeout", "reviewers"],
+  review: ["model", "prompt", "timeout", "reviewers", "review_target"],
   test: ["model", "prompt", "command", "timeout"],
   pr: ["model", "prompt", "timeout", "base"],
   deploy: ["command", "cwd", "timeout", "server"],
