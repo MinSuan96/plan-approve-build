@@ -17,13 +17,16 @@ The decision arrives as ``Command(resume=...)``:
 - ``restart`` — full pipeline restart from the first stage: rounds, plan,
   gate, feedback, attempts, **sessions, worktrees, and the issue branch**
   reset — the restarted pipeline cuts a fresh branch from the base and every
-  stage starts a fresh session; optionally carries a rewritten ``issue``
-  and/or ``title``, the ``repo``, and the base/target branch selections (the
-  dashboard's edit-issue page collects them);
+  stage starts a fresh session. The branch cleanup sweeps the issue's whole
+  branch FAMILY (``state.branch`` plus this thread's suffixed candidates — a
+  leftover from earlier runs is deleted, never left to collide); optionally
+  carries a rewritten ``issue`` and/or ``title``, the ``repo``, and the
+  base/target branch selections (the dashboard's edit-issue page collects
+  them);
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
   kept, excluded from needs-attention). The terminal cancel branch also
-  deletes the issue's worktrees AND branch (disposable — the merged PR is
-  the record);
+  deletes the issue's worktrees AND branch family (disposable — the merged
+  PR is the record);
 - ``done`` — mark the issue done from the escalation (terminal ``done``
   status — the pipeline counts it COMPLETE). Like cancel it deletes the
   issue's worktrees, but RETAINS the branch (the work may be wanted).
@@ -36,13 +39,33 @@ Side-effect free before the interrupt: resume replays the node from the top.
 
 from __future__ import annotations
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
-from plan_approve_build.nodes.agents import cleanup_branches, cleanup_worktrees
+from plan_approve_build.nodes.agents import (
+    cleanup_branches,
+    cleanup_worktrees,
+    issue_branch_candidates,
+)
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
 VALID_ACTIONS = ("continue", "restart", "cancel", "done")
+
+
+def _family_branches(state: PipelineState, thread_id: str) -> list[str]:
+    """The issue's branch family for cleanup BEYOND ``state.branch``: this
+    thread's suffixed candidates (the suffix hash derives from THIS thread's
+    id, so only this thread's cleanup may delete them — a leftover from
+    earlier runs must be swept, not left to collide). The canonical primary
+    is deliberately NOT here: it may belong to another issue with the same
+    title, so cleanup deletes it only as ``state.branch`` (the collision
+    fallback's contract)."""
+    current = (state.get("branch") or "").strip()
+    candidates = issue_branch_candidates(
+        state.get("title") or "", state.get("issue") or "", thread_id
+    )
+    return [candidate for candidate in candidates[1:] if candidate != current]
 
 
 def make_escalation_node(first_stage: str, services=None):
@@ -54,8 +77,13 @@ def make_escalation_node(first_stage: str, services=None):
     and branch (the retry needs the checkout); ``restart`` deletes them —
     the restarted pipeline starts fresh."""
 
-    def escalation(state: PipelineState) -> dict:
+    def escalation(state: PipelineState, config: RunnableConfig) -> dict:
         context = state.get("escalation") or {}
+        # The thread id picks the issue's suffixed branch candidates — the
+        # cleanup sweeps this thread's family (see _family_branches).
+        thread_id = ((config or {}).get("configurable") or {}).get(
+            "thread_id", "local"
+        )
         decision = interrupt(
             {
                 "kind": "escalation",
@@ -81,12 +109,15 @@ def make_escalation_node(first_stage: str, services=None):
             )
 
         if action == "cancel":
-            # Terminal: the issue's worktrees and branch are disposable (the
-            # merged PR is the record) — delete them so the VMs don't keep the
-            # checkout / the branch doesn't linger. Best-effort: a cleanup
-            # failure rides the timeline, never blocks the cancellation.
+            # Terminal: the issue's worktrees and branch family are disposable
+            # (the merged PR is the record) — delete them so the VMs don't
+            # keep the checkout / the branches don't linger. Best-effort: a
+            # cleanup failure rides the timeline, never blocks the
+            # cancellation.
             updates, outcome = cleanup_worktrees(services, state)
-            branch_updates, branch_outcome = cleanup_branches(services, state)
+            branch_updates, branch_outcome = cleanup_branches(
+                services, state, extra_branches=_family_branches(state, thread_id)
+            )
             return {
                 "status": "cancelled",
                 "escalation_choice": action,
@@ -186,21 +217,28 @@ def make_escalation_node(first_stage: str, services=None):
                     "sessions": {},
                 }
             )
-            # Fresh checkout too: the worktrees and the issue branch go (the
-            # same best-effort helpers the terminals use — worktrees FIRST,
-            # then the branch, which is then not checked out anywhere), and
-            # ``branch`` clears as well (cleanup_branches never clears it —
-            # the terminals keep it for the PR panel — but a restart must:
-            # ``ensure_worktree`` keys its idempotency off branch+worktree,
-            # and with all three cleared the restarted plan stage cuts a
-            # fresh branch from the freshly fetched origin/<base>). Removal
-            # failures ride the timeline and never block the restart; a
-            # lingering worktree/branch degrades to ensure_worktree's
-            # existing collision/reuse logic. Runs after the interrupt, so a
-            # resume replay stops at the checkpointed interrupt and the
-            # side effect executes exactly once (the cancel branch's shape).
+            # Fresh checkout too: the worktrees and the issue's branch FAMILY
+            # go (the same best-effort helpers the terminals use — worktrees
+            # FIRST, then the branches, which are then not checked out
+            # anywhere). The family sweep (``_family_branches``) deletes this
+            # thread's suffixed candidates as well — a leftover from earlier
+            # runs (a missed best-effort cleanup: an unreachable GitHub, a
+            # locked worktree) must never be left behind to collide with the
+            # restarted run's branch selection. ``branch`` clears as well
+            # (cleanup_branches never clears it — the terminals keep it for
+            # the PR panel — but a restart must: ``ensure_worktree`` keys its
+            # idempotency off branch+worktree, and with all three cleared the
+            # restarted plan stage cuts a fresh branch from the freshly
+            # fetched origin/<base>). Removal failures ride the timeline and
+            # never block the restart; a lingering worktree/branch degrades
+            # to ensure_worktree's collision self-heal (it resets the primary
+            # to the base). Runs after the interrupt, so a resume replay
+            # stops at the checkpointed interrupt and the side effect executes
+            # exactly once (the cancel branch's shape).
             wt_updates, wt_outcome = cleanup_worktrees(services, state)
-            br_updates, br_outcome = cleanup_branches(services, state)
+            br_updates, br_outcome = cleanup_branches(
+                services, state, extra_branches=_family_branches(state, thread_id)
+            )
             updates.update(wt_updates)
             updates.update(br_updates)
             updates["branch"] = None

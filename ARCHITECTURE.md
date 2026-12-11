@@ -861,7 +861,15 @@ then cuts the branch/worktree on its first execution.
 
 - **dev role**: the issue's branch `issue/<slug>` — slug from the title (or
   the issue's first line), lowercased, ≤ 60 chars; on collision a
-  thread-suffixed candidate `issue/<slug>-<8 chars>` is tried. The branch is
+  thread-suffixed candidate `issue/<slug>-<8 chars>` is tried. **Self-heal**:
+  when ALL candidates exist, that is this issue's own leftover from earlier
+  runs (the suffixed variant's hash derives from THIS thread's id) — the
+  leftovers are deleted (local, origin best-effort) and the primary is RESET
+  to the base (`git branch -f <branch> origin/<base>`, then re-pushed), so a
+  restarted pipeline converges to the single branch `issue/<slug>` pointing
+  at the base instead of crashing ("branch candidates … all exist" is gone).
+  A reset git refuses (the branch held by a lingering worktree) fails loudly
+  with the `git worktree list` output. The branch is
   created from the **freshly fetched** `origin/<base>` ref (`_fetch_origin`
   first — a stale local base would diverge and conflict on merge; fallback:
   the local base ref). The base resolves as the issue's explicit
@@ -905,11 +913,16 @@ then cuts the branch/worktree on its first execution.
   (idempotent re-runs). Removal is FORCED: uncommitted edits are lost by
   design. The `escalated` PAUSE splits the two decisions: **continue** keeps
   the worktrees and branch (the retry needs the checkout), **restart**
-  deletes them with these same helpers (plus clears `state.branch`) so the
-  restarted run cuts a fresh branch from the base — a restart is a fresh
-  start, not a retry. The exits that bypass the graph — issue /
-  thread deletion and config-deletion cancellation — delete them through the
-  dashboard's `/api/worktrees/cleanup` route (a TS mirror of the helpers).
+  deletes them with these same helpers — sweeping the issue's whole branch
+  FAMILY (`cleanup_branches` `extra_branches`: the title's thread-suffixed
+  candidates, which only the owning thread's cleanup may delete; the
+  canonical primary goes only as `state.branch`, since it may belong to
+  another issue with the same title) — plus clears `state.branch` on
+  restart, so the restarted run cuts a fresh branch from the base: a restart
+  is a fresh start, not a retry. The exits that bypass the graph — issue /
+  thread deletion and config-deletion cancellation — delete them through
+  the dashboard's `/api/worktrees/cleanup` route (a TS mirror of the
+  helpers).
 
 ### Per-session permissions (`permissions_for`)
 
