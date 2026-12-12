@@ -23,7 +23,8 @@ factory, real run execution — with the dashboard's exact call shapes:
 - stale-item prunes: a queued thread that 404s, and the "Start now" race
   (started by hand, item left behind) — pruned, never double-started;
 - the worker's POLL LOOP as a subprocess — the compose service's invocation
-  shape (``python -m plan_approve_build.queue_worker`` + env vars).
+  shape (``python -m plan_approve_build.queue_worker`` + env vars) — under
+  the pause flag: paused ticks dispatch nothing, resuming starts the oldest;
 
 The mock OpenCode server is the only fake (same pattern as the rest of
 ``tests/live``). No worker process is needed for the tick tests — they
@@ -461,3 +462,62 @@ def test_poll_loop_subprocess_dispatches(stack):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def test_poll_loop_respects_pause_flag(stack):
+    """The compose service's loop under the pause flag ("Stop all queue"):
+    with ``queue_paused`` set BEFORE the worker starts, every tick it makes
+    dispatches NOTHING (items stay put, no prunes); clearing the flag lets
+    the running loop pick the queue back up — oldest first, ordering
+    untouched."""
+    _drain(stack.client)
+    a = _seed_draft(stack, "poll-pause-a")
+    b = _seed_draft(stack, "poll-pause-b")
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _enqueue(stack.client, b, "2026-01-01T00:00:02Z")
+    # Pause BEFORE the worker starts: every tick it makes sees the flag.
+    stack.store_put(META_NS, "queue_paused", {"paused": True})
+
+    env = {
+        **os.environ,
+        "AEGRA_URL": STACK,
+        "QUEUE_POLL_INTERVAL": "1",
+        "QUEUE_USER_ID": "anonymous",
+        "PYTHONPATH": REPO_SRC,
+    }
+    log_path = Path(tempfile.gettempdir()) / "pab-queue-worker-pause-live.log"
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "plan_approve_build.queue_worker"],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            # Several ticks pass with the flag set — nothing may dispatch.
+            time.sleep(7)
+            assert _runs(stack.client, a) == [], "paused worker dispatched anyway"
+            assert _runs(stack.client, b) == []
+            assert {a, b} <= set(_queue_items(stack.client)), (
+                "paused worker must not touch the items"
+            )
+
+            # Resume: the SAME running loop starts the OLDEST waiting issue
+            # (b keeps waiting — one slot) — the ordering contract intact.
+            stack.store_put(META_NS, "queue_paused", {"paused": False})
+            _wait_run(stack.client, a)
+            assert a not in _queue_items(stack.client)
+            assert _runs(stack.client, b) == []
+            assert b in _queue_items(stack.client)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            stack.client.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": META_NS, "key": "queue_paused"},
+            )
