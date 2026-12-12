@@ -5,6 +5,7 @@ import {
   type ActiveRow,
   type QueueRow,
 } from "@/lib/queue";
+import { configNameOf, defaultConfigName } from "@/lib/pins";
 
 // Batched queue snapshot: ONE request from the browser replaces the old
 // fan-out (queue store search + a /state call per queued thread + the active
@@ -122,24 +123,6 @@ function labelOf(values?: StateValues): string | undefined {
   return firstLine || undefined;
 }
 
-/** The pipeline config name a thread runs: pinned name -> the pin's embedded
- * config name -> the default pointer's name (mirrors the thread page's
- * resolution order, minus the legacy version pins — those are migrated). */
-function configNameOf(
-  threadId: string,
-  pins: { key: string; value: unknown }[],
-  defaultName: string | null,
-): string | null {
-  const pin = pins.find((p) => p.key === threadId);
-  const pinVal = (pin?.value ?? {}) as {
-    name?: string;
-    config?: { name?: string };
-  };
-  if (pinVal.config?.name) return pinVal.config.name;
-  if (pinVal.name) return pinVal.name;
-  return defaultName;
-}
-
 export async function GET() {
   try {
     // 1. Everything the snapshot needs, in parallel: the queue items, the
@@ -169,10 +152,7 @@ export async function GET() {
       ((metaItems.find((i) => i.key === "queue_paused")?.value ?? {}) as {
         paused?: unknown;
       }).paused === true;
-    const defaultName =
-      ((metaItems.find((i) => i.key === "default")?.value ?? {}) as {
-        name?: string;
-      }).name ?? null;
+    const defaultName = defaultConfigName(metaItems);
 
     // 3. Queue rows: fetch every queued thread's state (chunked, tolerant),
     //    join, then rank in the worker's dispatch order — FIFO by

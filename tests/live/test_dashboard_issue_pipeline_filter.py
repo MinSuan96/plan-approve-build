@@ -1,0 +1,273 @@
+"""LIVE integration tests — issue: "pipeline type on each issue card + filter".
+
+What only a RUNNING system proves (the unit suite cannot see any of this):
+the issues page shows each thread's resolved pipeline config name and lets
+the user filter by it —
+
+- the Pipeline column shows the pinned config name for a pinned thread, and
+  "—" (or the store's default config name) for an unpinned one;
+- the "Needs your attention" card carries the config name beside the status
+  badge (attention cards are thread cards too);
+- the Pipeline filter narrows the table to the pinned thread and "Clear
+  filters" restores the full list;
+- the mobile stacked card (~360 px, AGENTS.md) shows the injected "Config:"
+  label and the page never scrolls horizontally.
+
+Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
+4100, Aegra 2027), THEN the dashboard from the checkout under test, pointed
+at the SAME stack::
+
+    cd dashboard
+    $env:AEGRA_URL="http://127.0.0.1:2027"; $env:DASHBOARD_PASSWORD="<pw>"
+    npm run dev -- --port 3123
+
+One-time browser install (the test needs the ``playwright`` package, which is
+deliberately NOT a project dependency)::
+
+    uv run --with playwright playwright install chromium
+
+Run with the live gate open::
+
+    $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
+    $env:PAB_DASHBOARD_PASSWORD="<pw>";
+    uv run --with playwright pytest tests/live -q
+
+Use ``localhost`` (not 127.0.0.1) for the dashboard URL against ``next dev``:
+Next 16 blocks cross-origin dev resources, so 127.0.0.1 breaks the page's
+client runtime. Without playwright installed, without
+``PAB_DASHBOARD_PASSWORD``, or without a reachable dashboard every test here
+SKIPS — the unit suite stays server-free and browser-free by design (same
+gate as the rest of tests/live).
+"""
+
+from __future__ import annotations
+
+import os
+
+import httpx
+import pytest
+
+_pw_module = pytest.importorskip(
+    "playwright.sync_api",
+    reason="playwright package required (uv run --with playwright pytest ...)",
+)
+
+from tests.live.conftest import STACK_URL as STACK  # noqa: E402
+
+DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
+DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
+
+# Seeded rows: deterministic titles so lookups land on the RIGHT thread.
+PINNED_TITLE = "IT pipefilter pinned"
+UNPINNED_TITLE = "IT pipefilter unpinned"
+# The pin's config name — distinctive enough that no other row can match it.
+PIPE_CONFIG = "it-pipeline-filter-cfg"
+
+PINS_NS = ["pipeline", "pins"]
+META_NS = ["pipeline", "meta"]
+
+
+def _row(tid: str) -> str:
+    return f'tr:has(a[href="/issues/{tid}"])'
+
+
+@pytest.fixture(scope="module")
+def seeded(_client: httpx.Client) -> dict:
+    """Two pipeline threads — one with a store pin at ["pipeline","pins"],
+    one without — seeded the way the dashboard's own new-issue flow does it
+    (graph_id metadata at creation + a direct state write — see
+    test_dashboard_issue_rows.py). The pinned thread pauses at a gate so it
+    ALSO shows up in the "needs attention" section (its card must carry the
+    config chip). Teardown removes the threads and the pin."""
+    ids: dict[str, str] = {}
+    try:
+        for key, title, status in (
+            ("pinned", PINNED_TITLE, "awaiting_gate"),
+            ("unpinned", UNPINNED_TITLE, "idle"),
+        ):
+            r = _client.post(
+                f"{STACK}/threads",
+                json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+            )
+            assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+            tid = r.json()["thread_id"]
+            s = _client.post(
+                f"{STACK}/threads/{tid}/state",
+                json={
+                    "values": {
+                        "title": title,
+                        "issue": f"{title} — seeded for the pipeline-filter suite.",
+                        "repo": "demo",
+                        "plan": "",
+                        "gate": None,
+                        "feedback": None,
+                        "round": 1,
+                        "status": status,
+                    }
+                },
+            )
+            assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
+            ids[key] = tid
+        # The pin: {"name": ...} is the minimal shape configNameOf resolves.
+        p = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": PINS_NS,
+                "key": ids["pinned"],
+                "value": {"name": PIPE_CONFIG},
+            },
+        )
+        assert p.status_code < 300, f"pin write failed: {p.status_code} {p.text}"
+        # What the UNPINNED thread should show: the store's default config
+        # name when one exists, otherwise "—". Read it here so the assertion
+        # is exact without touching shared state.
+        m = _client.post(
+            f"{STACK}/store/items/search",
+            json={"namespace_prefix": META_NS, "limit": 100},
+        )
+        default_name = None
+        if m.status_code < 300:
+            for item in m.json().get("items", []):
+                if item.get("key") == "default":
+                    default_name = (item.get("value") or {}).get("name")
+        ids["default_name"] = default_name
+        yield ids
+    finally:
+        try:
+            _client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": PINS_NS, "key": ids.get("pinned", "")}
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+        for key in ("pinned", "unpinned"):
+            tid = ids.get(key, "")
+            if not tid:
+                continue
+            try:
+                _client.delete(f"{STACK}/threads/{tid}")
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                pass
+
+
+@pytest.fixture(scope="module")
+def page(seeded):
+    """One logged-in browser page for the module. Skips (not fails) when the
+    dashboard is not reachable or the password does not fit it."""
+    # Dashboard reachable?
+    try:
+        probe = httpx.get(f"{DASHBOARD_URL}/login", timeout=5)
+        reachable = probe.status_code == 200
+    except Exception:  # noqa: BLE001
+        reachable = False
+    if not reachable:
+        pytest.skip(f"dashboard not reachable at {DASHBOARD_URL} — see module docstring")
+    if not DASHBOARD_PASSWORD:
+        pytest.skip("PAB_DASHBOARD_PASSWORD not set — see module docstring")
+
+    driver = _pw_module.sync_playwright().start()
+    browser = driver.chromium.launch(headless=True)
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    page.set_default_timeout(15_000)
+    # Log in through the real login form (the proxy gates every other route).
+    page.goto(f"{DASHBOARD_URL}/login")
+    page.fill("#password", DASHBOARD_PASSWORD)
+    page.click('button[type=submit]')
+    try:
+        page.wait_for_url("**/issues", timeout=20_000)
+    except Exception as exc:  # noqa: BLE001
+        browser.close()
+        driver.stop()
+        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
+    yield page
+    ctx.close()
+    browser.close()
+    driver.stop()
+
+
+def _goto_issues(page) -> None:
+    page.goto(f"{DASHBOARD_URL}/issues")
+    page.wait_for_selector("table tbody tr", timeout=30_000)
+
+
+def _config_cell(page, tid: str) -> str:
+    return page.eval_on_selector(f"{_row(tid)} td.col-config", "el => el.innerText").strip()
+
+
+def test_pipeline_column_shows_pinned_config(page, seeded):
+    """THE issue: each thread card shows its pipeline config. The pinned row's
+    Pipeline cell carries the pin's name; the unpinned row shows the default
+    config name — or "—" when the store has no default pointer."""
+    expected_unpinned = seeded.get("default_name") or "—"
+    _goto_issues(page)
+    assert _config_cell(page, seeded["pinned"]) == PIPE_CONFIG
+    unpinned = _config_cell(page, seeded["unpinned"])
+    assert unpinned == expected_unpinned, (
+        f"unpinned row shows {unpinned!r}, expected {expected_unpinned!r}"
+    )
+
+
+def test_attention_card_shows_config_chip(page, seeded):
+    """The "needs attention" cards are thread cards too: the pinned thread
+    (paused at a gate) carries its config name beside the status badge."""
+    tid = seeded["pinned"]
+    # Dismissals are per-browser localStorage — start from a clean slate.
+    page.evaluate("() => localStorage.removeItem('pab_attention_dismissed')")
+    _goto_issues(page)
+    card = page.locator(
+        f'section[aria-labelledby="attention-heading"] a[href="/issues/{tid}"]'
+    )
+    card.wait_for(state="visible", timeout=10_000)
+    assert PIPE_CONFIG in card.inner_text(), (
+        f"attention card for {tid} lacks the config chip: {card.inner_text()!r}"
+    )
+
+
+def test_pipeline_filter_narrows_and_clear_restores(page, seeded):
+    """The Pipeline filter narrows the table to the pinned thread (same
+    client-side, per-page semantics as the status filter); "Clear filters"
+    restores the full list."""
+    tid = seeded["pinned"]
+    other = seeded["unpinned"]
+    _goto_issues(page)
+    page.select_option("#issue-config-filter", PIPE_CONFIG)
+    page.wait_for_timeout(300)
+    assert page.locator(_row(tid)).count() == 1, "pinned row vanished under its own filter"
+    assert page.locator(_row(other)).count() == 0, "unpinned row still shown under the filter"
+    assert PIPE_CONFIG in page.locator("#issue-config-filter").input_value()
+
+    page.locator(
+        'search[aria-label="Filter issues"] button', has_text="Clear filters"
+    ).click()
+    page.wait_for_timeout(300)
+    assert page.locator(_row(tid)).count() == 1, "Clear filters did not restore the row"
+    assert page.locator(_row(other)).count() == 1, "Clear filters did not restore the row"
+    assert page.locator("#issue-config-filter").input_value() == "all"
+
+
+def test_mobile_stacked_card_config_label_no_hscroll(page, seeded):
+    """AGENTS.md mobile rule at 360 px: the stacked card shows the injected
+    "Config:" label for the new column and the page never scrolls sideways."""
+    tid = seeded["pinned"]
+    page.set_viewport_size({"width": 360, "height": 844})
+    try:
+        _goto_issues(page)
+        display = page.eval_on_selector(_row(tid), "el => getComputedStyle(el).display")
+        assert display in ("block", "grid", "flex"), (
+            f"row is not stacked into a card at 360px (display={display})"
+        )
+        before = page.eval_on_selector(
+            f"{_row(tid)} td.col-config",
+            "el => getComputedStyle(el, '::before').content",
+        )
+        assert "Config" in before, f"stacked card lacks the Config label (content={before!r})"
+        assert PIPE_CONFIG in page.eval_on_selector(
+            f"{_row(tid)} td.col-config", "el => el.innerText"
+        )
+        scroll = page.evaluate(
+            "() => ({w: document.documentElement.scrollWidth, "
+            "c: document.documentElement.clientWidth})"
+        )
+        assert scroll["w"] <= scroll["c"] + 1, f"horizontal page scroll: {scroll}"
+    finally:
+        page.set_viewport_size({"width": 1280, "height": 800})
