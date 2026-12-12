@@ -377,6 +377,10 @@ textarea:user-invalid {
   .table-wrap td.col-created::before {
     content: "Created: ";
   }
+  /* Issues page (app/issues/page.tsx) — matches its desktop "Pipeline" header. */
+  .table-wrap td.col-pipeline::before {
+    content: "Pipeline: ";
+  }
   /* Queue page columns (app/queue/page.tsx). */
   .table-wrap td.col-repo::before {
     content: "Repo: ";
