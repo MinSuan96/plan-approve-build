@@ -300,6 +300,13 @@ textarea:user-invalid {
   text-align: center;
 }
 
+/* Rows are clickable (the whole row opens the thread page — see
+   handleRowClick in app/issues/page.tsx); the thread-id link inside stays the
+   keyboard-accessible path. */
+.table-wrap tbody tr {
+  cursor: pointer;
+}
+
 .table-wrap tbody tr:hover th,
 .table-wrap tbody tr:hover td {
   background: color-mix(in oklab, var(--muted) 70%, var(--card));
