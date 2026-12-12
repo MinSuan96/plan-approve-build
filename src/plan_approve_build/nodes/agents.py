@@ -3,8 +3,11 @@
 Session semantics (README): each stage creates a FRESH OpenCode session on
 its first run and RESUMES that same session on every retry — the agent
 remembers what it already did, with feedback/errors/findings appended as new
-prompts. Session ids live in ``state.sessions`` keyed by stage id (review
-uses ``<stage>:<reviewer>`` keys for its parallel sessions).
+prompts. Retries ALWAYS use the old session: a node that fails hard never
+RETURNS, so its session id never reaches ``state.sessions`` — the store-side
+tracking (``pipeline/sessions/<thread_id>``, written before the wait) is what
+the retry adopts it from. Session ids live in ``state.sessions`` keyed by
+stage id (review uses ``<stage>:<reviewer>`` keys for its parallel sessions).
 
 Worktrees: every dev-server stage runs in the issue's own worktree on branch
 ``issue/<slug>``, created once (by the first dev stage to run) and reused.
@@ -1467,6 +1470,46 @@ def _tracked_session(
     return None
 
 
+def clear_tracked_sessions(services: Any, thread_id: str | None) -> None:
+    """Wipe the thread's store-side session tracking (``pipeline/sessions/
+    <thread_id>``) — the escalation ``restart``'s half of the fresh-start
+    contract.
+
+    Retries always ADOPT the old session from the tracking (see
+    :func:`run_stage_agent`), so clearing ``state.sessions`` alone would
+    still resurrect the previous run's sessions: the trail goes too, and the
+    restarted pipeline's stages create genuinely fresh sessions.
+
+    Every item under the thread's namespace is deleted when the store exposes
+    a ``delete``; otherwise each item is tombstoned (``{"session": None,
+    "role": ""}`` — the established sync-write pattern the nodes use; every
+    reader treats a falsy session as "no session"). Best-effort by contract —
+    never raises, mirroring :func:`cleanup_worktrees`: a tracking-cleanup
+    failure must never block the restart (a stale item degrades to resuming
+    the old session on the next retry, never to a crash).
+    """
+    if services is None or not thread_id:
+        return
+    store = getattr(services, "store", None)
+    ns = getattr(services, "sessions_ns", None)
+    if store is None or ns is None:
+        return
+    namespace = tuple(ns) + (str(thread_id),)
+    delete = getattr(store, "delete", None)
+    try:
+        for item in store.search(namespace, limit=50):
+            key = item.key or ""
+            if callable(delete):
+                try:
+                    delete(namespace, key)
+                    continue
+                except Exception:  # noqa: BLE001 — fall back to tombstoning
+                    pass
+            store.put(namespace, key, {"session": None, "role": ""})
+    except Exception:  # noqa: BLE001 — best effort by contract
+        pass
+
+
 def _session_alive(client: Any, session_id: str) -> bool:
     """Whether the session still exists. A 404 means it is GONE (recreate);
     transient errors conservatively count as alive (never churn on a flaky
@@ -1542,6 +1585,19 @@ def run_stage_agent(
     resolves as: explicit ``model`` argument -> ``services.default_model`` ->
     the server's own default (unset model).
 
+    RETRY ADOPTION: a node that fails hard never RETURNS, so its session id
+    never reaches ``state.sessions`` — when a retry (a NEW run, or a bare
+    re-invocation without a ``run_id``) finds no session in state for this
+    key, it ADOPTS the store-tracked one (the failed attempt's trail): the
+    retry continues the old session with the continuation, never a fresh
+    template run. A tracked session exists only when this thread's stage
+    actually ran, and the one intentional fresh start (an escalation
+    ``restart``) wipes the tracking first (:func:`clear_tracked_sessions`) —
+    so a surviving tracked session is always safe to resume. A tracked
+    session gone server-side (404) falls back to fresh creation, and an
+    adopted session is interrupted best-effort first (a dead run's agent
+    generation may still be in flight).
+
     A RESUMED session already carries the full stage brief, so it gets
     ``retry_prompt`` (the continuation: only what is new) when the node
     provides one; a (re)created session — a fresh run, or a model change that
@@ -1560,8 +1616,8 @@ def run_stage_agent(
     new run) and the recorded prompt message exists, the run waits for the
     in-flight agent and picks up its final text instead of sending anything.
     A prompt that never landed (message 404) or an intent from ANOTHER run
-    falls through to the normal send. Without ``run_id`` the behavior is
-    exactly as before recovery existed.
+    falls through to the normal send. Recovery takes precedence over the
+    adoption above; without a ``run_id`` the adoption applies unchanged.
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
@@ -1572,11 +1628,13 @@ def run_stage_agent(
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
     # The store tracking doubles as the in-flight intent marker — read it for
-    # every run that has an id: THIS run's work may be in flight in the
-    # session the state carries (a later round), or the session itself may
-    # be missing (the crash happened before the node committed).
-    tracked = (_tracked_session(services, thread_id, key) or {}) if run_id else {}
+    # EVERY run: THIS run's work may be in flight in the session the state
+    # carries (a later round), the session itself may be missing (the crash
+    # happened before the node committed), or a RETRY of a failed attempt (a
+    # new run) needs to adopt the session the failed run left behind.
+    tracked = _tracked_session(services, thread_id, key) or {}
     recovered = False
+    adopted = False
     if (
         not session_id
         and run_id
@@ -1585,16 +1643,26 @@ def run_stage_agent(
     ):
         # Crash re-run: this run's session never reached the state — the
         # intent marker (written BEFORE the wait) identifies it. ONLY a
-        # matching intent recovers: a stale marker (another run — e.g. an
-        # escalation `restart` wipes state.sessions ON PURPOSE) must not
-        # pull the old session back into a fresh start.
+        # matching intent recovers; anything else falls through to adoption.
         session_id = str(tracked["session"])
         recovered = True
-    if recovered and not _session_alive(client, session_id):
+    elif not session_id and tracked.get("session"):
+        # Retry adoption: a NEW run (another run_id, or no run id at all)
+        # with no session in state for this stage — the failed attempt's node
+        # never RETURNED, so its session id only ever lived in the store
+        # tracking. Retries always use the old session; the one intentional
+        # fresh start (an escalation `restart`) wipes the tracking first
+        # (clear_tracked_sessions), so a surviving tracked session is always
+        # the right one to resume — with the feedback-only continuation,
+        # never the full template.
+        session_id = str(tracked["session"])
+        adopted = True
+    if (recovered or adopted) and not _session_alive(client, session_id):
         # The tracked session is gone (deleted server-side): forget it — the
-        # normal flow below creates a fresh one.
+        # normal flow below creates a fresh one (never a 404 loop).
         session_id = None
         recovered = False
+        adopted = False
         tracked = {}
     resumed = session_id is not None
     if session_id and not _session_model_matches(client, session_id, model):
@@ -1609,6 +1677,7 @@ def run_stage_agent(
         session_id = None
         resumed = False
         recovered = False
+        adopted = False
     if not session_id:
         session_id = client.create_session(
             title=stage_id,
@@ -1622,9 +1691,19 @@ def run_stage_agent(
             client.set_session_environment(session_id, env)
         resumed = False
         recovered = False
-    # A recovered session rides the result too: from the next round on it is
-    # tracked through the state (the store copy stays for the stop path).
+    # A recovered/adopted session rides the result too: from the next round
+    # on it is tracked through the state (the store copy stays for the stop
+    # path).
     sessions.setdefault(key, session_id)
+    if adopted:
+        # The previous run may have died while its agent generation was still
+        # in flight (the orphan the Stop path handles): interrupt
+        # best-effort so this run's prompt never collides with it.
+        # Interrupting a completed/idle session is a no-op.
+        try:
+            client.interrupt_session(session_id)
+        except Exception:  # noqa: BLE001 — best effort; the send below decides
+            pass
     wait_timeout = effective_timeout(timeout, services)
     if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
         # This run already sent its prompt (the intent marker carries the
@@ -1708,6 +1787,15 @@ def run_stage_shell(
     run's session stays findable. ``updates`` carries the ``sessions`` map
     for the node to merge into its result.
 
+    RETRY ADOPTION: same rule as :func:`run_stage_agent` — a failed attempt
+    never committed its session to state, so a retry (a new run, or a bare
+    re-invocation) with no session in state adopts the store-tracked one:
+    every round of the shell stage keeps accumulating in ONE session (the UI
+    continuity the resume model is about). A dead run's command may still be
+    executing in that session, so an adopted session's running shells are
+    killed best-effort before the new command runs. An escalation ``restart``
+    wipes the tracking first, so a surviving tracked session is always safe.
+
     CRASH RECOVERY (``run_id``): same contract as :func:`run_stage_agent` —
     a re-run of a run that died mid-command recovers the command's result
     through the intent marker instead of running the command a second time:
@@ -1715,8 +1803,8 @@ def run_stage_shell(
     during the outage is read back (exit code + full output). That is what
     makes a self-deploy survivable: the deploy recreates the orchestrator's
     own container, and the re-enqueued run picks the finished deploy up
-    instead of starting it again. Without ``run_id`` the behavior is exactly
-    as before recovery existed.
+    instead of starting it again. Recovery takes precedence over the adoption
+    above; without a ``run_id`` the adoption applies unchanged.
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
@@ -1724,8 +1812,10 @@ def run_stage_shell(
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(stage_id)
     # The store tracking doubles as the in-flight intent marker — read it for
-    # every run that has an id (see run_stage_agent).
-    tracked = (_tracked_session(services, thread_id, stage_id) or {}) if run_id else {}
+    # every run (see run_stage_agent): crash recovery for a matching intent,
+    # retry adoption otherwise.
+    tracked = _tracked_session(services, thread_id, stage_id) or {}
+    adopted = False
     if (
         not session_id
         and run_id
@@ -1733,19 +1823,28 @@ def run_stage_shell(
         and tracked.get("session")
     ):
         # Crash re-run: this run's session never reached the state — the
-        # intent marker identifies it. ONLY a matching intent recovers: a
-        # stale marker (another run — an escalation `restart` wipes
-        # state.sessions ON PURPOSE) must not pull the old session back.
+        # intent marker (written BEFORE the wait) identifies it.
         session_id = str(tracked["session"])
+    elif not session_id and tracked.get("session"):
+        # Retry adoption (as in run_stage_agent): the failed attempt's shell
+        # stage never committed its session — retries run in the OLD session
+        # (nothing is prompted; the rounds keep accumulating in one session).
+        # An escalation `restart` wipes the tracking first, so a surviving
+        # tracked session is always safe.
+        session_id = str(tracked["session"])
+        adopted = True
     if session_id and not _session_directory_matches(client, session_id, cwd):
         # The cwd changed under the stage (a work.cwd edit, a new worktree) —
-        # or the recovered session is GONE (a 404 reads as a mismatch):
-        # resuming would run the command in the OLD directory.
+        # or the tracked session is GONE (a 404 reads as a mismatch; this
+        # guards the adopted/recovered session the same way run_stage_agent's
+        # liveness check guards the agent path): resuming would run the
+        # command in the OLD directory.
         try:
             client.delete_session(session_id)
         except Exception:  # noqa: BLE001 — best effort; creation below fixes state
             pass
         session_id = None
+        adopted = False
     if not session_id:
         session_id = client.create_session(
             title=stage_id,
@@ -1753,8 +1852,16 @@ def run_stage_shell(
             metadata={"pipeline_stage": stage_id, "thread_id": thread_id},
         )
         sessions[stage_id] = session_id
-    # A recovered session rides the result too (as above).
+    # A recovered/adopted session rides the result too (as above).
     sessions.setdefault(stage_id, session_id)
+    if adopted:
+        # A dead run's command may STILL be executing in this session (the
+        # state copy died with the run): kill any running shell best-effort
+        # so this run's command starts clean — a no-op when nothing runs.
+        try:
+            client.kill_running_session_shells(session_id)
+        except Exception:  # noqa: BLE001 — best effort; the command below runs
+            pass
     # Crash recovery: this run's command may already exist — the intent
     # marker carries the current run_id + the shell message id (the session
     # may be the state's own (a later round) or the one just recovered). The

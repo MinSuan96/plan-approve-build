@@ -520,8 +520,17 @@ def test_escalation_restart_starts_fresh_sessions_and_branch():
     """Restart is a FRESH start, not a retry: the worktree and the branch are
     deleted (the same best-effort helpers the terminals use), and the
     restarted plan stage gets a BRAND-NEW session with the FULL template —
-    nothing is ever sent to the old run's sessions."""
-    graph, cfg, mock, gh = _new_graph("esc-restart-fresh")
+    nothing is ever sent to the old run's sessions. The store-side session
+    tracking is wiped too: it is what a retry ADOPTS the old session from, so
+    without the wipe the restarted stage would resurrect S1."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "esc-restart-fresh"}}
     result = graph.invoke(_initial(), cfg)  # plan runs in session S1 -> gate1
     s1 = result["sessions"]["plan"]
     old_wt = result["worktree"]
@@ -543,7 +552,8 @@ def test_escalation_restart_starts_fresh_sessions_and_branch():
     assert BRANCH in mock.branches and BRANCH in mock.remote_branches
 
     # Fresh sessions: the old session got NOTHING more; the new one starts
-    # with the full PLANNING template (not a CONTINUE continuation).
+    # with the full PLANNING template (not a CONTINUE continuation) — the
+    # tracking wipe is what keeps the adoption from resuming S1.
     s2 = result["sessions"]["plan"]
     assert s2 != s1
     assert len(mock.prompts_for(s1)) == 1
@@ -551,17 +561,30 @@ def test_escalation_restart_starts_fresh_sessions_and_branch():
     assert len(prompts) == 1
     assert "PLANNING stage" in prompts[0]
     assert "You are being re-run" not in prompts[0]
+    # The tracking item now carries the FRESH session (the wiped trail was
+    # re-written by the restarted stage, not the old one).
+    item = store.items.get((SESSIONS_NS + ("esc-restart-fresh",), "plan"))
+    assert item == {"session": s2, "role": "dev"}
     # The cleanup outcomes ride the escalation's timeline event.
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
     assert esc[-1]["delta"]["worktrees"] == "removed dev"
     assert esc[-1]["delta"]["branches"] == "removed dev + origin"
+    assert esc[-1]["delta"]["sessions"] == "cleared"
 
 
 def test_escalation_restart_after_reject_starts_fresh():
     """A gate reject RESUMED the plan session with the note; a restart after
     it still starts fresh: a brand-new session with the full template and
-    the reject's feedback cleared."""
-    graph, cfg, mock, gh = _new_graph("esc-restart-reject")
+    the reject's feedback cleared — the store tracking (which a retry would
+    adopt) is wiped alongside ``state.sessions``."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "esc-restart-reject"}}
     result = graph.invoke(_initial(), cfg)  # plan in S1 -> gate1
     s1 = result["sessions"]["plan"]
     graph.invoke(Command(resume={"action": "reject", "note": "fix the plan"}), cfg)
@@ -580,6 +603,8 @@ def test_escalation_restart_after_reject_starts_fresh():
     prompts = mock.prompts_for(s2)
     assert len(prompts) == 1
     assert "PLANNING stage" in prompts[0]
+    item = store.items.get((SESSIONS_NS + ("esc-restart-reject",), "plan"))
+    assert item == {"session": s2, "role": "dev"}
 
 
 def test_escalation_restart_with_new_title_cuts_a_new_branch():
@@ -1985,7 +2010,12 @@ def test_max_rounds_config_caps_the_verify_loop():
 
 
 def test_stage_error_escalates_and_continue_retries():
-    graph, cfg, mock, gh = _full_graph("stage-error")
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "stage-error"}}
     result = graph.invoke(_initial(), cfg)  # gate1
     mock.fail_prompts_remaining = 1  # the implement agent explodes
     result = graph.invoke(_approve(), cfg)
@@ -1996,43 +2026,102 @@ def test_stage_error_escalates_and_continue_retries():
     assert intr["reason"] == "stage_error"
     assert "agent exploded" in (intr.get("error") or "")
     error = intr["error"]
+    # The failed attempt's session lives ONLY in the store tracking — the
+    # node never returned, so its id never reached state.sessions.
+    item = store.items.get((SESSIONS_NS + ("stage-error",), "implement"))
+    assert item is not None
+    failed_session = item["session"]
 
     # Continue retries the failing node; it succeeds -> pipeline proceeds.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["stage_error"] is None  # cleared on success
 
-    # The failure's error reaches the retried node: its prompt (the CONTINUE
-    # continuation when the session survives, the full brief when the failed
-    # run lost it) carries the error — no user feedback here.
-    prompts = mock.prompts_for(result["sessions"]["implement"])
+    # The retried node RESUMES the failed run's session (retries always use
+    # the old session) — and the failure's error reaches it as the CONTINUE
+    # continuation (feedback-only), NOT a re-injection of the full IMPLEMENT
+    # template. No user feedback here.
+    assert result["sessions"]["implement"] == failed_session
+    prompts = mock.prompts_for(failed_session)
+    # The failed attempt's prompt never landed (the mock raises BEFORE
+    # recording it): the session holds exactly the retry's continuation.
     assert len(prompts) == 1
+    assert prompts[0].startswith("You are being re-run")
     assert "agent exploded" in prompts[0]
+    assert "IMPLEMENTATION stage" not in prompts[0]
     # ...and the reviewers see it too (the gate_note channel).
     assert error in (result["gate_note"] or "")
 
 
 def test_stage_error_continue_combines_error_with_user_feedback():
-    """Continue with user feedback: the retried node's prompt carries BOTH
-    the failure's error and the human's guidance — error first."""
-    graph, cfg, mock, gh = _full_graph("stage-error-feedback")
+    """Continue with user feedback: the retried node resumes the OLD session
+    and its CONTINUE continuation carries BOTH the failure's error and the
+    human's guidance — error first."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "stage-error-feedback"}}
     graph.invoke(_initial(), cfg)
     mock.fail_prompts_remaining = 1
     result = graph.invoke(_approve(), cfg)
     error = result["__interrupt__"][0].value["error"]
+    item = store.items.get((SESSIONS_NS + ("stage-error-feedback",), "implement"))
+    failed_session = item["session"]
 
     result = graph.invoke(
         Command(resume={"action": "continue", "feedback": "keep the diff small"}),
         cfg,
     )
     assert result["__interrupt__"][0].value["kind"] == "gate2"
-    prompts = mock.prompts_for(result["sessions"]["implement"])
-    assert len(prompts) == 1
+    assert result["sessions"]["implement"] == failed_session
+    prompts = mock.prompts_for(failed_session)
+    assert len(prompts) == 1  # the failed attempt's prompt never landed
+    assert prompts[0].startswith("You are being re-run")
     assert "agent exploded" in prompts[0]
     assert "keep the diff small" in prompts[0]
     assert prompts[0].index("agent exploded") < prompts[0].index("keep the diff small")
+    assert "IMPLEMENTATION stage" not in prompts[0]
     assert error in (result["gate_note"] or "")
     assert "keep the diff small" in (result["gate_note"] or "")
+
+
+def test_pr_stage_error_continue_retries_in_the_old_session():
+    """The same contract on the pr stage (its draft path has no session
+    history to lean on): a hard failure's session is adopted on "continue"
+    and the retried node gets the CONTINUE continuation carrying the error —
+    the full PR template is never re-injected into the resumed session."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "pr-stage-error"}}
+    graph.invoke(_initial(), cfg)  # gate1
+    result = graph.invoke(_approve(), cfg)  # gate2
+    mock.fail_prompts_remaining = 1  # the pr agent explodes
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert intr["reason"] == "stage_error"
+    assert "agent exploded" in (intr.get("error") or "")
+    item = store.items.get((SESSIONS_NS + ("pr-stage-error",), "pr"))
+    assert item is not None
+    failed_session = item["session"]
+
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    # The retried pr node resumed the FAILED run's session ...
+    assert result["sessions"]["pr"] == failed_session
+    # ... with the error as the CONTINUE continuation — never the PR template.
+    prompts = mock.prompts_for(failed_session)
+    assert len(prompts) == 1  # the failed attempt's prompt never landed
+    assert prompts[0].startswith("You are being re-run")
+    assert "agent exploded" in prompts[0]
+    assert "PULL REQUEST stage" not in prompts[0]
+    assert result["pr_number"] == 1  # the PR was created as usual
 
 
 def test_implement_no_commits_escalates():
@@ -2216,6 +2305,65 @@ def test_stop_flag_on_another_stage_is_cleared_not_honored():
     assert "stop" not in str(result.get("__interrupt__", ""))
 
 
+def test_stop_continue_reuses_the_tracked_interrupted_session():
+    """The stop flow's session contract: a stage whose FIRST attempt was
+    cancelled mid-flight never committed its session id to state — the
+    stop's interrupt pass finds it through the store tracking, and "continue"
+    then retries the stage IN that (interrupted) session: the orphan's
+    generation is stopped, and the retry carries the stop reason as the
+    feedback-only continuation."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate(
+        {
+            "name": "stop-adopt",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "stop-adopt-1"}}
+    g.invoke(_initial(), cfg)  # plan runs -> gate1 interrupt
+
+    # The cancelled first attempt's session: tracked in the store ONLY (the
+    # node never returned, so state.sessions never carried it) — seeded with
+    # its IMPLEMENTATION prompt so the mock answers verdicts off it.
+    client = services.client_for("dev")
+    orphan_session = client.create_session(title="implement")
+    client.send_prompt(
+        orphan_session, "IMPLEMENTATION stage: implement the plan", message_id="msg-1"
+    )
+    store.put(
+        SESSIONS_NS + ("stop-adopt-1",),
+        "implement",
+        {"session": orphan_session, "role": "dev"},
+    )
+
+    # The stop lands on the stage: it bails, interrupting the tracked orphan.
+    _stop_via_update_state(g, cfg, "implement")
+    result = g.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["reason"] == "stopped"
+    assert orphan_session in mock.interrupts
+
+    # Continue retries the stopped stage: it ADOPTS the tracked session (the
+    # state carries none) and runs in it with the stop reason as feedback.
+    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["status"] == "done"
+    assert result["sessions"]["implement"] == orphan_session
+    prompts = mock.prompts_for(orphan_session)
+    assert len(prompts) == 2  # the orphan's seed prompt + the continuation
+    assert prompts[1].startswith("You are being re-run")
+    assert "stopped by user" in prompts[1]
+    assert "IMPLEMENTATION stage" not in prompts[1]
+
+
 class _FakeStore:
     """Minimal stand-in for the Aegra store: ``put(ns, key, value)`` +
     ``search(prefix, limit=...)`` -> items with ``.key`` / ``.value``."""
@@ -2305,6 +2453,87 @@ def test_store_tracking_does_not_interrupt_other_stages():
     _interrupt_stage_sessions(services, {"sessions": {}}, "pr", "tid-x")
     assert pr_session in mock.interrupts
     assert impl_session not in mock.interrupts
+
+
+def test_clear_tracked_sessions_wipes_only_the_threads_items():
+    """The restart's tracking wipe: every item under the thread's namespace
+    goes (tombstoned when the store has no ``delete`` — every reader treats a
+    falsy session as "no session"); OTHER threads' items are untouched."""
+    from plan_approve_build.nodes.agents import clear_tracked_sessions
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    store.put(SESSIONS_NS + ("tid-a",), "plan", {"session": "s1", "role": "dev"})
+    store.put(SESSIONS_NS + ("tid-a",), "review:0", {"session": "s2", "role": "dev"})
+    store.put(SESSIONS_NS + ("tid-b",), "plan", {"session": "s3", "role": "dev"})
+
+    clear_tracked_sessions(services, "tid-a")
+
+    # Every item of tid-a survives as a TOMBSTONE (readers see no session)...
+    for key in ("plan", "review:0"):
+        item = store.items.get((SESSIONS_NS + ("tid-a",), key))
+        assert item is not None
+        assert not item.get("session")
+        assert item["role"] == ""
+    # ... and the other thread's tracking is untouched.
+    assert store.items[(SESSIONS_NS + ("tid-b",), "plan")] == {
+        "session": "s3",
+        "role": "dev",
+    }
+
+
+def test_clear_tracked_sessions_prefers_the_stores_delete():
+    """When the store exposes ``delete``, the wipe deletes the items outright
+    (no tombstones left behind)."""
+    from plan_approve_build.nodes.agents import clear_tracked_sessions
+
+    class _DeletableStore(_FakeStore):
+        def __init__(self):
+            super().__init__()
+            self.deleted: list[tuple[tuple[str, ...], str]] = []
+
+        def delete(self, namespace, key):
+            self.deleted.append((tuple(namespace), key))
+            self.items.pop((tuple(namespace), key), None)
+
+    services, mock, gh = mock_services()
+    store = _DeletableStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    store.put(SESSIONS_NS + ("tid-a",), "plan", {"session": "s1", "role": "dev"})
+    store.put(SESSIONS_NS + ("tid-a",), "implement", {"session": "s2", "role": "dev"})
+
+    clear_tracked_sessions(services, "tid-a")
+
+    assert not [k for k in store.items if k[0] == SESSIONS_NS + ("tid-a",)]
+    assert set(store.deleted) == {
+        (SESSIONS_NS + ("tid-a",), "plan"),
+        (SESSIONS_NS + ("tid-a",), "implement"),
+    }
+
+
+def test_clear_tracked_sessions_never_raises():
+    """Best-effort by contract: no store / no namespace / a raising store —
+    the wipe degrades silently (a stale item only means the next retry
+    resumes the old session, never a crash)."""
+    from plan_approve_build.nodes.agents import clear_tracked_sessions
+
+    services, mock, gh = mock_services()
+    clear_tracked_sessions(services, "tid-x")  # no store configured: no-op
+    clear_tracked_sessions(None, "tid-x")  # no services: no-op
+
+    class _RaisingStore:
+        def search(self, namespace_prefix, limit=10, **_kwargs):
+            raise RuntimeError("store down")
+
+        def put(self, namespace, key, value):
+            raise RuntimeError("store down")
+
+    services.store = _RaisingStore()
+    services.sessions_ns = SESSIONS_NS
+    clear_tracked_sessions(services, "tid-x")  # swallowed
 
 
 # --------------------------------------------------------------------------
@@ -2542,11 +2771,15 @@ def test_agent_stage_sends_fresh_when_the_prompt_never_landed():
     assert mock.prompts_for(session_id) == ["PLANNING stage: write the plan"]
 
 
-def test_agent_stage_ignores_a_stale_intent_from_another_run():
-    """A NEW run (different run_id) never recovers the previous run's work
-    OR session — a stale marker (another run's intent; an escalation
-    `restart` wipes state.sessions on purpose) must not pull the old session
-    back: the new run starts its OWN session and sends its own prompt."""
+def test_agent_stage_adopts_the_tracked_session_on_a_new_run():
+    """A NEW run (different run_id) never RECOVERS the previous run's work —
+    its stale intent marker is ignored (no in-flight pickup) — but it DOES
+    adopt the session: retries always use the old session. A failed attempt's
+    node never returned, so its session id only ever lived in the store
+    tracking; the retry resumes it with the continuation prompt (the full
+    template is never re-injected). The one intentional fresh start (an
+    escalation `restart`) wipes the tracking first — see the companion test
+    below."""
     from plan_approve_build.nodes.agents import run_stage_agent
 
     services, mock, gh = mock_services()
@@ -2572,11 +2805,170 @@ def test_agent_stage_ignores_a_stale_intent_from_another_run():
         thread_id="tid-stale",
         run_id="run-NEW",
     )
+    # The OLD session is adopted (retries always use the old session) ...
+    assert updates["sessions"]["plan"] == old_session
+    # ... with the CONTINUATION — the stale intent was not recovered (its
+    # prompt was not re-picked-up), the new run sent its own: the session
+    # holds the round-1 prompt + this run's continuation, and the old run's
+    # prompt was never re-sent a second time.
+    assert mock.prompts_for(old_session) == [
+        "PLANNING stage: round 1",
+        "CONTINUE: the plan was sent back",
+    ]
+    # The adopted session is interrupted best-effort first (a dead run's
+    # agent generation may still be in flight — the interrupt is a no-op on
+    # a completed session).
+    assert old_session in mock.interrupts
+
+
+def test_agent_stage_starts_fresh_once_the_tracking_is_cleared():
+    """The restart contract's other half: ``clear_tracked_sessions`` wipes
+    the trail, so the next run creates a genuinely FRESH session and gets
+    the FULL prompt (never the continuation) — a restart is a fresh start,
+    not a retry."""
+    from plan_approve_build.nodes.agents import (
+        clear_tracked_sessions,
+        run_stage_agent,
+    )
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    old_session = client.create_session(title="plan")
+    client.send_prompt(old_session, "PLANNING stage: round 1", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-stale",),
+        "plan",
+        {"session": old_session, "role": "dev", "run_id": "run-OLD", "message_id": "msg-1"},
+    )
+
+    clear_tracked_sessions(services, "tid-stale")
+    _text, _outcome, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: round 1",
+        retry_prompt="CONTINUE: the plan was sent back",
+        thread_id="tid-stale",
+        run_id="run-NEW",
+    )
     new_session = updates["sessions"]["plan"]
-    assert new_session != old_session  # a FRESH session — the stale intent ignored
-    # The old session was left alone; the new one got the run's prompt.
+    assert new_session != old_session  # a FRESH session — the trail is wiped
+    # The old session was left alone; the new one got the FULL prompt.
     assert len(mock.prompts_for(old_session)) == 1
     assert mock.prompts_for(new_session) == ["PLANNING stage: round 1"]
+
+
+def test_agent_stage_adopts_the_tracked_session_with_no_run_id():
+    """The bare/local path (no ``run_id`` at all — a plain re-invocation):
+    the store tracking still feeds the retry adoption. A node re-run this
+    way with the session only in the store resumes it with the continuation
+    (retries always use the old session)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    old_session = client.create_session(title="implement")
+    client.send_prompt(old_session, "IMPLEMENTATION stage: round 1", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-bare",),
+        "implement",
+        {"session": old_session, "role": "dev"},
+    )
+
+    _text, _outcome, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="implement",
+        prompt="IMPLEMENTATION stage: round 1",
+        retry_prompt="CONTINUE: your implementation was sent back",
+        thread_id="tid-bare",
+    )
+    assert updates["sessions"]["implement"] == old_session  # adopted, not fresh
+    assert mock.prompts_for(old_session) == [
+        "IMPLEMENTATION stage: round 1",
+        "CONTINUE: your implementation was sent back",
+    ]
+
+
+def test_agent_stage_falls_back_to_a_fresh_session_when_adopting_a_dead_one():
+    """An ADOPTED session gone server-side (404) falls back to fresh
+    creation — the same guard the crash-recovery path has, so a deleted
+    session never loops on 404 sends."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    dead_session = client.create_session(title="plan")
+    client.delete_session(dead_session)
+    store.put(
+        SESSIONS_NS + ("tid-adopt-dead",),
+        "plan",
+        {"session": dead_session, "role": "dev"},
+    )
+
+    _text, _outcome, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        retry_prompt="CONTINUE: the plan was sent back",
+        thread_id="tid-adopt-dead",
+    )
+    session_id = updates["sessions"]["plan"]
+    assert session_id != dead_session  # a FRESH session
+    assert mock.prompts_for(session_id) == ["PLANNING stage: write the plan"]
+
+
+def test_agent_stage_recreates_an_adopted_session_on_a_model_change():
+    """A model change on an ADOPTED session behaves like a resumed one: the
+    session is recreated on the new model and gets the FULL prompt (the new
+    session would have no context)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    old_session = client.create_session(title="plan")  # no model pinned
+    client.send_prompt(old_session, "PLANNING stage: round 1", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-adopt-model",),
+        "plan",
+        {"session": old_session, "role": "dev"},
+    )
+
+    _text, _outcome, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        retry_prompt="CONTINUE: the plan was sent back",
+        model="anthropic/claude-sonnet-4-5",
+        thread_id="tid-adopt-model",
+    )
+    new_session = updates["sessions"]["plan"]
+    assert new_session != old_session  # recreated on the new model
+    assert old_session not in mock.sessions  # the stale-model session was deleted
+    assert mock.sessions[new_session]["model"] == {
+        "providerID": "anthropic",
+        "id": "claude-sonnet-4-5",
+    }
+    # The fresh session gets the FULL prompt, never the continuation.
+    assert mock.prompts_for(new_session) == ["PLANNING stage: write the plan"]
 
 
 def test_agent_stage_recovers_a_session_gone_from_the_server():
@@ -2713,10 +3105,13 @@ def test_shell_stage_waits_out_a_command_still_running_after_a_restart():
     assert len(ran) == 1
 
 
-def test_shell_stage_ignores_a_stale_intent_from_another_run():
-    """A NEW run never recovers the previous run's command OR session — a
-    stale marker must not pull the old session back: the new run starts its
-    OWN session and runs the command there."""
+def test_shell_stage_adopts_the_tracked_session_on_a_new_run():
+    """A NEW run never recovers the previous run's command (its stale intent
+    marker is ignored — the command is NOT read back), but it DOES adopt the
+    session: retries always use the old session, so every round of the shell
+    stage keeps accumulating in ONE session (the UI continuity the resume
+    model is about). The one intentional fresh start (an escalation
+    `restart`) wipes the tracking first — see the companion test below."""
     from plan_approve_build.nodes.agents import run_stage_shell
 
     services, mock, gh = mock_services()
@@ -2744,9 +3139,51 @@ def test_shell_stage_ignores_a_stale_intent_from_another_run():
         run_id="run-NEW",
     )
     assert exit_code == 0
+    # The OLD session is adopted — the retry's command runs THERE ...
+    assert updates["sessions"]["verify"] == old_session
+    # ... and the command ran twice overall: the old session's setup + this
+    # run's (the stale intent was not recovered — no read-back of msg-1).
+    ran = [s for s in mock.shells.values() if s.get("command") == "make test"]
+    assert len(ran) == 2
+    assert ran[-1].get("session") == old_session
+
+
+def test_shell_stage_starts_fresh_once_the_tracking_is_cleared():
+    """The restart contract's shell half: after ``clear_tracked_sessions``
+    wipes the trail, the next run starts its OWN session."""
+    from plan_approve_build.nodes.agents import (
+        clear_tracked_sessions,
+        run_stage_shell,
+    )
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    client = services.client_for("dev")
+    old_session = client.create_session(title="verify", directory="/repo/demo")
+    client.run_session_shell_command(old_session, "make test", cwd="/repo/demo", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-stale",),
+        "verify",
+        {"session": old_session, "role": "dev", "run_id": "run-OLD", "message_id": "msg-1"},
+    )
+
+    clear_tracked_sessions(services, "tid-stale")
+    exit_code, _output, updates = run_stage_shell(
+        {"sessions": {}},
+        services,
+        stage_id="verify",
+        role="dev",
+        command="make test",
+        cwd="/repo/demo",
+        timeout=30,
+        thread_id="tid-stale",
+        run_id="run-NEW",
+    )
+    assert exit_code == 0
     new_session = updates["sessions"]["verify"]
-    assert new_session != old_session  # a FRESH session — the stale intent ignored
-    # The command ran twice overall: the old session's setup + the new run's.
+    assert new_session != old_session  # a FRESH session — the trail is wiped
     ran = [s for s in mock.shells.values() if s.get("command") == "make test"]
     assert len(ran) == 2
     assert ran[-1].get("session") == new_session
@@ -4086,8 +4523,11 @@ def test_test_stage_push_resume_capped_fail_verdict():
 
 def test_git_resume_marker_naming_another_stage_is_ignored():
     """Guardrail: the marker is honored ONLY by the stage it names — an
-    unrelated stage runs normally (the agent IS prompted) and the stale
-    marker is cleared, so it can never fire on a later run."""
+    unrelated stage runs normally and the stale marker is cleared, so it can
+    never fire on a later run. The stage's OWN tracked session is still
+    adopted (retries always use the old session): the node resumes it with
+    the CONTINUE continuation — the marker's misdirection is ignored, not
+    the tracking."""
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
@@ -4099,10 +4539,12 @@ def test_git_resume_marker_naming_another_stage_is_ignored():
     mock.remote_branches.add(branch)
 
     # A tracked session from an EARLIER run (the marker names implement —
-    # this "t" stage must not touch it).
+    # this "t" stage must not honor it). Seeded with the real TEST-template
+    # prompt: the mock resolves the verdict from the session's FIRST prompt,
+    # so the adopted session keeps answering with the pass verdict.
     client = services.client_for("test")
     t_session = client.create_session(title="t")
-    client.send_prompt(t_session, "run the tests")
+    client.send_prompt(t_session, "TESTING stage: run the tests")
     store.put(
         SESSIONS_NS + ("test-resume-ignored",), "t", {"session": t_session, "role": "test"}
     )
@@ -4115,11 +4557,14 @@ def test_git_resume_marker_naming_another_stage_is_ignored():
         },
         cfg,
     )
-    # The node ignored the marker: it ran the agent normally (a NEW session,
-    # prompted — not the tracked one) and passed.
-    assert result["sessions"]["t"] != t_session
-    assert len(mock.prompts_for(result["sessions"]["t"])) == 1
-    assert len(mock.prompts_for(t_session)) == 1  # the tracked session untouched
+    # The node ignored the marker (no push-only retry) but ADOPTED its own
+    # tracked session: the CONTINUE continuation went there, and the verdict
+    # routing is unchanged (pass -> done).
+    assert result["sessions"]["t"] == t_session
+    prompts = mock.prompts_for(t_session)
+    assert len(prompts) == 2  # the seed prompt + the adoption's continuation
+    assert prompts[1].startswith("You are being re-run")
+    assert "TESTING stage" not in prompts[1]  # the full template never re-injected
     assert result["test_status"] == "pass"
     assert result["status"] == "done"
     # The stale marker is cleared — it can never fire on an unrelated run.

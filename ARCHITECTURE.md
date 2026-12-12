@@ -375,8 +375,13 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
   the escalation's `error` (when it carries one — a hard failure or a stop)
   is injected into `state.feedback` FIRST, then any user `feedback`, so the
   retried node sees why it is retried (both ride the `gate_note` channel for
-  the reviewers too). A shell-stage escalation (verify/deploy) may also carry
-  a `command`: it rides as `state.retry_command` and the retried shell stage
+  the reviewers too). The retried agent node **resumes the triggering node's
+  old session** — including after a hard failure or a stop, whose session id
+  never reached `state.sessions` (the failed node never returned): the
+  store-side tracking is the recovery source ([§6](#6-stage-execution)) —
+  and it gets the feedback-only `CONTINUE` continuation, never the full
+  template. A shell-stage escalation (verify/deploy) may also
+  carry a `command`: it rides as `state.retry_command` and the retried shell stage
   runs it (consumed on its success). When the escalation carries a `resume`
   point (the failure was a **pipeline git op after the node's agent work was
   done** — a `PipelineGitError`), it rides as `state.git_resume` and the
@@ -385,7 +390,10 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
   marker.
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
   attempts, **sessions** — every stage starts a fresh session with the full
-  template — plus **`git_resume`** (a stale push marker must not fire in the
+  template, and the **store-side session tracking is wiped too**
+  (`clear_tracked_sessions` — it is what a retry adopts the old session
+  from, so the trail must go for a genuinely fresh start) — plus
+  **`git_resume`** (a stale push marker must not fire in the
   fresh start) and the **worktrees and the issue branch**, deleted with the
   terminals' best-effort helpers so the restarted run cuts a fresh branch
   from the freshly fetched base); may carry a rewritten `issue` and/or
@@ -710,9 +718,14 @@ worktree fails loudly (stage escalation) — never a silent merge.
   the NODE creates the PR via `GitHubClient.create_pull` (deterministic —
   the number/url come straight from the response; the token never reaches
   the session). Output: `pr_number`, `pr_url`, `pr_description`,
-  `pr_outcome: "created"`. Round 2+ (merge conflict): the SAME session is
+  `pr_outcome: "created"`. A retry of the drafting round RESUMES the session
+   with the short CONTINUE continuation carrying the feedback — the full PR
+   template is never re-injected (§6's session model applies here too,
+   including an escalation `continue` adopting the failed run's session).
+   Round 2+ (merge conflict): the SAME session is
   resumed with the built-in `CONFLICT` prompt (not overridable — it's an
-  internal recovery prompt): sync fetched the base, the agent merges/
+  internal recovery prompt, a new task by design — sent in full): sync
+   fetched the base, the agent merges/
   resolves/re-tests LOCALLY, and the node pushes → `pr_outcome: "resolved"`,
   `conflict` cleared. The resolution push carries the resume marker: a failed
   push escalates with a resume point and "continue" re-runs ONLY the push —
@@ -808,10 +821,21 @@ free-form markdown (suggested structure only):
   FULL template** — a fresh run, or a model change that recreated it, would
   otherwise be contextless. `run_stage_agent` owns that choice via its
   `retry_prompt` argument (README: "retries resume the old session").
-- **An escalation `restart` wipes `state.sessions`** — the restarted
-  pipeline is a FRESH start, not a retry: every stage creates a new session
-  and gets the full template (the old run's sessions are orphaned, never
-  resumed); the worktrees and branch go with them ([§7](#7-git--workspace-lifecycle)).
+- **Retries ALWAYS use the old session** — including an escalation `continue`
+  after a hard failure or a stop: a node that fails hard never RETURNS, so
+  its session id never reaches `state.sessions`; the retry (a new run, or a
+  bare re-invocation) **adopts** the store-tracked session instead — with the
+  feedback-only continuation, never the full template. A tracked session gone
+  server-side (404) falls back to fresh creation, and an adopted session is
+  interrupted best-effort first (a dead run's agent generation may still be
+  in flight — the orphan the Stop path handles).
+- **An escalation `restart` wipes `state.sessions` AND the store-side
+  tracking** (`clear_tracked_sessions`) — the restarted pipeline is a FRESH
+  start, not a retry: every stage creates a new session and gets the full
+  template (the old run's sessions are orphaned, never resumed — the tracking
+  wipe is what keeps the adoption above from resurrecting them); the
+  worktrees and branch go with them
+  ([§7](#7-git--workspace-lifecycle)).
 - **Model change recreates the session**: OpenCode pins a session's model at
   creation and ignores patches, so before resuming, `_session_model_matches`
   compares the resolved model against the session's pinned model — a mismatch
@@ -824,7 +848,9 @@ free-form markdown (suggested structure only):
   `pipeline/sessions/<thread_id>` → `<stage_key>` **before** the wait —
   graph state only commits when a node RETURNS, so a run cancelled mid-stage
   would otherwise lose the id and the Stop button could not interrupt the
-  orphan (the agent would keep editing files).
+  orphan (the agent would keep editing files). It is also what makes
+  "retries always use the old session" true after a hard failure (above),
+  and `clear_tracked_sessions` wipes it on `restart`.
 - **Crash recovery (the `run_id` intent marker)**: a run whose worker dies
   (Aegra's `LeaseReaper` re-enqueues it — the `run_id` is stable across the
   re-queue and new for a new run) resumes at the last checkpoint and the node
@@ -835,11 +861,13 @@ free-form markdown (suggested structure only):
   id), and a re-run that finds the marker under the CURRENT `run_id` recovers
   instead of restarting: it verifies the prompt landed (`get_message` — a 404
   falls through to a fresh send), waits the in-flight agent out, and picks up
-  its final text. A marker under ANOTHER run is stale (a legitimate retry —
-  different `run_id` — sends its own prompt, unchanged behavior), and a
-  completed run consumes its marker (so a later round of the same run never
-  recovers the finished one). The recovered session is a dead end when the
-  server deleted it (a 404 recreates instead of sending into a void).
+  its final text. Recovery takes precedence over adoption; a marker under
+  ANOTHER run is stale AS AN INTENT (no recovery — the new run sends its own
+  prompt), but its SESSION is adopted: retries always use the old session
+  (above). A completed run consumes its marker (so a later round of the same
+  run never recovers the finished one). A recovered/adopted session is a dead
+  end when the server deleted it (a 404 recreates instead of sending into a
+  void).
 - The run is `send_prompt` → `wait_until_idle` (timeout resolution:
   `work.timeout` → `services.default_timeout` → the client's own 6000s cap)
   → `get_final_text` (latest assistant text + the idle outcome).
@@ -854,10 +882,12 @@ the web UI like any agent stage:
   **reused across rounds** — every CI/deploy round accumulates in the same
   session (the agent stages' resume model, without prompts: nothing is ever
   sent to a model; the exit code and full output come straight from the
-  shell). The session is recreated when the resolved `cwd` no longer matches
-  the session's working directory (`_session_directory_matches`) — the
-  session-scoped shell route runs the command THERE (the route takes no cwd
-  of its own).
+  shell). Retries adopt the store-tracked session like the agent stages do
+  (a dead run's command may still be executing in it — the adoption kills
+  its running shells best-effort first). The session is recreated when the
+  resolved `cwd` no longer matches the session's working directory
+  (`_session_directory_matches`) — the session-scoped shell route runs the
+  command THERE (the route takes no cwd of its own).
 - **Store-side tracking before the command runs** (same `_track_session`):
   the dashboard's session link is live while the command is in flight, and a
   cancelled run's session stays findable. Stop then really stops it: OpenCode's

@@ -11,7 +11,12 @@ The decision arrives as ``Command(resume=...)``:
   must not re-fire immediately), and the escalation's ``error`` (when it
   carries one — a hard failure) is injected into ``state.feedback`` FIRST,
   then any user ``feedback`` (like a gate-reject note), so the retried node
-  sees why it is retried. A shell-stage escalation (verify/deploy) may also
+  sees why it is retried. The retried agent node RESUMES the triggering
+  node's OLD session — including after a hard failure or a stop, whose
+  session id never reached ``state.sessions`` (the failed node never
+  returned): the store-side tracking is the recovery source — and it gets
+  the feedback-only CONTINUE continuation, never the full template. A
+  shell-stage escalation (verify/deploy) may also
   carry a ``command``: it rides as ``state.retry_command`` and the retried
   shell stage runs it (the card's "command for the retry"). When the
   escalation carries a ``resume`` point (a pipeline git op failed AFTER the
@@ -20,7 +25,10 @@ The decision arrives as ``Command(resume=...)``:
 - ``restart`` — full pipeline restart from the first stage: rounds, plan,
   gate, feedback, attempts, **sessions, worktrees, and the issue branch**
   reset — the restarted pipeline cuts a fresh branch from the base and every
-  stage starts a fresh session (``git_resume`` clears too — a stale push
+  stage starts a fresh session (the store-side session tracking is wiped too
+  — ``clear_tracked_sessions``: a retry adopts the old session from it, so
+  the trail must go for a genuinely fresh start; ``git_resume`` clears too —
+  a stale push
   marker must not fire in the fresh start). The branch cleanup sweeps the
   issue's whole branch FAMILY (``state.branch`` plus this thread's suffixed
   candidates — a leftover from earlier runs is deleted, never left to
@@ -49,6 +57,7 @@ from langgraph.types import interrupt
 from plan_approve_build.nodes.agents import (
     cleanup_branches,
     cleanup_worktrees,
+    clear_tracked_sessions,
     issue_branch_candidates,
 )
 from plan_approve_build.nodes.events import timeline_event
@@ -232,7 +241,10 @@ def make_escalation_node(first_stage: str, services=None):
                     # Fresh sessions: with no session ids the restarted
                     # pipeline's stages CREATE new sessions and get the FULL
                     # template — never a CONTINUE continuation of the old
-                    # run's sessions (a restart is a fresh start, not a retry).
+                    # run's sessions (a restart is a fresh start, not a
+                    # retry). The store-side tracking is wiped alongside
+                    # (clear_tracked_sessions below) — it is the retry's
+                    # adoption source, so the trail must go too.
                     "sessions": {},
                 }
             )
@@ -254,6 +266,12 @@ def make_escalation_node(first_stage: str, services=None):
             # to the base). Runs after the interrupt, so a resume replay
             # stops at the checkpointed interrupt and the side effect executes
             # exactly once (the cancel branch's shape).
+            # Fresh session TRAIL too: the store-side tracking is what a
+            # retry ADOPTS the old session from (retries always use the old
+            # session), so the cleared ``sessions`` above alone would still
+            # resurrect the previous run's sessions — the tracking goes with
+            # them (best-effort; never raises).
+            clear_tracked_sessions(services, thread_id)
             wt_updates, wt_outcome = cleanup_worktrees(services, state)
             br_updates, br_outcome = cleanup_branches(
                 services, state, extra_branches=_family_branches(state, thread_id)
@@ -268,6 +286,7 @@ def make_escalation_node(first_stage: str, services=None):
                         "status": status,
                         "worktrees": wt_outcome,
                         "branches": br_outcome,
+                        "sessions": "cleared",
                     },
                 )
             ]
