@@ -38,6 +38,9 @@ the OpenCode API) drive the tests:
   — the rule fires for the Nth matching command only. Both count every
   match (even ones the other window skips); rules without either field
   fire on every match, exactly as before.
+- ``POST /_mock/fail``  — ``{"prompts": N, "shells": M}``: the next N agent
+  prompts (or N session-shell commands) die like a crashed OpenCode server
+  (hard-failure / stage_error escalation tests); the per-test reset zeroes both.
 - ``POST /_mock/seed``   — ``{"branches": [...], "remote_branches": [...]}``
   seeds refs the pipeline did not cut (leftover branch families from earlier
   runs — the collision self-heal / restart sweep tests stage them here).
@@ -170,6 +173,7 @@ class MockServerApp:
         m.fail_worktree_removal = False
         m.fail_branch_removal = False
         m.fail_prompts_remaining = 0
+        m.fail_shells_remaining = 0
         m.commit_count = 1
         m.respond = None
         m.shell_handler = None
@@ -211,6 +215,31 @@ class MockServerApp:
         if path == "/_mock/reset" and method == "POST":
             self._reset()
             await self._send_json(send, 200, {"ok": True})
+            return
+        if path == "/_mock/fail" and method == "POST":
+            # Hard-failure scripting: the NEXT N agent prompts (or the next N
+            # session-shell commands) die like a crashed OpenCode server —
+            # the stage's hard-failure (stage_error escalation) tests. The
+            # failed prompt/command is NOT recorded (the real server dies
+            # before answering). ``{"prompts": 1, "shells": 0}`` — either key
+            # optional; the per-test reset zeroes both.
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            self.mock.fail_prompts_remaining = int(payload.get("prompts") or 0)
+            self.mock.fail_shells_remaining = int(payload.get("shells") or 0)
+            await self._send_json(
+                send,
+                200,
+                {
+                    "ok": True,
+                    "prompts": self.mock.fail_prompts_remaining,
+                    "shells": self.mock.fail_shells_remaining,
+                },
+            )
             return
         if path == "/_mock/script" and method == "POST":
             body = await self._read_body(receive)
