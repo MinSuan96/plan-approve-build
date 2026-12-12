@@ -21,7 +21,7 @@ interface NodeDrawerProps {
   /** Stage ids BEFORE this one — the valid reject targets for a gate. */
   precedingIds: string[];
   /** Structure-locked config (the base pipeline): id / kind / optional /
-   * release / reject-target are fixed — everything that tunes how a stage
+   * reject-target are fixed — everything that tunes how a stage
    * RUNS (work settings, note_required, round cap) stays editable. */
   lockStructure?: boolean;
   onSave: (stage: StageConfig) => void;
@@ -66,7 +66,6 @@ export function NodeDrawer({
   );
   const [server, setServer] = useState(stage.work?.server ?? "");
   const [base, setBase] = useState(stage.work?.base ?? "");
-  const [release, setRelease] = useState(stage.gate?.release ?? false);
   const [noteRequired, setNoteRequired] = useState(stage.gate?.note_required ?? true);
   const [roundCap, setRoundCap] = useState(
     stage.gate?.round_cap != null ? String(stage.gate.round_cap) : "",
@@ -113,7 +112,7 @@ export function NodeDrawer({
       next.optional = true;
     }
     if (kind === "gate") {
-      const gate: Record<string, unknown> = { release, note_required: noteRequired };
+      const gate: Record<string, unknown> = { note_required: noteRequired };
       const cap = numField(roundCap);
       if (cap != null) gate.round_cap = cap;
       if (rejectTarget) gate.reject_target = rejectTarget;
@@ -402,31 +401,32 @@ export function NodeDrawer({
             </div>
           )}
 
-          {/* work stages: optional (skippable from the gate before it) */}
-          {kind !== "gate" && kind !== "escalated" && (
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={optional}
-                onChange={(e) => setOptional(e.target.checked)}
-                disabled={lockStructure}
-              />
-              Optional — the gate before it can skip this stage
-            </label>
+          {/* work stages: optional (skippable from the gate before it).
+              Deploy is the exception: ALWAYS optional — the compiler derives
+              it from the kind, so the flag would be redundant. */}
+          {kind === "deploy" ? (
+            <p className="text-sm text-muted-foreground">
+              Deploy is always optional — the gate before it offers
+              <strong> skip</strong> (don&apos;t ship; the PR stays open).
+            </p>
+          ) : (
+            kind !== "gate" &&
+            kind !== "escalated" && (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={optional}
+                  onChange={(e) => setOptional(e.target.checked)}
+                  disabled={lockStructure}
+                />
+                Optional — the gate before it can skip this stage
+              </label>
+            )
           )}
 
           {/* gate settings */}
           {kind === "gate" && (
             <div className="space-y-3 rounded-lg border border-border bg-background/40 p-3">
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={release}
-                  onChange={(e) => setRelease(e.target.checked)}
-                  disabled={lockStructure}
-                />
-                Release gate (merge / merge &amp; deploy actions)
-              </label>
               <label className="flex items-center gap-2 text-sm">
                 <input
                   type="checkbox"
@@ -473,7 +473,9 @@ export function NodeDrawer({
                 </p>
               </div>
               <p className="text-xs text-muted-foreground/80">
-                A release gate must sit between a pr stage and a deploy stage.
+                Two behaviors come from the topology, not settings: a gate
+                right after a pr stage merges the PR on approve, and a gate
+                before a deploy stage offers skip (deploy is always optional).
               </p>
             </div>
           )}

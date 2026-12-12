@@ -1,4 +1,4 @@
-"""Minimal GitHub REST client for the release flow (gate 4).
+"""Minimal GitHub REST client for the release flow (the pr gate's merge step).
 
 The pipeline merges PRs itself (deterministic, auditable) and CREATES them
 from the pr stage agent's drafted body — agents never see the token. The

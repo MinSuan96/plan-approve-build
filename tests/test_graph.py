@@ -4,8 +4,8 @@ The graph runs against ``tests/mock_opencode.py``: real client code over a
 mock transport, scripted agent replies and shell results. Covers the
 orchestration machinery: gates, reject loops, escalation decisions, the
 automatic retry loops (CI red / review findings / merge conflict) with the
-round cap, the release gate (merge vs merge-and-deploy), hard-failure
-escalation, and session/worktree reuse.
+round cap, the pr gate (approve ALWAYS merges + deploys; skip ships nothing),
+hard-failure escalation, and session/worktree reuse.
 """
 
 from __future__ import annotations
@@ -263,10 +263,11 @@ def test_gate_note_cleared_on_approval_no_leak():
     assert all("rethink the approach" not in p for p in review_prompts)
 
 
-def test_release_gate_reject_loops_to_implement():
-    """The release gate's reject takes the same fix-and-reship route: the
-    nearest preceding implement stage. The old target (the pr stage) just
-    re-found the existing PR and returned straight to the gate."""
+def test_pr_gate_reject_loops_to_implement():
+    """The pr gate (gate3) is a PLAIN gate now — its reject takes the same
+    fix-and-reship route as every gate: the nearest preceding implement stage.
+    The old target (the pr stage) just re-found the existing PR and returned
+    straight to the gate."""
     graph, cfg, mock, gh = _full_graph("gate3-reject")
     graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2
@@ -311,7 +312,8 @@ def test_gate_skip_optional_stage_goes_to_pr():
     # The payload offers skipping the optional next stage.
     assert result["__interrupt__"][0].value["skip"] == "test"
 
-    # Skip: past test + gate3 -> pr -> done (no release gate in this config).
+    # Skip: past test + gate3 -> pr -> done (no gate follows the pr stage in
+    # this config, so there is no merge node — the PR is simply opened).
     result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
     assert "__interrupt__" not in result
     # The decision records WHICH stage was skipped (a skip is an approval that
@@ -648,11 +650,12 @@ def test_invalid_escalation_action_raises():
 
 
 # --------------------------------------------------------------------------
-# Full pipeline: happy path, release gate, deploy
+# Full pipeline: the pr gate (approve = merge + deploy), skip (don't ship),
+# legacy resume compat
 # --------------------------------------------------------------------------
 
 
-def test_full_pipeline_happy_path_merge_only():
+def test_full_pipeline_happy_path_merge_and_deploy():
     graph, cfg, mock, gh = _full_graph("full")
     result = graph.invoke(_initial(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
@@ -675,34 +678,22 @@ def test_full_pipeline_happy_path_merge_only():
     assert "small and follows the plan" in result["review_summary"]
 
     # approve gate2 -> pr (agent drafts the body, the NODE creates the PR)
-    # -> gate3 (release)
+    # -> gate3 (the pr gate — a PLAIN gate: no release flag, but the deploy
+    # stage after it is ALWAYS optional, so the payload offers the skip)
     result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "gate3"
-    assert intr["release"] is True
+    assert intr["skip"] == "deploy"
+    assert "release" not in intr
     assert result["pr_number"] == 1
     assert result["pr_url"] == "https://github.com/octo/demo/pull/1"
     # The PR's description (the agent's drafted body, posted verbatim) is
     # stored for the panel, not just the link.
     assert "## Evidence" in result["pr_description"]
 
-    # merge (no deploy): merge node merges via the API, skips deploy, done.
-    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
-    assert "__interrupt__" not in result
-    assert result["status"] == "done"
-    assert result["merge_outcome"] == "merged"
-    assert gh.merged == [1]
-    assert result.get("deploy_output") is None  # deploy never ran
-
-
-def test_full_pipeline_merge_and_deploy_runs_deploy():
-    graph, cfg, mock, gh = _full_graph("full-deploy")
-    graph.invoke(_initial(), cfg)
-    for _ in range(2):  # gate1, gate2
-        result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-
-    result = graph.invoke(Command(resume={"action": "merge_and_deploy", "note": None}), cfg)
+    # approve gate3 -> the merge node merges via the API -> the deploy stage
+    # runs its command -> done. ONE button ships: merge AND deploy.
+    result = graph.invoke(_approve(), cfg)
     assert "__interrupt__" not in result
     assert result["status"] == "done"
     assert result["merge_outcome"] == "merged"
@@ -714,14 +705,101 @@ def test_full_pipeline_merge_and_deploy_runs_deploy():
     assert "echo" in result["deploy_command"]
 
 
-def test_release_gate_rejects_plain_approve():
-    graph, cfg, mock, gh = _full_graph("full-bad")
+def test_full_pipeline_skip_deploy_does_not_ship():
+    """Skip at the pr gate: the deploy stage never runs AND the merge never
+    runs — nothing ships. The PR stays open (pr_number still set, nothing
+    merged) for a manual merge; the issue is done."""
+    graph, cfg, mock, gh = _full_graph("full-skip")
     graph.invoke(_initial(), cfg)
-    for _ in range(2):
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
-    with pytest.raises(ValueError, match="Invalid gate action"):
-        graph.invoke(Command(resume={"action": "approve", "note": None}), cfg)
+
+    result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+    # The decision records WHICH stage was skipped ("approve and skip deploy").
+    assert result["gate"] == {"action": "skip", "note": None, "skip": "deploy"}
+    # Nothing shipped: no merge call, no deploy command, no merge outcome —
+    # and the PR is still open.
+    assert gh.merged == []
+    assert result.get("merge_outcome") is None
+    assert result.get("deploy_output") is None
+    assert not any("echo" in shell["command"] for shell in mock.shells.values())
+    assert result["pr_number"] == 1
+
+
+def test_legacy_ship_gate_actions_resume_as_approve():
+    """Compat: a stale client resuming a thread that paused under the old
+    two-action ship gate sends ``merge`` / ``merge_and_deploy`` — both are
+    accepted as approve aliases (the pr gate merges on approve now, so an old
+    "merge" click merges AND deploys). The decision is recorded normalized."""
+    for action in ("merge", "merge_and_deploy"):
+        graph, cfg, mock, gh = _full_graph(f"legacy-{action}")
+        graph.invoke(_initial(), cfg)
+        for _ in range(2):  # gate1, gate2 -> pr -> gate3
+            result = graph.invoke(_approve(), cfg)
+        assert result["__interrupt__"][0].value["kind"] == "gate3"
+
+        result = graph.invoke(Command(resume={"action": action, "note": None}), cfg)
+        assert "__interrupt__" not in result
+        assert result["status"] == "done"
+        assert result["merge_outcome"] == "merged"
+        assert gh.merged == [1]
+        # Recorded as approve (normalized), not the legacy action.
+        assert result["gate"] == {"action": "approve", "note": None}
+        # The merge fed the gate's next stage: the deploy ran too.
+        assert result["deploy_output"] == "ok"
+
+
+def test_pr_gate_merges_then_continues_to_its_next_stage():
+    """The pr gate's merge step continues to the gate's NEXT stage whatever
+    it is — no deploy required (the old release-gate topology rule is gone):
+    a pr gate as the LAST stage merges then ends the run; a pr gate followed
+    by a work stage merges, then runs that stage."""
+    # pr gate last: approve -> merge -> done (no deploy stage anywhere).
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "pr-gate-last",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "pr", "kind": "pr"},
+                {"id": "g", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "pr-gate-last"}}
+    result = graph.invoke(_initial(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "g"
+    result = graph.invoke(_approve(), cfg)
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+
+    # pr gate -> test: approve -> merge -> the test stage runs.
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "pr-gate-then-test",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "pr", "kind": "pr"},
+                {"id": "g", "kind": "gate"},
+                {"id": "t", "kind": "test"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "pr-gate-then-test"}}
+    result = graph.invoke(_initial(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "g"
+    result = graph.invoke(_approve(), cfg)
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+    assert result["test_status"] == "pass"
 
 
 def test_pr_without_github_config_escalates():
@@ -746,7 +824,7 @@ def test_github_calls_target_the_issue_repo():
     graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2
         graph.invoke(_approve(), cfg)
-    graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    graph.invoke(_approve(), cfg)  # gate3 -> merge -> deploy -> done
     assert gh.repo_calls, "no GitHub calls recorded"
     assert set(gh.repo_calls) == {"demo"}
 
@@ -891,7 +969,7 @@ def test_issue_target_branch_drives_review_and_pr():
     cfg = {"configurable": {"thread_id": "target"}}
     result = graph.invoke({**_initial(), "target_branch": "release/1.x"}, cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
-    for _ in range(2):  # gate1, gate2 -> pr -> gate3 (release)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3 (the pr gate)
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     review_prompts = mock.prompts_for(result["sessions"]["review:0"])
@@ -1553,22 +1631,22 @@ def test_merge_conflict_loops_pr_session_then_caps():
     gh.merge_state_script = lambda n, i: "dirty"
 
     result = graph.invoke(_initial(), cfg)
-    for _ in range(2):  # gate1, gate2 -> pr -> gate3 (release)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3 (the pr gate)
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
 
-    # merge -> dirty -> pr resolves -> BACK TO gate3 (re-approve, NOT auto-
-    # merged). Each resolution re-pauses at the release gate.
-    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    # approve -> the merge node finds it dirty -> pr resolves -> BACK TO gate3
+    # (re-approve, NOT auto-merged). Each resolution re-pauses at the gate.
+    result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 2  # create + 1 resolution
 
-    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 3  # create + 2 resolutions
 
     # The next merge hits the round cap -> escalate (no further pr round).
-    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["node"] == "pr"
@@ -1594,25 +1672,26 @@ def test_merge_conflict_loops_pr_session_then_caps():
 
 def test_merge_conflict_recovery_after_resolution():
     """First merge check dirty (conflict -> pr resolves -> BACK TO gate3 for
-    re-approval), then clean: merging at the gate succeeds and the pipeline is
-    done — the resolution is never auto-merged."""
+    re-approval), then clean: approving at the gate merges the PR and the
+    deploy stage ships it — done. The resolution is never auto-merged."""
     graph, cfg, mock, gh = _full_graph("conflict-ok")
     gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):
         result = graph.invoke(_approve(), cfg)
-    # merge -> dirty -> pr resolves -> re-paused at gate3 (NOT auto-merged).
-    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    # approve -> dirty -> pr resolves -> re-paused at gate3 (NOT auto-merged).
+    result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 2  # create + 1 resolution
-    # Merge again at the gate: now clean -> merged -> done.
-    result = graph.invoke(Command(resume={"action": "merge", "note": None}), cfg)
+    # Approve again at the gate: now clean -> merged -> deploy -> done.
+    result = graph.invoke(_approve(), cfg)
     assert "__interrupt__" not in result
     assert result["status"] == "done"
     assert result["merge_outcome"] == "merged"
     assert gh.merged == [1]
     assert result["conflict"] is None
+    assert result["deploy_output"] == "ok"
 
 
 # --------------------------------------------------------------------------

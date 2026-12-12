@@ -27,13 +27,14 @@ class GateDecision(TypedDict):
     Escalate hands the issue to the escalation decision point (no note
     required); manual rejects are unlimited and never auto-escalate.
 
-    Release gates (GATE 4) use ``merge`` / ``merge_and_deploy`` in place of
-    ``approve``: both merge the PR; only ``merge_and_deploy`` continues to the
-    deploy stage."""
+    ``skip`` is offered when the gate's next stage is optional — or a deploy
+    stage (always optional): skipping jumps past it (don't ship; the PR stays
+    open). A gate that directly follows a pr stage merges the PR on approve
+    (the compiler's merge node); the old two-action ship-gate values
+    ``merge`` / ``merge_and_deploy`` are gone — stale checkpoints may still
+    hold them (they render as history and resume as approve aliases)."""
 
-    action: Literal[
-        "approve", "reject", "escalate", "merge", "merge_and_deploy", "skip"
-    ]
+    action: Literal["approve", "reject", "escalate", "skip"]
     note: str | None
     # For a "skip" decision: the id of the optional stage that was skipped
     # (the dashboard renders it as "approve and skip <stage>" — a skip IS an
@@ -85,7 +86,7 @@ class PipelineState(TypedDict, total=False):
     # The latest human gate-REJECT note, on its own channel: ``feedback`` is
     # consumed (and cleared) by the implement stage before review runs, so the
     # REVIEW stage reads THIS to check the human's concern is addressed. Set on
-    # any gate reject; cleared on the next gate approve/merge (kept on
+    # any gate reject; cleared on the next gate approve/skip (kept on
     # escalate), so it never leaks stale into later stages.
     gate_note: str | None
     # Command override for the next verify/deploy run: the escalation card's
@@ -112,15 +113,15 @@ class PipelineState(TypedDict, total=False):
     target_branch: str | None
     worktree: str | None  # the issue's worktree directory on the dev server
     test_worktree: str | None  # the issue's worktree directory on the TESTING server
-    conflict: str | None  # merge-conflict context for pr retries (gate 4)
-    pr_outcome: str | None  # "created" (-> gate) | "resolved" (-> merge node)
+    conflict: str | None  # merge-conflict context for pr retries (the merge node found a dirty PR)
+    pr_outcome: str | None  # "created" (-> gate) | "resolved" (-> gate — re-approved before the merge retries)
     verify_status: str | None  # "pass" | "fail" | "fail_capped" (verify stage)
     review_status: str | None  # "clean" | "findings" | "findings_capped" (review stage)
     test_status: str | None  # "pass" | "fail" | "fail_capped" (test stage)
     test_findings: list[str]  # failed test checks (empty = pass); each line
     # carries its error code / exit code — they ride ``feedback`` into the
     # implement stage when a failure bounces
-    merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (merge node)
+    merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (the pr gate's merge node)
     stage_error: dict | None  # {node, error} set when a work node fails hard
     # ``draft``: the issue was submitted but NOT started — no run was
     # created, so no stage ran and no branch/worktree exists. The

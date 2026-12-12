@@ -32,7 +32,6 @@ function stageSummary(stage: StageConfig): string {
   if (w?.reviewers) parts.push(`${w.reviewers} reviewer${w.reviewers > 1 ? "s" : ""}`);
   if (w?.timeout) parts.push(`${w.timeout}s`);
   if (w?.server) parts.push(`server: ${w.server}`);
-  if (stage.gate?.release) parts.push("release");
   return parts.join(" · ");
 }
 

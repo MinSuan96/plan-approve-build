@@ -7,15 +7,21 @@ a reject without a note is rejected — "no 'no' without a note".
 
 Decisions: ``approve`` (continue), ``reject`` (loop back with the note —
 unlimited, never auto-escalating), ``escalate`` (hand the issue to the
-escalation decision point). ``state["gate_attempts"]`` keeps a per-gate
+escalation decision point), plus ``skip`` when the gate's next stage is
+optional — or a deploy stage (always optional): skipping jumps past it (don't
+ship; the PR stays open). ``state["gate_attempts"]`` keeps a per-gate
 reject tally for display; nothing enforces a cap on manual rejects —
 ``round_cap`` is reserved for future per-gate cap tuning.
 
-RELEASE gates (``gate.release``) are the ship-it gate (GATE 4): their approve
-actions are ``merge`` (merge the PR to the base branch) and
-``merge_and_deploy`` (the same, then run the deploy stage). Both route to the
-compiler-internal merge node, which merges via the GitHub API and bounces
-conflicts back to the pr stage.
+A gate that DIRECTLY FOLLOWS a pr stage (the pr gate) merges the PR on
+approve: the compiler routes approve into the merge node (GitHub API), then
+continues to the gate's next stage — conflicts bounce back to the pr stage,
+the gate re-approves, the merge retries. LEGACY compat: the old ship-gate
+resume values ``merge`` / ``merge_and_deploy`` are no longer offered, but a
+stale client resuming a thread that paused under the old two-action gate
+sends them — both are accepted as ``approve`` aliases (the semantic shift: an
+old "merge" click — merge WITHOUT deploy — now merges AND deploys, the
+deploy stage's command running after the merge node).
 
 Side-effect free before the interrupt: resume replays the node from the top.
 """
@@ -30,9 +36,13 @@ from plan_approve_build.pipeline_schema import GateSettings
 from plan_approve_build.state import PipelineState
 
 NORMAL_ACTIONS = ("approve", "reject", "escalate")
-RELEASE_ACTIONS = ("merge", "merge_and_deploy", "reject", "escalate")
-# Added when the gate's next stage is optional (the gate then offers "skip").
+# Added when the gate's next stage is optional — or a deploy stage (always
+# optional): the gate then offers "skip".
 SKIP_ACTION = "skip"
+# Legacy ship-gate resume values accepted as approve aliases (a stale client
+# resuming a thread that paused under the old two-action gate; see the module
+# docstring for the semantic shift).
+LEGACY_APPROVE_ALIASES = {"merge": "approve", "merge_and_deploy": "approve"}
 
 
 def make_gate_node(
@@ -53,8 +63,7 @@ def make_gate_node(
     is archived (so the node card minimizes it the MOMENT of the reject, before
     the rerun node starts), and the note rides to the review stage on the
     ``gate_note`` channel (implement consumes/clears ``feedback`` first)."""
-    release = bool(settings.release)
-    allowed = RELEASE_ACTIONS if release else NORMAL_ACTIONS
+    allowed = NORMAL_ACTIONS
     if skip_stage:
         allowed = allowed + (SKIP_ACTION,)
     archive_fields, clear_fields = (
@@ -62,10 +71,10 @@ def make_gate_node(
     )
 
     def gate(state: PipelineState) -> dict:
-        # The payload carries the gate's subject (the stage it follows, the
-        # release flag) and THIS GATE'S pass number — NOT the previous node's
-        # output: the gated stage's result already renders in its own node
-        # panel on the dashboard, and duplicating it here bloats checkpoints.
+        # The payload carries the gate's subject (the stage it follows) and
+        # THIS GATE'S pass number — NOT the previous node's output: the gated
+        # stage's result already renders in its own node panel on the
+        # dashboard, and duplicating it here bloats checkpoints.
         # The pass number is the per-gate reject tally + 1 (first pause -> 1,
         # after one reject -> 2); state.round is the PLAN pass counter and
         # would sit at 1 forever through non-plan reject loops.
@@ -73,13 +82,13 @@ def make_gate_node(
         payload: dict = {
             "kind": stage_id,
             "round": attempts.get(stage_id, 0) + 1,
-            "release": release,
         }
         if previous_stage:
             payload["after"] = previous_stage
         if skip_stage:
-            # The next stage is optional: the dashboard offers "Skip <stage>",
-            # which jumps past it (and its gate) to the next work stage.
+            # The next stage is optional (or a deploy stage — always optional):
+            # the dashboard offers "Skip <stage>", which jumps past it (and its
+            # gate) to the next work stage.
             payload["skip"] = skip_stage
         decision = interrupt(payload)
 
@@ -88,6 +97,14 @@ def make_gate_node(
 
         action = decision.get("action")
         note = decision.get("note")
+
+        # Legacy ship-gate actions: a stale client resuming a thread that
+        # paused under the old two-action gate sends "merge"/"merge_and_deploy"
+        # — both were approvals that shipped. Accept them as approve (the pr
+        # gate owns the merge now: an old "merge" click merges AND deploys).
+        # The decision is recorded normalized.
+        if isinstance(action, str) and action in LEGACY_APPROVE_ALIASES:
+            action = LEGACY_APPROVE_ALIASES[action]
 
         if action not in allowed:
             raise ValueError(
@@ -116,7 +133,7 @@ def make_gate_node(
             "gate": decision_value,
             "feedback": note if action == "reject" else None,
             "gate_attempts": attempts,
-            # Approve/merge/reject keep the pipeline moving: mark it running
+            # Approve/skip/reject keep the pipeline moving: mark it running
             # NOW so dashboards never show a stale "waiting" while the next
             # stage (or the reject loop's re-plan) executes. The next node
             # overwrites with its own status when it completes.
@@ -142,9 +159,9 @@ def make_gate_node(
                     )
                 )
         elif action != "escalate":
-            # approve / merge / merge_and_deploy: the note has done its job
-            # (review has seen it); clear it so it never leaks into later
-            # stages. Escalate KEEPS it — the loop is not re-approved yet.
+            # approve / skip: the note has done its job (review has seen it);
+            # clear it so it never leaks into later stages. Escalate KEEPS it
+            # — the loop is not re-approved yet.
             updates["gate_note"] = None
         if action == "escalate":
             # Hand over to the escalation decision point: record where we

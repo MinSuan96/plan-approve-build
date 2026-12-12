@@ -9,26 +9,26 @@ interface InterruptPayload {
   /** Stage the gate reviews (the node compiled before it), e.g. "plan". */
   after?: string;
   round?: number;
-  /** Release gate (GATE 4): merge / merge-and-deploy instead of approve. */
-  release?: boolean;
-  /** The gate's next stage is optional: "skip" jumps past it (and the gate
-   * that reviews it) to the next work stage — e.g. skip test -> pr. */
+  /** The gate's next stage is optional (deploy stages ALWAYS are): "skip"
+   * jumps past it (and the gate that reviews it) to the next work stage —
+   * e.g. skip test -> pr, or skip deploy -> done (don't ship). */
   skip?: string;
 }
 
-export type GateAction =
-  | "approve"
-  | "reject"
-  | "escalate"
-  | "merge"
-  | "merge_and_deploy"
-  | "skip";
+export type GateAction = "approve" | "reject" | "escalate" | "skip";
 
 interface GateCardProps {
   interruptId: string;
   payload: InterruptPayload;
   /** The model currently in use — shown as the picker's default option. */
   currentModel?: string;
+  /** The gate DIRECTLY FOLLOWS a pr stage (the pr gate): approve merges the
+   * PR (the compiler's merge node), then continues to the gate's next stage.
+   * Derived from the pinned topology by the issues page. */
+  mergeOnApprove?: boolean;
+  /** The skippable next stage is a deploy stage — the labels say so
+   * (approve ships, skip does not). */
+  skipIsDeploy?: boolean;
   /** `model` (a curated provider/model-id) rewrites the issue's pinned config
    * before the decision resumes — the next agent stages run on it. */
   onDecide: (decision: {
@@ -44,22 +44,29 @@ interface GateCardProps {
  * Reject requires a note; escalate hands the issue to the escalation
  * decision point (no note required).
  *
- * RELEASE gates (payload.release) are the ship-it gate: the approve action
- * becomes "Merge" (merge the PR to the base branch) plus "Merge & deploy"
- * (also run the deploy stage).
+ * The pr gate (mergeOnApprove) merges the PR on approve — when its skip
+ * target is the deploy stage too, approve is the ONE ship-it button
+ * ("Approve & deploy": merge + run the deploy command) and skipping the
+ * deploy ships nothing (the PR stays open).
  *
- * When the gate's next stage is optional (payload.skip), a "Skip <stage>"
- * action jumps past it — and the gate that reviews it — to the next work
- * stage (e.g. gate 2 -> skip test -> pr).
+ * When the gate's next stage is optional (payload.skip — deploy stages
+ * always are), a "Skip <stage>" action jumps past it — and the gate that
+ * reviews it — to the next work stage (e.g. gate 2 -> skip test -> pr).
  *
  * The heading names the stage the gate reviews (``after``), not the gate id.
  */
-export function GateCard({ interruptId, payload, currentModel, onDecide }: GateCardProps) {
+export function GateCard({
+  interruptId,
+  payload,
+  currentModel,
+  mergeOnApprove = false,
+  skipIsDeploy = false,
+  onDecide,
+}: GateCardProps) {
   const [note, setNote] = useState("");
   const [model, setModel] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const release = payload.release === true;
 
   async function decide(action: GateAction) {
     if (action === "reject" && !note.trim()) {
@@ -94,7 +101,7 @@ export function GateCard({ interruptId, payload, currentModel, onDecide }: GateC
       data-interrupt-id={interruptId}
     >
       <h2 className="mb-3 text-sm font-semibold text-warning">
-        {release ? "Release gate" : "Gate"}: {payload.after ?? payload.kind ?? "approval"} — round{" "}
+        Gate: {payload.after ?? payload.kind ?? "approval"} — round{" "}
         {payload.round ?? "?"}
       </h2>
 
@@ -138,43 +145,35 @@ export function GateCard({ interruptId, payload, currentModel, onDecide }: GateC
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {release ? (
-            <>
-              <button
-                type="button"
-                onClick={() => decide("merge")}
-                disabled={busy}
-                title="Merge the PR into the base branch — no deployment"
-                className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
-              >
-                {busy ? "Working…" : "Merge"}
-              </button>
-              <button
-                type="button"
-                onClick={() => decide("merge_and_deploy")}
-                disabled={busy}
-                title="Merge the PR, then run the deploy command on the target server"
-                className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
-              >
-                {busy ? "Working…" : "Merge & deploy"}
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => decide("approve")}
-              disabled={busy}
-              className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
-            >
-              {busy ? "Working…" : "Approve"}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => decide("approve")}
+            disabled={busy}
+            title={
+              mergeOnApprove && skipIsDeploy
+                ? "Merge the PR, then run the deploy command on the target server"
+                : mergeOnApprove
+                  ? "Merge the PR, then continue to the next stage"
+                  : undefined
+            }
+            className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
+          >
+            {busy
+              ? "Working…"
+              : mergeOnApprove && skipIsDeploy
+                ? "Approve & deploy"
+                : "Approve"}
+          </button>
           {payload.skip && (
             <button
               type="button"
               onClick={() => decide("skip")}
               disabled={busy}
-              title={`Skip ${payload.skip} — jump past it (and its gate) to the next stage`}
+              title={
+                skipIsDeploy
+                  ? `Skip ${payload.skip} — don't ship: the merge never runs and the PR stays open`
+                  : `Skip ${payload.skip} — jump past it (and its gate) to the next stage`
+              }
               className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"
             >
               {busy ? "Working…" : `Skip ${payload.skip}`}
