@@ -3736,3 +3736,512 @@ def test_parse_test_fail_without_items_is_safe():
     assert verdict == "fail"
     assert len(findings) == 1
     assert "The endpoint is broken." in findings[0]
+
+
+# --------------------------------------------------------------------------
+# Pipeline-only retry: transient fetch/push retry + git_resume markers
+# (a pipeline git op failing AFTER the agent's work is done retries ONLY
+# the git step on "continue" — the agent is never re-prompted).
+# --------------------------------------------------------------------------
+
+
+def _zero_backoff(monkeypatch):
+    """Neutralize the retry schedule's sleeps (tests run the real retry
+    logic, just without waiting)."""
+    from plan_approve_build.nodes import agents as agents_mod
+
+    monkeypatch.setattr(agents_mod, "GIT_RETRY_BACKOFF", (0.0, 0.0, 0.0))
+
+
+def test_transient_fetch_failure_retries_then_succeeds(monkeypatch):
+    """A flaky-GitHub fetch ("Empty reply from server") self-heals within
+    the bounded retry schedule: the node completes, no escalation."""
+    _zero_backoff(monkeypatch)
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "retry",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "transient-fetch"}}
+    calls = {"fetch": 0, "failed": 0}
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git fetch"):
+            calls["fetch"] += 1
+            if calls["fetch"] <= 2:
+                calls["failed"] += 1
+                return (
+                    128,
+                    "fatal: unable to access 'https://github.com/o/r.git': "
+                    "Empty reply from server",
+                )
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = g.invoke(_initial(), cfg)
+
+    # The node completed (no escalation): the branch-cut fetch burned the
+    # first two transient failures (3 attempts), the sync fetch succeeded.
+    assert "__interrupt__" in result
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert calls["failed"] == 2  # two transient failures, both retried
+    assert calls["fetch"] == 4  # 3 attempts for op 1 + the sync fetch
+
+
+def test_persistent_fetch_failure_escalates_after_retries(monkeypatch):
+    """Every attempt fails transiently -> the schedule is burned and the
+    fetch failure escalates with the retry-exhausted suffix (the escalation
+    card stays actionable). The backoff schedule itself: 2s then 5s."""
+    from plan_approve_build.nodes import agents as agents_mod
+
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "retry",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "persistent-fetch"}}
+    calls = {"fetch": 0}
+    sleeps: list[float] = []
+    monkeypatch.setattr(agents_mod.time, "sleep", sleeps.append)
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git fetch"):
+            calls["fetch"] += 1
+            return (
+                128,
+                "fatal: unable to access 'https://github.com/o/r.git': "
+                "Empty reply from server",
+            )
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = g.invoke(_initial(), cfg)
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert intr["reason"] == "stage_error"
+    assert "git fetch failed" in intr["error"]
+    assert "retries exhausted after 3 attempts" in intr["error"]
+    assert calls["fetch"] == 3  # exactly the bounded schedule, no more
+    assert sleeps == [2.0, 5.0]  # the backoff between the 3 attempts
+
+
+def test_non_transient_fetch_failure_fails_fast(monkeypatch):
+    """A REAL error (403/auth, rejected push) is never retried — retries
+    must not mask real failures: exactly one attempt, immediate escalation."""
+    _zero_backoff(monkeypatch)
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "retry",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "auth-fetch"}}
+    calls = {"fetch": 0}
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git fetch"):
+            calls["fetch"] += 1
+            # The real 403 shape: the "unable to access" wrapper is there, but
+            # the 4xx is permanent — the permanent veto must win.
+            return (
+                128,
+                "fatal: unable to access 'https://github.com/o/r.git': "
+                "The requested URL returned error: 403",
+            )
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = g.invoke(_initial(), cfg)
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert "git fetch failed" in intr["error"]
+    assert "retries exhausted" not in intr["error"]  # failed fast, not retried
+    assert calls["fetch"] == 1
+
+
+def _push_failure_script(mock, arm_markers=("IMPLEMENTATION stage",)):
+    """Arm/disarm push-failure scripting: the next HEAD push after a prompt
+    carrying one of ``arm_markers`` fails ONCE (real-looking error — fails
+    fast, no retry burn); later pushes succeed. Returns the failed-push
+    counter."""
+    state = {"armed": False, "done": False}
+    pushes = {"n": 0}
+    original_respond = mock.respond
+
+    def respond(text, sid):
+        if any(marker in text for marker in arm_markers):
+            state["armed"] = True
+        return (original_respond or mock.default_respond)(text, sid)
+
+    mock.respond = respond
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if (
+            c.startswith("git push")
+            and "HEAD:refs/heads/" in c
+            and state["armed"]
+            and not state["done"]
+        ):
+            state["done"] = True
+            pushes["n"] += 1
+            return (1, "remote: error: failed to push some refs (mock failure)")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    return pushes
+
+
+def test_implement_push_failure_continue_retries_only_the_push():
+    """The pipeline-only retry contract, end to end: the implement agent
+    finishes and commits, PAB's push fails -> the escalation carries the
+    resume point -> "continue" re-runs ONLY the push (no new agent prompt),
+    the summary is the recovered final text, the marker is consumed."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate(
+        {
+            "name": "push-resume",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "impl-push-resume"}}
+    pushes = _push_failure_script(mock)
+
+    result = g.invoke(_initial(), cfg)  # plan -> gate1
+    result = g.invoke(_approve(), cfg)  # implement: agent ok -> push fails
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "stage_error"
+    assert "push of" in intr["error"]
+    assert intr["resume"] == {"stage": "implement", "op": "push", "role": "dev"}
+    assert pushes["n"] == 1
+
+    # The implement session lives in the STORE tracking (the failed run's
+    # updates never committed to state.sessions).
+    item = store.items.get((SESSIONS_NS + ("impl-push-resume",), "implement"))
+    assert item is not None
+    implement_session = item["session"]
+    assert len(mock.prompts_for(implement_session)) == 1
+
+    # Continue: the resume path re-pushes WITHOUT re-prompting the agent.
+    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["status"] == "done"
+    assert len(mock.prompts_for(implement_session)) == 1  # agent NOT re-prompted
+    assert pushes["n"] == 1  # the failed push was the only one scripted to fail
+    # The re-push really happened and landed: three HEAD pushes ran — the
+    # plan stage's best-effort branch push (ok), the scripted failure, and
+    # the successful resume push (the done cleanup's `git push --delete` is
+    # a different command shape).
+    head_pushes = [
+        s
+        for s in mock.shells.values()
+        if s["command"].startswith("git push") and "HEAD:refs/heads/" in s["command"]
+    ]
+    assert len(head_pushes) == 3
+    assert head_pushes[-1]["exit"] == 0  # the resume push landed
+    assert result["implement_summary"] == "Implemented the change and committed."
+    assert result["git_resume"] is None  # consumed on use
+    assert result["attempts"]["implement"] == 1  # fresh budget, one resume run
+    assert result["stage_error"] is None
+    # The timeline records the pipeline-only retry.
+    events = [
+        e for e in result["timeline"] if e["node"] == "implement" and e["delta"].get("resumed_push")
+    ]
+    assert events and events[-1]["delta"]["resumed_push"] is True
+
+
+def test_test_stage_push_failure_continue_retries_only_the_push():
+    """Same contract on the testing server: the test agent's report is
+    recovered from its session, the push re-runs, the verdict is parsed from
+    the recovered text (pass routing unchanged)."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate({"name": "c", "stages": [{"id": "t", "kind": "test"}]})
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "test-push-resume"}}
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)  # the dev stage would have pushed it
+    pushes = {"n": 0}
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git push") and "HEAD:refs/heads/" in c:
+            pushes["n"] += 1
+            if pushes["n"] == 1:
+                return (1, "remote: error: failed to push some refs (mock failure)")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = g.invoke({**_initial(), "branch": branch}, cfg)
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "t"
+    assert intr["resume"] == {"stage": "t", "op": "push", "role": "test"}
+    item = store.items.get((SESSIONS_NS + ("test-push-resume",), "t"))
+    assert item is not None
+    t_session = item["session"]
+    assert len(mock.prompts_for(t_session)) == 1
+
+    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["status"] == "done"
+    assert len(mock.prompts_for(t_session)) == 1  # agent NOT re-prompted
+    assert pushes["n"] == 2  # the failed push + the successful re-push
+    assert result["test_status"] == "pass"
+    assert "VERDICT: pass" in result["test_output"]  # the RECOVERED report
+    assert result["git_resume"] is None
+    assert result["attempts"]["t"] == 1
+
+
+def test_test_stage_push_resume_capped_fail_verdict():
+    """The resume path's verdict routing is UNCHANGED: a recovered FAIL
+    verdict at the round cap returns the full fail_capped result (findings +
+    bounce feedback + the test_failed escalation) — parsed from the
+    RECOVERED text, with no new agent prompt."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate({"name": "c", "stages": [{"id": "t", "kind": "test"}]})
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "test-resume-capped"}}
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)
+
+    # The agent's (already finished) testing run reported FAIL — its session
+    # is the tracked one; the resume path must parse THIS text.
+    fail_text = (
+        "VERDICT: fail\n\n"
+        "## Checked\n- Boot ok — the health endpoint responds.\n\n"
+        "## Conclusion\n- The changed endpoint is broken.\n\n"
+        "# Feedback\n- POST /api/build returned 500 (exit 1) — expected 200"
+    )
+    mock.respond = lambda text, sid: fail_text
+    client = services.client_for("test")
+    t_session = client.create_session(title="t")
+    client.send_prompt(t_session, "run the tests")  # seeds the fail report
+    store.put(
+        SESSIONS_NS + ("test-resume-capped",), "t", {"session": t_session, "role": "test"}
+    )
+
+    result = g.invoke(
+        {
+            **_initial(),
+            "branch": branch,
+            "attempts": {"t": 3},  # the bounce budget is spent (cap 3)
+            "git_resume": {"stage": "t", "op": "push", "role": "test"},
+        },
+        cfg,
+    )
+    # The resume path: NO new prompt; the verdict comes from the recovered
+    # text; the cap routes exactly as a fresh fail would.
+    assert len(mock.prompts_for(t_session)) == 1  # agent NOT re-prompted
+    assert result["test_status"] == "fail_capped"
+    assert result["test_findings"] == ["POST /api/build returned 500 (exit 1) — expected 200"]
+    assert result["test_output"] == fail_text
+    assert "POST /api/build returned 500" in result["feedback"]
+    assert result["git_resume"] is None  # consumed on use
+    assert result["attempts"]["t"] == 4  # the resume run counted like any run
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "t"
+    assert intr["reason"] == "test_failed"
+
+
+def test_git_resume_marker_naming_another_stage_is_ignored():
+    """Guardrail: the marker is honored ONLY by the stage it names — an
+    unrelated stage runs normally (the agent IS prompted) and the stale
+    marker is cleared, so it can never fire on a later run."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate({"name": "c", "stages": [{"id": "t", "kind": "test"}]})
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "test-resume-ignored"}}
+    branch = "issue/add-rate-limiting"
+    mock.remote_branches.add(branch)
+
+    # A tracked session from an EARLIER run (the marker names implement —
+    # this "t" stage must not touch it).
+    client = services.client_for("test")
+    t_session = client.create_session(title="t")
+    client.send_prompt(t_session, "run the tests")
+    store.put(
+        SESSIONS_NS + ("test-resume-ignored",), "t", {"session": t_session, "role": "test"}
+    )
+
+    result = g.invoke(
+        {
+            **_initial(),
+            "branch": branch,
+            "git_resume": {"stage": "implement", "op": "push", "role": "dev"},
+        },
+        cfg,
+    )
+    # The node ignored the marker: it ran the agent normally (a NEW session,
+    # prompted — not the tracked one) and passed.
+    assert result["sessions"]["t"] != t_session
+    assert len(mock.prompts_for(result["sessions"]["t"])) == 1
+    assert len(mock.prompts_for(t_session)) == 1  # the tracked session untouched
+    assert result["test_status"] == "pass"
+    assert result["status"] == "done"
+    # The stale marker is cleared — it can never fire on an unrelated run.
+    assert result["git_resume"] is None
+
+
+def test_pr_conflict_push_failure_continue_retries_only_the_push():
+    """The conflict-resolution push is the third resume site: the agent
+    resolved + committed locally, the push fails -> "continue" re-pushes
+    WITHOUT re-running the resolution agent."""
+    graph, cfg, mock, gh = _full_graph("conflict-push-resume")
+    gh.merge_state_script = lambda n, i: "dirty"  # every merge check is dirty
+    # Only the CONFLICT-resolution push fails (arm on the conflict prompt).
+    pushes = _push_failure_script(mock, arm_markers=("merge conflicts",))
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+
+    # approve -> merge dirty -> pr round 2 resolves -> its push FAILS.
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert intr["reason"] == "stage_error"
+    assert intr["resume"] == {"stage": "pr", "op": "push", "role": "dev"}
+    pr_session = result["sessions"]["pr"]
+    assert len(mock.prompts_for(pr_session)) == 2  # draft + conflict prompt
+
+    # Continue: the resume path re-pushes WITHOUT re-running the agent.
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"  # re-approve
+    assert len(mock.prompts_for(pr_session)) == 2  # agent NOT re-prompted
+    assert result["pr_outcome"] == "resolved"
+    assert result["conflict"] is None
+    assert result["git_resume"] is None
+    assert result["attempts"]["pr"] == 1  # fresh budget, one resume run
+
+
+def test_resume_falls_back_to_a_full_run_when_the_session_is_gone():
+    """Fallback contract: the tracked session was deleted server-side — the
+    resume path recovers nothing, falls back to the FULL node run (the agent
+    session is recreated, the error reaches its prompt), and the timeline
+    records the fallback. Never a crash."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate(
+        {
+            "name": "push-resume",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "impl-push-fallback"}}
+    pushes = _push_failure_script(mock)
+
+    result = g.invoke(_initial(), cfg)  # plan -> gate1
+    result = g.invoke(_approve(), cfg)  # implement: push fails
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["resume"] == {"stage": "implement", "op": "push", "role": "dev"}
+    item = store.items.get((SESSIONS_NS + ("impl-push-fallback",), "implement"))
+    implement_session = item["session"]
+
+    # The session is GONE server-side (deleted; the store tracking is stale).
+    mock.sessions.pop(implement_session)
+
+    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["status"] == "done"
+    # Full node run: a NEW session was created and prompted (the old one is
+    # gone), carrying the push failure's error as feedback.
+    new_session = result["sessions"]["implement"]
+    assert new_session != implement_session
+    prompts = mock.prompts_for(new_session)
+    assert len(prompts) == 1
+    assert "mock failure" in prompts[0]  # the error reached the retry
+    assert result["implement_summary"] == "Implemented the change and committed."
+    assert result["git_resume"] is None
+    # Loud via the timeline: the fallback is recorded, never silent.
+    events = [
+        e
+        for e in result["timeline"]
+        if e["node"] == "implement" and e["delta"].get("resumed_push") is False
+    ]
+    assert events and "full node run" in events[-1]["delta"]["note"]
+
+
+def test_restart_clears_the_resume_marker():
+    """A restart is a fresh start: the stale push marker must not fire —
+    ``git_resume`` clears and the first stage runs normally."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "push-resume",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "impl-push-restart"}}
+    _push_failure_script(mock)
+
+    result = g.invoke(_initial(), cfg)  # plan -> gate1
+    result = g.invoke(_approve(), cfg)  # implement: push fails
+    assert result["__interrupt__"][0].value["resume"] == {
+        "stage": "implement",
+        "op": "push",
+        "role": "dev",
+    }
+
+    result = g.invoke(Command(resume={"action": "restart"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"  # restarted at the top
+    assert result["git_resume"] is None  # the stale marker is gone
+    assert result["attempts"] == {"plan": 1}  # fresh budget, plan ran once
+    assert result["branch"] == BRANCH  # a fresh branch was cut

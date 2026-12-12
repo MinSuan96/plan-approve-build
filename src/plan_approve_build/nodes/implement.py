@@ -4,6 +4,10 @@ Resumes its own session on retries (gate rejects, CI-red bounces, review
 findings) with a short continuation prompt carrying the feedback — the full
 brief is already in the session, never re-injected. The agent commits; PAB
 pushes — the agent never opens a PR (that's the pr stage).
+
+When PAB's push fails AFTER the agent committed, the escalation carries a
+resume point (``state.git_resume``): "continue" re-runs ONLY the push — the
+agent's completed work is kept, never re-prompted.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
+    _recover_agent_text,
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
@@ -50,6 +55,52 @@ def make_implement_node(
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
         branch = wt_updates.get("branch") or state.get("branch", "")
+
+        # PIPELINE-ONLY RETRY (git_resume marker): a previous attempt of THIS
+        # node finished the agent's work — the commits are in the worktree —
+        # and died on PAB's push. Skip sync + agent + artifact guard entirely
+        # (the guard passed before the push failed; the push publishes exactly
+        # the HEAD that passed) and re-run ONLY the git step.
+        resume = state.get("git_resume")
+        resume = resume if isinstance(resume, dict) else {}
+        resume_events: list[dict] = []
+        if resume.get("stage") == stage_id and resume.get("op") == "push":
+            text = _recover_agent_text(services, thread_id, stage_id, role="dev", state=state)
+            if text is not None:
+                push_branch(
+                    services,
+                    "dev",
+                    state,
+                    branch,
+                    worktree,
+                    resume={"stage": stage_id, "op": "push", "role": "dev"},
+                )
+                status = "awaiting_gate" if next_is_gate else "running"
+                return {
+                    "feedback": None,
+                    "status": status,
+                    "implement_summary": text,
+                    "attempts": bump_attempts(state, stage_id),
+                    "git_resume": None,  # consumed on use
+                    **wt_updates,
+                    "timeline": [
+                        timeline_event(stage_id, {"status": status, "resumed_push": True})
+                    ],
+                }
+            # Fallback contract: the tracked session is gone (deleted
+            # server-side) — the completed work can't be recovered. Run the
+            # node normally (the agent session is recreated with the full
+            # template); loud via the timeline, never a crash.
+            resume_events.append(
+                timeline_event(
+                    stage_id,
+                    {
+                        "resumed_push": False,
+                        "note": "agent session lost — falling back to a full node run",
+                    },
+                )
+            )
+
         # Fresh code first: a human may have pushed to the issue branch
         # between nodes (PAB fetches; the agent never touches the network).
         sync_worktree(services, "dev", state, worktree, branch)
@@ -116,8 +167,16 @@ def make_implement_node(
             )
 
         # PAB pushes the agent's commits (the agent never holds git
-        # credentials — a failed push escalates like any hard failure).
-        push_branch(services, "dev", state, branch, worktree)
+        # credentials — a failed push escalates like any hard failure, but
+        # carries the resume point: "continue" retries ONLY this push).
+        push_branch(
+            services,
+            "dev",
+            state,
+            branch,
+            worktree,
+            resume={"stage": stage_id, "op": "push", "role": "dev"},
+        )
 
         status = "awaiting_gate" if next_is_gate else "running"
         return {
@@ -127,9 +186,14 @@ def make_implement_node(
             # IMPLEMENT prompt asks for it); the panel renders it verbatim.
             "implement_summary": text,
             "attempts": bump_attempts(state, stage_id),
+            # Consumed on use (the fallback path above ran with a marker set).
+            "git_resume": None,
             **wt_updates,
             **sess,
-            "timeline": [timeline_event(stage_id, {"status": status})],
+            "timeline": [
+                *resume_events,
+                timeline_event(stage_id, {"status": status}),
+            ],
         }
 
     return work_node(stage_id, implement, services, kind="implement")

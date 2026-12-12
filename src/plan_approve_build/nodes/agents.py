@@ -11,12 +11,17 @@ Worktrees: every dev-server stage runs in the issue's own worktree on branch
 
 Hard failures are caught by :func:`work_node` and converted into escalation
 state (``stage_error`` + escalation context) so a crashed agent surfaces at
-the escalation decision point instead of killing the run.
+the escalation decision point instead of killing the run. When the failure is
+a pipeline-owned git op AFTER the agent's work was done
+(:class:`PipelineGitError`), the escalation carries a ``resume`` payload and
+"continue" retries ONLY the git step (``state.git_resume``) — the agent is
+never re-prompted for work it already completed.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -448,19 +453,117 @@ def _scrub(text: str | None, services: Any) -> str:
     return text
 
 
+# -- network git retry (PAB-only ops) -------------------------------------------
+
+# Bounded transient retry for PAB's network git ops (fetch/push): a flaky
+# network/GitHub blip self-heals instead of escalating a node whose work is
+# already done. The pattern list is CONSERVATIVE — anything else (403/auth
+# failures, `rejected ... non-fast-forward`, 404s) fails fast on the first
+# attempt: retries must never mask real errors. The PERMANENT list wins over
+# the transient one: real git wraps BOTH transient and permanent HTTP errors
+# in "fatal: unable to access ...", so a 403 ("... returned error: 403")
+# must not retry just because the wrapper matched.
+GIT_RETRY_ATTEMPTS = 3
+GIT_RETRY_BACKOFF = (2.0, 5.0, 10.0)  # sleeps between attempts (seconds)
+_TRANSIENT_GIT_PATTERNS = (
+    "empty reply from server",
+    "could not resolve host",
+    "connection reset",
+    "connection timed out",
+    "unable to access",
+    "rpc failed",
+    "early eof",
+    "the requested url returned error: 5",
+)
+_PERMANENT_GIT_PATTERNS = (
+    "the requested url returned error: 4",
+    "authentication failed",
+    "access denied",
+    "forbidden",
+    "rejected",  # non-fast-forward / pre-receive hooks: a real decision
+    "not found",  # 404 / missing ref: nothing a retry fixes
+)
+
+
+def _is_transient_git_failure(text: str | None) -> bool:
+    """Whether a failed network git op looks like a transient network/GitHub
+    blip worth retrying (case-insensitive substring match). Permanent
+    indicators (auth failures, 4xx, rejected refs) veto the transient match —
+    retries must never mask real errors."""
+    hay = (text or "").lower()
+    if any(pattern in hay for pattern in _PERMANENT_GIT_PATTERNS):
+        return False
+    return any(pattern in hay for pattern in _TRANSIENT_GIT_PATTERNS)
+
+
+def _run_network_git(
+    client: Any, command: str, cwd: str, services: Any
+) -> tuple[int, str, int]:
+    """Run a network git command with the bounded transient retry.
+
+    Returns ``(exit_code, output, attempts)``. A non-zero exit is retried
+    ONLY when the (token-scrubbed) output matches a transient pattern — any
+    other failure returns after the first attempt: retries must never mask
+    real errors (auth, rejected pushes, missing refs). The caller builds the
+    failure message and appends the retry-exhausted suffix from ``attempts``
+    (> 1 means the schedule was burned)."""
+    attempts = 1
+    code, out = client.run_shell_command(command, cwd=cwd)
+    while (
+        code != 0
+        and attempts < GIT_RETRY_ATTEMPTS
+        and _is_transient_git_failure(_scrub(out, services))
+    ):
+        time.sleep(GIT_RETRY_BACKOFF[min(attempts - 1, len(GIT_RETRY_BACKOFF) - 1)])
+        code, out = client.run_shell_command(command, cwd=cwd)
+        attempts += 1
+    return code, out, attempts
+
+
+def _retries_exhausted_suffix(attempts: int) -> str:
+    """The failure-message suffix noting the retry schedule was burned."""
+    return f" — retries exhausted after {attempts} attempts" if attempts > 1 else ""
+
+
+class PipelineGitError(RuntimeError):
+    """A pipeline-owned git op failed AFTER the node's agent work was already
+    done (committed in the worktree).
+
+    Carries the ``resume`` payload (``{stage, op, role}``) so the escalation
+    decision point can retry ONLY the git step on "continue" — the agent's
+    completed work is kept, never re-prompted. :func:`work_node` lifts
+    ``resume`` into the escalation context; the named stage's resume path
+    (implement/test/pr-conflict) consumes it via ``state.git_resume``. A
+    plain :class:`RuntimeError` stays correct for every other git failure
+    (the agent hasn't run — a full-node retry IS the pipeline-only retry)."""
+
+    def __init__(self, message: str, resume: dict):
+        super().__init__(message)
+        self.resume = resume
+
+
 def _fetch_origin(client: Any, services: Any, state: PipelineState, directory: str) -> None:
     """Fetch origin's branches into ``refs/remotes/origin/*`` (fresh remote
     refs for branch creation / sync). One-shot authenticated URL when GitHub
-    is configured; the plain neutral origin otherwise (public repos)."""
+    is configured; the plain neutral origin otherwise (public repos).
+
+    Transient network/GitHub failures retry within the bounded schedule
+    (:func:`_run_network_git`) before escalating."""
     url = _github_url(services, state, auth=True)
     if url:
-        code, out = client.run_shell_command(
-            f'git fetch "{url}" "+refs/heads/*:refs/remotes/origin/*"', cwd=directory
+        code, out, attempts = _run_network_git(
+            client,
+            f'git fetch "{url}" "+refs/heads/*:refs/remotes/origin/*"',
+            directory,
+            services,
         )
     else:
-        code, out = client.run_shell_command("git fetch origin", cwd=directory)
+        code, out, attempts = _run_network_git(client, "git fetch origin", directory, services)
     if code != 0:
-        raise RuntimeError(f"git fetch failed (exit {code}): {tail(_scrub(out, services), 400)}")
+        raise RuntimeError(
+            f"git fetch failed (exit {code}): {tail(_scrub(out, services), 400)}"
+            + _retries_exhausted_suffix(attempts)
+        )
 
 
 def sync_worktree(
@@ -539,20 +642,40 @@ def sync_deploy_checkout(
 
 
 def push_branch(
-    services: Any, role: str, state: PipelineState, branch: str, directory: str
+    services: Any,
+    role: str,
+    state: PipelineState,
+    branch: str,
+    directory: str,
+    *,
+    resume: dict | None = None,
 ) -> None:
     """Push HEAD to ``origin/<branch>`` — PAB-only credential use (one-shot
     authenticated URL; the neutral origin when GitHub is unconfigured, which
-    fails loudly for private repos)."""
+    fails loudly for private repos).
+
+    Transient network/GitHub failures retry within the bounded schedule
+    (:func:`_run_network_git`) before escalating.
+
+    ``resume`` (set by the three post-agent push sites — implement, test,
+    pr-conflict): when the push fails, the error is a
+    :class:`PipelineGitError` carrying this payload, so the escalation's
+    "continue" retries ONLY the push (the agent's completed work is kept).
+    Every other caller keeps the plain ``RuntimeError`` — a full-node retry
+    is the correct pipeline-only retry there (the agent hasn't run)."""
     client = services.client_for(role)
     url = _github_url(services, state, auth=True) or "origin"
-    code, out = client.run_shell_command(
-        f'git push "{url}" HEAD:refs/heads/{branch}', cwd=directory
+    code, out, attempts = _run_network_git(
+        client, f'git push "{url}" HEAD:refs/heads/{branch}', directory, services
     )
     if code != 0:
-        raise RuntimeError(
+        message = (
             f"push of {branch} failed (exit {code}): {tail(_scrub(out, services), 400)}"
+            + _retries_exhausted_suffix(attempts)
         )
+        if resume is not None:
+            raise PipelineGitError(message, resume)
+        raise RuntimeError(message)
 
 
 # -- worktrees -------------------------------------------------------------------
@@ -1357,6 +1480,42 @@ def _session_alive(client: Any, session_id: str) -> bool:
     return True
 
 
+def _recover_agent_text(
+    services: Any,
+    thread_id: str | None,
+    stage_id: str,
+    *,
+    role: str = "dev",
+    state: PipelineState | None = None,
+) -> str | None:
+    """Read back a stage agent's FINAL TEXT after the node died on a pipeline
+    git op (the ``state.git_resume`` path's only input).
+
+    The failed run's updates never committed to the graph state — but
+    :func:`_track_session` wrote the session id to the store
+    (``pipeline/sessions/<thread>/<stage>``) BEFORE the wait, so the session
+    is findable there (``state.sessions`` is the fallback for threads whose
+    tracking predates that). Returns ``None`` when the session is gone
+    (deleted server-side) or unreadable — the caller then falls back to a
+    full node run, never crashes."""
+    if services is None:
+        return None
+    session_id: str | None = None
+    tracked = _tracked_session(services, thread_id, stage_id)
+    if tracked and tracked.get("session"):
+        session_id = str(tracked["session"])
+        role = str(tracked.get("role") or role)
+    elif state is not None:
+        session_id = (state.get("sessions") or {}).get(stage_id)
+    if not session_id:
+        return None
+    try:
+        text, _outcome = services.client_for(role).get_final_text(session_id)
+    except Exception:  # noqa: BLE001 — session gone/unreadable: caller falls back
+        return None
+    return text or None
+
+
 def run_stage_agent(
     state: PipelineState,
     services: Any,
@@ -1826,9 +1985,17 @@ def work_node(
             result = fn(state, config) or {}
         except Exception as exc:  # noqa: BLE001 - any failure escalates, not crashes
             error = f"{type(exc).__name__}: {exc}"
+            escalation: dict = {"node": stage_id, "reason": "stage_error", "error": error}
+            resume = getattr(exc, "resume", None)
+            if resume:
+                # PipelineGitError: a pipeline-owned git op failed AFTER the
+                # agent's work was done — carry the resume point into the
+                # escalation so "continue" retries ONLY the git step (the
+                # agent's completed work is kept).
+                escalation["resume"] = resume
             return {
                 "stage_error": {"node": stage_id, "error": error},
-                "escalation": {"node": stage_id, "reason": "stage_error", "error": error},
+                "escalation": escalation,
                 "status": "escalated",
                 "stop_request": None,
                 "timeline": [

@@ -377,10 +377,16 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
   retried node sees why it is retried (both ride the `gate_note` channel for
   the reviewers too). A shell-stage escalation (verify/deploy) may also carry
   a `command`: it rides as `state.retry_command` and the retried shell stage
-  runs it (consumed on its success).
+  runs it (consumed on its success). When the escalation carries a `resume`
+  point (the failure was a **pipeline git op after the node's agent work was
+  done** — a `PipelineGitError`), it rides as `state.git_resume` and the
+  named stage retries ONLY that git step — the agent is never re-prompted
+  ([§6](#6-stage-execution)). An unrelated `continue` clears any stale
+  marker.
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
   attempts, **sessions** — every stage starts a fresh session with the full
-  template — plus the **worktrees and the issue branch**, deleted with the
+  template — plus **`git_resume`** (a stale push marker must not fire in the
+  fresh start) and the **worktrees and the issue branch**, deleted with the
   terminals' best-effort helpers so the restarted run cuts a fresh branch
   from the freshly fetched base); may carry a rewritten `issue` and/or
   `title`, the `repo`, and the `base_branch`/`target_branch` selections (an
@@ -478,9 +484,10 @@ carries its own payload.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, ...}` (automatic) |
+| `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, ...}` (automatic — a pipeline-git failure also carries `resume`) |
 | `escalation_choice` | `str \| None` | the resume decision (`continue` / `restart` / `cancel` / `done`) |
 | `retry_command` | `str \| None` | command override for the next verify/deploy run (the escalation card's "command for the retry"); consumed on the shell stage's success |
+| `git_resume` | `dict \| None` | consumed-on-use **pipeline-only git retry** marker: `{stage, op, role}` — set by an escalation's `continue` when the escalated failure was a pipeline git op AFTER the node's agent work was done; the named stage retries ONLY that git step ([§6](#6-stage-execution)) and clears it on success (a restart clears it too — it never fires on an unrelated later run) |
 | `stop_request` | `str \| None` | the stage id the dashboard's Stop button targeted |
 
 **History**
@@ -545,9 +552,54 @@ fn, services, kind=...)`, which turns a plain state→updates function into a
 3. **Hard failure → escalation, never a crash** — any exception from the body
    becomes `stage_error: {node, error}` + `escalation: {node, reason:
    "stage_error"}` + `status: "escalated"`, so "continue" from the escalation
-   decision point retries exactly the triggering node. On success the wrapper
+   decision point retries exactly the triggering node. When the exception is
+   a `PipelineGitError` (a pipeline-owned git op failed AFTER the agent's
+   work was done), the escalation ALSO carries its `resume` payload
+   ({stage, op, role}) — the decision point turns it into `state.git_resume`
+   so "continue" retries ONLY the git step (below). On success the wrapper
    clears any stale `stage_error` / `stop_request` and merges the archived
    updates with the body's result.
+
+### Pipeline-only git retry (`git_resume`)
+
+A work node's git work splits in two: the AGENT's work (sessions, prompts,
+commits) and PAB's git ops (fetch/push). When a pipeline-owned git op fails
+AFTER the agent's work is done, re-running the whole node burns the agent's
+completed work to retry a single `git push` — so those three sites mark the
+failure instead:
+
+- **The marker.** `push_branch` takes an optional `resume` payload
+  ({stage, op, role}); with it, a failed push raises `PipelineGitError`
+  (carrying the payload) instead of a plain `RuntimeError`. `work_node`
+  lifts `resume` into the escalation context; the escalation decision point's
+  `continue` writes it to `state.git_resume` (and its `restart` clears it —
+  a fresh start). The marker is honored ONLY by the stage it names and is
+  cleared by that stage's successful return — it can never fire on an
+  unrelated later run.
+- **The resume path.** The three post-agent push sites — **implement** (after
+  the artifact guard), **test** (after the ahead-count), and **pr** (the
+  merge-conflict resolution) — check `git_resume` at the top of their body
+  (after the idempotent `ensure_worktree`). When it names them with
+  `op == "push"`, they skip the agent-facing work entirely (sync, agent run,
+  implement's artifact guard — the push publishes exactly the HEAD that
+  passed) and re-run ONLY the git step. The agent's final text — the resume
+  path's only missing input — is read back by `_recover_agent_text`: the
+  failed run's updates never committed, but `_track_session` wrote the
+  session id to the store BEFORE the wait, so the session is findable there
+  (`state.sessions` is the fallback). implement returns the recovered text
+  as `implement_summary`; test parses the verdict from it (the pass/fail/cap
+  routing is unchanged); pr returns `pr_outcome: "resolved"`. The round-1
+  pr push and every other git op (`ensure_worktree`'s best-effort pushes,
+  branch-cut fetches, `sync_deploy_checkout`, start-of-node `sync_worktree`)
+  carry NO marker — there the agent hasn't run, so a full-node retry IS the
+  correct pipeline-only retry.
+- **The fallback contract.** When the tracked session is GONE (deleted
+  server-side), `_recover_agent_text` returns `None` and the node falls back
+  to today's full run (the agent session is recreated with the full template,
+  the error rides as feedback) — loud via the timeline, never a crash.
+- **Transient retry, first line of defense.** The same network ops retry
+  flaky failures automatically before any of this ([§7](#7-git--workspace-lifecycle))
+  — the resume markers are for the failures the retries could not absorb.
 
 ### Per-kind executors
 
@@ -569,7 +621,9 @@ worktree fails loudly (stage escalation) — never a silent merge.
   of burning CI/review rounds on an empty diff. The guard's reference is the
   branch point: `origin/<base_branch>` when the issue picked one, else the
   detected base. Then **PAB pushes** the agent's commits (`push_branch` — the
-  agent never pushes; it holds no credentials). Output:
+  agent never pushes; it holds no credentials; the push carries the resume
+  marker — a failed push escalates with a resume point and "continue"
+  re-runs ONLY the push, see [the pipeline-only git retry](#pipeline-only-git-retry-git_resume)). Output:
   `implement_summary` (the agent's final message), `feedback` cleared.
 - **verify** (`verify.py:make_verify_node`) — plain CI, **no agent**: a shell
   command in the worktree, resolved **repo override (Settings → Repo commands)
@@ -641,7 +695,8 @@ worktree fails loudly (stage escalation) — never a silent merge.
   reads stay denied so tests never embed secrets); new tests stay excluded
   from the unit suite (the agent re-runs it once after committing to prove
   it); the NODE pushes those commits exactly like the implement stage's (zero
-  commits is valid), so the next issue's testing stage inherits the suite.
+  commits is valid — the push carries the resume marker), so the next issue's
+  testing stage inherits the suite.
   The test environment is EPHEMERAL: the agent tears down everything it
   booted and leaves the worktree clean before reporting (the report carries
   the teardown confirmation) — nothing is left running on the testing
@@ -659,7 +714,10 @@ worktree fails loudly (stage escalation) — never a silent merge.
   resumed with the built-in `CONFLICT` prompt (not overridable — it's an
   internal recovery prompt): sync fetched the base, the agent merges/
   resolves/re-tests LOCALLY, and the node pushes → `pr_outcome: "resolved"`,
-  `conflict` cleared.
+  `conflict` cleared. The resolution push carries the resume marker: a failed
+  push escalates with a resume point and "continue" re-runs ONLY the push —
+  the resolution agent is never re-run (the round-1 defensive push carries no
+  marker; there a full re-run is the correct retry).
 - **deploy** (`deploy.py:make_deploy_node`) — shell command on the target
   server (`work.server`: testing/production, default production), run **in a
   tracked OpenCode session** (`run_stage_shell`, like verify), resolved
@@ -851,6 +909,31 @@ could read it. Network git runs through PAB's one-shot authenticated URLs
 instead (`_fetch_origin` / `push_branch`). An existing non-git folder is an
 error ("pick a repo, not a plain folder"); no GitHub config + no checkout is
 an error.
+
+### Network git retry (`_run_network_git`)
+
+The two network ops that run **mid-node** — `_fetch_origin` (both the
+authenticated and the neutral-origin branches) and `push_branch` — go through
+a bounded transient retry (`_run_network_git`, 3 attempts, backoff 2s/5s/10s):
+a flaky network/GitHub failure self-heals instead of escalating a node whose
+work is already done. The transient pattern list is CONSERVATIVE (`Empty
+reply from server`, `Could not resolve host`, `Connection reset`, `Connection
+timed out`, `unable to access`, `RPC failed`, `early EOF`, `The requested URL
+returned error: 5`) and a PERMANENT-indicator list VETOES it (4xx, auth
+denied, `rejected`, `not found`) — real git wraps both transient and
+permanent HTTP errors in `fatal: unable to access ...`, so a 403 must not
+retry just because the wrapper matched. Anything outside the transient list
+fails fast on the first attempt: retries never mask real errors. The final
+failure message keeps its shape (`git fetch failed (exit N): …` / `push of
+<branch> failed …`) plus a `retries exhausted after N attempts` suffix when
+the schedule was burned — the escalation card stays actionable.
+
+Everything else stays untouched: clone, the `ls-remote`/`--delete` sweeps in
+the cleanup helpers, and all local git (branch, merge, worktree) run as
+before — the best-effort paths already swallow failures, and a loud failure
+there is a human decision. When a retried push STILL fails after the agent's
+work is done, the escalation carries a resume point so "continue" retries
+only the git step ([§6](#pipeline-only-git-retry-git_resume)).
 
 ### Deploy checkout sync (`sync_deploy_checkout`)
 
