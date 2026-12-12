@@ -21,6 +21,11 @@ Queue contract:
   (``pipeline/meta`` key ``queue_concurrency`` -> ``{"concurrency": n}``;
   missing/malformed -> 1; clamped to >= 1), so raising it starts more on
   the next tick and lowering it just pauses starts.
+- **Pause** is re-read every tick too (``pipeline/meta`` key
+  ``queue_paused`` -> ``{"paused": true}``; missing/malformed -> not
+  paused): while paused the worker dispatches NOTHING — queued items stay
+  put (no prunes either) and running issues are unaffected. The queue
+  page's "Stop all queue" / "Start queue" writes the flag.
 - **Stateless**: everything is re-derived from the store + Aegra each
   tick — a restart mid-queue drains in start order, and an issue is never
   started twice (the pre-start state check + Aegra's per-thread run mutex
@@ -58,8 +63,9 @@ ASSISTANT = "pipeline"
 # (one item per queued thread) + the settings item that carries the
 # concurrency limit.
 QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> {"enqueued_at": iso}
-META_NS = ("pipeline", "meta")  # key "queue_concurrency" -> {"concurrency": n}
+META_NS = ("pipeline", "meta")  # keys "queue_concurrency" / "queue_paused"
 CONCURRENCY_KEY = "queue_concurrency"
+PAUSED_KEY = "queue_paused"
 
 # Pipeline statuses that HOLD a slot — an issue in progress, gate pauses
 # and escalations included. A slot frees only at done/cancelled (the
@@ -96,6 +102,10 @@ class QueueWorker:
     # -- the dispatch pass ----------------------------------------------------
 
     async def tick(self) -> None:
+        # "Stop all queue": while paused the tick does nothing at all —
+        # items stay put (not even prunes), running issues unaffected.
+        if await self._paused():
+            return
         items = await self._queue_items()
         if not items:
             return
@@ -227,6 +237,28 @@ class QueueWorker:
         if isinstance(n, bool) or not isinstance(n, (int, float)):
             return 1
         return max(1, int(n))
+
+    async def _paused(self) -> bool:
+        """The dispatcher's pause flag (the queue page's "Stop all queue"),
+        re-read every tick: missing/malformed -> not paused (only a literal
+        ``{"paused": true}`` pauses). A store blip logs and resumes
+        dispatching — same tolerance as ``_concurrency``: a blip must never
+        wedge the queue."""
+        try:
+            r = await self.client.get(
+                "/store/items",
+                params={"namespace": ".".join(self.meta_ns), "key": PAUSED_KEY},
+            )
+            if r.status_code == 404:
+                return False
+            r.raise_for_status()
+            value = (r.json() or {}).get("value")
+        except Exception:  # noqa: BLE001 — a store blip must not wedge the queue
+            log.exception("failed to read queue pause flag — defaulting to not paused")
+            return False
+        if not isinstance(value, dict):
+            return False
+        return value.get("paused") is True
 
     async def _count_active(self) -> int:
         """How many issues are in progress right now.

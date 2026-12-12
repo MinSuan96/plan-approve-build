@@ -9,6 +9,7 @@ import { useMounted } from "@/lib/use-mounted";
 
 const NAV_LINKS = [
   { href: "/issues", label: "Issues" },
+  { href: "/queue", label: "Queue" },
   { href: "/pipeline", label: "Pipeline" },
   { href: "/settings", label: "Settings" },
 ];

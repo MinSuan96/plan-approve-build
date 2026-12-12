@@ -377,6 +377,22 @@ textarea:user-invalid {
   .table-wrap td.col-created::before {
     content: "Created: ";
   }
+  /* Queue page columns (app/queue/page.tsx). */
+  .table-wrap td.col-repo::before {
+    content: "Repo: ";
+  }
+  .table-wrap td.col-config::before {
+    content: "Config: ";
+  }
+  .table-wrap td.col-enqueued::before {
+    content: "Enqueued: ";
+  }
+  .table-wrap td.col-attempts::before {
+    content: "Attempts: ";
+  }
+  .table-wrap td.col-updated::before {
+    content: "Updated: ";
+  }
 }
 
 /* ==========================================================================
