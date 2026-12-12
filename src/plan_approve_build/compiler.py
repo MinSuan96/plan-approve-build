@@ -82,6 +82,18 @@ def _find_pr_stage(stages: list[StageConfig], index: int) -> str:
     raise ValueError("a release gate must be preceded by a 'pr' stage")
 
 
+def _find_verify_stage(stages: list[StageConfig], index: int) -> str | None:
+    """The verify stage whose CI evidence feeds a test stage's prompt (the
+    nearest preceding verify stage — its output is what ``verify_output``
+    carries, and its store side item holds the FULL text). None when no verify
+    precedes: a custom pipeline without CI — the test prompt then omits
+    ``<ci_evidence>``."""
+    for i in range(index - 1, -1, -1):
+        if stages[i].kind == "verify":
+            return stages[i].id
+    return None
+
+
 def _gate_router(reject_target: str, next_id: str, skip_target: str | None = None):
     """Normal gate: approve -> next, skip -> past the optional next stage (and
     its gate), escalate -> decision point, reject -> the bounce target
@@ -260,6 +272,9 @@ def _executor_for(
             next_is_gate=next_is_gate,
             bounce_target=_bounce_target(stages, index),
             max_rounds=max_rounds,
+            # The CI evidence the prompt carries resolves through THIS verify
+            # stage's store side item (the state field is only a preview).
+            verify_stage_id=_find_verify_stage(stages, index),
         )
     if stage.kind == "pr":
         return make_pr_node(stage.id, services, work, next_is_gate=next_is_gate)

@@ -138,6 +138,38 @@ def store_full_output(
         pass
 
 
+def load_full_output(
+    services: Any, thread_id: str | None, stage_id: str | None
+) -> str | None:
+    """Read a work stage's FULL output back from its store side item — the
+    read half of :func:`store_full_output` (``pipeline/outputs/<thread_id>``
+    -> ``<stage_id>``, the latest run's item).
+
+    Best-effort by contract, mirroring the write: ``None`` on any failure (no
+    store configured, item missing, store down), so callers fall back to what
+    the checkpoint state carries (the short preview tail)."""
+    if not thread_id or not stage_id:
+        return None
+    store = getattr(services, "store", None) if services is not None else None
+    ns = getattr(services, "outputs_ns", None) if services is not None else None
+    if store is None or not ns:
+        return None
+    try:
+        # Per-run keys accumulate (stages × rounds + the latest-run items),
+        # so the limit must cover the whole namespace or the wanted item can
+        # be missed entirely.
+        for item in store.search(tuple(ns) + (str(thread_id),), limit=500):
+            if (item.key or "") != stage_id:
+                continue
+            value = item.value
+            if isinstance(value, dict) and isinstance(value.get("output"), str):
+                return value["output"]
+            return None
+        return None
+    except Exception:  # noqa: BLE001 - best-effort by contract
+        return None
+
+
 # -- stage output history -------------------------------------------------------
 
 # Per-entry output cap + per-stage entry cap: a node card shows the latest run

@@ -9,7 +9,7 @@ import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
 import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
-import { IconAlertTriangle, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
+import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
@@ -1384,14 +1384,18 @@ export default function ThreadDetailPage() {
                         <p className="text-xs text-muted-foreground">
                           Latest CI output
                           {(values.verify_output ?? "").startsWith("…")
-                            ? " (truncated — last 20,000 chars)"
+                            ? " (truncated — last 2,000 chars)"
                             : ""}
                           :
                         </p>
-                        <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
-                          {values.verify_output}
-                        </pre>
-                        <FullOutputSection threadId={threadId} storeKey={stage.id} />
+                        {/* ONE output element: the minimized preview by
+                            default, clicking it switches to the full
+                            (lazy-loaded) output and back. */}
+                        <ShellOutputToggle
+                          threadId={threadId}
+                          storeKey={stage.id}
+                          preview={values.verify_output}
+                        />
                       </div>
                     ) : (
                       <StageEmpty message="(no CI run yet)" hasPrev={hasPrevRuns} />
@@ -1495,14 +1499,18 @@ export default function ThreadDetailPage() {
                         <p className="text-xs text-muted-foreground">
                           Deploy output
                           {(values.deploy_output ?? "").startsWith("…")
-                            ? " (truncated — last 20,000 chars)"
+                            ? " (truncated — last 2,000 chars)"
                             : ""}
                           :
                         </p>
-                        <pre className="overflow-x-auto rounded border border-border bg-muted px-3 py-2 text-xs">
-                          {values.deploy_output}
-                        </pre>
-                        <FullOutputSection threadId={threadId} storeKey={stage.id} />
+                        {/* ONE output element: the minimized preview by
+                            default, clicking it switches to the full
+                            (lazy-loaded) output and back. */}
+                        <ShellOutputToggle
+                          threadId={threadId}
+                          storeKey={stage.id}
+                          preview={values.deploy_output}
+                        />
                       </div>
                     ) : (
                       <StageEmpty message="(not deployed yet)" hasPrev={hasPrevRuns} />
@@ -1733,27 +1741,17 @@ interface FullOutputItem {
   chars: number;
 }
 
-/**
- * A run's FULL output: a native disclosure (arrow-right collapsed / arrow-down
- * expanded — same interaction as the node panels), lazy-loading the store side
- * item on first expand. The graph state keeps only the truncated tail/preview
- * (checkpoints stay small); the FULL output lives in
- * ``pipeline/outputs/<thread_id>`` -> ``storeKey``: the plain ``<stage_id>``
- * key is the LATEST run (the live panel), ``<stage_id>#<run>`` is a specific
- * archived run (a "Previous runs" entry).
- */
-function FullOutputSection({
-  threadId,
-  storeKey,
-}: {
-  threadId: string;
-  storeKey: string;
-}) {
+/** Lazy-load a run's FULL output from the store side item
+ * (``pipeline/outputs/<thread_id>`` -> ``storeKey``). Shared by the live
+ * panel's output toggle and the "Previous runs" per-run disclosures: the
+ * FIRST expand triggers the load, the loaded item sticks (no refetch when
+ * it collapses and expands again). */
+function useFullOutput(threadId: string, storeKey: string) {
   const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
   const [item, setItem] = useState<FullOutputItem | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  async function load() {
+  const load = useCallback(async () => {
     setStatus("loading");
     setError(null);
     try {
@@ -1774,7 +1772,28 @@ function FullOutputSection({
       setError(String(e));
       setStatus("error");
     }
-  }
+  }, [threadId, storeKey]);
+
+  return { status, item, error, load };
+}
+
+/**
+ * A run's FULL output: a native disclosure (arrow-right collapsed / arrow-down
+ * expanded — same interaction as the node panels), lazy-loading the store side
+ * item on first expand. The graph state keeps only the truncated tail/preview
+ * (checkpoints stay small); the FULL output lives in
+ * ``pipeline/outputs/<thread_id>`` -> ``storeKey``: the plain ``<stage_id>``
+ * key is the LATEST run (the live panel), ``<stage_id>#<run>`` is a specific
+ * archived run (a "Previous runs" entry).
+ */
+function FullOutputSection({
+  threadId,
+  storeKey,
+}: {
+  threadId: string;
+  storeKey: string;
+}) {
+  const { status, item, error, load } = useFullOutput(threadId, storeKey);
 
   return (
     <details
@@ -1815,6 +1834,97 @@ function FullOutputSection({
         )}
       </div>
     </details>
+  );
+}
+
+/**
+ * A verify/deploy node's LIVE output — ONE element that toggles between the
+ * MINIMIZED preview (the state field's short tail — what the checkpoint
+ * carries) and the FULL output (lazy-loaded from the store side item on the
+ * first expand; the loaded text sticks, so collapsing and re-expanding never
+ * refetches). The whole block is clickable — the header button (real
+ * ``<button>``, ``aria-expanded``, ≥40px) is the keyboard/tap affordance; a
+ * drag-select inside the output is never hijacked into a toggle.
+ */
+function ShellOutputToggle({
+  threadId,
+  storeKey,
+  preview,
+}: {
+  threadId: string;
+  storeKey: string;
+  preview: string;
+}) {
+  const { status, item, error, load } = useFullOutput(threadId, storeKey);
+  const [expanded, setExpanded] = useState(false);
+
+  function toggle() {
+    // First expand lazy-loads the full text; later expands reuse it.
+    if (!expanded && status === "idle") void load();
+    setExpanded((v) => !v);
+  }
+
+  function onBlockClick() {
+    // A click that ends a text selection inside the output must not toggle
+    // (selecting a line to copy it is not a request to expand).
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed) return;
+    toggle();
+  }
+
+  return (
+    <div
+      onClick={onBlockClick}
+      className="cursor-pointer overflow-hidden rounded border border-border bg-muted"
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        className="flex min-h-10 w-full flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-start text-xs text-muted-foreground hover:text-foreground"
+      >
+        <IconArrowRight
+          size={14}
+          className={`shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`}
+        />
+        <span className="font-medium">
+          {expanded ? "Show less" : "Show full output"}
+        </span>
+        {item && (
+          <span className="min-w-0 truncate">
+            {item.command ? `${item.command} — ` : ""}
+            {item.chars.toLocaleString()} chars
+            {typeof item.exit === "number" ? `, exit ${item.exit}` : ""}
+            {item.truncated ? " (capped at 2MB)" : ""}
+          </span>
+        )}
+      </button>
+      {expanded ? (
+        <div className="border-t border-border px-3 py-2">
+          {status === "loading" && (
+            <p className="text-xs text-muted-foreground">Loading full output…</p>
+          )}
+          {status === "error" && (
+            <p role="alert" className="text-xs text-danger">
+              {error}
+            </p>
+          )}
+          {status === "missing" && (
+            <p className="text-xs text-muted-foreground">
+              Full output not available for this run.
+            </p>
+          )}
+          {status === "loaded" && item && (
+            <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded border border-border bg-background px-3 py-2 text-xs">
+              {item.output}
+            </pre>
+          )}
+        </div>
+      ) : (
+        <pre className="max-h-48 overflow-x-auto border-t border-border bg-background/60 px-3 py-2 text-xs">
+          {preview}
+        </pre>
+      )}
+    </div>
   );
 }
 
