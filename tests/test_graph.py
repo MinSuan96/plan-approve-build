@@ -2934,10 +2934,22 @@ def test_branch_candidates_all_exist_self_heals_to_the_primary():
         checkpointer=MemorySaver(), config=_minimal_config(), services=services
     )
     # Seed BOTH candidates of "Add rate limiting" for thread crash-1 — the
-    # leftover of earlier runs (the suffix hashes the thread id).
+    # leftover of earlier runs (the suffix hashes the thread id). The primary
+    # is NOT in ``mock.branches``: a show-ref interceptor reports it as an
+    # existing ref (the leftover state), so the branch-presence assertion
+    # below can only pass if the ``git branch -f`` RESET handler adds it —
+    # the assertion exercises the handler, not the seeded state.
     primary = "issue/add-rate-limiting"
     leftover = issue_branch_candidates("Add rate limiting", ISSUE, "crash-1")[1]
-    mock.branches.update({primary, leftover})
+    mock.branches.add(leftover)
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git show-ref") and c.endswith(f"refs/heads/{primary}"):
+            return (0, "")  # the leftover ref: exists, not in mock.branches
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
 
     result = graph.invoke(
         {**_initial(), "title": "Add rate limiting"},
@@ -2949,9 +2961,11 @@ def test_branch_candidates_all_exist_self_heals_to_the_primary():
     # The leftover went (local), and the primary was reset to the base and
     # re-pushed (the refspec push form the test stage fetches back).
     assert leftover in mock.removed_branches
+    assert leftover not in mock.branches
     assert any(
         s["command"] == f"git branch -f {primary} main" for s in mock.shells.values()
     )
+    # primary is in mock.branches ONLY because the reset handler added it.
     assert primary in mock.branches and primary in mock.remote_branches
 
 
@@ -2984,18 +2998,6 @@ def test_branch_reset_blocked_by_lingering_worktree_fails_loudly():
     is never a silent success: the stage escalates with the worktree listing
     so the escalation shows who holds the branch."""
     services, mock, gh = mock_services()
-
-    def handler(cmd, cwd):
-        c = (cmd or "").strip()
-        if c.startswith("git branch -f"):
-            return (
-                1,
-                "fatal: cannot force update branch 'issue/add-rate-limiting' "
-                "checked out at '/wt/9'",
-            )
-        return mock.default_shell(c, cwd)
-
-    mock.shell_handler = handler
     graph = build_graph(
         checkpointer=MemorySaver(), config=_minimal_config(), services=services
     )
@@ -3003,6 +3005,10 @@ def test_branch_reset_blocked_by_lingering_worktree_fails_loudly():
     mock.branches.update(
         {primary, issue_branch_candidates("Add rate limiting", ISSUE, "stuck-1")[1]}
     )
+    # A lingering worktree holds the primary: real git (and the mock's
+    # default handler) REFUSE ``git branch -f`` on a checked-out branch —
+    # the refusal rides the DEFAULT handler path, no custom scripting.
+    mock.worktree_branches["/wt/9"] = primary
 
     result = graph.invoke(
         {**_initial(), "title": "Add rate limiting"},
@@ -3011,9 +3017,11 @@ def test_branch_reset_blocked_by_lingering_worktree_fails_loudly():
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["node"] == "plan"
-    # The error names the stuck reset and carries the worktree listing.
+    # The error names the stuck reset, the holding worktree, and carries
+    # the worktree listing.
     assert f"git branch -f {primary}" in (intr.get("error") or "")
     assert "held by another worktree" in (intr.get("error") or "")
+    assert "/wt/9" in (intr.get("error") or "")
 
 
 def test_restart_cleanup_failure_is_best_effort():

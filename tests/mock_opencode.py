@@ -166,12 +166,16 @@ class MockOpenCode:
             # lingering-worktree failure the reset path fails loudly on.
             parts = cmd.split()
             if len(parts) >= 4:
-                name = parts[2]
-                if any(br == name for br in self.worktree_branches.values()):
+                name = parts[3]  # parts[2] is the -f flag, not the branch
+                holder = next(
+                    (p for p, br in self.worktree_branches.items() if br == name),
+                    None,
+                )
+                if holder is not None:
                     return (
                         1,
                         f"fatal: cannot force update branch '{name}' "
-                        "checked out at a worktree",
+                        f"checked out at '{holder}'",
                     )
                 self.branches.add(name)  # present, at the new start
             return (0, "")
