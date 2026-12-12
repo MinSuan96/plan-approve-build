@@ -542,6 +542,21 @@ textarea:user-invalid {
   padding: 0.375em 0.75em;
 }
 
+/* Markdown tables scroll inside their own container (AGENTS.md mobile rule:
+   wide content gets overflow-x-auto inside its container, never page-level
+   overflow-x: hidden). The wrapper is injected client-side by the Markdown
+   component after sanitization; a table wider than the card scrolls here
+   instead of widening the page or painting past the card's border. */
+.markdown .markdown-table {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  margin-block: 0.75em;
+}
+
+.markdown .markdown-table > table {
+  margin-block: 0;
+}
+
 /* ==========================================================================
    Toasts (popover="manual" stack, bottom-right)
    ========================================================================== */
