@@ -15,6 +15,7 @@ import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useToast } from "@/components/toast";
+import { playAttentionChime } from "@/lib/notification-sound";
 import { storeDelete, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
 import { IconAlertTriangle, IconPause, IconPlus, IconTrash, IconX } from "@/components/icons";
@@ -192,6 +193,11 @@ export default function IssuesPage() {
             title: `${fresh.length - CAP} more issues need attention`,
           });
         }
+        // Audible alert for the same event: ONE chime per poll cycle that
+        // carried at least one new attention item (a batch chimes once,
+        // like the capped toasts above). Dismissed items and re-poll
+        // repeats stay silent, exactly like the toast diff.
+        if (fresh.length > 0) playAttentionChime();
         seenAttentionRef.current = new Set(attention.map((r) => r.thread_id));
       }
       setError(null);
