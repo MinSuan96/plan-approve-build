@@ -1,7 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  type MouseEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { STATUS_FILTER_OPTIONS, StatusBadge } from "@/components/status-badge";
 import { RelativeTime } from "@/components/relative-time";
 import { EmptyState } from "@/components/empty-state";
@@ -65,6 +72,7 @@ function attentionDescription(status: string): string {
 
 export default function IssuesPage() {
   const { toast } = useToast();
+  const router = useRouter();
   const [rows, setRows] = useState<ThreadRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   // Server-side pagination: the current page (0-based) + the total thread count
@@ -351,6 +359,24 @@ export default function IssuesPage() {
     setStatusFilter("all");
   }
 
+  // Whole-row click → thread page. The thread-id <Link> stays the accessible
+  // (keyboard/SR) path; this pointer-level handler just makes the rest of the
+  // row/card (which stacks into cards on narrow viewports) clickable too —
+  // without wrapping the row in a link, since the row contains a checkbox and
+  // a delete button (invalid inside an <a>).
+  function handleRowClick(e: MouseEvent, threadId: string) {
+    if (e.defaultPrevented) return;
+    // Don't hijack modified clicks (open in new tab/window, add to selection).
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    // Interactive targets keep their own behavior: the thread-id link
+    // navigates itself; the select checkbox and delete button must not.
+    if ((e.target as HTMLElement).closest("a, button, input, label")) return;
+    // Drag-to-select text in a row shouldn't navigate on mouseup.
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    router.push(`/issues/${threadId}`);
+  }
+
   // --- Multi-select over the filtered rows ---
   const allFilteredSelected =
     filtered.length > 0 && filtered.every((r) => selected.has(r.thread_id));
@@ -592,7 +618,10 @@ export default function IssuesPage() {
               </thead>
               <tbody>
                 {filtered.map((r) => (
-                  <tr key={r.thread_id}>
+                  <tr
+                    key={r.thread_id}
+                    onClick={(e) => handleRowClick(e, r.thread_id)}
+                  >
                     <td className="col-select">
                       <input
                         type="checkbox"
