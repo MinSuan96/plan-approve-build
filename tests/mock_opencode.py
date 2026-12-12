@@ -65,6 +65,9 @@ class MockOpenCode:
         self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
         self.respond = None  # callable(prompt_text, session_id) -> str | None
         self.fail_prompts_remaining = 0
+        # Next N SHELL runs raise (the verify/deploy hard-failure tests): the
+        # shell endpoints answer 500 like a dead OpenCode server mid-command.
+        self.fail_shells_remaining = 0
         # What `git rev-list --count <base>..HEAD` reports (the implement
         # artifact guard): default 1 (the agent committed); tests set 0 to
         # simulate a stalled agent that made no changes.
@@ -400,6 +403,12 @@ class MockOpenCode:
             # and /output keep working on the result.
             sid = m.group(1)
             command = body.get("command", "")
+            # Hard-failure scripting: the shell endpoint dies like an OpenCode
+            # server that crashed mid-command (the shell stages' stage_error
+            # tests) — the command is NOT recorded.
+            if self.fail_shells_remaining > 0:
+                self.fail_shells_remaining -= 1
+                raise RuntimeError("shell exploded (mock failure)")
             self._shid += 1
             shid = f"sh_mock_{self._shid}"
             message_id = body.get("id") or f"msg_shell_mock_{self._shid}"

@@ -9,6 +9,15 @@ to resolve them — PAB has fetched, the agent merges and resolves LOCALLY
 (tests included), and the node pushes. A resolved conflict is NOT auto-merged:
 the gate re-approves it and the merge retries.
 
+Retry contract: a retry of the DRAFTING round resumes the session with the
+short CONTINUE continuation carrying the feedback — the full PR template is
+never re-injected (the session already carries the brief; consistent with
+every other stage's resume model, and with an escalation `continue` after a
+hard failure adopting the failed run's session). The CONFLICT prompt is the
+exception by design: an internal new-task recovery prompt, sent in full on
+the pr session (its session always exists by then — conflicts only exist
+after PR creation).
+
 Agents never hold git credentials: every network git operation (clone/fetch/
 push) runs through PAB's one-shot authenticated URLs (nodes/agents.py).
 
@@ -201,12 +210,19 @@ def make_pr_node(
             review_summary=review_summary,
             test_summary=test_summary,
         )
+        # A retry RESUMES the session (it already carries the brief) — only
+        # the feedback is new. A (re)created session still gets the full prompt.
+        retry_prompt = prompts.continue_prompt(
+            "your pull-request body draft was sent back",
+            prompts.feedback_section(state.get("feedback"), "feedback to address"),
+        )
         body, _outcome, sess = run_stage_agent(
             state,
             services,
             role="dev",
             stage_id=stage_id,
             prompt=prompt,
+            retry_prompt=retry_prompt,
             model=work.model,
             directory=worktree,
             permissions=permissions_for("pr"),

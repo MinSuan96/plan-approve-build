@@ -137,6 +137,16 @@ class Stack:
         assert r.status_code == 200, r.text
         return r.json()
 
+    def mock_fail(self, *, prompts: int = 0, shells: int = 0) -> None:
+        """Arm the hard-failure scripting: the next N agent prompts (or N
+        session-shell commands) die like a crashed OpenCode server (the
+        failed prompt/command is NOT recorded) — the stage_error escalation
+        tests. ``/_mock/reset`` (the per-test fixture) zeroes both."""
+        r = self.client.post(
+            f"{MOCK_URL}/_mock/fail", json={"prompts": prompts, "shells": shells}
+        )
+        assert r.status_code == 200, r.text
+
     # -- threads / runs ----------------------------------------------------------
 
     def create_thread(self) -> str:
