@@ -13,6 +13,32 @@ of it):
   and reloading the already-paused thread page does NOT chime (the
   first-load silent seed).
 
+The testing stage extended the module with the remaining claims on the
+changed surface, each proven against the running stack:
+
+- the first-fetch silent seed PROVEN (not just reset around): threads
+  ALREADY awaiting a gate before the page loads never chime, on load nor
+  on the polls after;
+- the persisted mute preference (``pab_sound_muted``): while set, a new
+  attention item stays silent; clearing it restores the chime;
+- the batch rule: several threads newly entering attention in one poll
+  cycle chime ONCE (not once per item), and the next poll stays silent;
+- the escalation decision point is a human-input event too: an escalation
+  interrupt (a stage's hard failure) arriving on an open thread page chimes
+  exactly once — and the synthesis itself completed (two oscillator notes
+  recorded per chime);
+- a gate decision CLEARING the interrupt never chimes: approving the gate
+  through the card's own button leaves the counter untouched.
+
+NOTE (testing stage, live run against the head as committed): the issues-
+page chime is solid — every issues-page test above passes. The THREAD-page
+chime is BROKEN there: the first interrupt after a page load chimes only
+when the stages store-read's effect re-run happens to land after the first
+state fetch (a millisecond race — observed silent in 5 of 6 natural runs
+with the gate card rendering fine). The three thread-page tests below pin
+the INTENDED behavior; they stay red until the seed race is fixed (see the
+testing stage's feedback for the mechanism).
+
 The chime itself is synthesized (``dashboard/lib/notification-sound.ts``);
 headless Chromium has no audible output anyway, so the test replaces
 ``window.AudioContext`` with a recording stub (installed via
@@ -119,6 +145,15 @@ SOUND_STUB = """
 def _chimes(page) -> int:
     """Chimes played since the last reset (one ``resume()`` per chime)."""
     return page.evaluate("() => window.__soundPlays").count("resume")
+
+
+def _plays(page) -> list[str]:
+    """The FULL recorded log since the last reset. Each chime contributes
+    one ``resume()`` (the autoplay-policy unlock) plus TWO ``oscillator``
+    records — the A5 + E6 notes ``tone()`` schedules — so the oscillator
+    count also proves the synthesis path ran to completion (an exception
+    swallowed inside the chime would drop notes)."""
+    return page.evaluate("() => window.__soundPlays")
 
 
 def _reset(page) -> None:
@@ -281,9 +316,14 @@ def test_new_attention_item_chimes_once_and_stays_flat(page, _client, seed_threa
     silently — the pre-existing backlog never chimes), and the next poll
     stays SILENT for the same item."""
     page.goto(f"{DASHBOARD_URL}/issues")
-    page.wait_for_selector("text=All threads", timeout=20_000)
-    # The page's first fetch has seeded the attention set silently by now —
-    # reset the counter so only the new item below counts.
+    # Wait until the FIRST fetch is provably complete: the header reads
+    # "All threads (…)" WHILE loading and only shows the numeric count once
+    # the response landed — and the silent first-fetch seed runs in the same
+    # synchronous refresh pass that sets the rows. Resetting on the bare
+    # "All threads" text raced the seed below INTO that first fetch (the
+    # item then counted as pre-existing backlog and never chimed — the
+    # flake the testing stage's live run caught).
+    page.wait_for_selector("text=/All threads \\(\\d+\\)/", timeout=25_000)
     _reset(page)
 
     tid = seed_thread("attention-chime", status="awaiting_gate")
@@ -343,3 +383,155 @@ def test_thread_page_chimes_once_when_gate_arrives(page, _client, seed_thread):
     page.wait_for_selector("[data-interrupt-id]", timeout=20_000)
     page.wait_for_timeout(3_000)
     assert _chimes(page) == 1, "reloading an already-paused thread page chimed again"
+
+
+def test_existing_backlog_seeds_silently(page, _client, seed_thread):
+    """The first-fetch silent seed PROVEN (not just reset around): threads
+    ALREADY awaiting a gate before the page loads never chime — neither on
+    the load itself nor on the polls after. A backlog must not announce
+    itself on page open."""
+    seed_thread("backlog one", status="awaiting_gate")
+    seed_thread("backlog two", status="awaiting_gate")
+    # Reset BEFORE the navigation: sessionStorage survives the reload, so
+    # any chime the first fetch (or a later poll) would play lands in the
+    # count.
+    _reset(page)
+    page.goto(f"{DASHBOARD_URL}/issues")
+    page.wait_for_selector("text=Attention sound backlog one", timeout=25_000)
+    page.wait_for_selector("text=Attention sound backlog two", timeout=25_000)
+    # Two full poll cycles (10s each): the seen-set diff must stay empty.
+    page.wait_for_timeout(22_000)
+    assert _chimes(page) == 0, (
+        "the pre-existing attention backlog chimed on load or poll"
+    )
+
+
+def test_muted_preference_silences_chime_until_cleared(page, _client, seed_thread):
+    """The persisted mute preference (``pab_sound_muted``): while set, a
+    newly-entering attention item stays SILENT; clearing the preference
+    restores the chime for the next new item (the flag is read per play —
+    ``isSoundMuted`` inside ``playAttentionChime``)."""
+    page.goto(f"{DASHBOARD_URL}/issues")
+    page.wait_for_selector("text=/All threads \\(\\d+\\)/", timeout=25_000)
+    _reset(page)
+    try:
+        page.evaluate("() => localStorage.setItem('pab_sound_muted', '1')")
+        seed_thread("silenced probe", status="awaiting_gate")
+        page.wait_for_selector("text=Attention sound silenced probe", timeout=25_000)
+        # Grace for the diff pass that announced it: silence, per the flag.
+        page.wait_for_timeout(1_500)
+        assert _chimes(page) == 0, (
+            "the muted preference did not silence the new attention chime"
+        )
+
+        page.evaluate("() => localStorage.removeItem('pab_sound_muted')")
+        seed_thread("unmuted probe", status="awaiting_gate")
+        assert _wait_for_chime(page) == 1, (
+            "clearing the mute did not restore the chime for the next item"
+        )
+    finally:
+        page.evaluate("() => localStorage.removeItem('pab_sound_muted')")
+
+
+def test_batch_of_new_attention_items_chimes_once(page, _client, seed_thread):
+    """The batch rule: several threads NEWLY entering attention in one poll
+    cycle chime ONCE — not once per item (matching the capped toasts) — and
+    the poll after the batch stays silent for all of them."""
+    page.goto(f"{DASHBOARD_URL}/issues")
+    page.wait_for_selector("text=/All threads \\(\\d+\\)/", timeout=25_000)
+    _reset(page)
+    # Both threads commit before ANY diff runs: the numeric header proves
+    # the first fetch (and its silent seed) is done, the seeds take well
+    # under a poll interval, and the focus event below forces the next
+    # refresh immediately — the 10s interval poll cannot split the batch.
+    seed_thread("batch alpha", status="awaiting_gate")
+    seed_thread("batch beta", status="awaiting_gate")
+    page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+    page.wait_for_selector("text=Attention sound batch alpha", timeout=25_000)
+    page.wait_for_selector("text=Attention sound batch beta", timeout=25_000)
+    assert _wait_for_chime(page) == 1, (
+        "a batch of new attention items did not chime exactly once"
+    )
+    # One more poll cycle: both items sit in the seen-set — silence.
+    page.wait_for_timeout(11_500)
+    assert _chimes(page) == 1, "the batch chime repeated on a later poll"
+
+
+def _start_run_and_wait_interrupt(
+    client: httpx.Client, tid: str, kind: str
+) -> dict:
+    """Start the queued thread's run the way the dispatcher does and wait
+    until it pauses at the given interrupt kind (gate id or "escalation")."""
+    r = client.post(
+        f"{STACK}/threads/{tid}/runs",
+        json={"assistant_id": "pipeline", "input": {"status": "planning"}},
+        timeout=120,
+    )
+    assert r.status_code < 300, r.text
+    deadline = time.time() + 90
+    state: dict = {}
+    while time.time() < deadline:
+        state = client.get(f"{STACK}/threads/{tid}/state").json()
+        interrupts = state.get("interrupts") or []
+        if interrupts and interrupts[0].get("value", {}).get("kind") == kind:
+            return state
+        time.sleep(1)
+    raise AssertionError(f"the run never paused at {kind}: {state}")
+
+
+def test_thread_page_chimes_when_escalation_arrives(page, _client, seed_thread):
+    """The escalation decision point is a human-input event too: with the
+    thread page open, an ESCALATION interrupt (here: the plan stage's agent
+    prompt hard-fails -> stage_error) chimes EXACTLY ONCE on arrival — the
+    same path a gate pause takes. The play log also pins the synthesis:
+    every chime records TWO oscillators (the A5 + E6 notes), so a swallowed
+    error inside the chime cannot pass unnoticed."""
+    tid = seed_thread("escalation chime", status="queued")
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=In queue", timeout=20_000)
+    _reset(page)
+
+    # Arm the hard failure: the next agent prompt (the plan stage's) dies.
+    r = _client.post(f"{MOCK}/_mock/fail", json={"prompts": 1, "shells": 0})
+    assert r.status_code == 200, r.text
+    try:
+        _start_run_and_wait_interrupt(_client, tid, "escalation")
+        # The page's poller (2s) delivers the escalation -> one chime.
+        assert _wait_for_chime(page, timeout=20.0) == 1, (
+            "the arriving escalation interrupt did not chime exactly once"
+        )
+        plays = _plays(page)
+        assert plays.count("oscillator") == 2 * plays.count("resume"), (
+            f"the chime synthesis did not complete: {plays}"
+        )
+    finally:
+        # Disarm the scripted failure for whatever runs next.
+        _client.post(f"{MOCK}/_mock/fail", json={"prompts": 0, "shells": 0})
+
+
+def test_gate_decision_clearing_interrupt_stays_silent(page, _client, seed_thread):
+    """A decision CLEARING the interrupt never chimes: after the gate pause
+    chimed once, approving it through the card's own button (the real user
+    flow — the page's poller then delivers the cleared state) must leave
+    the counter untouched."""
+    tid = seed_thread("decision chime", status="queued")
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=In queue", timeout=20_000)
+    _reset(page)
+
+    _start_run_and_wait_interrupt(_client, tid, "gate1")
+    assert _wait_for_chime(page, timeout=20.0) == 1, (
+        "the arriving gate interrupt did not chime exactly once"
+    )
+
+    # Approve via the gate card's own button: the run completes and the
+    # interrupt clears (config is plan -> gate1, so approval ends it).
+    page.wait_for_selector("[data-interrupt-id]", timeout=20_000)
+    page.click("[data-interrupt-id] button:text-is('Approve')")
+    page.wait_for_selector("[data-interrupt-id]", state="detached", timeout=60_000)
+    # Give the poller a couple of ticks on the cleared state: the effect
+    # re-runs with no interrupt — the guard must keep it silent.
+    page.wait_for_timeout(5_000)
+    assert _chimes(page) == 1, (
+        "clearing the interrupt by decision chimed again"
+    )
