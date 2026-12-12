@@ -641,3 +641,51 @@ def test_status_filter_hides_waiting_with_hint(page, seeded):
     page.wait_for_timeout(300)
     assert page.locator(_waiting_row(seeded["alpha"])).count() == 1
     assert page.locator(_waiting_row(seeded["beta"])).count() == 1
+
+
+# --------------------------------------------------------------------------
+# Testing-stage addition (issue/field-rename): the issues page's stacked card
+# moved to its own col-pipeline hook so it says "Pipeline:" like ITS desktop
+# header. The queue page's desktop headers literally read "Config", so its
+# stacked card must KEEP the shared col-config rule's "Config:" label — this
+# live test pins that scoping boundary in the rendered DOM (the unit suite's
+# source-level pin in tests/test_dashboard_issue_pipeline_label.py cannot see
+# the computed ::before content).
+# --------------------------------------------------------------------------
+
+
+def test_mobile_stacked_card_config_label_stays_config(page, seeded):
+    """Desktop/mobile pairing on the QUEUE page: the waiting table's header
+    column reads "Config", so the 360 px stacked card's injected label must
+    stay "Config:" — never the issues page's "Pipeline:" (the shared
+    col-config rule must not be widened)."""
+    tid = seeded["alpha"]
+    _goto_queue(page)
+    # Desktop half of the pairing: the waiting table's header column reads
+    # Config (thead is hidden once the rows stack, so check it first).
+    headers = page.eval_on_selector_all(
+        'section[aria-labelledby="waiting-heading"] thead th',
+        "els => els.map(el => el.innerText.trim())",
+    )
+    assert "Config" in headers, f"waiting table lacks a Config header: {headers}"
+    page.set_viewport_size({"width": 360, "height": 844})
+    try:
+        _goto_queue(page)
+        row_sel = _waiting_row(tid)
+        display = page.eval_on_selector(row_sel, "el => getComputedStyle(el).display")
+        assert display in ("block", "grid", "flex"), (
+            f"row is not stacked into a card at 360px (display={display})"
+        )
+        before = page.eval_on_selector(
+            f"{row_sel} td.col-config",
+            "el => getComputedStyle(el, '::before').content",
+        )
+        assert "Config" in before, (
+            f"queue stacked card lacks the Config label (content={before!r})"
+        )
+        assert "Pipeline" not in before, (
+            "queue stacked card shows the issues page's Pipeline label — the "
+            f"shared col-config rule was widened (content={before!r})"
+        )
+    finally:
+        page.set_viewport_size({"width": 1280, "height": 800})
