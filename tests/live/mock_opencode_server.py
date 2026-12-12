@@ -30,7 +30,14 @@ the OpenCode API) drive the tests:
   "exit": int, "output": str}``: it fires when the command CONTAINS
   ``command_contains``; first match wins; no match falls through to
   ``MockOpenCode.default_shell`` (the git plumbing keeps its real
-  answers). An empty rules list clears the scripting.
+  answers). An empty rules list clears the scripting. Two OPTIONAL
+  firing-window fields make one-off failures scriptable (the pipeline's
+  transient-retry / resume-marker tests need a command that fails a
+  bounded number of times, then succeeds): ``times`` (int) — the rule
+  fires for the FIRST N matching commands only; ``ordinal`` (int, 1-based)
+  — the rule fires for the Nth matching command only. Both count every
+  match (even ones the other window skips); rules without either field
+  fire on every match, exactly as before.
 - ``POST /_mock/seed``   — ``{"branches": [...], "remote_branches": [...]}``
   seeds refs the pipeline did not cut (leftover branch families from earlier
   runs — the collision self-heal / restart sweep tests stage them here).
@@ -82,14 +89,26 @@ def build_shell_handler(mock: MockOpenCode, rules: list[dict]):
 
     The mock's own dispatch falls through to ``default_shell`` when the
     handler answers ``None`` — so unmatched commands (the git plumbing) keep
-    their real answers."""
+    their real answers. Optional per-rule firing windows: ``times`` (first N
+    matches fire) and ``ordinal`` (only the Nth match fires) — both count
+    EVERY match, so a rule that falls through still consumes its window."""
+
+    counts: dict[int, int] = {}
 
     def handler(command, cwd):
         c = (command or "").strip()
-        for rule in rules:
+        for index, rule in enumerate(rules):
             needle = rule.get("command_contains") or ""
-            if needle and needle in c:
-                return (rule.get("exit", 0), rule.get("output", ""))
+            if not needle or needle not in c:
+                continue
+            counts[index] = counts.get(index, 0) + 1
+            times = rule.get("times")
+            if times is not None and counts[index] > times:
+                continue  # the bounded schedule is burned — fall through
+            ordinal = rule.get("ordinal")
+            if ordinal is not None and counts[index] != ordinal:
+                continue
+            return (rule.get("exit", 0), rule.get("output", ""))
         return None
 
     return handler
