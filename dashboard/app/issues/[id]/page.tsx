@@ -12,6 +12,7 @@ import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
+import { compareQueueOrder } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
@@ -255,8 +256,9 @@ export default function ThreadDetailPage() {
     };
   }, [refresh]);
 
-  // Queue position while the issue waits: fetch the queue, sort by
-  // enqueued_at (FIFO — the moment Start was pressed, tie-break thread id)
+  // Queue position while the issue waits: fetch the queue, sort with the
+  // SHARED comparator (lib/queue.ts — the queue worker's dispatch order, so
+  // the banner's "position N of M" always matches the /queue page's ranks)
   // and find this thread's spot. Skipped while the state is stale (a thread
   // switch) or the issue isn't queued.
   useEffect(() => {
@@ -270,15 +272,18 @@ export default function ThreadDetailPage() {
       try {
         const items = await storeSearch(QUEUE_NS, 500);
         if (cancelled) return;
-        const ordered = [...items].sort((a, b) => {
-          const av = String(
-            (a.value as { enqueued_at?: string } | null)?.enqueued_at ?? "",
-          );
-          const bv = String(
-            (b.value as { enqueued_at?: string } | null)?.enqueued_at ?? "",
-          );
-          return av.localeCompare(bv) || a.key.localeCompare(b.key);
-        });
+        const ordered = [...items].sort((a, b) =>
+          compareQueueOrder(
+            String(
+              (a.value as { enqueued_at?: string } | null)?.enqueued_at ?? "",
+            ),
+            a.key,
+            String(
+              (b.value as { enqueued_at?: string } | null)?.enqueued_at ?? "",
+            ),
+            b.key,
+          ),
+        );
         const idx = ordered.findIndex((i) => i.key === threadId);
         setQueuePosition(idx >= 0 ? { position: idx + 1, total: ordered.length } : null);
       } catch {

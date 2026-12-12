@@ -71,6 +71,9 @@ class FakeAegra:
     def set_concurrency(self, value) -> None:
         self.store[(META_NS, "queue_concurrency")] = {"concurrency": value}
 
+    def set_paused(self, value) -> None:
+        self.store[(META_NS, "queue_paused")] = {"paused": value}
+
     def queue_keys(self) -> list[str]:
         return sorted(k for (ns, k) in self.store if ns == QUEUE_NS)
 
@@ -463,3 +466,87 @@ def test_worker_writes_only_queue_items_and_demotions():
             assert tuple(body["namespace"]) == QUEUE_NS, body
         else:
             raise AssertionError(f"unexpected mutation: {method} {path}")
+
+
+# --------------------------------------------------------------------------
+# 12. the pause flag ("Stop all queue" / "Start queue")
+# --------------------------------------------------------------------------
+
+
+def test_pause_blocks_a_tick_entirely():
+    # While paused NOTHING happens: no run, items untouched — not even
+    # prunes (the tick returns before touching the queue at all).
+    fake = FakeAegra()
+    fake.set_paused(True)
+    fake.add_thread("a", pipeline_status="queued")
+    fake.enqueue("a", "2026-01-01T00:00:01Z")
+    fake.enqueue("ghost", "2026-01-01T00:00:02Z")  # would be pruned if not paused
+    tick(fake)
+    assert fake.runs == []
+    assert fake.queue_keys() == ["a", "ghost"]
+    assert fake.mutations == []
+
+
+def test_malformed_pause_value_behaves_as_not_paused():
+    # Only a literal {"paused": true} pauses; everything else is the default.
+    for bad in (False, "yes", 1, None, ["paused"], {}):
+        fake = FakeAegra()
+        fake.set_paused(bad)
+        fake.add_thread("a", pipeline_status="queued")
+        fake.enqueue("a", "2026-01-01T00:00:01Z")
+        tick(fake)
+        assert started_ids(fake) == ["a"], f"pause value {bad!r} must not pause"
+
+    # A non-dict store value is malformed too.
+    fake = FakeAegra()
+    fake.store[(META_NS, "queue_paused")] = "paused"
+    fake.add_thread("a", pipeline_status="queued")
+    fake.enqueue("a", "2026-01-01T00:00:01Z")
+    tick(fake)
+    assert started_ids(fake) == ["a"]
+
+
+def test_clearing_the_pause_flag_resumes_dispatch():
+    fake = FakeAegra()
+    fake.add_thread("a", pipeline_status="queued")
+    fake.add_thread("b", pipeline_status="queued")
+    fake.enqueue("a", "2026-01-01T00:00:01Z")
+    fake.enqueue("b", "2026-01-01T00:00:02Z")
+
+    fake.set_paused(True)
+    tick(fake)
+    assert fake.runs == []
+    assert fake.queue_keys() == ["a", "b"]
+
+    # {"paused": false} resumes (the item may also be deleted entirely —
+    # a missing key means not paused, covered by every other test here).
+    fake.set_paused(False)
+    tick(fake)
+    assert started_ids(fake) == ["a"]
+    assert fake.queue_keys() == ["b"]
+
+
+def test_pause_mid_queue_drains_in_fifo_order_on_resume():
+    # The pause only holds dispatches — the ordering contract is untouched:
+    # on resume the queue still drains oldest-first.
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    fake.add_thread("a", pipeline_status="queued")
+    fake.add_thread("b", pipeline_status="queued")
+    fake.add_thread("c", pipeline_status="queued")
+    fake.enqueue("a", "2026-01-01T00:00:01Z")
+    fake.enqueue("b", "2026-01-01T00:00:02Z")
+    fake.enqueue("c", "2026-01-01T00:00:03Z")
+
+    tick(fake)  # not paused yet: a starts (the only slot)
+    assert started_ids(fake) == ["a"]
+
+    fake.set_paused(True)
+    tick(fake)
+    assert started_ids(fake) == ["a"]  # b waits despite the free slot
+    assert fake.queue_keys() == ["b", "c"]
+
+    fake.set_paused(False)
+    tick(fake)
+    assert started_ids(fake) == ["a", "b"]
+    assert fake.queue_keys() == ["c"]

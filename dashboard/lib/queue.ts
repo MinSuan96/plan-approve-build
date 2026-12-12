@@ -1,0 +1,84 @@
+// Shared queue types + the client mirror of the queue worker's dispatch
+// order (src/plan_approve_build/queue_worker.py). The worker sorts queue
+// items by enqueued_at (the moment Start was pressed), tie-break thread id;
+// the /queue page's displayed ranks and the thread page's "position N of
+// M" banner BOTH come from here — the one place the order is defined, so
+// the page's "#1" always matches what the dispatcher starts next.
+//
+// Plain module (no "use client"): imported by the /api/queue route handler
+// AND by client components.
+
+/** The pipeline statuses that HOLD a concurrency slot — a mirror of
+ * ACTIVE_STATUSES in queue_worker.py (an issue in progress, gate pauses and
+ * escalations included; done/cancelled free theirs, error threads never
+ * held one). */
+export const ACTIVE_STATUSES = new Set([
+  "planning",
+  "running",
+  "awaiting_gate",
+  "escalated",
+]);
+
+/** One row of the /api/queue batch response: a queue item
+ * (pipeline/queue/<thread_id>) joined with its thread's display fields. */
+export interface QueueRow {
+  thread_id: string;
+  /** Displayed rank — the 1-based index in dispatch order (computed, never
+   * stored). */
+  position: number;
+  enqueued_at: string;
+  /** Poison-pill counter while a dispatch is failing (attempts >= 1). */
+  attempts?: number;
+  last_error?: string;
+  /** Title, else the issue's first line (resolved server-side). */
+  title?: string;
+  repo?: string;
+  status?: string;
+  /** Pinned pipeline config name (null/undefined = unresolvable). */
+  config?: string | null;
+  /** The thread 404s (deleted while queued) — the worker prunes the item on
+   * its next tick; the row offers a plain remove. */
+  missing?: boolean;
+}
+
+/** An issue currently holding (or having just lost) a concurrency slot —
+ * read-only context on the queue page. */
+export interface ActiveRow {
+  thread_id: string;
+  title?: string;
+  repo?: string;
+  status?: string;
+  config?: string | null;
+  updated_at?: string;
+}
+
+/** The /api/queue batch response. */
+export interface QueueSnapshot {
+  /** Waiting items, in dispatch order (ranks 1..N). */
+  items: QueueRow[];
+  /** Slot-holding issues (statuses ACTIVE_STATUSES, plus dead "error" runs
+   * for visibility — those hold no slot). */
+  active: ActiveRow[];
+  concurrency: number;
+  paused: boolean;
+  /** Filter options derived from the data actually present. */
+  repos: string[];
+  configs: string[];
+}
+
+/** The worker's comparator, verbatim: FIFO by enqueued_at (the moment Start
+ * was pressed), tie-break thread id. */
+export function compareQueueOrder(
+  aEnqueuedAt: string,
+  aId: string,
+  bEnqueuedAt: string,
+  bId: string,
+): number {
+  return aEnqueuedAt.localeCompare(bEnqueuedAt) || aId.localeCompare(bId);
+}
+
+/** Display label: title, else the issue's first line, else an em dash
+ * (mirrors the issues page). */
+export function queueLabel(title?: string): string {
+  return title?.trim() || "untitled issue";
+}

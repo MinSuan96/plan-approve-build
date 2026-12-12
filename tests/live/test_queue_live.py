@@ -17,10 +17,14 @@ factory, real run execution — with the dashboard's exact call shapes:
   issues included;
 - the concurrency setting re-read through the REAL store GET
   (``pipeline/meta`` -> ``queue_concurrency``);
+- the pause flag re-read through the REAL store (``pipeline/meta`` ->
+  ``queue_paused``): while paused a tick dispatches nothing and items stay
+  put; clearing it resumes with the FIFO order untouched;
 - stale-item prunes: a queued thread that 404s, and the "Start now" race
   (started by hand, item left behind) — pruned, never double-started;
 - the worker's POLL LOOP as a subprocess — the compose service's invocation
-  shape (``python -m plan_approve_build.queue_worker`` + env vars).
+  shape (``python -m plan_approve_build.queue_worker`` + env vars) — under
+  the pause flag: paused ticks dispatch nothing, resuming starts the oldest;
 
 The mock OpenCode server is the only fake (same pattern as the rest of
 ``tests/live``). No worker process is needed for the tick tests — they
@@ -70,7 +74,8 @@ GATE1 = {"id": "gate1", "kind": "gate"}
 
 def _drain(client: httpx.Client) -> None:
     """Clean slate: delete every pipeline thread, every queue item, and the
-    concurrency setting — slot counting starts from zero held slots."""
+    concurrency + pause settings — slot counting starts from zero held slots
+    and dispatching from the default (not paused)."""
     r = client.post(
         f"{STACK}/threads/search",
         json={"metadata": {"graph": "pipeline"}, "limit": 1000},
@@ -102,6 +107,11 @@ def _drain(client: httpx.Client) -> None:
         "DELETE",
         f"{STACK}/store/items",
         json={"namespace": META_NS, "key": "queue_concurrency"},
+    )
+    client.request(
+        "DELETE",
+        f"{STACK}/store/items",
+        json={"namespace": META_NS, "key": "queue_paused"},
     )
 
 
@@ -321,6 +331,44 @@ def test_concurrency_setting_allows_two(stack):
 
 
 # --------------------------------------------------------------------------
+# 3b. The pause flag ("Stop all queue" / "Start queue") is re-read from the
+#     REAL store — the dashboard's write shape
+# --------------------------------------------------------------------------
+
+
+def test_pause_flag_blocks_dispatch_and_resume_starts_oldest(stack):
+    _drain(stack.client)
+    a = _seed_draft(stack, "pause-a")
+    b = _seed_draft(stack, "pause-b")
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _enqueue(stack.client, b, "2026-01-01T00:00:02Z")
+    try:
+        # The queue page's write shape: pipeline/meta -> queue_paused.
+        stack.store_put(META_NS, "queue_paused", {"paused": True})
+
+        # Paused: a tick dispatches NOTHING — both items stay put.
+        _tick()
+        assert _runs(stack.client, a) == []
+        assert _runs(stack.client, b) == []
+        assert {a, b} <= set(_queue_items(stack.client))
+
+        # Cleared ({"paused": false}): dispatch resumes and the ORDERING
+        # contract is untouched — the OLDEST waiting issue starts first.
+        stack.store_put(META_NS, "queue_paused", {"paused": False})
+        _tick()
+        _wait_run(stack.client, a)
+        assert a not in _queue_items(stack.client)
+        assert _runs(stack.client, b) == []
+        assert b in _queue_items(stack.client)
+    finally:
+        stack.client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": META_NS, "key": "queue_paused"},
+        )
+
+
+# --------------------------------------------------------------------------
 # 4. Stale items are pruned, never started (404 thread + Start-now race)
 # --------------------------------------------------------------------------
 
@@ -414,3 +462,62 @@ def test_poll_loop_subprocess_dispatches(stack):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def test_poll_loop_respects_pause_flag(stack):
+    """The compose service's loop under the pause flag ("Stop all queue"):
+    with ``queue_paused`` set BEFORE the worker starts, every tick it makes
+    dispatches NOTHING (items stay put, no prunes); clearing the flag lets
+    the running loop pick the queue back up — oldest first, ordering
+    untouched."""
+    _drain(stack.client)
+    a = _seed_draft(stack, "poll-pause-a")
+    b = _seed_draft(stack, "poll-pause-b")
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _enqueue(stack.client, b, "2026-01-01T00:00:02Z")
+    # Pause BEFORE the worker starts: every tick it makes sees the flag.
+    stack.store_put(META_NS, "queue_paused", {"paused": True})
+
+    env = {
+        **os.environ,
+        "AEGRA_URL": STACK,
+        "QUEUE_POLL_INTERVAL": "1",
+        "QUEUE_USER_ID": "anonymous",
+        "PYTHONPATH": REPO_SRC,
+    }
+    log_path = Path(tempfile.gettempdir()) / "pab-queue-worker-pause-live.log"
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "plan_approve_build.queue_worker"],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            # Several ticks pass with the flag set — nothing may dispatch.
+            time.sleep(7)
+            assert _runs(stack.client, a) == [], "paused worker dispatched anyway"
+            assert _runs(stack.client, b) == []
+            assert {a, b} <= set(_queue_items(stack.client)), (
+                "paused worker must not touch the items"
+            )
+
+            # Resume: the SAME running loop starts the OLDEST waiting issue
+            # (b keeps waiting — one slot) — the ordering contract intact.
+            stack.store_put(META_NS, "queue_paused", {"paused": False})
+            _wait_run(stack.client, a)
+            assert a not in _queue_items(stack.client)
+            assert _runs(stack.client, b) == []
+            assert b in _queue_items(stack.client)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            stack.client.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": META_NS, "key": "queue_paused"},
+            )
