@@ -810,7 +810,11 @@ export default function QueuePage() {
             </div>
           )}
 
-        {filteredItems.length > 0 && (
+        {/* The waiting table honors the status filter like the hint block
+            above: the queue is inherently "queued", so a non-queued status
+            choice hides the rows (the hint explains) — `matchesFilters`
+            intentionally ignores status, so the guard lives here. */}
+        {filteredItems.length > 0 && !statusHidesQueue && (
           <div
             className="table-wrap"
             tabIndex={0}
