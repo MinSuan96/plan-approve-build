@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { configNameOf, defaultConfigName } from "@/lib/pins";
 
 // Batched issues list: ONE request from the browser replaces the old N+1
 // pattern (1 thread search + a /state call per thread). The server does the
@@ -19,6 +20,11 @@ const ID_SEARCH_LIMIT = 1000;
 // Cap on how many OFF-PAGE threads get their state fetched for the global
 // "needs attention" list (bounds the fan-out on a large paused-gate backlog).
 const EXTRA_ATTENTION_CAP = 50;
+// Config pins + meta settings (same caps as /api/queue): the "pipeline type"
+// column and its filter options. A failed read here degrades to no names
+// (rows show "—", filter options empty) — thread data is the primary payload.
+const PINS_LIMIT = 500;
+const META_LIMIT = 100;
 // Attention rows are cached per thread for a short TTL. The candidates
 // (threads paused at a gate or abandoned mid-run) change rarely, and
 // re-fetching their states on every 10s poll was the main repeated cost —
@@ -41,6 +47,9 @@ interface IssueRow {
   created_at: string;
   values?: { status?: string; round?: number; issue?: string; title?: string };
   interrupted?: boolean;
+  /** Pinned pipeline config name (null/undefined = unresolvable). Resolved
+   * per request, never stored in the attention cache. */
+  config?: string | null;
 }
 
 /** One thread's compact row: its state's display fields + whether it's paused
@@ -85,6 +94,37 @@ async function fetchRowsChunked(refs: ThreadRef[]): Promise<IssueRow[]> {
   return rows;
 }
 
+/** Store search helper: namespace_prefix -> items (throws on failure — the
+ * caller decides whether that fails the request or degrades gracefully). */
+async function storeSearch(
+  namespace: string[],
+  limit: number,
+): Promise<{ key: string; value: unknown; namespace: string[] }[]> {
+  const res = await fetch(`${AEGRA_URL}/store/items/search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ namespace_prefix: namespace, limit }),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`store search failed: ${res.status}`);
+  const data = (await res.json()) as {
+    items?: { key: string; value: unknown; namespace: string[] }[];
+  };
+  return data.items ?? [];
+}
+
+/** Thread search helper: every pipeline thread (ids + created_at only). */
+async function threadSearch(): Promise<ThreadRef[]> {
+  const res = await fetch(`${AEGRA_URL}/threads/search`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ metadata: { graph: "pipeline" }, limit: ID_SEARCH_LIMIT }),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`search failed: ${res.status}`);
+  return (await res.json()) as ThreadRef[];
+}
+
 /** Resolve attention candidates: fresh cache hits are free, misses are
  * fetched (chunked) and stored. Result order follows `refs`. */
 async function resolveExtras(refs: ThreadRef[]): Promise<IssueRow[]> {
@@ -114,15 +154,17 @@ export async function GET(req: NextRequest) {
   );
 
   try {
-    // 1. Every pipeline thread (ids + created_at), newest first.
-    const searchRes = await fetch(`${AEGRA_URL}/threads/search`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ metadata: { graph: "pipeline" }, limit: ID_SEARCH_LIMIT }),
-      cache: "no-store",
-    });
-    if (!searchRes.ok) throw new Error(`search failed: ${searchRes.status}`);
-    const threads = (await searchRes.json()) as ThreadRef[];
+    // 1. Every pipeline thread (ids + created_at), newest first — plus the
+    //    config pins and meta settings, read IN PARALLEL (the same store
+    //    reads /api/queue does). Tolerance: a pins/meta failure degrades to
+    //    no config names (rows show "—", filter options empty) instead of
+    //    failing the list — thread data is the primary payload here.
+    const [threads, pins, metaItems] = await Promise.all([
+      threadSearch(),
+      storeSearch(["pipeline", "pins"], PINS_LIMIT).catch(() => []),
+      storeSearch(["pipeline", "meta"], META_LIMIT).catch(() => []),
+    ]);
+    const defaultName = defaultConfigName(metaItems);
     threads.sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
     const total = threads.length;
     const page = threads.slice(offset, offset + limit);
@@ -148,13 +190,35 @@ export async function GET(req: NextRequest) {
       fetchRowsChunked(page),
       resolveExtras(extra),
     ]);
+    // Resolve pipeline config names AFTER the attention cache read: the cache
+    // holds values-only rows, so a cached entry can never carry a stale pin /
+    // default name (the TTL only affects title/status — accepted).
+    const withConfig = (r: IssueRow): IssueRow => ({
+      ...r,
+      config: configNameOf(r.thread_id, pins, defaultName),
+    });
+    const pageRows = rows.map(withConfig);
     const attention = [
-      ...rows.filter(needsAttention),
-      ...extraRows.filter(needsAttention),
+      ...pageRows.filter(needsAttention),
+      ...extraRows.map(withConfig).filter(needsAttention),
     ];
 
+    // Filter options derived from the data actually present (same pattern as
+    // /api/queue — no phantom options for deleted configs).
+    const configs = new Set<string>();
+    for (const r of [...pageRows, ...attention]) {
+      if (r.config) configs.add(r.config);
+    }
+
     return NextResponse.json(
-      { rows, total, offset, limit, attention },
+      {
+        rows: pageRows,
+        total,
+        offset,
+        limit,
+        attention,
+        configs: [...configs].sort(),
+      },
       { headers: { "cache-control": "no-store" } },
     );
   } catch (err) {

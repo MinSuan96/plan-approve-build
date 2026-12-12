@@ -24,6 +24,8 @@ interface ThreadRow {
   created_at: string;
   values?: { status?: string; round?: number; issue?: string; title?: string };
   interrupted?: boolean;
+  /** Pinned pipeline config name (null/undefined = unresolvable). */
+  config?: string | null;
 }
 
 /** Title if set, else the description's first line, else an em dash. */
@@ -103,10 +105,14 @@ export default function IssuesPage() {
   // never re-toast).
   const seenAttentionRef = useRef<Set<string> | null>(null);
   const dismissedRef = useRef<DismissMap>({});
-  // List filters: free-text title search + status. Live client-side (the
-  // rows are already loaded) — no form submission involved.
+  // List filters: free-text title search + status + pipeline config. Live
+  // client-side (the rows are already loaded) — no form submission involved.
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [configFilter, setConfigFilter] = useState("all");
+  // Pipeline filter options — derived server-side from the rows' resolved
+  // config names (no phantom options for deleted configs).
+  const [configOptions, setConfigOptions] = useState<string[]>([]);
   // Multi-select: thread ids checked in the table (survives filter changes);
   // bulkDeleteOpen drives the confirm dialog for deleting them together.
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -145,12 +151,14 @@ export default function IssuesPage() {
         rows: ThreadRow[];
         total: number;
         attention?: ThreadRow[];
+        configs?: string[];
       };
       // Superseded by a newer request (page changed mid-flight) — drop it.
       if (seq !== reqSeq.current) return;
       setRows(data.rows);
       setRowsPage(page);
       setTotal(data.total);
+      setConfigOptions(data.configs ?? []);
       const attention = data.attention ?? [];
       setAttentionRows(attention);
       // "New needs-attention" toasts: diff the attention set against the
@@ -345,9 +353,11 @@ export default function IssuesPage() {
     (r) => dismissed[r.thread_id] === undefined,
   );
 
-  const filterActive = search.trim() !== "" || statusFilter !== "all";
+  const filterActive =
+    search.trim() !== "" || statusFilter !== "all" || configFilter !== "all";
   const filtered = (rows ?? []).filter((r) => {
     if (statusFilter !== "all" && rowStatus(r) !== statusFilter) return false;
+    if (configFilter !== "all" && (r.config ?? "") !== configFilter) return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
     // Matches the displayed label: title, else the issue's first line.
@@ -357,6 +367,7 @@ export default function IssuesPage() {
   function clearFilters() {
     setSearch("");
     setStatusFilter("all");
+    setConfigFilter("all");
   }
 
   // Whole-row click → thread page. The thread-id <Link> stays the accessible
@@ -466,7 +477,14 @@ export default function IssuesPage() {
                   <span className="truncate font-mono text-xs text-muted-foreground">
                     {r.thread_id}
                   </span>
-                  <StatusBadge status={rowStatus(r)} />
+                  <span className="flex shrink-0 items-center gap-2">
+                    {r.config && (
+                      <span className="font-mono text-xs text-muted-foreground">
+                        {r.config}
+                      </span>
+                    )}
+                    <StatusBadge status={rowStatus(r)} />
+                  </span>
                 </div>
                 {r.values?.issue && (
                   <p className="mt-1 truncate text-sm">
@@ -542,6 +560,36 @@ export default function IssuesPage() {
               ))}
             </select>
           </div>
+          <div className="flex flex-col gap-1">
+            <label
+              htmlFor="issue-config-filter"
+              className="text-xs font-medium text-muted-foreground"
+            >
+              Pipeline
+            </label>
+            <select
+              id="issue-config-filter"
+              value={configFilter}
+              onChange={(e) => setConfigFilter(e.target.value)}
+              className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+            >
+              <option value="all">All pipelines</option>
+              {configOptions.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+          {filterActive && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+            >
+              Clear filters
+            </button>
+          )}
         </search>
 
         {rows === null && !error && (
@@ -610,6 +658,7 @@ export default function IssuesPage() {
                   <th scope="col">Thread</th>
                   <th scope="col">Issue</th>
                   <th scope="col">Status</th>
+                  <th scope="col">Pipeline</th>
                   <th scope="col">Created</th>
                   <th scope="col">
                     <span className="visually-hidden">Actions</span>
@@ -644,6 +693,13 @@ export default function IssuesPage() {
                     </td>
                     <td className="col-status">
                       <StatusBadge status={rowStatus(r)} />
+                    </td>
+                    <td className="col-config">
+                      {r.config ? (
+                        <span className="font-mono text-xs">{r.config}</span>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </td>
                     <td className="col-created text-xs text-muted-foreground">
                       <RelativeTime iso={r.created_at} />
