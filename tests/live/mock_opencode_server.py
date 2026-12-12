@@ -24,6 +24,9 @@ the OpenCode API) drive the tests:
   AND the prompt being answered is the ``ordinal``-th (1-based) in that
   session. First match wins; no match falls through to
   ``MockOpenCode.default_respond``.
+- ``POST /_mock/seed``   — ``{"branches": [...], "remote_branches": [...]}``
+  seeds refs the pipeline did not cut (leftover branch families from earlier
+  runs — the collision self-heal / restart sweep tests stage them here).
 - ``POST /_mock/reset``  — clear all recorded state + rules (the
   per-test fixture calls it so tests never see each other's sessions).
 
@@ -149,6 +152,17 @@ class MockServerApp:
             return
         if path == "/_mock/state" and method == "GET":
             await self._send_json(send, 200, self._state())
+            return
+        if path == "/_mock/seed" and method == "POST":
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            self.mock.branches.update(payload.get("branches") or [])
+            self.mock.remote_branches.update(payload.get("remote_branches") or [])
+            await self._send_json(send, 200, {"ok": True})
             return
         if path == "/_mock/reset" and method == "POST":
             self._reset()
