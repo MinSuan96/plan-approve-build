@@ -1172,6 +1172,7 @@ export default function ThreadDetailPage() {
               reason?: string;
               error?: string;
               round?: number;
+              resume?: { stage?: string; op?: string; role?: string };
             }}
             currentModel={currentModel ?? undefined}
             sourceKind={escalationSourceStage?.kind}

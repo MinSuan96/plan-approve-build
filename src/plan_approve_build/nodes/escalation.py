@@ -13,16 +13,20 @@ The decision arrives as ``Command(resume=...)``:
   then any user ``feedback`` (like a gate-reject note), so the retried node
   sees why it is retried. A shell-stage escalation (verify/deploy) may also
   carry a ``command``: it rides as ``state.retry_command`` and the retried
-  shell stage runs it (the card's "command for the retry");
+  shell stage runs it (the card's "command for the retry"). When the
+  escalation carries a ``resume`` point (a pipeline git op failed AFTER the
+  node's agent work was done), it rides as ``state.git_resume`` — the named
+  stage retries ONLY the git step, the agent is never re-prompted;
 - ``restart`` — full pipeline restart from the first stage: rounds, plan,
   gate, feedback, attempts, **sessions, worktrees, and the issue branch**
   reset — the restarted pipeline cuts a fresh branch from the base and every
-  stage starts a fresh session. The branch cleanup sweeps the issue's whole
-  branch FAMILY (``state.branch`` plus this thread's suffixed candidates — a
-  leftover from earlier runs is deleted, never left to collide); optionally
-  carries a rewritten ``issue`` and/or ``title``, the ``repo``, and the
-  base/target branch selections (the dashboard's edit-issue page collects
-  them);
+  stage starts a fresh session (``git_resume`` clears too — a stale push
+  marker must not fire in the fresh start). The branch cleanup sweeps the
+  issue's whole branch FAMILY (``state.branch`` plus this thread's suffixed
+  candidates — a leftover from earlier runs is deleted, never left to
+  collide); optionally carries a rewritten ``issue`` and/or ``title``, the
+  ``repo``, and the base/target branch selections (the dashboard's edit-issue
+  page collects them);
 - ``cancel`` — soft-close the issue (terminal ``cancelled`` status; history
   kept, excluded from needs-attention). The terminal cancel branch also
   deletes the issue's worktrees AND branch family (disposable — the merged
@@ -92,6 +96,11 @@ def make_escalation_node(first_stage: str, services=None):
                 "node": context.get("node"),
                 "reason": context.get("reason"),
                 "error": context.get("error"),
+                # Pipeline-only git retry: set when the escalated failure was
+                # a pipeline git op after the node's agent work was done —
+                # the dashboard hints that "continue" retries only the git
+                # step (the card renders it; the decision needs no new action).
+                "resume": context.get("resume"),
                 "issue": state.get("issue", ""),
                 "round": state.get("round", 0),
             }
@@ -192,6 +201,12 @@ def make_escalation_node(first_stage: str, services=None):
                 combined = "\n\n".join(parts)
                 updates["feedback"] = combined
                 updates["gate_note"] = combined
+            # Pipeline-only git retry: when the escalation carried a resume
+            # point (a pipeline git op failed after the agent's work was
+            # done), it rides into ``git_resume`` — the named stage retries
+            # ONLY the git step (the agent is never re-prompted). Set
+            # unconditionally: an unrelated continue clears any stale marker.
+            updates["git_resume"] = context.get("resume")
             # A shell-stage escalation may carry a command override (the card's
             # "command for the retry"): it rides into ``retry_command`` for the
             # verify/deploy stage that runs next (consumed on its success).
@@ -209,6 +224,10 @@ def make_escalation_node(first_stage: str, services=None):
                     # Full reset: a shell retry's command override must not
                     # leak into the restarted pipeline's verify/deploy.
                     "retry_command": None,
+                    # Full reset: a stale pipeline-git resume marker must not
+                    # fire in the restarted pipeline (a restart is a fresh
+                    # start — the worktrees and branch go with it).
+                    "git_resume": None,
                     "gate_attempts": {},
                     # Fresh sessions: with no session ids the restarted
                     # pipeline's stages CREATE new sessions and get the FULL

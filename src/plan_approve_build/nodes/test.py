@@ -26,6 +26,10 @@ human reads the evidence. The test environment is EPHEMERAL: the agent tears
 down everything it booted and commits everything it wrote before reporting
 (the report carries the teardown confirmation) — nothing is left running on
 the testing server.
+
+When PAB's push fails AFTER the agent finished testing, the escalation
+carries a resume point (``state.git_resume``): "continue" recovers the
+agent's report and re-runs ONLY the push — the verdict routing is unchanged.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
+    _recover_agent_text,
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
@@ -88,84 +93,112 @@ def make_test_node(
             issue=state.get("issue", ""),
         )
         directory = wt_updates.get("test_worktree", state.get("test_worktree"))
-        # Boot fresh code: a human may have pushed to the issue branch since
-        # this worktree was checked out (PAB fetches; the agent never pulls).
-        sync_worktree(
-            services, "test", state, directory, state.get("branch", "")
-        )
-
-        # The diff base: where the issue branch was CUT from (what the change
-        # touches) — the issue's explicit base (validated against origin, like
-        # review's target), else auto-detected (main/master).
         test_client = services.client_for("test")
-        base = (state.get("base_branch") or "").strip()
-        if base:
-            code, _ = test_client.run_shell_command(
-                f"git rev-parse --verify --quiet origin/{base}", cwd=directory
-            )
-            if code != 0:
-                raise RuntimeError(
-                    f"base branch '{base}' not found on origin — check the "
-                    "issue's base branch selection"
+
+        # PIPELINE-ONLY RETRY (git_resume marker): a previous attempt of THIS
+        # node finished the agent's testing — its tests are committed in the
+        # worktree — and died on PAB's push. Recover the agent's report and
+        # re-run ONLY the git step (ahead-count + push); the verdict is parsed
+        # from the recovered text, so the pass/fail/cap routing is unchanged.
+        resume = state.get("git_resume")
+        resume = resume if isinstance(resume, dict) else {}
+        resume_events: list[dict] = []
+        text: str | None = None
+        sess: dict = {}
+        if resume.get("stage") == stage_id and resume.get("op") == "push":
+            text = _recover_agent_text(services, thread_id, stage_id, role="test", state=state)
+            if text is None:
+                # Fallback contract: the tracked session is gone (deleted
+                # server-side) — the report can't be recovered. Run the node
+                # normally (the agent session is recreated with the full
+                # template); loud via the timeline, never a crash.
+                resume_events.append(
+                    timeline_event(
+                        stage_id,
+                        {
+                            "resumed_push": False,
+                            "note": "agent session lost — falling back to a full node run",
+                        },
+                    )
                 )
-            base_ref = f"origin/{base}"
-        else:
-            base_ref = detect_base_branch(test_client, repo_dir(services, "test", state))
-
-        # Boot command resolution: repo override (Settings) -> work.command
-        # -> unset (the agent works it out from the repo).
-        boot_command = repo_command(services, state, "test") or work.command
-        command_section = ""
-        if boot_command:
-            command_section = f"\n<boot_command>\nRun: {boot_command}\n</boot_command>\n"
-
-        prompt = prompts.render(
-            work.prompt,
-            prompts.TEST,
-            issue=state.get("issue", ""),
-            plan=state.get("plan", ""),
-            implement_summary=state.get("implement_summary")
-            or "(no implement summary)",
-            branch=state.get("branch", ""),
-            base=base_ref,
-            command_section=command_section,
-            ci_evidence_section=_ci_evidence_section(
-                state, services, thread_id, verify_stage_id
-            ),
-        )
-        # A retry RESUMES the session (it already carries the brief) — what is
-        # new: the implement stage fixed the code since the last round, and
-        # the previous round's failed checks (still live in state; the rerun
-        # archive clears them only in the RETURNED updates). A (re)created
-        # session still gets the full prompt.
-        prev_failures = state.get("test_findings") or []
-        injected = ""
-        if prev_failures:
-            injected = (
-                "\n<previous_failures>\n"
-                + "\n".join(prev_failures)
-                + "\n</previous_failures>\n"
+        if text is None:
+            # Boot fresh code: a human may have pushed to the issue branch since
+            # this worktree was checked out (PAB fetches; the agent never pulls).
+            sync_worktree(
+                services, "test", state, directory, state.get("branch", "")
             )
-        retry_prompt = prompts.continue_prompt(
-            "the implement stage fixed the code since your last round — "
-            "re-run the ENTIRE live suite and your checklist against the new "
-            "head, and confirm each previous finding is addressed",
-            injected,
-        )
-        text, _outcome, sess = run_stage_agent(
-            state,
-            services,
-            role="test",
-            stage_id=stage_id,
-            prompt=prompt,
-            retry_prompt=retry_prompt,
-            model=work.model,
-            directory=directory,
-            permissions=permissions_for("test"),
-            timeout=work.timeout,
-            thread_id=thread_id,
-            run_id=run_id,
-        )
+
+            # The diff base: where the issue branch was CUT from (what the change
+            # touches) — the issue's explicit base (validated against origin, like
+            # review's target), else auto-detected (main/master).
+            base = (state.get("base_branch") or "").strip()
+            if base:
+                code, _ = test_client.run_shell_command(
+                    f"git rev-parse --verify --quiet origin/{base}", cwd=directory
+                )
+                if code != 0:
+                    raise RuntimeError(
+                        f"base branch '{base}' not found on origin — check the "
+                        "issue's base branch selection"
+                    )
+                base_ref = f"origin/{base}"
+            else:
+                base_ref = detect_base_branch(test_client, repo_dir(services, "test", state))
+
+            # Boot command resolution: repo override (Settings) -> work.command
+            # -> unset (the agent works it out from the repo).
+            boot_command = repo_command(services, state, "test") or work.command
+            command_section = ""
+            if boot_command:
+                command_section = f"\n<boot_command>\nRun: {boot_command}\n</boot_command>\n"
+
+            prompt = prompts.render(
+                work.prompt,
+                prompts.TEST,
+                issue=state.get("issue", ""),
+                plan=state.get("plan", ""),
+                implement_summary=state.get("implement_summary")
+                or "(no implement summary)",
+                branch=state.get("branch", ""),
+                base=base_ref,
+                command_section=command_section,
+                ci_evidence_section=_ci_evidence_section(
+                    state, services, thread_id, verify_stage_id
+                ),
+            )
+            # A retry RESUMES the session (it already carries the brief) — what is
+            # new: the implement stage fixed the code since the last round, and
+            # the previous round's failed checks (still live in state; the rerun
+            # archive clears them only in the RETURNED updates). A (re)created
+            # session still gets the full prompt.
+            prev_failures = state.get("test_findings") or []
+            injected = ""
+            if prev_failures:
+                injected = (
+                    "\n<previous_failures>\n"
+                    + "\n".join(prev_failures)
+                    + "\n</previous_failures>\n"
+                )
+            retry_prompt = prompts.continue_prompt(
+                "the implement stage fixed the code since your last round — "
+                "re-run the ENTIRE live suite and your checklist against the new "
+                "head, and confirm each previous finding is addressed",
+                injected,
+            )
+            text, _outcome, sess = run_stage_agent(
+                state,
+                services,
+                role="test",
+                stage_id=stage_id,
+                prompt=prompt,
+                retry_prompt=retry_prompt,
+                model=work.model,
+                directory=directory,
+                permissions=permissions_for("test"),
+                timeout=work.timeout,
+                thread_id=thread_id,
+                run_id=run_id,
+            )
 
         # The test agent authors live tests and commits them (test files are
         # its to write — product code is not). PAB pushes those commits
@@ -173,7 +206,8 @@ def make_test_node(
         # history the next round's worktrees sync from. Zero commits is a
         # valid outcome (a clean pass needs no new tests) — no artifact
         # guard here; an unparseable count falls through to the push, which
-        # fails loudly if something is really wrong.
+        # fails loudly if something is really wrong. A failed push carries
+        # the resume point: "continue" retries ONLY this push.
         branch = state.get("branch", "")
         if branch:
             code, count_out = test_client.run_shell_command(
@@ -184,7 +218,14 @@ def make_test_node(
             except ValueError:
                 ahead = 0
             if code != 0 or ahead > 0:
-                push_branch(services, "test", state, branch, directory)
+                push_branch(
+                    services,
+                    "test",
+                    state,
+                    branch,
+                    directory,
+                    resume={"stage": stage_id, "op": "push", "role": "test"},
+                )
 
         verdict, findings, _summary = parse_test(text)
         attempts = bump_attempts(state, stage_id)
@@ -200,10 +241,12 @@ def make_test_node(
                 "feedback": None,
                 "status": status,
                 "attempts": attempts,
+                "git_resume": None,  # consumed on use
                 **wt_updates,
                 **sess,
                 "timeline": [
-                    timeline_event(stage_id, {"status": status, "verdict": "pass"})
+                    *resume_events,
+                    timeline_event(stage_id, {"status": status, "verdict": "pass"}),
                 ],
             }
 
@@ -218,13 +261,16 @@ def make_test_node(
             "feedback": "Testing failed:\n" + "\n".join(findings),
             "status": status,
             "attempts": attempts,
+            # Consumed on use (the fallback path above ran with a marker set).
+            "git_resume": None,
             **wt_updates,
             **sess,
             "timeline": [
+                *resume_events,
                 timeline_event(
                     stage_id,
                     {"status": status, "verdict": "fail", "findings": len(findings)},
-                )
+                ),
             ],
         }
         if capped:

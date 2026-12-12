@@ -12,6 +12,10 @@ the gate re-approves it and the merge retries.
 Agents never hold git credentials: every network git operation (clone/fetch/
 push) runs through PAB's one-shot authenticated URLs (nodes/agents.py).
 
+When the conflict-resolution push fails AFTER the agent committed the
+resolution, the escalation carries a resume point (``state.git_resume``):
+"continue" re-runs ONLY the push — the resolution agent is never re-run.
+
 ``work.prompt`` overrides the PR-DRAFTING prompt only — conflict resolution
 keeps the built-in CONFLICT template (it's an internal recovery prompt).
 """
@@ -87,8 +91,40 @@ def make_pr_node(
             )
 
         if state.get("conflict"):
+            # PIPELINE-ONLY RETRY (git_resume marker): a previous attempt's
+            # agent already merged, resolved, and COMMITTED the conflict
+            # resolution locally — it died on PAB's push. Skip the CONFLICT
+            # agent run entirely and re-push only (the resolution is in the
+            # worktree's HEAD).
+            resume = state.get("git_resume")
+            resume = resume if isinstance(resume, dict) else {}
+            if resume.get("stage") == stage_id and resume.get("op") == "push":
+                push_branch(
+                    services,
+                    "dev",
+                    state,
+                    branch,
+                    worktree,
+                    resume={"stage": stage_id, "op": "push", "role": "dev"},
+                )
+                return {
+                    "pr_outcome": "resolved",
+                    "conflict": None,
+                    "status": "running",
+                    "attempts": bump_attempts(state, stage_id),
+                    "git_resume": None,  # consumed on use
+                    **wt_updates,
+                    "timeline": [
+                        timeline_event(
+                            stage_id,
+                            {"status": "running", "resolved": True, "resumed_push": True},
+                        )
+                    ],
+                }
             # Round 2+: resolve the merge conflict in the SAME session —
-            # locally (the base is already fetched); PAB pushes after.
+            # locally (the base is already fetched); PAB pushes after (a
+            # failed push carries the resume point: "continue" retries ONLY
+            # the push, never re-runs the resolution agent).
             prompt = prompts.CONFLICT.format(
                 issue=state.get("issue", ""),
                 branch=branch,
@@ -107,12 +143,20 @@ def make_pr_node(
                 thread_id=thread_id,
                 run_id=run_id,
             )
-            push_branch(services, "dev", state, branch, worktree)
+            push_branch(
+                services,
+                "dev",
+                state,
+                branch,
+                worktree,
+                resume={"stage": stage_id, "op": "push", "role": "dev"},
+            )
             return {
                 "pr_outcome": "resolved",
                 "conflict": None,
                 "status": "running",
                 "attempts": bump_attempts(state, stage_id),
+                "git_resume": None,  # consumed on use
                 **wt_updates,
                 **sess,
                 "timeline": [timeline_event(stage_id, {"status": "running", "resolved": True})],
@@ -198,6 +242,9 @@ def make_pr_node(
             "pr_outcome": "created",
             "status": status,
             "attempts": bump_attempts(state, stage_id),
+            # Consumed on use (a stale marker naming this stage must not
+            # linger past a successful run).
+            "git_resume": None,
             **wt_updates,
             **sess,
             "timeline": [
