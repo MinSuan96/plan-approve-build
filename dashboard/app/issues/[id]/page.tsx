@@ -1472,13 +1472,6 @@ export default function ThreadDetailPage() {
                             $ {values.verify_command}
                           </p>
                         )}
-                        <p className="text-xs text-muted-foreground">
-                          Latest CI output
-                          {(values.verify_output ?? "").startsWith("…")
-                            ? " (truncated — last 2,000 chars)"
-                            : ""}
-                          :
-                        </p>
                         {/* ONE output element: the minimized preview by
                             default, clicking it switches to the full
                             (lazy-loaded) output and back. */}
@@ -1587,13 +1580,6 @@ export default function ThreadDetailPage() {
                             $ {values.deploy_command}
                           </p>
                         )}
-                        <p className="text-xs text-muted-foreground">
-                          Deploy output
-                          {(values.deploy_output ?? "").startsWith("…")
-                            ? " (truncated — last 2,000 chars)"
-                            : ""}
-                          :
-                        </p>
                         {/* ONE output element: the minimized preview by
                             default, clicking it switches to the full
                             (lazy-loaded) output and back. */}
@@ -1985,7 +1971,6 @@ function ShellOutputToggle({
         </span>
         {item && (
           <span className="min-w-0 truncate">
-            {item.command ? `${item.command} — ` : ""}
             {item.chars.toLocaleString()} chars
             {typeof item.exit === "number" ? `, exit ${item.exit}` : ""}
             {item.truncated ? " (capped at 2MB)" : ""}
