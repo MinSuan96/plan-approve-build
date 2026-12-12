@@ -15,6 +15,7 @@ import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { compareQueueOrder } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
+import { playAttentionChime } from "@/lib/notification-sound";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
 import { streamRun, RunStreamHttpError } from "@/lib/sse";
 
@@ -178,6 +179,14 @@ export default function ThreadDetailPage() {
   // history must not toast); every poll that grows the timeline toasts the
   // new events. Per-thread keying, like autoOpenedRunRef.
   const lastTimelineRef = useRef<{ thread: string; len: number } | null>(null);
+  // Attention chime (human input needed): the interrupt id last recorded
+  // for a thread. Per-thread keying, like lastTimelineRef — a thread's
+  // FIRST load seeds SILENTLY (an already-paused thread must not chime on
+  // page open); a later poll delivering a NEW interrupt id (gate await or
+  // escalation) chimes exactly once per id.
+  const chimedInterruptRef = useRef<{ thread: string; id: string | null } | null>(
+    null,
+  );
   // Queue position while the issue waits (status "queued"): the banner's
   // "position N of M". Fetched on load and refreshed by the poller (a
   // queued thread keeps the poller alive — its phantom `next` is
@@ -1038,11 +1047,52 @@ export default function ThreadDetailPage() {
       ? runningId
       : null;
 
+  // DETERMINISTIC silent seed for the attention chime: the moment a
+  // thread's first state render lands, record its CURRENT interrupt (if
+  // any) as the per-thread mark — an already-paused thread seeds its
+  // pending interrupt silently, a quiet thread seeds ``null``. The chime
+  // effect below then always has a mark to diff against when an interrupt
+  // ARRIVES. Without this dedicated seed, a quiet thread's first load
+  // changes NO interrupt-driven effect dep (the interrupt stays undefined),
+  // so the mark could go unseeded until some later dep (e.g. the stages
+  // store-read) happened to re-run that effect — a millisecond race the
+  // first arriving interrupt could fall into and get swallowed as "the
+  // thread's first interrupt". Seeds once per thread (a thread switch
+  // re-seeds for the incoming thread); the stale-state guard keeps an
+  // outgoing thread's state from seeding the incoming one.
+  useEffect(() => {
+    if (!state) return; // wait for the first load
+    if (stateThreadRef.current !== threadId) return; // stale state (thread switch)
+    const mark = chimedInterruptRef.current;
+    if (mark !== null && mark.thread === threadId) return; // seeded for this thread
+    chimedInterruptRef.current = { thread: threadId, id: interrupt?.id ?? null };
+  }, [state, threadId, interrupt?.id]);
+
   // Auto-open the panels a pause needs in view: a pending gate opens its own
   // panel AND its subject node's; an escalation opens its source node's.
   // Keyed on the interrupt id: collapsing a panel afterwards is respected
   // (the effect only fires when a NEW interrupt arrives / stages load).
   useEffect(() => {
+    // Attention chime (human input needed): fires when a NEW interrupt id
+    // arrives while the page is open — a gate pause or an escalation. The
+    // dedicated seed effect above (declared first) has already recorded the
+    // thread's interrupt at its first state render — silently for an
+    // already-paused thread, ``null`` for a quiet one — so the FIRST
+    // interrupt that arrives after the load always chimes. This effect
+    // still skips while `state` is stale (a thread switch — the outgoing
+    // thread's interrupt must not count as the incoming thread's), keeps
+    // the silent-seed fallback for an unseeded mark, chimes exactly once
+    // per id (the mark dedups re-runs), and never chimes for a decision
+    // clearing the interrupt.
+    if (stateThreadRef.current === threadId) {
+      const mark = chimedInterruptRef.current;
+      const freshThread = mark === null || mark.thread !== threadId;
+      const interruptId = interrupt?.id ?? null;
+      chimedInterruptRef.current = { thread: threadId, id: interruptId };
+      if (!freshThread && interruptId !== null && mark.id !== interruptId) {
+        playAttentionChime();
+      }
+    }
     const ids = pendingGateId
       ? [pendingGateId, pendingSubjectId]
       : escalationId
@@ -1053,7 +1103,7 @@ export default function ThreadDetailPage() {
       const el = document.getElementById(`panel-${id}`) as HTMLDetailsElement | null;
       if (el) el.open = true;
     }
-  }, [interrupt?.id, pendingGateId, pendingSubjectId, escalationId, stages]);
+  }, [interrupt?.id, pendingGateId, pendingSubjectId, escalationId, stages, threadId]);
 
   // Auto-maximize a node WHEN IT STARTS RUNNING: the running node's panel
   // opens exactly once per run; the user can minimize it mid-run and it
