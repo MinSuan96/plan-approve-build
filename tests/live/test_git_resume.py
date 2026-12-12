@@ -330,6 +330,50 @@ def test_test_stage_push_resume_recovers_the_verdict(stack):
     assert values["attempts"]["test"] == 1
 
 
+def test_resume_falls_back_to_a_full_run_when_the_session_is_gone(stack):
+    """The fallback contract, live: the tracked session is gone server-side
+    (the mock's registry lost it) — the resume path recovers nothing, falls
+    back to the FULL node run (a NEW session is created and prompted, the run
+    never crashes), and the timeline records the fallback loudly."""
+    stack.mock_shell_script([PUSH_FAILURE])
+    config = stack.put_config(
+        "it-resume-fallback", [PLAN_STAGE, GATE1, IMPLEMENT_STAGE]
+    )
+    tid = stack.create_thread()
+    stack.start(tid, ISSUE, config_name=config["name"], config=config)
+    stack.resume(tid, {"action": "approve", "note": None})
+    intr = stack.state(tid)["interrupts"][0]["value"]
+    assert intr["kind"] == "escalation"
+    assert intr.get("resume") == {"stage": "implement", "op": "push", "role": "dev"}
+    implement_session = _session_with_first_prompt(stack, "IMPLEMENTATION stage")
+
+    # The session is GONE server-side (the mock's registry lost it — the
+    # store tracking is now stale) AND the push network is healed (the reset
+    # clears the shell scripting too).
+    stack.mock_reset()
+
+    stack.resume(tid, {"action": "continue"})
+    values = stack.values(tid)
+    assert values["status"] == "done", values.get("status")
+    # The fallback ran the FULL node: a NEW session was created and prompted
+    # (the old one is gone) — the run completed, never a crash.
+    new_session = values["sessions"]["implement"]
+    assert new_session != implement_session
+    sessions = stack.mock_state()["sessions"]
+    prompts = sessions[new_session]["prompts"]
+    assert len(prompts) == 1
+    assert "IMPLEMENTATION stage" in prompts[0]
+    # Loud via the timeline: the fallback is recorded, never silent.
+    events = [
+        e
+        for e in _timeline_events(values, "implement")
+        if e["delta"].get("resumed_push") is False
+    ]
+    assert events, "the fallback must record a resumed_push=False timeline event"
+    assert "full node run" in events[-1]["delta"]["note"]
+    assert values.get("git_resume") is None
+
+
 def test_restart_clears_the_resume_marker(stack):
     """A restart is a fresh start: the stale push marker must not fire —
     ``git_resume`` clears and the restarted pipeline re-cuts the branch and
