@@ -10,7 +10,7 @@ the user filter by it —
   badge (attention cards are thread cards too);
 - the Pipeline filter narrows the table to the pinned thread and "Clear
   filters" restores the full list;
-- the mobile stacked card (~360 px, AGENTS.md) shows the injected "Config:"
+- the mobile stacked card (~360 px, AGENTS.md) shows the injected "Pipeline:"
   label and the page never scrolls horizontally.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
@@ -191,7 +191,7 @@ def _goto_issues(page) -> None:
 
 
 def _config_cell(page, tid: str) -> str:
-    return page.eval_on_selector(f"{_row(tid)} td.col-config", "el => el.innerText").strip()
+    return page.eval_on_selector(f"{_row(tid)} td.col-pipeline", "el => el.innerText").strip()
 
 
 def test_pipeline_column_shows_pinned_config(page, seeded):
@@ -245,9 +245,10 @@ def test_pipeline_filter_narrows_and_clear_restores(page, seeded):
     assert page.locator("#issue-config-filter").input_value() == "all"
 
 
-def test_mobile_stacked_card_config_label_no_hscroll(page, seeded):
+def test_mobile_stacked_card_pipeline_label_no_hscroll(page, seeded):
     """AGENTS.md mobile rule at 360 px: the stacked card shows the injected
-    "Config:" label for the new column and the page never scrolls sideways."""
+    "Pipeline:" label (matching the desktop header) and the page never scrolls
+    sideways."""
     tid = seeded["pinned"]
     page.set_viewport_size({"width": 360, "height": 844})
     try:
@@ -257,12 +258,17 @@ def test_mobile_stacked_card_config_label_no_hscroll(page, seeded):
             f"row is not stacked into a card at 360px (display={display})"
         )
         before = page.eval_on_selector(
-            f"{_row(tid)} td.col-config",
+            f"{_row(tid)} td.col-pipeline",
             "el => getComputedStyle(el, '::before').content",
         )
-        assert "Config" in before, f"stacked card lacks the Config label (content={before!r})"
+        assert "Pipeline" in before, (
+            f"stacked card lacks the Pipeline label (content={before!r})"
+        )
+        assert "Config" not in before, (
+            f"stacked card still shows the old Config label (content={before!r})"
+        )
         assert PIPE_CONFIG in page.eval_on_selector(
-            f"{_row(tid)} td.col-config", "el => el.innerText"
+            f"{_row(tid)} td.col-pipeline", "el => el.innerText"
         )
         scroll = page.evaluate(
             "() => ({w: document.documentElement.scrollWidth, "

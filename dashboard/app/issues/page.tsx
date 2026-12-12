@@ -694,7 +694,7 @@ export default function IssuesPage() {
                     <td className="col-status">
                       <StatusBadge status={rowStatus(r)} />
                     </td>
-                    <td className="col-config">
+                    <td className="col-pipeline">
                       {r.config ? (
                         <span className="font-mono text-xs">{r.config}</span>
                       ) : (
