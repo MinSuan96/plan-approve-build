@@ -184,8 +184,11 @@ For running the pipeline you only need three things:
   name; `pipeline/meta` → `default` names the config new runs use.
 - **Empty store → the built-in baseline**: `DEFAULT_PIPELINE_CONFIG`, named
   `base` — the full README pipeline (`plan → gate1 → implement → verify →
-  test → review → gate2 → pr → gate3 (release) → deploy`; test runs BEFORE
-  review, so its report rides into the review as evidence). The
+  test → review → gate2 → pr → gate3 → deploy`; test runs BEFORE
+  review, so its report rides into the review as evidence). Gate3 is the
+  **pr gate**: approving it ALWAYS merges the PR (then deploys); skipping it
+  ships nothing (the deploy stage is always optional) and leaves the PR open.
+  The
   `base` config on the dashboard is a read-only baseline; **Duplicate** it to
   customize.
 - **Pinning**: each thread pins its resolved config (name + snapshot) on its
@@ -293,14 +296,17 @@ with the server password). The stage kind fixes the server role:
   pushed between nodes are picked up automatically; a diverged or dirty
   worktree fails loudly (escalation), never a silent merge.
 - **Release flow**: the pr stage's agent drafts the PR body; the NODE creates
-  the PR (number/url straight from the GitHub API response); the compiler-
-  internal merge node merges via the GitHub API — both against the issue's
-  repo (`GitHubClient` takes the repo per call; the config stores owner +
-  token only). A dirty PR (conflicts) routes back to the pr stage — its
+  the PR (number/url straight from the GitHub API response). The gate that
+  directly follows the pr stage (gate3) is where shipping is decided:
+  approve — the compiler-internal merge node merges via the GitHub API (both
+  against the issue's
+  repo, `GitHubClient` takes the repo per call; the config stores owner +
+  token only), then the deploy stage runs; skip — nothing ships, the PR stays
+  open. A dirty PR (conflicts) routes back to the pr stage — its
   session resolves the conflicts LOCALLY (PAB fetched; PAB pushes) — round-
   capped, then escalating with reason `merge_conflict`. A resolved conflict is
-  **not** auto-merged: it returns to the release gate and is re-approved there
-  (merge / merge & deploy) before the merge retries. The issue branch is
+  **not** auto-merged: it returns to the gate and is re-approved there before
+  the merge retries. The issue branch is
   created from the freshly fetched
   `origin/<base>` ref, so it never starts from a stale local base.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
@@ -321,7 +327,7 @@ layer: issues list with a "needs your attention" section, markdown issue entry
 branch inputs — empty = auto-detect main/master, the target is what the PR
 merges into and what review diffs against — and a
 per-issue pipeline-config picker), thread detail with an issue section (the
-first panel, minimized) and the gate card (approve / skip-optional-stage /
+first panel, minimized) and the gate card (approve / skip-optional-or-deploy-stage /
 reject-with-required-note
 — decision UI only; the gated stage's output renders in that stage's own
 panel; its "round N" badge counts THIS gate's passes — 1 on first appearance,

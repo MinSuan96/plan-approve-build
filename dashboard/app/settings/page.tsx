@@ -822,7 +822,8 @@ export default function SettingsPage() {
         </h2>
         <p className="text-sm text-muted-foreground">
           Used by the pr stage (the agent opens the PR with this token via its session
-          environment) and the pipeline&apos;s own merge (release gate). The repo is
+          environment) and the pipeline&apos;s own merge (the merge node after the pr
+          gate). The repo is
           <em> not</em> configured here — each issue picks its repo, and the GitHub repo
           name is its folder name.
         </p>

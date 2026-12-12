@@ -1456,8 +1456,8 @@ export default function ThreadDetailPage() {
                             <IconAlertTriangle size={16} className="mt-0.5 shrink-0" />
                             <span>
                               Merge conflict — this branch is merging the base and
-                              resolving the conflict; the release gate re-approves it
-                              before the merge retries.
+                              resolving the conflict; the gate re-approves it and
+                              the merge retries.
                             </span>
                           </div>
                         )}
@@ -1523,11 +1523,14 @@ export default function ThreadDetailPage() {
                           interrupt.value as {
                             kind?: string;
                             round?: number;
-                            release?: boolean;
                             skip?: string;
                           }
                         }
                         currentModel={currentModel ?? undefined}
+                        mergeOnApprove={
+                          stageList[stageList.indexOf(stage) - 1]?.kind === "pr"
+                        }
+                        skipIsDeploy={gateNext?.kind === "deploy"}
                         onDecide={decide}
                       />
                     ) : gateDecision ? (

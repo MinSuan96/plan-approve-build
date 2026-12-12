@@ -14,8 +14,11 @@ Stage kinds map to fixed OpenCode server roles (except ``deploy``, which may
 target the testing or the production server): plan/implement/verify/review/pr
 run on the DEV server, test on the TESTING server, deploy on its configured
 target. Work stages take a ``work`` settings object (model, commands, ...);
-gates take ``gate`` settings — a gate with ``release: true`` offers the
-merge / merge-and-deploy actions and must be followed by a ``deploy`` stage.
+gates take ``gate`` settings. Two topology-derived rules (no config flag):
+EVERY ``deploy`` stage is OPTIONAL — the gate before it offers a "skip"
+action (don't ship; the PR stays open) — and a gate that directly follows a
+``pr`` stage ALWAYS merges the PR on approve (the compiler wires its internal
+``merge`` node after it), then continues to the gate's next stage.
 """
 
 from __future__ import annotations
@@ -34,6 +37,9 @@ StageKind = Literal[
 WORK_KINDS = ("plan", "implement", "verify", "review", "test", "pr", "deploy")
 
 # Terminal node names the compiler reserves — stage ids may not collide.
+# ``merge`` is the compiler-internal PR-merge node (wired after the gate that
+# directly follows a pr stage); kept reserved so a user stage can never
+# collide with it (old checkpoints/timelines reference the node id, too).
 RESERVED_IDS = frozenset({"done", "escalated", "merge"})
 
 STAGE_ID_PATTERN = r"^[a-z][a-z0-9_]*$"
@@ -65,21 +71,20 @@ class GateSettings(BaseModel):
     the global ``MAX_ROUNDS`` cap. Manual rejects are unlimited human
     decisions and never auto-escalate.
 
-    ``release`` marks the ship-it gate (GATE 4): its approve actions become
-    ``merge`` (merge the PR to the base branch) and ``merge_and_deploy`` (the
-    same, then run the deploy stage). A release gate must be followed by a
-    ``deploy`` stage.
-
     ``reject_target`` is the stage a reject loops back to (a stage id). Unset,
     the compiler routes a reject to the nearest preceding implement stage (the
     fix belongs in the code), falling back to the stage right before the gate
     (e.g. gate 1 -> re-plan). Set it to override — e.g. send gate 2's reject
     back to ``review`` instead of ``implement``.
+
+    Two behaviors are TOPOLOGY-derived, not settings: a gate whose next stage
+    is a ``deploy`` stage offers "skip" (deploy is always optional), and a gate
+    that directly follows a ``pr`` stage merges the PR on approve (the
+    compiler's merge node).
     """
 
     round_cap: int = Field(default=MAX_ROUNDS, ge=1)
     note_required: bool = True  # README: "no 'no' without a note"
-    release: bool = False
     reject_target: str | None = None
 
 
@@ -127,6 +132,9 @@ class StageConfig(BaseModel):
     # (the gate that reviews it) to the next work stage. E.g. an optional
     # `test` behind a gate: that gate offers "Skip test", jumping past both.
     # (The base pipeline's stages are all required — test runs before review.)
+    # DEPLOY stages are ALWAYS optional regardless of this flag: the compiler
+    # derives it from the stage kind, so the gate before a deploy always offers
+    # "skip" (don't ship) — setting the flag on deploy is redundant.
     optional: bool = False
 
     @model_validator(mode="after")
@@ -206,32 +214,34 @@ class PipelineConfig(BaseModel):
                     )
             if stage.kind == "escalated" and i != len(self.stages) - 1:
                 raise ValueError("an 'escalated' stage must be the last stage")
-            if stage.kind == "gate" and stage.gate and stage.gate.release:
-                nxt = self.stages[i + 1] if i + 1 < len(self.stages) else None
-                if nxt is None or nxt.kind != "deploy":
-                    raise ValueError(
-                        f"release gate '{stage.id}' must be followed by a 'deploy' stage"
-                    )
-                if any(
-                    s.kind == "gate" and s.gate and s.gate.release
-                    for s in self.stages[:i]
-                ):
-                    raise ValueError("only one release gate per pipeline")
-                if not any(s.kind == "pr" for s in self.stages[:i]):
-                    raise ValueError(
-                        f"release gate '{stage.id}' must be preceded by a 'pr' stage"
-                    )
+        # The pr gate: the ONE gate that directly follows a pr stage merges the
+        # PR on approve (the compiler wires its internal merge node after it) —
+        # a second one would have nowhere to merge (the merge node id is
+        # reserved and singular).
+        merge_gates = [
+            s.id
+            for i, s in enumerate(self.stages)
+            if s.kind == "gate" and i > 0 and self.stages[i - 1].kind == "pr"
+        ]
+        if len(merge_gates) > 1:
+            raise ValueError(
+                "only one gate may directly follow a 'pr' stage (it merges the "
+                f"PR): {merge_gates}"
+            )
         return self
 
 
 # The built-in baseline: the full README pipeline (the store's "base" config).
 #   plan -> gate1 -> implement -> verify -> test -> review -> gate2
-#        -> pr -> gate3 (release) -> deploy
+#        -> pr -> gate3 -> deploy
 # The review stage comes AFTER testing: its subject is the implement diff
 # (derived from the topology), with the test stage's report injected as
 # evidence. Automatic loops (verify red / review findings / test failures /
 # merge conflict) bounce to the implement stage (pr for conflicts) up to
-# MAX_ROUNDS, then escalate.
+# MAX_ROUNDS, then escalate. gate3 is a PLAIN gate, but both topology rules
+# apply to it: it directly follows the pr stage (approve ALWAYS merges the PR
+# via the compiler's merge node, then deploys) and it precedes a deploy stage
+# (deploy is always optional — skip means don't ship; the PR stays open).
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
     name="base",
     stages=[
@@ -243,7 +253,7 @@ DEFAULT_PIPELINE_CONFIG = PipelineConfig(
         StageConfig(id="review", kind="review"),
         StageConfig(id="gate2", kind="gate"),
         StageConfig(id="pr", kind="pr"),
-        StageConfig(id="gate3", kind="gate", gate=GateSettings(release=True)),
+        StageConfig(id="gate3", kind="gate"),
         StageConfig(id="deploy", kind="deploy"),
     ],
 )

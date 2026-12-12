@@ -201,7 +201,7 @@ RESERVED_IDS = frozenset({"done", "escalated", "merge"})  # compiler-owned node 
 | `kind` | one of the nine `StageKind`s |
 | `gate` | only on `gate` stages (defaulted to `GateSettings()` when absent) |
 | `work` | only on work stages; fields validated per kind (below) |
-| `optional` | work stages only — the gate before it offers a **skip** action |
+| `optional` | work stages only — the gate before it offers a **skip** action. `deploy` stages are ALWAYS optional regardless of the flag (the compiler derives it from the kind) |
 
 `StageConfig._settings_consistency` enforces: gates carry no `work`, escalated
 carries no settings, and a work stage may only set the fields its kind allows.
@@ -212,8 +212,13 @@ carries no settings, and a work stage may only set the fields its kind allows.
 | --- | --- | --- |
 | `round_cap` | `MAX_ROUNDS` (3) | reserved for future per-gate cap tuning — automatic loops currently share the global cap; **manual rejects are unlimited** and never auto-escalate |
 | `note_required` | `True` | "no 'no' without a note" — a reject without a note raises |
-| `release` | `False` | the ship-it gate: approve actions become `merge` / `merge_and_deploy` |
 | `reject_target` | `None` | the stage a reject loops back to; unset → the compiler's automatic target (nearest preceding **implement**, else the previous stage) |
+
+Two gate behaviors are **topology-derived**, not settings: a gate whose next
+stage is a `deploy` stage offers **skip** (deploy is always optional), and a
+gate that directly follows a `pr` stage (the **pr gate**) merges the PR on
+approve — the compiler wires its internal `merge` node after it. At most one
+gate may directly follow a `pr` stage (validation).
 
 ### `WorkSettings` and the per-kind allow-list
 
@@ -256,8 +261,9 @@ is set).
 - Only work stages can be `optional`.
 - `gate.reject_target` must name a **preceding** stage (a reject loops back).
 - An `escalated` stage must be the **last** stage.
-- A **release** gate: must be followed by a `deploy` stage, must be preceded
-  by a `pr` stage, and only one per pipeline.
+- At most one gate may **directly follow a `pr` stage** — that is the pr gate
+  (its approve merges the PR via the compiler's `merge` node; a second one
+  would have nowhere to merge).
 
 ### The built-in baseline
 
@@ -272,12 +278,13 @@ drift), so the Python schema is the single source of truth. Because the
 pipeline is store data, a deploy that changes the baseline would otherwise
 leave an already-seeded store stale. The dashboard therefore **syncs the
 stored `base` on page load** (`/pipeline`, `/issues/new` — `lib/base-sync.ts`):
-it diffs the stored base's TOPOLOGY (stage id/kind/order/optional + the
-gate's release role — exactly the fields the base editor locks) against the
+it diffs the stored base's TOPOLOGY (stage id/kind/order/optional — exactly
+the fields the base editor locks; the removed `release` gate flag is part of
+the signature too, so a stale base carrying it is rewritten once) against the
 mirror and, only when it differs, rewrites the stored base with the new
 topology, carrying the user's node settings over by stage id (work settings
-filtered to the kind's valid fields; gate tuning only while the gate's
-release role is unchanged; `max_rounds`). It never creates a missing `base`
+filtered to the kind's valid fields; gate tuning — `note_required`,
+`round_cap`; `max_rounds`). It never creates a missing `base`
 (the empty-store seed button owns that), never touches pins, duplicates,
 `pipeline/meta`, `pipeline/servers`, or outputs, and pinned in-flight threads
 keep their snapshots. Known gap: an issue created via the raw API between a
@@ -300,9 +307,10 @@ and compiles it. `max_rounds = config.max_rounds or MAX_ROUNDS`.
   - **`escalated`** (`nodes/escalation.py:make_escalation_node`) — the
     escalation **decision point** (an interrupt, not terminal; see below).
     Its terminal `cancel` branch runs the same worktree cleanup.
-- **`merge`** (`nodes/merge.py:make_merge_node`) — added only when the config
-  has a release gate; bound to the nearest preceding `pr` stage
-  (`_find_pr_stage`), whose session resolves conflicts.
+- **`merge`** (`nodes/merge.py:make_merge_node`) — added when a gate DIRECTLY
+  FOLLOWS a `pr` stage (the pr gate — topology-derived, no config flag; the
+  schema allows at most one): the pr gate's approve routes into it, and it is
+  bound to that `pr` stage, whose session resolves conflicts.
 
 Note the two meanings of "escalated": a config stage of **kind** `escalated`
 is a terminal marker (→ `END`, sets `status: "escalated"`, built by
@@ -315,16 +323,16 @@ decision point. They never collide because `escalated` is a reserved stage id.
 `START → stages[0]`. Every work stage gets a conditional edge
 (`_work_router`): normally the next stage — the bounce target for verify/review
 — but a hard failure (`stage_error`) sends it to `escalated`. Gates, the
-release pr stage, the merge node, and the escalation decision point are
-conditional too; an `escalated`-kind stage and `done` go straight to `END`.
-The routers:
+merge node, and the escalation decision point are conditional too; an
+`escalated`-kind stage and `done` go straight to `END`. The pr stage is a
+plain work stage: its next stage IS the pr gate, so a fresh PR AND a conflict
+resolution both go back to the gate (a resolved conflict is **not**
+auto-merged — the gate re-approves it). The routers:
 
 | Router | Used by | Routing |
 | --- | --- | --- |
-| `_gate_router` | normal gates | `approve` → next stage; `skip` → the skip target; `escalate` → `escalated`; otherwise (reject) → the reject target. **Unlimited** — manual rejects never auto-escalate. |
-| `_release_gate_router` | the release gate | `merge` / `merge_and_deploy` → `merge`; `escalate` → `escalated`; reject → the reject target (the fix-and-reship loop). |
-| `_merge_router` | the merge node | `stage_error` → `escalated`; `merge_outcome == "merged"` → deploy stage (if the decision was `merge_and_deploy`) else `done`; `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage. |
-| `_pr_router` | the release pr stage | `stage_error` → `escalated`; otherwise → the gate. BOTH a fresh PR and a conflict resolution go back to the gate — a resolved conflict is **not** auto-merged; the release gate re-approves it. |
+| `_gate_router` | every gate | `approve` → the next stage (or `approve_id` — the pr gate routes approve into the `merge` node); `skip` → the skip target (offered when the next stage is optional OR a deploy stage — deploy is always optional); `escalate` → `escalated`; otherwise (reject) → the reject target. **Unlimited** — manual rejects never auto-escalate. |
+| `_merge_router` | the merge node (the pr gate's merge step) | `stage_error` → `escalated`; `merge_outcome == "merged"` → the pr gate's NEXT stage (`done` when the gate was last); `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage (resolve, then the gate re-approves). |
 | `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target; test: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target. |
 | `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
 
@@ -339,10 +347,10 @@ The routers:
 - **`_skip_target(stages, optional_index)`** — where a gate's "skip" lands:
   past the optional stage **and** the gates that review it (a gate corresponds
   to the node before it), on to the next work stage — e.g. gate2 → skip test →
-  past test + gate3 → pr. Only work stages can be optional, so the scan stops
-  at the next non-gate stage; nothing but gates after it → `done`.
-- **`_find_pr_stage(stages, index)`** — the pr stage a release gate merges
-  (nearest preceding `pr`; raises otherwise — the schema forbids it).
+  past test + gate3 → pr; gate3 → skip deploy → `done` (the pr gate's merge
+  node is jumped too: don't ship). Only work stages can be skipped (deploy
+  stages are always skippable), so the scan stops at the next non-gate stage;
+  nothing but gates after it → `done`.
 
 ### Round caps
 
@@ -396,11 +404,11 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
 | 6 | `review` | review | dev agents (read-only) | reviews the implement diff — with the test report (stage 5) injected as **evidence**; findings → `implement`, ≤ `max_rounds` |
 | 7 | `gate2` | gate | — | reject → `implement` |
 | 8 | `pr` | pr | dev agent | creates the PR; conflict resolutions return here |
-| 9 | `gate3` | gate | — | **release**: `merge` / `merge_and_deploy` / reject → `implement` / escalate |
-| 10 | `deploy` | deploy | production shell | runs only after `merge_and_deploy` |
+| 9 | `gate3` | gate | — | the **pr gate** (plain gate): approve → merge → deploy; **skip** → `done` (don't ship — the PR stays open); reject → `implement`; escalate |
+| 10 | `deploy` | deploy | production shell | ALWAYS optional (skippable from gate3); on approve: runs after the merge |
 
-Compiler-internal nodes alongside: `merge` (present because of gate3), `done`,
-`escalated`.
+Compiler-internal nodes alongside: `merge` (present because gate3 directly
+follows the `pr` stage), `done`, `escalated`.
 
 ## 5. State
 
@@ -449,9 +457,9 @@ carries its own payload.
 | `verify_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
 | `review_status` | `str \| None` | `"clean"` / `"findings"` / `"findings_capped"` |
 | `test_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
-| `pr_outcome` | `str \| None` | `"created"` (→ gate) / `"resolved"` (→ merge node) |
-| `merge_outcome` | `str \| None` | `"merged"` / `"conflict"` / `"conflict_capped"` |
-| `conflict` | `str \| None` | merge-conflict context for pr retries |
+| `pr_outcome` | `str \| None` | `"created"` (→ gate) / `"resolved"` (→ gate — re-approved before the merge retries) |
+| `merge_outcome` | `str \| None` | `"merged"` / `"conflict"` / `"conflict_capped"` (the pr gate's merge node) |
+| `conflict` | `str \| None` | merge-conflict context for pr retries (the merge node found a dirty PR) |
 | `stage_error` | `dict \| None` | `{node, error}` — a work node failed hard |
 | `status` | `Literal` | `draft` (submitted but NOT started — no run exists; the thread page's Start button queues it) / `queued` (Start pressed — awaits a dispatcher slot in the FIFO queue; no run exists yet) / `planning` / `running` / `awaiting_gate` / `done` / `escalated` / `cancelled` |
 
@@ -485,11 +493,15 @@ carries its own payload.
 
 ```python
 class GateDecision(TypedDict):
-    action: Literal["approve", "reject", "escalate",
-                    "merge", "merge_and_deploy", "skip"]
+    action: Literal["approve", "reject", "escalate", "skip"]
     note: str | None
     skip: NotRequired[str]   # which optional stage was skipped
 ```
+
+(`skip` is offered when the gate's next stage is optional — or a deploy stage,
+always optional. The old two-action ship-gate values `merge` /
+`merge_and_deploy` are gone; stale checkpoints may still hold them — they
+render as history and resume as approve aliases.)
 
 A human gate reject travels on **two channels**:
 
@@ -498,7 +510,7 @@ A human gate reject travels on **two channels**:
 - `gate_note` — set on any gate reject and read by the **review** stage, so
   the reviewers check the human's concern specifically in the diff (they would
   otherwise never see it: implement clears `feedback` first). It persists
-  until the next gate approve/merge (kept on escalate), then clears — so every
+  until the next gate approve/skip (kept on escalate), then clears — so every
   review round of the loop sees it, and it never leaks stale into later stages.
 
 A `skip` decision records the skipped stage id (`skip`) so the dashboard can
@@ -658,23 +670,28 @@ worktree fails loudly (stage escalation) — never a silent merge.
   preview tail in state, full in the store side item).
 - **gate** (`gate.py:make_gate_node`) — the human approval gate. Interrupts
   with a payload carrying the gate's subject and identity — `{kind: stage_id,
-  round (this gate's pass number), release, after? (the gated stage), skip?
-  (the optional next stage)}` — and nothing else (the gated stage's output
-  renders in its own panel; duplicating it would bloat checkpoints). The
-  decision arrives as `Command(resume=...)` and is validated: the action must
-  be in the allowed set (`approve`/`reject`/`escalate`, or
-  `merge`/`merge_and_deploy`/`reject`/`escalate` for release gates, plus
-  `skip` when the next stage is optional), and a reject without a note raises
-  ("no 'no' without a note"). Side effects (gate decision, feedback/gate_note,
-  per-gate tally, timeline event) happen **after** the interrupt — resume
-  replays the node from the top, so the node must be side-effect free before
-  it. On approve/merge the `gate_note` clears; on escalate the node records
-  `{gate, previous}` and sets `status: "escalated"`.
-- **merge** (`merge.py:make_merge_node`) — compiler-internal release step
-  (only with a release gate): checks `mergeable_state` (dirty → conflict
+  round (this gate's pass number), after? (the gated stage), skip? (the
+  optional next stage — deploy stages always offer it)}` — and nothing else
+  (the gated stage's output renders in its own panel; duplicating it would
+  bloat checkpoints). The decision arrives as `Command(resume=...)` and is
+  validated: the action must be in the allowed set (`approve`/`reject`/
+  `escalate`, plus `skip` when the next stage is optional or a deploy stage —
+  deploy is always optional), and a reject without a note raises
+  ("no 'no' without a note"). The old two-action ship-gate resume values
+  `merge` / `merge_and_deploy` (a stale client resuming a thread paused under
+  the old gate) are accepted as **approve aliases** — recorded normalized.
+  Side effects (gate decision, feedback/gate_note, per-gate tally, timeline
+  event) happen **after** the interrupt — resume replays the node from the top,
+  so the node must be side-effect free before it. On approve/skip the
+  `gate_note` clears; on escalate the node records `{gate, previous}` and sets
+  `status: "escalated"`.
+- **merge** (`merge.py:make_merge_node`) — compiler-internal PR-merge step
+  (exists when a gate directly follows a `pr` stage — the pr gate; its approve
+  routes here): checks `mergeable_state` (dirty → conflict
   path), merges via `GitHubClient.merge_pull` (a `MergeConflictError` between
   check and merge takes the same path). Conflict path: `merge_outcome:
-  "conflict"` → the pr stage resolves in its session; when
+  "conflict"` → the pr stage resolves in its session, then the gate
+  RE-APPROVES before the merge retries; when
   `attempts[pr_stage] >= max_rounds` → `"conflict_capped"` + escalation
   (reason `merge_conflict`) — and the conflict context is set on BOTH paths,
   so "continue" retries conflict *resolution*, not PR creation.
@@ -1279,8 +1296,8 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), release gates (merge vs merge-and-deploy, plain-approve rejection, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant; the `# Feedback` section parse incl. multiline folding, header gating, and the snippet fallback), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review`/`parse_test` variant |
-| `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection, per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip ships nothing — the PR stays open, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant; the `# Feedback` section parse incl. multiline folding, header gating, and the snippet fallback), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review`/`parse_test` variant |
+| `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy `release`-flag tolerance (ignored — topology decides), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; FIFO by `enqueued_at` (not creation time); slot holding (`busy`+`planning`, `interrupted`+`awaiting_gate`/`escalated` hold; `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); and the write surface — the worker writes nothing but queue-item prunes/updates and the demote |
 | `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |

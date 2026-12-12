@@ -18,9 +18,6 @@ export type StageKind =
 export interface GateSettings {
   round_cap?: number;
   note_required?: boolean;
-  /** Release gate (GATE 4): merge / merge_and_deploy actions; must sit
-   * between a pr stage and a deploy stage; only one per pipeline. */
-  release?: boolean;
   /** The stage a reject loops back to (a PRECEDING stage id). Unset = the
    * compiler's automatic target (nearest preceding implement, else previous). */
   reject_target?: string | null;
@@ -53,7 +50,9 @@ export interface StageConfig {
   gate?: GateSettings | null;
   work?: WorkSettings | null;
   /** An optional (skippable) work stage: the gate before it offers a "skip"
-   * action that jumps past this stage AND its gate to the next work stage. */
+   * action that jumps past this stage AND its gate to the next work stage.
+   * DEPLOY stages are ALWAYS optional regardless of this flag (the compiler
+   * derives it from the kind) — setting it on deploy is redundant. */
   optional?: boolean;
 }
 
@@ -65,6 +64,8 @@ export interface PipelineConfig {
   max_rounds?: number;
 }
 
+// Compiler-owned node ids: "merge" is the PR-merge node the compiler wires
+// after the gate that directly follows a pr stage (approve merges the PR).
 export const RESERVED_IDS = ["done", "escalated", "merge"];
 export const STAGE_ID_PATTERN = /^[a-z][a-z0-9_]*$/;
 // Config names: lowercase, start with a letter, dashes/underscores allowed.
@@ -129,7 +130,6 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
   }
 
   const ids = new Set<string>();
-  let releaseGateSeen = false;
   stages.forEach((stage, i) => {
     if (typeof stage !== "object" || stage === null) {
       errors.push(`stages[${i}]: must be an object`);
@@ -192,19 +192,6 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
             );
           }
         }
-        if (g.release === true) {
-          if (releaseGateSeen) {
-            errors.push(`stages[${i}]: only one release gate per pipeline`);
-          }
-          releaseGateSeen = true;
-          const next = stages[i + 1] as Record<string, unknown> | undefined;
-          if (!next || next.kind !== "deploy") {
-            errors.push(`stages[${i}]: a release gate must be followed by a 'deploy' stage`);
-          }
-          if (!stages.slice(0, i).some((p) => (p as Record<string, unknown>).kind === "pr")) {
-            errors.push(`stages[${i}]: a release gate must be preceded by a 'pr' stage`);
-          }
-        }
       }
     } else if (s.gate !== undefined && s.gate !== null) {
       errors.push(`stages[${i}]: only gate stages can carry gate settings`);
@@ -239,13 +226,28 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
     }
   });
 
+  // The pr gate: the ONE gate that directly follows a pr stage merges the PR
+  // on approve (the compiler wires its internal merge node after it) — a
+  // second one would have nowhere to merge (mirrors the Python schema).
+  const mergeGates = stages.filter((stage, i) => {
+    const s = (stage ?? {}) as Record<string, unknown>;
+    const prev = i > 0 ? ((stages[i - 1] ?? {}) as Record<string, unknown>) : undefined;
+    return s.kind === "gate" && prev?.kind === "pr";
+  });
+  if (mergeGates.length > 1) {
+    errors.push(
+      "only one gate may directly follow a 'pr' stage (it merges the PR)",
+    );
+  }
+
   return { ok: errors.length === 0, errors };
 }
 
 // The built-in baseline pipeline — a GENERATED fixture of the Python
 // DEFAULT_PIPELINE_CONFIG (the single source of truth): the full README
 // pipeline (test runs BEFORE review: the test report rides into the review as
-// evidence; every stage required — nothing is optional). Regenerate with
+// evidence; no stage carries the optional flag — the deploy stage is
+// implicitly optional: the gate before it offers skip). Regenerate with
 // `uv run python -m plan_approve_build.export_default`; the drift guard is
 // tests/test_default_fixture.py. Used when the store is empty, to seed the
 // "base" config, and by lib/base-sync.ts to refresh a stale stored base.

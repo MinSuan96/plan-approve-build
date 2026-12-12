@@ -6,13 +6,16 @@ Topology rules (deliberately narrow):
 - a gate approves -> the next stage (or ``done`` when it was the last);
 - a gate rejects -> the PREVIOUS stage with feedback (unlimited — manual
   rejects are human decisions and never auto-escalate);
-- a RELEASE gate (``gate.release``) merges the PR via the compiler-internal
-  ``merge`` node: ``merge`` -> done, ``merge_and_deploy`` -> the deploy stage;
+- a gate that DIRECTLY FOLLOWS a pr stage (the pr gate) ALWAYS merges the PR
+  on approve — via the compiler-internal ``merge`` node — then continues to
+  the gate's next stage; a merge conflict bounces to the pr stage (its
+  session resolves conflicts, round-capped), the gate re-approves, and the
+  merge retries; at the cap it escalates;
+- every DEPLOY stage is OPTIONAL: the gate before it offers ``skip`` (don't
+  ship — the merge never runs, the PR stays open);
 - verify red / review findings / test failures bounce back to the implement
   stage (its old session + the error/findings/failed checks appended) up to
   ``MAX_ROUNDS``, then escalate;
-- a merge conflict bounces to the pr stage (its session resolves conflicts,
-  round-capped the same way), then escalate;
 - a work node's hard failure escalates (``stage_error``) instead of crashing
   the run — "continue" retries exactly the triggering node;
 - escalate -> the built-in ``escalated`` decision point: continue (back to
@@ -63,8 +66,9 @@ def _skip_target(stages: list[StageConfig], optional_index: int) -> str:
     """Where a gate's "skip" lands: past the optional stage AND the gates that
     review it (a gate corresponds to the node before it, so skipping a stage
     skips its gate too), on to the next work stage. E.g. gate2 -> skip test ->
-    past test + gate3 -> pr. Only work stages can be optional (schema), so the
-    scan stops at the next non-gate stage."""
+    past test + gate3 -> pr; gate3 -> skip deploy -> done. Only work stages
+    can be skipped (schema — deploy stages are always skippable), so the scan
+    stops at the next non-gate stage."""
     i = optional_index + 1
     while i < len(stages) and stages[i].kind == "gate":
         i += 1
@@ -72,14 +76,6 @@ def _skip_target(stages: list[StageConfig], optional_index: int) -> str:
         # Nothing but gates after the optional stage — land on "done".
         return "done"
     return stages[i].id
-
-
-def _find_pr_stage(stages: list[StageConfig], index: int) -> str:
-    """The pr stage a release gate merges (nearest preceding pr stage)."""
-    for i in range(index - 1, -1, -1):
-        if stages[i].kind == "pr":
-            return stages[i].id
-    raise ValueError("a release gate must be preceded by a 'pr' stage")
 
 
 def _find_verify_stage(stages: list[StageConfig], index: int) -> str | None:
@@ -94,9 +90,15 @@ def _find_verify_stage(stages: list[StageConfig], index: int) -> str | None:
     return None
 
 
-def _gate_router(reject_target: str, next_id: str, skip_target: str | None = None):
-    """Normal gate: approve -> next, skip -> past the optional next stage (and
-    its gate), escalate -> decision point, reject -> the bounce target
+def _gate_router(
+    reject_target: str,
+    next_id: str,
+    skip_target: str | None = None,
+    approve_id: str | None = None,
+):
+    """Normal gate: approve -> next (or ``approve_id`` — the pr gate routes
+    approve into the merge node instead), skip -> past the optional next stage
+    (and its gate), escalate -> decision point, reject -> the bounce target
     (unlimited). The reject target is the gate's configured ``reject_target``
     or, unset, the nearest preceding implement stage (README: "disapproving at
     gate 2 goes back to implementation, not review"); the compiler falls back
@@ -108,7 +110,7 @@ def _gate_router(reject_target: str, next_id: str, skip_target: str | None = Non
         if decision is not None:
             action = decision.get("action")
             if action == "approve":
-                return next_id
+                return approve_id or next_id
             if action == "skip" and skip_target:
                 return skip_target
             if action == "escalate":
@@ -118,51 +120,21 @@ def _gate_router(reject_target: str, next_id: str, skip_target: str | None = Non
     return route
 
 
-def _release_gate_router(reject_target: str):
-    """Release gate: merge / merge_and_deploy -> the merge node, escalate ->
-    decision point, reject -> the bounce target (nearest preceding implement —
-    the fix-and-reship loop; the old target, the pr stage, just re-found the
-    existing PR and returned straight here)."""
-
-    def route(state: PipelineState) -> str:
-        decision = state.get("gate") or {}
-        action = decision.get("action")
-        if action in ("merge", "merge_and_deploy"):
-            return "merge"
-        if action == "escalate":
-            return "escalated"
-        return reject_target
-
-    return route
-
-
-def _merge_router(pr_stage_id: str, deploy_id: str):
-    """After the merge node: merged -> deploy (merge_and_deploy) or done;
-    conflict -> the pr stage (resolve in its session); capped -> escalated."""
+def _merge_router(pr_stage_id: str, next_id: str):
+    """After the merge node (the pr gate's merge step): merged -> the pr
+    gate's next stage; conflict -> the pr stage (its session resolves, then
+    the gate RE-APPROVES before the merge retries); capped -> escalated; hard
+    failure -> escalated."""
 
     def route(state: PipelineState) -> str:
         if state.get("stage_error"):
             return "escalated"
         outcome = state.get("merge_outcome")
         if outcome == "merged":
-            decision = state.get("gate") or {}
-            return deploy_id if decision.get("action") == "merge_and_deploy" else "done"
+            return next_id
         if outcome == "conflict_capped":
             return "escalated"
         return pr_stage_id  # "conflict"
-
-    return route
-
-
-def _pr_router(gate_id: str):
-    """After the pr stage: BOTH a fresh PR and a conflict resolution go back to
-    the gate — a resolved conflict is NOT auto-merged; the release gate
-    re-approves it (merge / merge_and_deploy) before the merge node retries."""
-
-    def route(state: PipelineState) -> str:
-        if state.get("stage_error"):
-            return "escalated"
-        return gate_id
 
     return route
 
@@ -282,10 +254,15 @@ def _executor_for(
         return make_deploy_node(stage.id, services, work, next_is_gate=next_is_gate)
     if stage.kind == "gate":
         previous = stages[index - 1].id if index > 0 else None
-        # If the NEXT stage is optional, this gate offers "skip" (the payload
-        # names it so the dashboard can label the button).
+        # If the NEXT stage is optional — or a DEPLOY stage (always optional) —
+        # this gate offers "skip" (the payload names it so the dashboard can
+        # label the button).
         next_stage = stages[index + 1] if index + 1 < len(stages) else None
-        skip_stage = next_stage.id if (next_stage and next_stage.optional) else None
+        skip_stage = (
+            next_stage.id
+            if (next_stage and (next_stage.optional or next_stage.kind == "deploy"))
+            else None
+        )
         # The stage a reject loops back to (configured target, else the
         # automatic bounce). The gate archives its output AT the reject, so the
         # node card is minimized before the rerun node starts.
@@ -315,14 +292,24 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     # Config-level cap on automatic retry rounds (unset -> the built-in 3).
     max_rounds = config.max_rounds or MAX_ROUNDS
 
-    # The release merge node exists when a release gate is present.
-    release_index = next(
-        (i for i, s in enumerate(stages) if s.kind == "gate" and s.gate and s.gate.release),
+    # The pr gate: the ONE gate that directly follows a pr stage (the schema
+    # enforces at most one). Approving it ALWAYS merges the PR — the
+    # compiler-internal merge node is wired after it, bound to that pr stage
+    # (whose session resolves conflicts), then continues to the gate's next
+    # stage. Deploy stages are separately ALWAYS optional: the gate before a
+    # deploy offers "skip" (below) — skipping jumps past the merge too (don't
+    # ship; the PR stays open).
+    merge_index = next(
+        (
+            i
+            for i, s in enumerate(stages)
+            if s.kind == "gate" and i > 0 and stages[i - 1].kind == "pr"
+        ),
         None,
     )
     merge_pr_stage: str | None = None
-    if release_index is not None:
-        merge_pr_stage = _find_pr_stage(stages, release_index)
+    if merge_index is not None:
+        merge_pr_stage = stages[merge_index - 1].id
         builder.add_node("merge", make_merge_node(services, merge_pr_stage, max_rounds))
 
     for index, stage in enumerate(stages):
@@ -348,17 +335,28 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
             reject_target = (stage.gate.reject_target if stage.gate else None) or _bounce_target(
                 stages, index
             )
-            # A gate whose NEXT stage is optional offers "skip": jump past the
-            # optional stage AND the gates that review it -> the next work
-            # stage (e.g. gate2 -> skip test -> past test + gate3 -> pr).
+            # A gate whose NEXT stage is optional — or a DEPLOY stage (always
+            # optional) — offers "skip": jump past the optional stage AND the
+            # gates that review it -> the next work stage (e.g. gate2 -> skip
+            # test -> past test + gate3 -> pr; gate3 -> skip deploy -> done —
+            # the pr gate's merge node is jumped too: don't ship).
             skip_target = (
                 _skip_target(stages, index + 1)
-                if next_stage is not None and next_stage.optional
+                if next_stage is not None
+                and (next_stage.optional or next_stage.kind == "deploy")
                 else None
             )
-            if stage.gate and stage.gate.release:
-                router = _release_gate_router(reject_target)
-                targets = {reject_target: reject_target, "merge": "merge", "escalated": "escalated"}
+            if index == merge_index:
+                # The pr gate: approve ALWAYS merges (the merge node), then
+                # continues to the gate's next stage.
+                router = _gate_router(reject_target, next_id, skip_target, approve_id="merge")
+                targets = {
+                    reject_target: reject_target,
+                    "merge": "merge",
+                    "escalated": "escalated",
+                }
+                if skip_target:
+                    targets[skip_target] = skip_target
             else:
                 router = _gate_router(reject_target, next_id, skip_target)
                 targets = {
@@ -372,13 +370,6 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
         elif stage.kind == "escalated":
             # terminal: the escalated executor sets status; go straight to END
             builder.add_edge(stage.id, END)
-        elif stage.kind == "pr" and merge_pr_stage == stage.id:
-            # the release PR: a fresh PR AND a conflict resolution both go back
-            # to the gate (a resolved conflict is re-approved, not auto-merged)
-            router = _pr_router(next_id)
-            builder.add_conditional_edges(
-                stage.id, router, {next_id: next_id, "escalated": "escalated"}
-            )
         elif stage.kind in WORK_KINDS:
             bounce = (
                 _bounce_target(stages, index)
@@ -393,15 +384,18 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
         else:
             builder.add_edge(stage.id, next_id)
 
-    # The merge node's outgoing edges (only when a release gate exists).
-    if release_index is not None and merge_pr_stage is not None:
-        deploy_stage = stages[release_index + 1]  # schema guarantees it's a deploy stage
+    # The merge node's outgoing edges (only when a pr gate exists): merged ->
+    # the pr gate's NEXT stage (the deploy stage in the base pipeline; "done"
+    # when the gate was last); conflict -> the pr stage (resolve in its
+    # session, then the gate re-approves); capped / hard failure -> escalated.
+    if merge_index is not None and merge_pr_stage is not None:
+        gate_next = stages[merge_index + 1] if merge_index + 1 < len(stages) else None
+        merge_next_id = gate_next.id if gate_next is not None else "done"
         builder.add_conditional_edges(
             "merge",
-            _merge_router(merge_pr_stage, deploy_stage.id),
+            _merge_router(merge_pr_stage, merge_next_id),
             {
-                deploy_stage.id: deploy_stage.id,
-                "done": "done",
+                merge_next_id: merge_next_id,
                 merge_pr_stage: merge_pr_stage,
                 "escalated": "escalated",
             },

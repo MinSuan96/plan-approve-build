@@ -1,14 +1,16 @@
-"""MERGE node — the compiler-internal release step after a release gate.
+"""MERGE node — the compiler-internal PR-merge step after the pr gate.
 
-The pipeline merges the PR itself (deterministic, auditable — GitHub API,
-not an agent). When GitHub reports the PR dirty (merge conflicts), the node
-routes back to the PR stage, whose SAME session resolves the conflicts; the
-merge is then retried. Conflict retries follow the round cap: at
-MAX_ROUNDS the merge escalates instead (reason ``merge_conflict``), and
-"continue" from escalation retries the pr node once more.
+The gate that directly follows a pr stage routes its approve here: the
+pipeline merges the PR itself (deterministic, auditable — GitHub API, not an
+agent). When GitHub reports the PR dirty (merge conflicts), the node routes
+back to the PR stage, whose SAME session resolves the conflicts; the gate
+then RE-APPROVES and the merge is retried. Conflict retries follow the round
+cap: at MAX_ROUNDS the merge escalates instead (reason ``merge_conflict``),
+and "continue" from escalation retries the pr node once more.
 
-Only exists when the config has a release gate; the release-gate router and
-this node's router wire it in (merged -> deploy|done, conflict -> pr).
+Exists only when a gate directly follows a pr stage (the schema allows at
+most one); the pr gate's router and this node's router wire it in (merged ->
+the gate's next stage, conflict -> pr).
 """
 
 from __future__ import annotations
@@ -30,8 +32,6 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
         pr_number = state.get("pr_number")
         if not pr_number:
             raise RuntimeError("no PR number in state — the pr stage did not complete")
-
-        decision = state.get("gate") or {}
 
         def conflict_path() -> dict:
             bounce_attempts = (state.get("attempts") or {}).get(pr_stage_id, 0)

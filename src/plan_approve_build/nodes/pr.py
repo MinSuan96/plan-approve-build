@@ -3,9 +3,11 @@
 Round 1: the agent (draft-only — no GitHub API, no push, no token) writes the
 PR body from the issue/plan/implement summary/diffstat/evidence in its prompt;
 the NODE creates the PR via the GitHub API (deterministic, auditable — the PR
-number/url come straight from the response). Round 2+ (gate-4 merge
-conflicts): the SAME session is resumed to resolve them — PAB has fetched, the
-agent merges and resolves LOCALLY (tests included), and the node pushes.
+number/url come straight from the response). Round 2+ (merge conflicts — the
+merge node after the pr gate found the PR dirty): the SAME session is resumed
+to resolve them — PAB has fetched, the agent merges and resolves LOCALLY
+(tests included), and the node pushes. A resolved conflict is NOT auto-merged:
+the gate re-approves it and the merge retries.
 
 Agents never hold git credentials: every network git operation (clone/fetch/
 push) runs through PAB's one-shot authenticated URLs (nodes/agents.py).

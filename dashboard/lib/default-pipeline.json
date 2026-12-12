@@ -38,9 +38,7 @@
     {
       "id": "gate3",
       "kind": "gate",
-      "gate": {
-        "release": true
-      }
+      "gate": {}
     },
     {
       "id": "deploy",

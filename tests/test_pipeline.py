@@ -83,9 +83,13 @@ def test_default_config_is_the_full_pipeline():
     # as evidence); every base stage is required (test is not optional).
     assert DEFAULT_PIPELINE_CONFIG.stages[4].kind == "test"
     assert not any(s.optional for s in DEFAULT_PIPELINE_CONFIG.stages)
-    # The release gate: merge / merge-and-deploy, followed by deploy.
-    gate3 = DEFAULT_PIPELINE_CONFIG.stages[8]
-    assert gate3.gate.release is True
+    # gate3 is a PLAIN gate (the release flag is gone) — but both topology
+    # rules apply to it: it directly follows the pr stage (approve ALWAYS
+    # merges the PR via the compiler's merge node) and it precedes a deploy
+    # stage (deploy is always optional — the gate offers skip: don't ship).
+    assert DEFAULT_PIPELINE_CONFIG.stages[7].kind == "pr"
+    assert DEFAULT_PIPELINE_CONFIG.stages[8].kind == "gate"
+    assert DEFAULT_PIPELINE_CONFIG.stages[8].gate is not None
     assert DEFAULT_PIPELINE_CONFIG.stages[9].kind == "deploy"
     assert DEFAULT_PIPELINE_CONFIG.stages[1].gate.note_required is True
 
@@ -103,7 +107,7 @@ def test_default_config_is_the_full_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "done", "kind": "gate"}]},
             "reserved",
         ),
-        # reserved id: merge (compiler-internal release node)
+        # reserved id: merge (compiler-internal PR-merge node)
         (
             {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "merge", "kind": "gate"}]},
             "reserved",
@@ -131,36 +135,16 @@ def test_default_config_is_the_full_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan"}, {"id": "end", "kind": "escalated"}, {"id": "g2", "kind": "plan"}]},
             "must be the last",
         ),
-        # release gate without a deploy stage after it
+        # two gates directly after a pr stage — only one gate merges the PR
+        # (the compiler's merge node is singular and reserved)
         (
             {"name": "c", "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "pr", "kind": "pr"},
-                {"id": "g", "kind": "gate", "gate": {"release": True}},
-            ]},
-            "must be followed by a 'deploy' stage",
-        ),
-        # release gate without a pr stage before it
-        (
-            {"name": "c", "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "g", "kind": "gate", "gate": {"release": True}},
-                {"id": "d", "kind": "deploy"},
-            ]},
-            "must be preceded by a 'pr' stage",
-        ),
-        # two release gates
-        (
-            {"name": "c", "stages": [
-                {"id": "plan", "kind": "plan"},
                 {"id": "pr1", "kind": "pr"},
-                {"id": "g1", "kind": "gate", "gate": {"release": True}},
-                {"id": "d1", "kind": "deploy"},
+                {"id": "g1", "kind": "gate"},
                 {"id": "pr2", "kind": "pr"},
-                {"id": "g2", "kind": "gate", "gate": {"release": True}},
-                {"id": "d2", "kind": "deploy"},
+                {"id": "g2", "kind": "gate"},
             ]},
-            "only one release gate",
+            "only one gate may directly follow",
         ),
         # work settings field not valid for the kind (reviewers on plan)
         (
@@ -226,6 +210,29 @@ def test_invalid_configs_rejected(config_dict, match):
         PipelineConfig.model_validate(config_dict)
 
 
+def test_legacy_release_flag_is_ignored():
+    """The old gate ``release`` flag is GONE from the schema — a stored config
+    that still carries it validates (pydantic ignores the unknown field) and
+    the gate behaves uniformly: the topology decides (a gate after a pr stage
+    merges; a gate before a deploy is skippable), not a flag."""
+    config = PipelineConfig.model_validate(
+        {
+            "name": "legacy",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "pr", "kind": "pr"},
+                {"id": "g", "kind": "gate", "gate": {"release": True}},
+                {"id": "d", "kind": "deploy"},
+            ],
+        }
+    )
+    assert not hasattr(config.stages[2].gate, "release")
+    # And it compiles like any other pr gate (the merge node is wired by
+    # topology, not by the dead flag).
+    services, _mock, _gh = mock_services()
+    assert "merge" in build_graph(config=config, services=services).nodes
+
+
 def test_work_settings_valid_per_kind():
     config = PipelineConfig.model_validate(
         {
@@ -275,7 +282,6 @@ def test_gate_settings_defaults():
     )
     assert config.stages[1].gate.round_cap == 3
     assert config.stages[1].gate.note_required is True
-    assert config.stages[1].gate.release is False
 
 
 def test_effective_timeout_resolution():
@@ -418,6 +424,43 @@ def test_default_config_graph_nodes():
         "plan", "gate1", "implement", "verify", "test", "review", "gate2",
         "pr", "gate3", "deploy", "merge", "done", "escalated",
     } <= set(g.nodes)
+
+
+def test_merge_node_wiring_follows_the_topology():
+    """The merge node exists exactly when a gate DIRECTLY FOLLOWS a pr stage
+    (topology-derived — no config flag): that gate's approve always merges the
+    PR. A pipeline without such a gate (deploy-only, or a pr stage with no
+    gate after it) has no merge node at all."""
+    services, mock, gh = mock_services()
+    with_pr_gate = PipelineConfig.model_validate(
+        {
+            "name": "pr-gate",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "pr", "kind": "pr"},
+                {"id": "g", "kind": "gate"},
+                {"id": "d", "kind": "deploy"},
+            ],
+        }
+    )
+    assert "merge" in build_graph(config=with_pr_gate, services=services).nodes
+
+    deploy_only = PipelineConfig.model_validate(
+        {"name": "deploy-only", "stages": [{"id": "d", "kind": "deploy"}]}
+    )
+    assert "merge" not in build_graph(config=deploy_only, services=services).nodes
+
+    pr_without_gate = PipelineConfig.model_validate(
+        {
+            "name": "pr-no-gate",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate"},
+                {"id": "pr", "kind": "pr"},
+            ],
+        }
+    )
+    assert "merge" not in build_graph(config=pr_without_gate, services=services).nodes
 
 
 def test_test_stage_reports_access_info():

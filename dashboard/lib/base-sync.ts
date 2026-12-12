@@ -16,17 +16,17 @@
 //   that, and a deliberately deleted base stays deleted.
 // - Never touches anything else: pins, duplicated configs, pipeline/meta,
 //   pipeline/servers, outputs. The only write is the one PUT to "base".
-// - Topology-only diff (stage id/kind/order/optional + the gate's release
-//   role — exactly the fields the base editor locks): node-setting edits
-//   never trigger a write or a toast.
+// - Topology-only diff (stage id/kind/order/optional — exactly the fields
+//   the base editor locks): node-setting edits never trigger a write or a
+//   toast. (A legacy `release: true` gate flag — removed from the schema —
+//   is part of the signature too, so a stale stored base is rewritten once
+//   and the dead field disappears.)
 // - Merge, not overwrite: work settings carry over by stage id (same kind,
 //   filtered to the fields valid for that kind — a stale field like the
 //   removed `review_target` is dropped, not written back); gate tuning
-//   (note_required, round_cap) carries over only when the gate's release
-//   role is unchanged — ids get renumbered across baseline changes, and a
-//   recycled id with a flipped role must not inherit the old gate's tuning.
-//   max_rounds carries over. Everything structural (order, kinds, optional,
-//   release, reject_target) comes from the code default.
+//   (note_required, round_cap) carries over by stage id. max_rounds carries
+//   over. Everything structural (order, kinds, optional, reject_target)
+//   comes from the code default.
 // - Idempotent: after one sync the signatures match; steady state is one
 //   read and no write. Concurrent tabs converge to the same merge.
 // - Never throws: page loads must not break on a sync failure. The result
@@ -47,9 +47,11 @@ export type BaseSyncResult = "synced" | "unchanged" | "absent" | "error";
 
 /**
  * The structural shape of a config: what the base editor locks (stage
- * id/kind/order/optional + the gate's release role). Node settings are
- * deliberately NOT part of the signature, so a user's edits never trigger a
- * rewrite — only a stale seed does.
+ * id/kind/order/optional). Node settings are deliberately NOT part of the
+ * signature, so a user's edits never trigger a rewrite — only a stale seed
+ * does. The legacy `release` flag (removed from the schema; the pr gate
+ * merges by TOPOLOGY now) is marked too: a stored base still carrying it
+ * differs from the default, so the first sync rewrites it away.
  */
 function topologySignature(cfg: PipelineConfig): string {
   return JSON.stringify(
@@ -57,7 +59,9 @@ function topologySignature(cfg: PipelineConfig): string {
       s.id,
       s.kind,
       s.optional ?? false,
-      s.gate?.release ?? false,
+      (s.gate as Record<string, unknown> | null | undefined)?.release === true
+        ? "legacy"
+        : "",
     ]),
   );
 }
@@ -76,11 +80,8 @@ export function mergeBaseTopology(stored: PipelineConfig): PipelineConfig {
     if (!old || old.kind !== next.kind) return next;
 
     if (next.kind === "gate") {
-      // Carry the editable gate tuning only while the gate keeps its role;
-      // a flipped release role takes the code default (nothing recycled).
-      const oldRelease = old.gate?.release ?? false;
-      const nextRelease = next.gate?.release ?? false;
-      if (oldRelease !== nextRelease) return next;
+      // Carry the editable gate tuning by stage id (a gate has no role to
+      // guard anymore — the merge/skip behaviors are topology-derived).
       const gate: Record<string, unknown> = { ...next.gate };
       if (old.gate?.note_required !== undefined) {
         gate.note_required = old.gate.note_required;
