@@ -159,6 +159,26 @@ class MockOpenCode:
             self.branches.discard(name)
             self.removed_branches.append(name)
             return (0, "")
+        if cmd.startswith("git branch -f"):
+            # ``git branch -f <name> <start>`` — force-reset the branch to
+            # <start> (the collision self-heal / restart reset). Real git
+            # REFUSES when the branch is checked out in a worktree — the
+            # lingering-worktree failure the reset path fails loudly on.
+            parts = cmd.split()
+            if len(parts) >= 4:
+                name = parts[3]  # parts[2] is the -f flag, not the branch
+                holder = next(
+                    (p for p, br in self.worktree_branches.items() if br == name),
+                    None,
+                )
+                if holder is not None:
+                    return (
+                        1,
+                        f"fatal: cannot force update branch '{name}' "
+                        f"checked out at '{holder}'",
+                    )
+                self.branches.add(name)  # present, at the new start
+            return (0, "")
         if cmd.startswith("git branch "):
             parts = cmd.split()
             if len(parts) >= 3:

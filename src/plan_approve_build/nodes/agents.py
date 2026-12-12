@@ -720,15 +720,114 @@ def _shell_worktree(client: Any, repo_dir: str, branch: str, workspace: str) -> 
     return target
 
 
-def _issue_branch(client: Any, repo_dir: str, title: str, issue: str, thread_id: str) -> str:
+def issue_branch_candidates(title: str, issue: str, thread_id: str) -> list[str]:
+    """The issue's branch-name candidates, primary first: ``issue/<slug>``
+    (slug from the title, or the issue's first line) and — when the thread id
+    is known — the thread-suffixed variant ``issue/<slug>-<8 chars>`` used on
+    a same-title collision. The restart/cancel cleanup reuses them to sweep
+    the issue's branch FAMILY (the suffixed variant is derived from the
+    thread's id, so only that thread's cleanup may delete it)."""
     slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
     candidates = [f"issue/{slug}"]
     if thread_id:
         candidates.append(f"issue/{slug}-{str(thread_id).replace('-', '')[:8]}")
+    return candidates
+
+
+def _issue_branch(
+    client: Any,
+    services: Any,
+    state: PipelineState,
+    repo_dir: str,
+    title: str,
+    issue: str,
+    thread_id: str,
+) -> tuple[str, bool]:
+    """Pick the issue's branch — ``(branch, reset)``, never raises.
+
+    The first candidate that does not exist locally wins: a fresh issue gets
+    the primary ``issue/<slug>``; a same-title collision (the primary belongs
+    to another issue) falls back to the thread-suffixed variant.
+
+    When ALL candidates exist, this is the issue's OWN leftover from earlier
+    runs — a restart whose cleanup missed one (best-effort: an unreachable
+    GitHub, a locked worktree) must not wedge the next run. Self-heal:
+    delete every candidate but the primary (the suffixed variant's hash
+    derives from THIS thread's id, so only this thread could have created
+    it) and return ``(primary, True)`` — ``ensure_worktree`` then RESETS the
+    primary to the base, so a restarted pipeline converges to the single
+    branch ``issue/<slug>`` pointing at the base. Caveat: when the primary
+    genuinely belongs to a DIFFERENT issue with the same title, the
+    both-exist state is still treated as this issue's leftover per the
+    restart contract (the collision fallback covers the common case where
+    only the primary exists).
+    """
+    candidates = issue_branch_candidates(title, issue, thread_id)
     for candidate in candidates:
         if not _branch_exists(client, repo_dir, candidate):
-            return candidate
-    raise RuntimeError(f"branch candidates for '{slug}' all exist: {candidates}")
+            return candidate, False
+    # All candidates exist — self-heal down to the primary.
+    primary = candidates[0]
+    for leftover in candidates[1:]:
+        try:
+            _delete_local_branch(client, services, repo_dir, leftover)
+        except RuntimeError as exc:
+            # A lingering worktree holds the branch — a genuinely stuck
+            # state: fail loudly with the worktree listing (the same idiom
+            # as _ensure_checkout_branch) so the escalation shows who holds it.
+            _code, listing = client.run_shell_command(
+                "git worktree list --porcelain", cwd=repo_dir
+            )
+            raise RuntimeError(
+                f"{exc} — the branch is likely held by another worktree:\n"
+                f"{tail(listing, 800)}"
+            ) from exc
+        # Best-effort: sweep the leftover on origin too (an earlier run may
+        # have pushed it); failures ride along — the local branch is the blocker.
+        try:
+            url = _github_url(services, state, auth=True) or "origin"
+            code, out = client.run_shell_command(
+                f'git ls-remote --heads "{url}" refs/heads/{leftover}', cwd=repo_dir
+            )
+            if code == 0 and (out or "").strip():
+                client.run_shell_command(
+                    f'git push "{url}" --delete refs/heads/{leftover}', cwd=repo_dir
+                )
+        except Exception:  # noqa: BLE001 - best-effort
+            pass
+    return primary, True
+
+
+def _issue_branch_start_ref(
+    client: Any, services: Any, state: PipelineState, directory: str
+) -> str:
+    """The ref a fresh issue branch is cut from — shared by the create and
+    the reset paths so both agree.
+
+    Explicit ``base_branch``: STRICT — the fresh remote ref must exist (a
+    typo fails loudly, never a silent fallback). Otherwise auto-detect
+    (``main``, then ``master``) → ``origin/<base>`` when the remote ref is
+    there, else the LOCAL base ref (fetch failed / detached — the create
+    path's branch cut falls back the same way). Callers fetch origin first
+    (``_fetch_origin``): a stale local base would diverge and conflict on
+    merge (the README-rewrite bug)."""
+    explicit_base = (state.get("base_branch") or "").strip()
+    if explicit_base:
+        # Explicit issue selection: STRICT — the ref must exist on origin.
+        code, _ = client.run_shell_command(
+            f"git rev-parse --verify --quiet origin/{explicit_base}",
+            cwd=directory,
+        )
+        if code != 0:
+            raise RuntimeError(
+                f"base branch '{explicit_base}' not found on origin — "
+                "check the issue's base branch selection"
+            )
+        return f"origin/{explicit_base}"
+    base = detect_base_branch(client, directory)
+    if _ref_exists(client, directory, f"remotes/origin/{base}"):
+        return f"origin/{base}"
+    return base
 
 
 def _ensure_checkout_branch(client: Any, directory: str, branch: str) -> None:
@@ -786,8 +885,10 @@ def ensure_worktree(
     """The issue's branch + worktree on a server role (idempotent).
 
     - ``dev``: branch created from the repo's base branch and pushed
-      best-effort (so the testing server can fetch it); returns
-      ``{branch, worktree}``.
+      best-effort (so the testing server can fetch it); a leftover that
+      collides with ALL of the issue's branch candidates is self-healed —
+      the leftovers go and the primary is RESET to the base (``git branch
+      -f``) instead of crashing the run; returns ``{branch, worktree}``.
     - ``test``: the branch must exist on origin (the dev stage pushed it);
       fetched, materialized locally, and checked out in its own worktree;
       returns ``{branch, test_worktree}``.
@@ -807,43 +908,70 @@ def ensure_worktree(
     project = client.find_project(directory)
 
     branch = state.get("branch")
+    reset = False
     if dev:
         if not branch:
-            branch = _issue_branch(client, directory, title, issue, thread_id)
-            if not _branch_exists(client, directory, branch):
-                # Fetch first and branch from the FRESH remote ref: a stale
-                # local base ref would branch from an old commit, diverge from
-                # the base, and conflict on merge (the README-rewrite bug).
-                _fetch_origin(client, services, state, directory)
-                explicit_base = (state.get("base_branch") or "").strip()
-                if explicit_base:
-                    # Explicit issue selection: STRICT — the ref must exist on
-                    # origin (a typo fails loudly, never a silent fallback).
-                    code, _ = client.run_shell_command(
-                        f"git rev-parse --verify --quiet origin/{explicit_base}",
-                        cwd=directory,
-                    )
-                    if code != 0:
-                        raise RuntimeError(
-                            f"base branch '{explicit_base}' not found on origin — "
-                            "check the issue's base branch selection"
-                        )
-                    start = f"origin/{explicit_base}"
-                else:
-                    base = detect_base_branch(client, directory)
-                    start = f"origin/{base}"
-                code, _ = client.run_shell_command(
-                    f"git branch {branch} {start}", cwd=directory
+            branch, reset = _issue_branch(
+                client, services, state, directory, title, issue, thread_id
+            )
+        if not _branch_exists(client, directory, branch):
+            # Fetch first and branch from the FRESH remote ref (a stale local
+            # base would diverge and conflict on merge); the start ref resolves
+            # the same way on the reset path below.
+            _fetch_origin(client, services, state, directory)
+            start = _issue_branch_start_ref(client, services, state, directory)
+            code, _ = client.run_shell_command(
+                f"git branch {branch} {start}", cwd=directory
+            )
+            if code != 0 and not (state.get("base_branch") or "").strip():
+                # No remote-tracking ref (fetch failed / detached): fall
+                # back to the local base rather than failing the stage.
+                base = detect_base_branch(client, directory)
+                client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
+            try:
+                push_branch(services, "dev", state, branch, directory)
+            except RuntimeError:
+                pass  # best-effort (the pr stage fails loudly if it's needed)
+        elif reset:
+            # Self-heal (the both-candidates-exist leftover the selection
+            # just swept): RESET the primary to the base — a restarted
+            # pipeline cuts a FRESH branch, never carries the previous run's
+            # commits. Same start-ref resolution as the create path.
+            _fetch_origin(client, services, state, directory)
+            start = _issue_branch_start_ref(client, services, state, directory)
+            code, out = client.run_shell_command(
+                f"git branch -f {branch} {start}", cwd=directory
+            )
+            if code != 0:
+                # The branch is checked out in a lingering worktree (or
+                # otherwise held): a genuinely stuck state — fail loudly with
+                # the worktree listing so the escalation shows who holds it.
+                _code, listing = client.run_shell_command(
+                    "git worktree list --porcelain", cwd=directory
                 )
-                if code != 0 and not explicit_base:
-                    # No remote-tracking ref (fetch failed / detached): fall
-                    # back to the local base rather than failing the stage.
-                    base = detect_base_branch(client, directory)
-                    client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
-                try:
-                    push_branch(services, "dev", state, branch, directory)
-                except RuntimeError:
-                    pass  # best-effort (the pr stage fails loudly if it's needed)
+                raise RuntimeError(
+                    f"git branch -f {branch} {start} failed (exit {code}): "
+                    f"{tail(_scrub(out, services), 200)} — the branch is likely "
+                    f"held by another worktree:\n{tail(listing, 800)}"
+                )
+            # Converge origin best-effort: drop any stale origin/<branch> from
+            # previous runs, then re-push the reset branch so the testing
+            # server fetches a clean one (same swallow as the create path).
+            try:
+                url = _github_url(services, state, auth=True) or "origin"
+                code, out = client.run_shell_command(
+                    f'git ls-remote --heads "{url}" refs/heads/{branch}', cwd=directory
+                )
+                if code == 0 and (out or "").strip():
+                    client.run_shell_command(
+                        f'git push "{url}" --delete refs/heads/{branch}', cwd=directory
+                    )
+            except Exception:  # noqa: BLE001 - best-effort
+                pass
+            try:
+                push_branch(services, "dev", state, branch, directory)
+            except RuntimeError:
+                pass  # best-effort (the pr stage fails loudly if it's needed)
     else:
         if not branch:
             raise RuntimeError(
@@ -1010,18 +1138,29 @@ def _delete_local_branch(client: Any, services: Any, repo: str, branch: str) -> 
     )
 
 
-def cleanup_branches(services: Any, state: PipelineState) -> tuple[dict, str]:
+def cleanup_branches(
+    services: Any,
+    state: PipelineState,
+    extra_branches: list[str] | None = None,
+) -> tuple[dict, str]:
     """Delete the issue's branch — called at terminal states, AFTER
     :func:`cleanup_worktrees` (the worktrees are gone, so the branch is not
     checked out anywhere and deletes cleanly).
 
-    Same best-effort contract as the worktree cleanup — never raises,
-    failures come back in the outcome string (the terminal node puts it on
-    the timeline). The record of a finished issue is the MERGED PR, not the
-    branch: the local branch goes on the dev server (plus its origin branch,
-    when the remote still lists it — never pushed / already auto-deleted
-    counts as gone) and on the testing server (local only — origin is the
-    same GitHub repo, so dev already deleted it).
+    ``extra_branches``: the rest of the issue's branch FAMILY (the restart /
+    cancel path passes the title's thread-suffixed candidates,
+    :func:`issue_branch_candidates`) — each goes through the same
+    best-effort dev-local + origin + test-local steps. The canonical primary
+    is deliberately NOT an extra: it may belong to another issue with the
+    same title, so it is deleted only as ``state.branch`` (the main target).
+
+    Same best-effort contract — never raises, failures come back in the
+    outcome string (the terminal node puts it on the timeline). The record of
+    a finished issue is the MERGED PR, not the branch: the local branch goes
+    on the dev server (plus its origin branch, when the remote still lists it
+    — never pushed / already auto-deleted counts as gone) and on the testing
+    server (local only — origin is the same GitHub repo, so dev already
+    deleted it).
 
     ``state.branch`` is deliberately NOT cleared: the dashboard's PR panel
     renders it after the issue is done. Returns ``(updates, outcome)`` —
@@ -1030,58 +1169,68 @@ def cleanup_branches(services: Any, state: PipelineState) -> tuple[dict, str]:
     if services is None:
         return {}, "none (no OpenCode services configured)"
     branch = (state.get("branch") or "").strip()
-    if not branch:
+    targets = [branch] if branch else []
+    for extra in extra_branches or []:
+        extra = (extra or "").strip()
+        if extra and extra not in targets:
+            targets.append(extra)
+    if not targets:
         return {}, "none"
     removed: list[str] = []
     failed: list[str] = []
 
-    # dev: the local branch + the origin branch (independent best-effort
+    # dev: the local branches + the origin branches (independent best-effort
     # steps — a locked worktree holding the local branch must not spare the
     # remote one).
     try:
         repo = repo_dir(services, "dev", state)
         client = services.client_for("dev")
-        try:
-            _delete_local_branch(client, services, repo, branch)
-            removed.append("dev")
-        except Exception as exc:  # noqa: BLE001
-            failed.append(f"dev: {exc}")
-        try:
-            url = _github_url(services, state, auth=True) or "origin"
-            code, out = client.run_shell_command(
-                f'git ls-remote --heads "{url}" refs/heads/{branch}', cwd=repo
-            )
-            if code != 0:
-                raise RuntimeError(
-                    f"git ls-remote failed (exit {code}): {tail(_scrub(out, services), 200)}"
-                )
-            if (out or "").strip():
-                # The remote still lists the branch — delete it there too.
-                # Empty output = already gone (never pushed, or GitHub
-                # auto-deleted after merge): idempotent success.
+        for target in targets:
+            try:
+                _delete_local_branch(client, services, repo, target)
+                removed.append("dev")
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"dev: {exc}")
+            try:
+                url = _github_url(services, state, auth=True) or "origin"
                 code, out = client.run_shell_command(
-                    f'git push "{url}" --delete refs/heads/{branch}', cwd=repo
+                    f'git ls-remote --heads "{url}" refs/heads/{target}', cwd=repo
                 )
                 if code != 0:
                     raise RuntimeError(
-                        f"origin branch deletion failed (exit {code}): "
-                        f"{tail(_scrub(out, services), 200)}"
+                        f"git ls-remote failed (exit {code}): {tail(_scrub(out, services), 200)}"
                     )
-            removed.append("origin")
-        except Exception as exc:  # noqa: BLE001
-            failed.append(f"origin: {exc}")
+                if (out or "").strip():
+                    # The remote still lists the branch — delete it there too.
+                    # Empty output = already gone (never pushed, or GitHub
+                    # auto-deleted after merge): idempotent success.
+                    code, out = client.run_shell_command(
+                        f'git push "{url}" --delete refs/heads/{target}', cwd=repo
+                    )
+                    if code != 0:
+                        raise RuntimeError(
+                            f"origin branch deletion failed (exit {code}): "
+                            f"{tail(_scrub(out, services), 200)}"
+                        )
+                removed.append("origin")
+            except Exception as exc:  # noqa: BLE001
+                failed.append(f"origin: {exc}")
     except Exception as exc:  # noqa: BLE001 - missing repo/workspace/server: report
         failed.append(f"dev: {exc}")
 
-    # test: the LOCAL branch only. It exists only when the test stage ran —
+    # test: the LOCAL branches only. They exist only when the test stage ran —
     # guarded by the test worktree field, like cleanup_worktrees (the field
     # is still set here: callers pass the pre-cleanup state).
     if state.get("test_worktree"):
         try:
             repo = repo_dir(services, "test", state)
             client = services.client_for("test")
-            _delete_local_branch(client, services, repo, branch)
-            removed.append("test")
+            for target in targets:
+                try:
+                    _delete_local_branch(client, services, repo, target)
+                    removed.append("test")
+                except Exception as exc:  # noqa: BLE001
+                    failed.append(f"test: {exc}")
         except Exception as exc:  # noqa: BLE001
             failed.append(f"test: {exc}")
 
@@ -1089,7 +1238,8 @@ def cleanup_branches(services: Any, state: PipelineState) -> tuple[dict, str]:
         return {}, "none"
     parts: list[str] = []
     if removed:
-        parts.append("removed " + " + ".join(removed))
+        # Family branches repeat the labels — report each once.
+        parts.append("removed " + " + ".join(dict.fromkeys(removed)))
     if failed:
         parts.append("failed: " + "; ".join(failed))
     return {}, "; ".join(parts)

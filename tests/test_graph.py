@@ -16,6 +16,7 @@ from langgraph.types import Command
 
 from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
+from plan_approve_build.nodes.agents import issue_branch_candidates
 from plan_approve_build.pipeline_schema import PipelineConfig
 
 ISSUE = "Add rate limiting to /api/build"
@@ -2913,6 +2914,130 @@ def test_worktree_branch_naming_and_collision():
     assert result2["branch"].startswith("issue/add-rate-limiting-")
     assert result2["branch"] != "issue/add-rate-limiting"
     assert result2["worktree"] == "/wt/1"
+
+
+# --------------------------------------------------------------------------
+# Branch-collision self-heal + restart branch-family sweep: a restarted
+# pipeline converges to the SINGLE branch issue/<slug> at the base — the
+# "branch candidates ... all exist" RuntimeError is gone.
+# --------------------------------------------------------------------------
+
+
+def test_branch_candidates_all_exist_self_heals_to_the_primary():
+    """The reported crash: a restart whose cleanup missed the suffixed
+    leftover leaves BOTH candidates existing. The selection self-heals
+    instead of raising: the leftover is deleted, the primary is RESET to the
+    base (``git branch -f``) and re-pushed clean, and the run converges to
+    the single branch ``issue/<slug>`` (no change from the base)."""
+    services, mock, gh = mock_services()
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    # Seed BOTH candidates of "Add rate limiting" for thread crash-1 — the
+    # leftover of earlier runs (the suffix hashes the thread id). The primary
+    # is NOT in ``mock.branches``: a show-ref interceptor reports it as an
+    # existing ref (the leftover state), so the branch-presence assertion
+    # below can only pass if the ``git branch -f`` RESET handler adds it —
+    # the assertion exercises the handler, not the seeded state.
+    primary = "issue/add-rate-limiting"
+    leftover = issue_branch_candidates("Add rate limiting", ISSUE, "crash-1")[1]
+    mock.branches.add(leftover)
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git show-ref") and c.endswith(f"refs/heads/{primary}"):
+            return (0, "")  # the leftover ref: exists, not in mock.branches
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+
+    result = graph.invoke(
+        {**_initial(), "title": "Add rate limiting"},
+        {"configurable": {"thread_id": "crash-1"}},
+    )
+    # No RuntimeError: the run pauses at gate1 on the PRIMARY branch.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["branch"] == primary
+    # The leftover went (local), and the primary was reset to the base and
+    # re-pushed (the refspec push form the test stage fetches back).
+    assert leftover in mock.removed_branches
+    assert leftover not in mock.branches
+    assert any(
+        s["command"] == f"git branch -f {primary} main" for s in mock.shells.values()
+    )
+    # primary is in mock.branches ONLY because the reset handler added it.
+    assert primary in mock.branches and primary in mock.remote_branches
+
+
+def test_restart_sweeps_the_leftover_branch_family():
+    """Restart while ``state.branch`` is the primary and a suffixed leftover
+    exists: the cleanup sweeps BOTH family members (the extra_branches
+    sweep), and the re-run cuts a fresh primary from the base."""
+    graph, cfg, mock, gh = _new_graph("restart-fam")
+    result = graph.invoke(_initial(), cfg)  # branch = BRANCH, worktree /wt/0
+    assert result["branch"] == BRANCH
+    # A leftover from earlier runs of THIS thread (the suffix hashes the id).
+    leftover = issue_branch_candidates("", ISSUE, "restart-fam")[1]
+    mock.branches.add(leftover)
+
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    # Both family members went ...
+    assert BRANCH in mock.removed_branches
+    assert leftover in mock.removed_branches
+    # ... and the re-run cut a fresh primary (single branch again).
+    assert result["branch"] == BRANCH
+    assert BRANCH in mock.branches and leftover not in mock.branches
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert esc[-1]["delta"]["branches"] == "removed dev + origin"
+
+
+def test_branch_reset_blocked_by_lingering_worktree_fails_loudly():
+    """A reset git refuses (the branch checked out in a lingering worktree)
+    is never a silent success: the stage escalates with the worktree listing
+    so the escalation shows who holds the branch."""
+    services, mock, gh = mock_services()
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    primary = "issue/add-rate-limiting"
+    mock.branches.update(
+        {primary, issue_branch_candidates("Add rate limiting", ISSUE, "stuck-1")[1]}
+    )
+    # A lingering worktree holds the primary: real git (and the mock's
+    # default handler) REFUSE ``git branch -f`` on a checked-out branch —
+    # the refusal rides the DEFAULT handler path, no custom scripting.
+    mock.worktree_branches["/wt/9"] = primary
+
+    result = graph.invoke(
+        {**_initial(), "title": "Add rate limiting"},
+        {"configurable": {"thread_id": "stuck-1"}},
+    )
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    # The error names the stuck reset, the holding worktree, and carries
+    # the worktree listing.
+    assert f"git branch -f {primary}" in (intr.get("error") or "")
+    assert "held by another worktree" in (intr.get("error") or "")
+    assert "/wt/9" in (intr.get("error") or "")
+
+
+def test_restart_cleanup_failure_is_best_effort():
+    """Branch cleanup failures during a restart never block it: the restart
+    still proceeds and the failures ride the timeline's branches outcome."""
+    graph, cfg, mock, gh = _new_graph("restart-cleanup-fail")
+    graph.invoke(_initial(), cfg)
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    mock.fail_branch_removal = True
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    # The restart proceeds: back at gate1 (the plan stage re-cut a branch —
+    # the refused deletions left the primary behind, so the collision
+    # fallback's suffixed candidate won; no crash either way).
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert "failed:" in esc[-1]["delta"]["branches"]
 
 
 def test_worktree_is_created_once_and_reused():
