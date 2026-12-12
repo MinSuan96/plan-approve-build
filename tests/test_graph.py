@@ -1442,6 +1442,62 @@ def test_test_prompt_without_ci_output_omits_the_evidence():
     assert "<ci_evidence>" not in prompt
 
 
+def test_ci_evidence_prefers_the_store_full_output():
+    """The verify state field is a SHORT preview now (2K tail) — the test
+    prompt's <ci_evidence> PREFERS the store's FULL CI output (the verify
+    node's side item, capped for the prompt) when it exists, and falls back
+    to the state tail when the side item is missing (no store configured)."""
+    # ~10k chars of numbered lines: above the 2K state cap, below the 2MB
+    # store cap. Line 0 sits OUTSIDE the 2K tail window (the LAST ~2K chars),
+    # so its presence in the prompt proves the FULL output was used.
+    long_output = "".join(f"ci line {i}\n" for i in range(1_000))
+    assert len(long_output) > 2_000
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c == "make test":
+            return (0, long_output)
+        return mock.default_shell(c, cwd)
+
+    # Store present: the evidence carries the FULL output (line 0 included).
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.outputs_ns = ("users", "anonymous", "pipeline", "outputs")
+    mock.shell_handler = handler
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "ci-evidence-full"}}
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # implement -> verify -> test -> ...
+    assert result["verify_exit"] == 0
+    # The state keeps the SHORT preview ...
+    assert result["verify_output"].startswith("…")
+    assert len(result["verify_output"]) <= 2_001
+    # ... and the side item the FULL text ...
+    item = store.items.get(
+        (("users", "anonymous", "pipeline", "outputs", "ci-evidence-full"), "verify")
+    )
+    assert item is not None and item["output"] == long_output
+    # ... which is what the prompt's evidence carries.
+    prompt = mock.prompts_for(result["sessions"]["test"])[0]
+    assert "<ci_evidence>" in prompt
+    assert "ci line 0\n" in prompt  # only in the FULL output
+    assert "ci line 999" in prompt
+
+    # No store (the tests' default): the side item never lands — the evidence
+    # falls back to the state tail (its END is there, its start is not).
+    services, mock, gh = mock_services()
+    mock.shell_handler = handler
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "ci-evidence-fallback"}}
+    graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)
+    prompt = mock.prompts_for(result["sessions"]["test"])[0]
+    assert "<ci_evidence>" in prompt
+    assert "ci line 0\n" not in prompt  # the 2K tail never reaches it
+    assert "ci line 999" in prompt  # ...but the tail's end is there
+
+
 def test_test_stage_pushes_the_tests_it_committed():
     """The test stage authors live tests and commits them; PAB pushes those
     commits exactly like the implement stage's (the agent never pushes

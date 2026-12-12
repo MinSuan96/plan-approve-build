@@ -24,6 +24,13 @@ the OpenCode API) drive the tests:
   AND the prompt being answered is the ``ordinal``-th (1-based) in that
   session. First match wins; no match falls through to
   ``MockOpenCode.default_respond``.
+- ``POST /_mock/shell`` — ``{"rules": [...]}`` replaces the SHELL
+  scripting (what the verify/deploy stages run via ``/api/shell`` and
+  ``/api/session/{id}/shell``). A rule is ``{"command_contains": str,
+  "exit": int, "output": str}``: it fires when the command CONTAINS
+  ``command_contains``; first match wins; no match falls through to
+  ``MockOpenCode.default_shell`` (the git plumbing keeps its real
+  answers). An empty rules list clears the scripting.
 - ``POST /_mock/seed``   — ``{"branches": [...], "remote_branches": [...]}``
   seeds refs the pipeline did not cut (leftover branch families from earlier
   runs — the collision self-heal / restart sweep tests stage them here).
@@ -68,6 +75,24 @@ def build_respond(mock: MockOpenCode, rules: list[dict]):
         return mock.default_respond(text, sid=session_id)
 
     return respond
+
+
+def build_shell_handler(mock: MockOpenCode, rules: list[dict]):
+    """A ``shell_handler`` implementing the command scripting (see module doc).
+
+    The mock's own dispatch falls through to ``default_shell`` when the
+    handler answers ``None`` — so unmatched commands (the git plumbing) keep
+    their real answers."""
+
+    def handler(command, cwd):
+        c = (command or "").strip()
+        for rule in rules:
+            needle = rule.get("command_contains") or ""
+            if needle and needle in c:
+                return (rule.get("exit", 0), rule.get("output", ""))
+        return None
+
+    return handler
 
 
 class MockServerApp:
@@ -179,6 +204,23 @@ class MockServerApp:
                 await self._send_json(send, 400, {"error": "rules must be a list"})
                 return
             self._set_rules(rules)
+            await self._send_json(send, 200, {"ok": True, "rules": len(rules)})
+            return
+        if path == "/_mock/shell" and method == "POST":
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            rules = payload.get("rules", [])
+            if not isinstance(rules, list):
+                await self._send_json(send, 400, {"error": "rules must be a list"})
+                return
+            if rules:
+                self.mock.shell_handler = build_shell_handler(self.mock, rules)
+            else:
+                self.mock.shell_handler = None
             await self._send_json(send, 200, {"ok": True, "rules": len(rules)})
             return
 

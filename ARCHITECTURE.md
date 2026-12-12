@@ -427,7 +427,7 @@ carries its own payload.
 | --- | --- | --- |
 | `plan` | `str` | plan-stage agent output |
 | `test_output` | `str` | test-stage report: verdict, checklist, advisory CI gaps, committed tests, teardown confirmation |
-| `verify_output` | `str` | latest CI output tail (the FULL output goes to a store side item, [§9](#9-store-layout)) |
+| `verify_output` | `str` | latest CI output — a SHORT preview tail (the dashboard's minimized output; the FULL output goes to a store side item, [§9](#9-store-layout)) |
 | `verify_command` | `str \| None` | the CI command that ran |
 | `verify_exit` | `int \| None` | the CI command's exit code — the test stage shows it as display-only `<ci_evidence>` (its gap-audit reference; its own unit-suite run only proves its committed tests stayed excluded, never to re-judge CI) |
 | `implement_summary` | `str \| None` | the implement agent's final message (what changed) |
@@ -435,7 +435,7 @@ carries its own payload.
 | `review_findings` | `list[str]` | aggregated findings (empty = clean) |
 | `test_findings` | `list[str]` | failed test checks (empty = pass); each item carries its error code / exit code — broken behaviors and coverage gaps alike — they ride `feedback` into implement when a failure bounces |
 | `pr_number`, `pr_url`, `pr_description` | `int?`, `str?`, `str?` | PR identity + its body as created on GitHub |
-| `deploy_output`, `deploy_command` | `str?` | deploy evidence |
+| `deploy_output`, `deploy_command` | `str?` | deploy evidence — `deploy_output` is a short preview tail (the FULL output goes to a store side item, [§9](#9-store-layout)) |
 | `stage_history` | `dict[str, list[dict]]` | per-stage superseded outputs — a rerun archives the current output here the moment it starts (`{at, output}`, capped) |
 
 **Routing markers (read by the compiler's conditional edges)**
@@ -568,7 +568,8 @@ worktree fails loudly (stage escalation) — never a silent merge.
   `verify_status: "pass"`; else `feedback` = the CI tail, and when
   `attempts[bounce_target] >= max_rounds` → `"fail_capped"` + escalation. The
   FULL output goes to a store side item (`store_full_output`, best-effort);
-  state keeps a 20k tail.
+  state keeps a short 2k preview tail — the dashboard's minimized output (the
+  panel toggles to the full, lazy-loaded text).
 - **review** (`review.py:make_review_node`) — the review's SUBJECT is
   derived from the TOPOLOGY (the compiler passes `review_kind`; the schema
   guarantees a `plan` or `implement` stage precedes every review): an
@@ -605,7 +606,9 @@ worktree fails loudly (stage escalation) — never a silent merge.
   its OWN worktree (`ensure_worktree(role="test")`): an **integration and
   regression tester, coverage auditor, and test author** — the unit CI already
   ran in verify, and its command + exit code ride the prompt as display-only
-  `<ci_evidence>` (the gap audit's reference). It boots the system from the
+  `<ci_evidence>` (the gap audit's reference — the evidence text prefers the
+  store's FULL CI output, capped for the prompt, falling back to the state's
+  preview tail). It boots the system from the
   branch (boot command resolved **repo override → `work.command` → the agent's
   own judgement**), picks a free port, runs the repo's **entire inherited live
   suite** (the tests earlier testing stages left behind — never a filtered
@@ -651,8 +654,8 @@ worktree fails loudly (stage escalation) — never a silent merge.
   **repo override (Settings → Repo commands) → `work.command` → the
   built-in placeholder**; cwd defaults
   the server's repo checkout (NOT synced first — see the §7 trade-offs).
-  Non-zero exit → hard failure (escalation); output kept as evidence (tail in
-  state, full in the store side item).
+  Non-zero exit → hard failure (escalation); output kept as evidence (short
+  preview tail in state, full in the store side item).
 - **gate** (`gate.py:make_gate_node`) — the human approval gate. Interrupts
   with a payload carrying the gate's subject and identity — `{kind: stage_id,
   round (this gate's pass number), release, after? (the gated stage), skip?
@@ -1202,7 +1205,7 @@ Pages and the store namespaces they edit:
 | --- | --- | --- |
 | `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes the issue's worktrees + a thread's pins + checkpoints + its queue item on issue delete |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker. Submitting creates a **draft** thread — created WITH `graph_id` in its metadata (Aegra only associates the graph at run creation, so a direct state write on a never-run thread would 400 without it), then the state is written directly (`status: "draft"`), NO run starts, so no stage runs and no branch/worktree is cut until the user starts the thread on its page (a failed submit deletes the orphan thread) | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
-| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, full shell output, live SSE timeline. A **draft** issue shows a "Not started" banner with the **Start** button — Start **enqueues** the issue (status → `queued` + a `pipeline/queue` item; no run yet — the queue worker starts it, see [Issue queue](#issue-queue)); a **queued** issue shows its queue position ("In queue — position N of M") plus a **Start now** override that starts the run immediately, bypassing the queue. New timeline events toast as nodes finish (history seeds silently); "needs your attention" entries toast once when they newly appear on `/issues`. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins, `pipeline/queue`); gate/escalation decisions and stops go out as run commands; enqueue/Start-now/delete touch `pipeline/queue` |
+| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, minimized/full shell output toggle (lazy-loaded from the store side item), live SSE timeline. A **draft** issue shows a "Not started" banner with the **Start** button — Start **enqueues** the issue (status → `queued` + a `pipeline/queue` item; no run yet — the queue worker starts it, see [Issue queue](#issue-queue)); a **queued** issue shows its queue position ("In queue — position N of M") plus a **Start now** override that starts the run immediately, bypassing the queue. New timeline events toast as nodes finish (history seeds silently); "needs your attention" entries toast once when they newly appear on `/issues`. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins, `pipeline/queue`); gate/escalation decisions and stops go out as run commands; enqueue/Start-now/delete touch `pipeline/queue` |
 | `/pipeline` | named configs: topology view (node chain, per-node settings drawer — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), the queue section (concurrent-issue limit + how many issues are queued right now), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands`; reads `pipeline/queue` (the queued count) |
 

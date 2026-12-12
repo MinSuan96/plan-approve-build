@@ -29,7 +29,10 @@ from plan_approve_build.pipeline_schema import WorkSettings
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
 DEFAULT_VERIFY_COMMAND = "make test"
-OUTPUT_TRUNCATE_CHARS = 20_000
+# The state field is the dashboard's MINIMIZED output — a short preview tail
+# (matching FEEDBACK_TRUNCATE_CHARS): the FULL command output goes to the
+# store side item (store_full_output), which the panel lazy-loads on expand.
+OUTPUT_TRUNCATE_CHARS = 2_000
 
 
 def make_verify_node(

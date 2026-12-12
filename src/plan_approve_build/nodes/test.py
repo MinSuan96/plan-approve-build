@@ -30,6 +30,8 @@ the testing server.
 
 from __future__ import annotations
 
+from typing import Any
+
 from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes import prompts
@@ -37,6 +39,7 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
+    load_full_output,
     parse_test,
     permissions_for,
     push_branch,
@@ -44,11 +47,17 @@ from plan_approve_build.nodes.agents import (
     repo_dir,
     run_stage_agent,
     sync_worktree,
+    tail,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.pipeline_schema import WorkSettings
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
+
+# Cap on the CI evidence the test prompt carries: the store's FULL CI output
+# when the verify node's side item is available (the state field is only a
+# short preview now), bounded so a runaway CI log can't bloat the prompt.
+CI_EVIDENCE_MAX_CHARS = 20_000
 
 
 def make_test_node(
@@ -59,6 +68,10 @@ def make_test_node(
     next_is_gate: bool,
     bounce_target: str,
     max_rounds: int = MAX_ROUNDS,
+    # The verify stage whose CI evidence the prompt carries (compiler-resolved
+    # from the topology): its store side item holds the FULL output the
+    # evidence prefers; None (no preceding verify) keeps the state-tail path.
+    verify_stage_id: str | None = None,
 ) -> RunnableLambda:
     def test(state: PipelineState, config: dict) -> dict:
         configurable = (config or {}).get("configurable", {})
@@ -116,7 +129,9 @@ def make_test_node(
             branch=state.get("branch", ""),
             base=base_ref,
             command_section=command_section,
-            ci_evidence_section=_ci_evidence_section(state),
+            ci_evidence_section=_ci_evidence_section(
+                state, services, thread_id, verify_stage_id
+            ),
         )
         # A retry RESUMES the session (it already carries the brief) — what is
         # new: the implement stage fixed the code since the last round, and
@@ -223,20 +238,34 @@ def make_test_node(
     return work_node(stage_id, test, services, kind="test")
 
 
-def _ci_evidence_section(state: PipelineState) -> str:
+def _ci_evidence_section(
+    state: PipelineState,
+    services: Any = None,
+    thread_id: str | None = None,
+    verify_stage_id: str | None = None,
+) -> str:
     """The verify stage's ACTUAL result as display-only context — what CI
     already covered, so the tester audits the gap (what only a running system
     proves, and what a green CI would silently miss) instead of re-litigating
     CI. Omitted when no CI ran (a custom pipeline without a verify stage);
     the verify node owns the CI verdict — nothing here judges it (the test
     agent's own unit-suite run only proves its committed tests stayed
-    excluded — not a re-judgement)."""
+    excluded — not a re-judgement).
+
+    The evidence text PREFERS the store's FULL output (the verify node writes
+    it as a side item; the state field is only a short preview now), capped
+    for the prompt — falling back to the state tail when the side item is
+    missing (no store, write failed, custom stage id), so the checkpoint
+    stays small without silently degrading the evidence."""
     command = (state.get("verify_command") or "").strip()
     output = (state.get("verify_output") or "").strip()
     exit_code = state.get("verify_exit")
     status = (state.get("verify_status") or "").strip()
     if not (command or output or status):
         return ""
+    full = load_full_output(services, thread_id, verify_stage_id)
+    if full and full.strip():
+        output = tail(full.strip(), CI_EVIDENCE_MAX_CHARS)
     result = f"exit {exit_code}" if exit_code is not None else (status or "unknown")
     lines = [
         "CI (already run by the verify stage):",

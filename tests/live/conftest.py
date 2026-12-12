@@ -124,6 +124,14 @@ class Stack:
         r = self.client.post(f"{MOCK_URL}/_mock/script", json={"rules": rules})
         assert r.status_code == 200, r.text
 
+    def mock_shell_script(self, rules: list[dict]) -> None:
+        """Script the SHELL replies (the verify/deploy stages' commands):
+        ``{"command_contains": str, "exit": int, "output": str}`` — first
+        match wins, no match falls through to the mock's default git
+        plumbing. Empty rules clear the scripting."""
+        r = self.client.post(f"{MOCK_URL}/_mock/shell", json={"rules": rules})
+        assert r.status_code == 200, r.text
+
     def mock_state(self) -> dict:
         r = self.client.get(f"{MOCK_URL}/_mock/state")
         assert r.status_code == 200, r.text

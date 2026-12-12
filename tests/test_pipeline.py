@@ -792,7 +792,7 @@ def test_verify_writes_full_output_side_item():
     services.store = store
     services.outputs_ns = _ns(("pipeline", "outputs"))
     big_output = "test line output\n" * 18_000  # ~306k chars: 5 API pages;
-    # above the state tail cap (20k), below the 2MB store cap.
+    # above the state tail cap (2k), below the 2MB store cap.
     def handler(cmd, cwd):
         c = (cmd or "").strip()
         if c == "make test":
@@ -827,9 +827,66 @@ def test_verify_writes_full_output_side_item():
     assert run_item == item
     # State carries the truncated tail (tail() prepends "…"), not the full text.
     tail = result["verify_output"]
-    assert len(tail) <= 20_001
+    assert len(tail) <= 2_001
     assert tail.startswith("…")
     assert big_output.endswith(tail[1:])
+
+
+def test_minimized_output_is_shorter_than_full_output():
+    """Regression (issue: "deploy and verify node has 2 outputs … both of
+    them have the same length"): a command output ABOVE the state cap (2K) but
+    below the store cap — the common case the old 20K cap let through
+    UNCHANGED, so the dashboard's "minimized" output was byte-identical to
+    the full one — must land in state as a SHORT preview (tail() prepends
+    "…") while the store side item holds the FULL text: the two outputs
+    actually differ. Covers both shell stages (verify AND deploy)."""
+    services, mock, gh = mock_services()
+    store = FakeStore()
+    services.store = store
+    services.outputs_ns = _ns(("pipeline", "outputs"))
+    # ~4.5k chars: above the 2K state cap, below the 2MB store cap.
+    long_output = "ci line output\n" * 400
+    assert len(long_output) > 2_000
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c in ("make test", "deploy-demo"):
+            return (0, long_output)
+        return mock.default_shell(c, cwd)  # git plumbing keeps its real answers
+
+    mock.shell_handler = handler
+    config = PipelineConfig.model_validate(
+        {
+            "name": "c",
+            "stages": [
+                {"id": "v", "kind": "verify", "work": {"command": "make test"}},
+                {"id": "d", "kind": "deploy", "work": {"command": "deploy-demo"}},
+            ],
+        }
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "tm"}}
+    )
+    assert result["status"] == "done"
+    ns = ("users", "anonymous", "pipeline", "outputs", "tm")
+    # VERIFY: the minimized (state) output is shorter than the full one...
+    preview = result["verify_output"]
+    item = store.items.get((ns, "v"))
+    assert item is not None
+    assert item["output"] == long_output  # the store holds the FULL text
+    assert len(preview) <= 2_001
+    assert preview.startswith("…")
+    assert len(preview) < len(item["output"])  # minimized IS shorter
+    assert long_output.endswith(preview[1:])
+    # ...and DEPLOY: same contract.
+    preview = result["deploy_output"]
+    item = store.items.get((ns, "d"))
+    assert item is not None
+    assert item["output"] == long_output
+    assert len(preview) <= 2_001
+    assert preview.startswith("…")
+    assert len(preview) < len(item["output"])
+    assert long_output.endswith(preview[1:])
 
 
 def test_agent_stage_writes_per_run_full_output():
