@@ -367,6 +367,89 @@ export default function ThreadDetailPage() {
     if (failure) setError(failure);
   }
 
+  /** Stop a QUEUED issue: unqueue it and demote it back to ``draft`` so the
+   * user can edit it or re-queue it later. The mirror of enqueueThread —
+   * STATE FIRST, ITEM LAST: the queue worker prunes items whose thread is no
+   * longer ``queued``, so a lost delete self-heals on the worker's next tick.
+   * If the dispatcher slips past the state guard in the tick window and
+   * starts the run anyway, the race is surfaced — never claimed as a clean
+   * stop. */
+  async function dequeueThread() {
+    setActing(true);
+    actingRef.current = true;
+    setError(null);
+    // Captured, not set directly: refresh() clears the error banner on
+    // success, so a failure set inside the catch would be wiped by the
+    // finally's refresh — decide()'s ordering (error AFTER the refresh) is
+    // what keeps a failed stop visible.
+    let failure: string | null = null;
+    try {
+      // Guard: re-read the state — only a queued issue can be stopped (belt
+      // and braces against a stale tab or the dispatcher having started it).
+      const cur = await fetch(`/api/aegra/threads/${threadId}/state`);
+      if (!cur.ok) throw new Error(`state fetch failed: ${cur.status}`);
+      const curStatus =
+        ((await cur.json()) as { values?: { status?: string } }).values?.status ?? "";
+      if (curStatus !== "queued") {
+        throw new Error(
+          `cannot stop: the issue's status is "${curStatus || "unknown"}", not queued`,
+        );
+      }
+      // 1. queued -> draft: the demote that makes the queue item stale (the
+      //    worker prunes it; the draft banner's Edit button comes back).
+      const sRes = await fetch(`/api/aegra/threads/${threadId}/state`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ values: { status: "draft" } }),
+      });
+      if (!sRes.ok) {
+        throw new Error(
+          `state update failed: ${sRes.status} ${(await sRes.text()).slice(0, 200)}`,
+        );
+      }
+      // 2. The queue item — best effort: a lost delete self-heals because the
+      //    worker prunes non-``queued`` entries on its next tick (same
+      //    reasoning as startThreadNow's delete).
+      try {
+        await storeDelete(QUEUE_NS, threadId);
+      } catch {
+        /* best effort — the worker prunes stale entries anyway */
+      }
+      // 3. Race check: the dispatcher may have slipped past the state guard
+      //    in the tick window and started the run. Surface it instead of
+      //    silently claiming success. Best effort — a failed runs fetch must
+      //    not fail the dequeue itself.
+      try {
+        const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
+        if (runsRes.ok) {
+          const runs = (await runsRes.json()) as { run_id: string; status: string }[];
+          if (runs.some((r) => r.status === "running" || r.status === "pending")) {
+            failure =
+              "the dispatcher started the issue just before the stop arrived — Stop the running node or delete the issue if you don't want it";
+          }
+        }
+      } catch {
+        /* best effort */
+      }
+      if (!failure) {
+        toast({
+          variant: "success",
+          title: "Unqueued",
+          description: "Back to draft — edit it or press Start to queue it again.",
+        });
+      }
+    } catch (e) {
+      failure = String(e);
+    } finally {
+      setActing(false);
+      actingRef.current = false;
+      // refresh() clears the error banner on success — the failure is set
+      // AFTER it (below), so a failed stop is never silently swallowed.
+      await refresh();
+    }
+    if (failure) setError(failure);
+  }
+
   /** Start a QUEUED issue NOW — the explicit human override: delete the
    * queue item (best-effort; a lost delete self-heals because the worker
    * prunes non-``queued`` entries) and start the run immediately,
@@ -1152,9 +1235,11 @@ export default function ThreadDetailPage() {
         stopTarget={stopTarget}
         onStop={() => stopTarget && stopNode(stopTarget)}
         draft={status === "draft"}
+        onEdit={() => router.push(`/issues/new?edit=${threadId}`)}
         onStart={() => void enqueueThread()}
         queued={status === "queued"}
         queuePosition={queuePosition}
+        onStopQueue={() => void dequeueThread()}
         onStartNow={() => void startThreadNow()}
       />
 
@@ -1937,9 +2022,11 @@ function ShellOutputToggle({
  * never needs to swap layouts or "jump" when the gate interrupts. A running
  * WORK stage carries the Stop button (two-step confirm — stopping interrupts
  * the node's agent session and escalates to the decision point). A DRAFT
- * issue carries the Start button instead: nothing runs until it is queued.
- * A QUEUED issue carries its queue position + a "Start now" override that
- * begins the run immediately, bypassing the concurrency limit.
+ * issue carries the Edit + Start buttons: nothing runs until it is queued,
+ * so the description and pipeline config are still editable. A QUEUED issue
+ * carries its queue position, a Stop button that unqueues it back to draft,
+ * and a "Start now" override that begins the run immediately, bypassing the
+ * concurrency limit.
  */
 function StageIndicator({
   values,
@@ -1949,9 +2036,11 @@ function StageIndicator({
   stopTarget,
   onStop,
   draft,
+  onEdit,
   onStart,
   queued,
   queuePosition,
+  onStopQueue,
   onStartNow,
 }: {
   values: ThreadState["values"];
@@ -1961,9 +2050,11 @@ function StageIndicator({
   stopTarget: string | null;
   onStop: () => void;
   draft: boolean;
+  onEdit: () => void;
   onStart: () => void;
   queued: boolean;
   queuePosition: { position: number; total: number } | null;
+  onStopQueue: () => void;
   onStartNow: () => void;
 }) {
   const stage = next?.[0];
@@ -1996,9 +2087,17 @@ function StageIndicator({
         <span className="min-w-0">Not started — Start queues it; the pipeline runs when a slot frees.</span>
         <button
           type="button"
+          onClick={onEdit}
+          title="Edit the description, branches, and pipeline config — nothing runs yet"
+          className="ms-auto inline-flex min-h-10 shrink-0 items-center rounded border border-border-strong px-3 text-sm font-medium hover:bg-muted"
+        >
+          Edit
+        </button>
+        <button
+          type="button"
           onClick={onStart}
           title="Queue the issue — the dispatcher starts it (first-in, first-out) when a concurrency slot frees"
-          className="ms-auto inline-flex min-h-10 shrink-0 items-center rounded bg-accent px-4 text-sm font-medium text-accent-foreground hover:opacity-90"
+          className="inline-flex min-h-10 shrink-0 items-center rounded bg-accent px-4 text-sm font-medium text-accent-foreground hover:opacity-90"
         >
           Start
         </button>
@@ -2016,9 +2115,19 @@ function StageIndicator({
         </span>
         <button
           type="button"
+          onClick={onStopQueue}
+          disabled={acting}
+          title="Leave the queue — the issue goes back to draft so you can edit it"
+          className="ms-auto inline-flex min-h-10 shrink-0 items-center gap-1 rounded border border-danger/50 px-2.5 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-60"
+        >
+          <IconPause size={13} />
+          {acting ? "Stopping…" : "Stop"}
+        </button>
+        <button
+          type="button"
           onClick={onStartNow}
           title="Start immediately — bypasses the queue and the concurrency limit"
-          className="ms-auto inline-flex min-h-10 shrink-0 items-center rounded bg-accent px-4 text-sm font-medium text-accent-foreground hover:opacity-90"
+          className="inline-flex min-h-10 shrink-0 items-center rounded bg-success px-4 text-sm font-medium text-success-foreground hover:opacity-90"
         >
           Start now
         </button>

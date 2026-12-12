@@ -23,10 +23,14 @@ export default function NewIssuePage() {
   const [mode, setMode] = useState<EditorMode>("write");
   const [error, setError] = useState<string | null>(null);
   // Edit mode (?edit=<thread_id>): prefilled from the thread's state;
-  // submitting restarts the pipeline with the edited issue (the thread is
-  // paused at an escalation decision point).
+  // escalated threads resume with restart on submit (the thread is paused
+  // at an escalation decision point), DRAFT threads save in place with the
+  // config re-pinned — nothing runs until the issue is queued/started.
   const [editId, setEditId] = useState<string | null>(null);
   const [editLoaded, setEditLoaded] = useState(false);
+  // The edited thread's status (edit mode): a DRAFT issue saves in place
+  // (config re-pinned, no run), while an escalated one restarts on save.
+  const [editStatus, setEditStatus] = useState<string | null>(null);
   // Navigation is instantaneous now; this only blocks a double-click from
   // creating two threads (no busy UI — there is nothing to wait for).
   const submittingRef = useRef(false);
@@ -45,6 +49,9 @@ export default function NewIssuePage() {
         setRepo(st.values?.repo ?? "");
         setBaseBranch(st.values?.base_branch ?? "");
         setTargetBranch(st.values?.target_branch ?? "");
+        // The thread's status decides the save behavior (draft = save in
+        // place; escalated = restart) and the header/button copy below.
+        setEditStatus(st.values?.status ?? "");
         // Pre-select the thread's current config (pin name, else default) and
         // its model override (the pinned snapshot's agent-stage work.model),
         // so resubmitting preserves both. Best-effort: a stale name degrades
@@ -247,14 +254,17 @@ export default function NewIssuePage() {
     try {
       if (editId) {
         // Edit mode: the thread is paused at the escalation decision point —
-        // resume it with restart + the edited issue/title. If the decision
-        // point is gone (decided elsewhere), just save the edits.
+        // resume it with restart + the edited issue/title. A DRAFT thread
+        // saves in place instead (config re-pinned, no run). Anything else
+        // (the issue got queued/started elsewhere while the form was open)
+        // is refused rather than written blindly.
         const sRes = await fetch(`/api/aegra/threads/${editId}/state`);
         if (!sRes.ok) throw new Error(`state fetch failed: ${sRes.status}`);
         const st = await sRes.json();
         const hasEscalation = (st.interrupts ?? []).some(
           (i: { value?: { kind?: string } }) => i.value?.kind === "escalation",
         );
+        const threadStatus: string = st.values?.status ?? "";
         if (hasEscalation) {
           // Apply the config + model selection BEFORE the restart resumes:
           // re-pin the thread so the restarted run uses them. "" model =
@@ -287,7 +297,14 @@ export default function NewIssuePage() {
             throw new Error(
               `restart failed: ${rRes.status} ${(await rRes.text()).slice(0, 200)}`,
             );
-        } else {
+        } else if (threadStatus === "draft") {
+          // Draft edit: re-pin the config FIRST so a pipeline/model change
+          // takes effect when the issue starts (the plain save below never
+          // touches `status`, so the issue stays a draft).
+          const target = configChoice || defaultName;
+          if (target) {
+            await pinIssueConfig(editId, target, modelChoice);
+          }
           const uRes = await fetch(`/api/aegra/threads/${editId}/state`, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -305,6 +322,10 @@ export default function NewIssuePage() {
             throw new Error(
               `update failed: ${uRes.status} ${(await uRes.text()).slice(0, 200)}`,
             );
+        } else {
+          throw new Error(
+            `this issue is no longer a draft (status "${threadStatus || "unknown"}") — stop it from the queue first, or reload the page`,
+          );
         }
         router.push(`/issues/${editId}`);
         return;
@@ -402,8 +423,9 @@ export default function NewIssuePage() {
           </h1>
           {editId !== null && (
             <p className="text-sm text-muted-foreground">
-              Saving restarts the pipeline with the edited issue and the selected
-              config.
+              {editStatus === "draft"
+                ? "Saving updates the draft — the pipeline runs the edited issue when it starts."
+                : "Saving restarts the pipeline with the edited issue and the selected config."}
             </p>
           )}
         </div>
@@ -616,7 +638,11 @@ export default function NewIssuePage() {
           disabled={editId !== null && !editLoaded}
           className="rounded bg-accent px-4 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
         >
-          {editId !== null ? "Save & restart" : "Submit issue"}
+          {editId !== null
+            ? editStatus === "draft"
+              ? "Save changes"
+              : "Save & restart"
+            : "Submit issue"}
         </button>
       </div>
     </form>
