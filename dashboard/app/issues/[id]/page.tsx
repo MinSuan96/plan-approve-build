@@ -1047,6 +1047,27 @@ export default function ThreadDetailPage() {
       ? runningId
       : null;
 
+  // DETERMINISTIC silent seed for the attention chime: the moment a
+  // thread's first state render lands, record its CURRENT interrupt (if
+  // any) as the per-thread mark — an already-paused thread seeds its
+  // pending interrupt silently, a quiet thread seeds ``null``. The chime
+  // effect below then always has a mark to diff against when an interrupt
+  // ARRIVES. Without this dedicated seed, a quiet thread's first load
+  // changes NO interrupt-driven effect dep (the interrupt stays undefined),
+  // so the mark could go unseeded until some later dep (e.g. the stages
+  // store-read) happened to re-run that effect — a millisecond race the
+  // first arriving interrupt could fall into and get swallowed as "the
+  // thread's first interrupt". Seeds once per thread (a thread switch
+  // re-seeds for the incoming thread); the stale-state guard keeps an
+  // outgoing thread's state from seeding the incoming one.
+  useEffect(() => {
+    if (!state) return; // wait for the first load
+    if (stateThreadRef.current !== threadId) return; // stale state (thread switch)
+    const mark = chimedInterruptRef.current;
+    if (mark !== null && mark.thread === threadId) return; // seeded for this thread
+    chimedInterruptRef.current = { thread: threadId, id: interrupt?.id ?? null };
+  }, [state, threadId, interrupt?.id]);
+
   // Auto-open the panels a pause needs in view: a pending gate opens its own
   // panel AND its subject node's; an escalation opens its source node's.
   // Keyed on the interrupt id: collapsing a panel afterwards is respected
@@ -1054,11 +1075,15 @@ export default function ThreadDetailPage() {
   useEffect(() => {
     // Attention chime (human input needed): fires when a NEW interrupt id
     // arrives while the page is open — a gate pause or an escalation. The
-    // per-thread mark seeds SILENTLY on a thread's first load (an
-    // already-paused thread must not chime on page open) and while `state`
-    // is stale (a thread switch — the outgoing thread's interrupt must not
-    // count as the incoming thread's first one); afterwards each new id
-    // chimes exactly once, and a decision clearing the interrupt never does.
+    // dedicated seed effect above (declared first) has already recorded the
+    // thread's interrupt at its first state render — silently for an
+    // already-paused thread, ``null`` for a quiet one — so the FIRST
+    // interrupt that arrives after the load always chimes. This effect
+    // still skips while `state` is stale (a thread switch — the outgoing
+    // thread's interrupt must not count as the incoming thread's), keeps
+    // the silent-seed fallback for an unseeded mark, chimes exactly once
+    // per id (the mark dedups re-runs), and never chimes for a decision
+    // clearing the interrupt.
     if (stateThreadRef.current === threadId) {
       const mark = chimedInterruptRef.current;
       const freshThread = mark === null || mark.thread !== threadId;

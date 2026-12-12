@@ -63,6 +63,18 @@ def test_thread_page_chimes_on_new_interrupt() -> None:
     assert "chimedInterruptRef" in page, (
         "the chime needs a per-thread dedup ref — one chime per interrupt id"
     )
+    # The per-thread mark must be seeded DETERMINISTICALLY when the thread's
+    # first state render lands (a dedicated effect keyed on state) — the
+    # interrupt-driven effect's deps alone leave a quiet thread's first load
+    # unseeded, and the first arriving interrupt falls into the silent
+    # fresh-thread branch (the seed race the live run exposed).
+    assert (
+        "chimedInterruptRef.current = { thread: threadId, id: interrupt?.id ?? null };"
+        in page
+    ), "the dedicated seed effect must record the current interrupt at the first state render"
+    assert "}, [state, threadId, interrupt?.id]);" in page, (
+        "the seed effect must run when the thread's state lands"
+    )
     # The chime sits in the interrupt-driven effect and only fires behind
     # the stale-state guard (a thread switch must not seed the outgoing
     # thread's interrupt under the incoming one).

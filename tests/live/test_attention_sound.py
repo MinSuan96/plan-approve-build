@@ -31,13 +31,20 @@ changed surface, each proven against the running stack:
   through the card's own button leaves the counter untouched.
 
 NOTE (testing stage, live run against the head as committed): the issues-
-page chime is solid — every issues-page test above passes. The THREAD-page
-chime is BROKEN there: the first interrupt after a page load chimes only
-when the stages store-read's effect re-run happens to land after the first
+page chime was solid — every issues-page test above passes. The THREAD-page
+chime was BROKEN there: the first interrupt after a page load chimed only
+when the stages store-read's effect re-run happened to land after the first
 state fetch (a millisecond race — observed silent in 5 of 6 natural runs
-with the gate card rendering fine). The three thread-page tests below pin
-the INTENDED behavior; they stay red until the seed race is fixed (see the
-testing stage's feedback for the mechanism).
+with the gate card rendering fine), so the first arriving interrupt fell
+into the silent fresh-thread seed branch. The fix (implementation stage):
+a DEDICATED seed effect in ``app/issues/[id]/page.tsx`` records the
+per-thread interrupt mark the moment the thread's first state render lands
+(keyed on ``state``/``threadId``, behind the stale-state guard), so the
+first interrupt arriving after the load always finds a seeded mark and
+chimes. The three thread-page tests below pinned that intended behavior
+while it was red; the module is green against the fixed head (verified
+across repeated full live runs plus 3 consecutive runs of the thread-page
+subset).
 
 The chime itself is synthesized (``dashboard/lib/notification-sound.ts``);
 headless Chromium has no audible output anyway, so the test replaces
