@@ -149,10 +149,13 @@ class Stack:
 
     # -- threads / runs ----------------------------------------------------------
 
-    def create_thread(self) -> str:
-        r = self.client.post(
-            f"{STACK_URL}/threads", json={"metadata": {"graph": "pipeline"}}
-        )
+    def create_thread(self, thread_id: str | None = None) -> str:
+        """Create a pipeline thread. ``thread_id`` opts into an explicit
+        (numeric) id — the server echoes it back; omit it for a UUID."""
+        payload: dict = {"metadata": {"graph": "pipeline"}}
+        if thread_id is not None:
+            payload["thread_id"] = thread_id
+        r = self.client.post(f"{STACK_URL}/threads", json=payload)
         assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
         return r.json()["thread_id"]
 

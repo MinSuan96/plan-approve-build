@@ -88,6 +88,17 @@ MAX_ATTEMPTS = 3
 log = logging.getLogger("plan_approve_build.queue_worker")
 
 
+def _queue_sort_key(enqueued_at: str, thread_id: str) -> tuple:
+    """The dispatch sort key — the mirror of ``compareQueueOrder`` in
+    ``dashboard/lib/queue.ts``: FIFO by enqueued_at; on a tie, numeric thread
+    ids sort numerically ("9" before "10") and anything else falls back to
+    the lexicographic id compare. Numeric ids sort before non-numeric ones
+    on a tie (the 0/1 discriminator keeps the tuple types consistent)."""
+    if thread_id.isascii() and thread_id.isdigit():
+        return (enqueued_at, 0, int(thread_id), "")
+    return (enqueued_at, 1, 0, thread_id)
+
+
 class QueueWorker:
     """One ``tick()`` = one dispatch pass. Stateless by design: every call
     re-derives the queue, the limit, and the slot count from Aegra, so a
@@ -112,10 +123,11 @@ class QueueWorker:
         concurrency = await self._concurrency()
         active = await self._count_active()
         slots = concurrency - active
-        # FIFO by start time (the moment Start was pressed), tie-break id.
+        # FIFO by start time (the moment Start was pressed); on a tie, numeric
+        # ids sort numerically ("9" before "10") — see _queue_sort_key.
         ordered = sorted(
             items,
-            key=lambda i: (
+            key=lambda i: _queue_sort_key(
                 str((i.get("value") or {}).get("enqueued_at") or ""),
                 str(i.get("key") or ""),
             ),

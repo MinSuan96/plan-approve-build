@@ -691,7 +691,7 @@ export default function IssuesPage() {
                         href={`/issues/${r.thread_id}`}
                         className="font-mono text-xs text-accent underline-offset-2 hover:underline"
                       >
-                        {r.thread_id.slice(0, 8)}…
+                        {r.thread_id}
                       </Link>
                     </th>
                     <td className="col-issue max-w-xs truncate">

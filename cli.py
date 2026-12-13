@@ -23,20 +23,86 @@ import os
 import sys
 
 from langgraph_sdk import get_client
+from langgraph_sdk.errors import ConflictError, NotFoundError
 from langgraph_sdk.schema import Command
 
 ASSISTANT = "pipeline"
 DEFAULT_URL = os.environ.get("LANGGRAPH_URL", "http://localhost:2026")
+
+# Numeric thread ids: the "next number" counter lives in the store
+# (pipeline/meta -> thread_seq -> {"next": <int>}), so numbering survives
+# restarts/redeployments. Old threads keep their UUIDs — numbering starts
+# at 1, no migration. Safety valves on the allocator's skip loop and its
+# 409-retry budget.
+META_NS = ("pipeline", "meta")
+SEQ_KEY = "thread_seq"
+MAX_ID_SKIP = 10_000
+MAX_ID_ATTEMPTS = 5
 
 
 def _client(url: str):
     return get_client(url=url)
 
 
+async def _thread_exists(client, thread_id: str) -> bool:
+    """The allocator's existence check: GET the thread — 200 means the id is
+    taken, 404 means the number is free. Anything else propagates (the
+    allocator never guesses whether a number is free)."""
+    try:
+        await client.threads.get(thread_id)
+        return True
+    except NotFoundError:
+        return False
+
+
+async def _next_thread_number(client) -> int:
+    """The persisted counter's next value, incremented past any number whose
+    thread already exists (bounded — a safety valve). Missing/malformed
+    counter -> 1: numbering starts at 1 after this change."""
+    n = 1
+    try:
+        item = await client.store.get_item(META_NS, SEQ_KEY)
+        n = int((item or {}).get("value", {}).get("next", 1))
+    except NotFoundError:
+        pass
+    except Exception:  # noqa: BLE001 - malformed counter -> start from 1
+        n = 1
+    if n < 1:
+        n = 1
+    for _ in range(MAX_ID_SKIP):
+        if not await _thread_exists(client, str(n)):
+            return n
+        n += 1
+    raise RuntimeError(f"no free thread id within {MAX_ID_SKIP} numbers")
+
+
+async def _create_thread(client) -> str:
+    """Create a pipeline thread with the next numeric id ("1", "2", ...).
+    On 409 — a concurrent creator took the id first — re-allocate and retry.
+    The counter is written back after success (best effort: a stale counter
+    is self-healing, the skip loop moves past occupied numbers)."""
+    for _ in range(MAX_ID_ATTEMPTS):
+        n = await _next_thread_number(client)
+        try:
+            await client.threads.create(
+                thread_id=str(n),
+                metadata={"graph": ASSISTANT},
+                if_exists="raise",
+            )
+        except ConflictError:
+            continue
+        try:
+            await client.store.put_item(META_NS, SEQ_KEY, {"next": n + 1})
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        return str(n)
+    raise RuntimeError("could not allocate a free thread id")
+
+
 async def cmd_start(args) -> int:
     client = _client(args.url)
-    thread = await client.threads.create(metadata={"graph": ASSISTANT})
-    thread_id = thread["thread_id"]
+    # The thread gets a NUMERIC id (1, 2, 3, ...) from the persisted counter.
+    thread_id = await _create_thread(client)
     # wait: the run pauses at GATE 1; wait returns once it is no longer running.
     await client.runs.wait(
         thread_id,
