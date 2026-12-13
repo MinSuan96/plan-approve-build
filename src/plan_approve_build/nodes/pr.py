@@ -139,7 +139,10 @@ def make_pr_node(
                 branch=branch,
                 base=base,
             )
-            _text, _outcome, sess = run_stage_agent(
+            # The resolution agent STILL reports through the signal bus (its
+            # prompt says so) — the node waits for the report even though the
+            # conflict path discards the text (the push publishes the work).
+            _text, _signal, sess = run_stage_agent(
                 state,
                 services,
                 role="dev",
@@ -151,6 +154,7 @@ def make_pr_node(
                 timeout=work.timeout,
                 thread_id=thread_id,
                 run_id=run_id,
+                kind="pr",
             )
             push_branch(
                 services,
@@ -216,7 +220,7 @@ def make_pr_node(
             "your pull-request body draft was sent back",
             prompts.feedback_section(state.get("feedback"), "feedback to address"),
         )
-        body, _outcome, sess = run_stage_agent(
+        body, _signal, sess = run_stage_agent(
             state,
             services,
             role="dev",
@@ -229,6 +233,7 @@ def make_pr_node(
             timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
+            kind="pr",
         )
 
         title = (

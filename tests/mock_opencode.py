@@ -20,14 +20,29 @@ agent is needed. Script the behavior via the hooks:
   records what the cleanup deleted;
 - ``gh.merge_state_script(n, check_index) -> state`` — PR mergeability
   scripting (``"dirty"``/``"clean"``/...) for conflict-loop tests.
+
+The SIGNAL BUS (``SignalBus``) simulates the pipeline MCP server: when the
+mocked agent answers a prompt, it "calls its stage tool" — the report lands
+as a store signal item (the registry entry ``run_stage_agent`` wrote before
+the send says WHO is reporting and WHAT shape the payload has). The mocked
+agent's replies stay the old free-form verdict texts; the bus converts them
+to the structured payloads the tools deliver (test-only fidelity to what a
+well-behaved agent submits). ``mock_services`` wires the bus to the
+services' store — swapping ``services.store`` in a test keeps the simulation
+on the swapped store (the bus resolves it per report).
 """
 
 from __future__ import annotations
 
 import json
 import re
+import threading
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
+
+from plan_approve_build.mcp_signals import complete_payload
 
 
 class MockOpenCode:
@@ -64,6 +79,11 @@ class MockOpenCode:
         self.base_branches = {"main", "master"}
         self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
         self.respond = None  # callable(prompt_text, session_id) -> str | None
+        # The signal-bus hook (mock_services wires the SignalBus): called
+        # with (session_id, response_text) once the mocked agent has answered
+        # a prompt — the bus resolves the session through the pipeline MCP
+        # registry and records the stage's signal.
+        self.on_prompt = None
         self.fail_prompts_remaining = 0
         # Next N SHELL runs raise (the verify/deploy hard-failure tests): the
         # shell endpoints answer 500 like a dead OpenCode server mid-command.
@@ -77,6 +97,10 @@ class MockOpenCode:
         self.interrupts: list[str] = []
         self._sid = 0
         self._shid = 0
+        # Serializes id allocation: parallel reviewer sessions are created
+        # from threads (run_parallel) — two increments must never hand out
+        # the same session id.
+        self._lock = threading.Lock()
 
     # -- default scripted behavior ------------------------------------------
 
@@ -288,8 +312,9 @@ class MockOpenCode:
 
         # sessions
         if method == "POST" and path == "/api/session":
-            self._sid += 1
-            sid = f"ses_mock_{self._sid}"
+            with self._lock:
+                self._sid += 1
+                sid = f"ses_mock_{self._sid}"
             location = body.get("location") or {}
             self.sessions[sid] = {
                 "prompts": [],
@@ -297,6 +322,11 @@ class MockOpenCode:
                 "env": {},
                 "directory": location.get("directory"),
                 "model": body.get("model"),  # Model.Ref or None (server default)
+                # The pipeline's stage identity (run_stage_agent puts
+                # pipeline_stage/session_key/thread_id/kind there) — the
+                # signal bus resolves reports through the registry, the
+                # metadata is what the real OpenCode UI would show.
+                "metadata": body.get("metadata") or {},
             }
             return self._json({"data": {"id": sid, "projectID": self.project_id}})
         m = re.fullmatch(r"/api/session/([^/]+)", path)
@@ -335,6 +365,11 @@ class MockOpenCode:
             sess["prompts"].append(text)
             response = self.respond(text, sid) if self.respond else self.default_respond(text, sid)
             sess["responses"].append(response)
+            # The mocked agent "reports through MCP": the signal bus converts
+            # the reply into the stage's signal item (a no-op for sessions the
+            # pipeline never registered — stray agents cannot signal).
+            if self.on_prompt is not None:
+                self.on_prompt(sid, response)
             message = {
                 "id": message_id,
                 "session": sid,
@@ -644,6 +679,158 @@ class MockGitHub:
         return httpx.Response(status, json=payload)
 
 
+# -- the store / signal-bus doubles ------------------------------------------------
+
+
+class FakeStore:
+    """Minimal in-memory stand-in for the Aegra store: the sync API subset the
+    nodes use (``put``/``get``/``search``/``delete``) — items keyed
+    ``(namespace_tuple, key)``, ``search`` matches a namespace PREFIX.
+    ``deleted`` records what ``delete`` removed (assertions)."""
+
+    def __init__(self, items: dict | None = None):
+        self.items: dict[tuple[tuple[str, ...], str], Any] = dict(items or {})
+        self.deleted: list[tuple[tuple[str, ...], str]] = []
+
+    def put(self, namespace, key, value):
+        self.items[(tuple(namespace), key)] = value
+
+    def get(self, namespace, key):
+        value = self.items.get((tuple(namespace), key))
+        if value is None:
+            return None
+        return SimpleNamespace(key=key, value=value)
+
+    def search(self, namespace_prefix, limit=10, **_kwargs):
+        prefix = tuple(namespace_prefix)
+        out = [
+            SimpleNamespace(key=key, value=value)
+            for (ns, key), value in self.items.items()
+            if ns[: len(prefix)] == prefix
+        ]
+        return out[:limit]
+
+    def delete(self, namespace, key):
+        self.deleted.append((tuple(namespace), key))
+        self.items.pop((tuple(namespace), key), None)
+
+
+# The old text-contract parsing, TEST-ONLY: the mocked agent still answers in
+# the free-form verdict texts the tests script; the bus converts them to the
+# structured payloads the real MCP tools deliver (the production parsers are
+# gone — the tools' schemas ARE the contract now). Safe sides mirror the old
+# parser's: an unusable verdict takes the bouncy answer.
+_VERDICT_RE = re.compile(r"VERDICT:\s*(clean|findings|pass|fail)", re.IGNORECASE)
+_FEEDBACK_RE = re.compile(
+    r"^#{1,6}[ \t]*feedback[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+
+
+def _feedback_items(section_body: str) -> list[str]:
+    items: list[str] = []
+    for line in section_body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("- "):
+            items.append(stripped[2:].strip())
+        elif items:
+            items[-1] = f"{items[-1]} {stripped}"
+        else:
+            items.append(stripped)
+    return [item for item in items if item]
+
+
+def _verdict_payload(text: str, kind: str, identity: dict) -> dict:
+    """The agent's free-form reply -> the structured submit-tool payload for
+    ``kind`` ("review" / "test"); other kinds carry the text verbatim."""
+    clean_word, findings_word = ("clean", "findings") if kind == "review" else ("pass", "fail")
+    match = _VERDICT_RE.search(text or "")
+    if not match:
+        # Safe side: an unparseable verdict takes the bouncy answer.
+        return complete_payload(
+            (text or "").strip()[:800],
+            verdict=findings_word,
+            findings=[f"(verdict missing) {(text or '').strip()[:800]}"],
+            **identity,
+        )
+    verdict = match.group(1).lower()
+    rest = (text or "")[match.end() :]
+    if verdict == clean_word:
+        # Review panel: the report prose (the old summary semantics — the
+        # report with the machine-read parts removed). Test panel: the FULL
+        # report (the old test_output semantics — the VERDICT line is part
+        # of the evidence the later stages see).
+        output = rest.strip() if kind == "review" else text
+        return complete_payload(output, verdict=verdict, findings=[], **identity)
+    section = _FEEDBACK_RE.search(rest)
+    if not section:
+        return complete_payload(
+            (text or "").strip()[:800], verdict=verdict, findings=[(text or "").strip()[:800]], **identity
+        )
+    items = _feedback_items(section.group(1))
+    if kind == "review":
+        # The review panel shows the report prose (the old summary semantics:
+        # the report with the machine-read parts removed).
+        summary = (rest[: section.start()] + "\n" + rest[section.end() :]).strip()
+        output = summary
+    else:
+        # The test panel shows the FULL report (the old test_output semantics).
+        output = text
+    return complete_payload(
+        output, verdict=verdict, findings=items or [(text or "").strip()[:800]], **identity
+    )
+
+
+class SignalBus:
+    """Simulates the pipeline MCP server for tests.
+
+    On every mocked agent reply (``mock.on_prompt``), the bus resolves the
+    session through the registry ``run_stage_agent`` wrote BEFORE the send
+    (the same lookup the real server does — an unregistered session is a
+    no-op: stray agents cannot signal) and records the stage's signal item
+    where the node polls. The store/namespaces resolve PER REPORT through the
+    services, so a test that swaps ``services.store`` keeps the simulation on
+    the swapped store.
+    """
+
+    def __init__(self, services):
+        self._services = services
+
+    def report(self, session_id: str, text: str) -> None:
+        services = self._services
+        store = getattr(services, "store", None)
+        registry_ns = getattr(services, "mcp_registry_ns", None)
+        signals_ns = getattr(services, "signals_ns", None)
+        if store is None or not registry_ns or not signals_ns:
+            return
+        # No try/except around the store calls: a store double missing the
+        # API FAILS LOUDLY here (a swallowed error would strand the stage in
+        # its signal wait — the worst kind of test failure to diagnose). An
+        # UNREGISTERED session is the one intentional no-op (stray agents
+        # cannot signal — the real server rejects them too).
+        item = store.get(tuple(registry_ns), session_id)
+        reg = getattr(item, "value", None) if item is not None else None
+        if not isinstance(reg, dict):
+            return
+        thread_id = reg.get("thread_id")
+        stage_key = reg.get("stage_key")
+        if not thread_id or not stage_key:
+            return
+        kind = reg.get("kind")
+        identity = {
+            "session_id": session_id,
+            "stage_id": reg.get("stage_id"),
+            "stage_key": stage_key,
+        }
+        if kind in ("review", "test"):
+            payload = _verdict_payload(text or "", kind, identity)
+        else:
+            payload = complete_payload(text or "", **identity)
+        store.put(tuple(signals_ns) + (str(thread_id),), str(stage_key), payload)
+
+
 # -- services wiring -----------------------------------------------------------------
 
 
@@ -656,7 +843,10 @@ def mock_services(
 
     The mock project is ``project_dir`` (inside ``workspace``) so
     ``ensure_worktree`` finds it; seed ``gh`` with a pull whose head matches
-    the issue branch for PR/merge flows.
+    the issue branch for PR/merge flows. The signal bus is wired too: the
+    services carry an in-memory store + the session/signal/registry
+    namespaces, and every mocked agent reply is converted to the stage's
+    signal (see :class:`SignalBus`).
     """
     from plan_approve_build.opencode.client import OpenCodeClient
     from plan_approve_build.opencode.github import GitHubClient
@@ -678,5 +868,12 @@ def mock_services(
         github_factory=lambda cfg: GitHubClient(
             cfg.owner, cfg.token, transport=gh.transport()
         ),
+        # The signal bus (agent stages report through it — never optional).
+        store=FakeStore(),
+        user_id="anonymous",
+        sessions_ns=("users", "anonymous", "pipeline", "sessions"),
+        signals_ns=("users", "anonymous", "pipeline", "mcp", "signals"),
+        mcp_registry_ns=("users", "anonymous", "pipeline", "mcp", "registry"),
     )
+    mock.on_prompt = SignalBus(services).report
     return services, mock, gh

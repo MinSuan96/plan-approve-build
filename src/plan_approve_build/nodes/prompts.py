@@ -2,24 +2,25 @@
 
 Hardcoded per the pipeline's design (editable here, not in config — prompts
 are part of the engine, not the topology). Variables are filled by the node
-that runs them; every template states an explicit output contract where the
-pipeline parses the result (review verdicts, test verdicts), or is free-form
-where a human reads the output (plan). A RETRY of a resumed session gets the
-short :data:`CONTINUE` prompt instead — only what is new — not a re-brief.
+that runs them; every template states its REPORTING contract — the pipeline
+MCP tool the agent calls to deliver the stage's result (the agent's final
+chat message is NOT read; an idle session without a report is not done —
+the stage waits for the signal or its timeout). A RETRY of a resumed session
+gets the short :data:`CONTINUE` prompt instead — only what is new — not a
+re-brief.
 
 Injected content (issue, plan, feedback, evidence, commands) is wrapped in
 XML tags (``<issue>``, ``<plan>``, ``<feedback>``, ``<evidence>``, …) so
 markdown headings inside the content can't be confused with the prompt's own
 structure. The templates' own sections stay plain markdown (``## Your task``).
-BOTH verdict contracts share ONE shape (and ONE parser): a verdict line
-plus a ``# Feedback`` markdown section (bullets = items — the header gates
-the machine-read region, so stray bullets in the report prose are ignored);
-the report around them is free-form markdown. Review verdicts:
-``clean``/``findings``; test verdicts: ``pass``/``fail``. The review DIFF
-is NOT injected — the reviewer runs ``git diff`` in its worktree. The
-exceptions: a PLAN review (:data:`PLAN_REVIEW` — the plan IS the subject,
-injected tagged) and the test evidence that rides into an implement review
-when a test stage precedes it (also injected tagged).
+BOTH verdict-style stages share ONE reporting shape: ``review_submit``
+(verdict ``clean``/``findings`` + ``findings`` items) and ``test_submit``
+(verdict ``pass``/``fail`` + ``findings`` items carrying the error codes);
+the ``report`` argument is the human-facing prose (free-form markdown).
+The review DIFF is NOT injected — the reviewer runs ``git diff`` in its
+worktree. The exceptions: a PLAN review (:data:`PLAN_REVIEW` — the plan IS
+the subject, injected tagged) and the test evidence that rides into an
+implement review when a test stage precedes it (also injected tagged).
 """
 
 from __future__ import annotations
@@ -34,8 +35,11 @@ PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 ## Your task
 Read the repository and produce a concrete implementation plan for this issue.
 
-Rules:
-Output ONLY the plan — a human approver sees it verbatim."""
+## Reporting
+You are NOT done until the pipeline has your result: call the `pipeline` MCP
+server's `plan_submit` tool (`pipeline_plan_submit`) with the plan as `plan`.
+The TOOL CALL is the stage's output — a human approver sees it verbatim; your
+final chat message is NOT read. End your turn after the tool confirms."""
 
 IMPLEMENT = """You are the IMPLEMENTATION stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
@@ -57,38 +61,36 @@ Rules:
 - Commit your work with a descriptive message. Do NOT push — the pipeline
   pushes your commits.
 - Do NOT create a pull request.
-- End with a short summary of what you changed."""
 
-# The review output contract — ONE constant, composed into BOTH review
-# templates (:data:`REVIEW` and :data:`PLAN_REVIEW`): the verdict contract
-# is identical for both kinds so parse_review is kind-agnostic, and a shared
+## Reporting
+Call the `pipeline` MCP server's `implement_submit` tool
+(`pipeline_implement_submit`) with a short summary of what you changed as
+`summary` — the TOOL CALL is the stage's output (your final chat message is
+NOT read). End your turn after the tool confirms."""
+
+# The review reporting contract — ONE constant, composed into BOTH review
+# templates (:data:`REVIEW` and :data:`PLAN_REVIEW`): the contract is
+# identical for both kinds so the review node is kind-agnostic, and a shared
 # constant is what keeps it that way (the two templates used to duplicate it
 # and police the duplication with a comment).
-_REVIEW_CONTRACT = """## Output contract
-Your FINAL message starts with exactly one verdict line:
+_REVIEW_CONTRACT = """## Reporting contract
+Your review is delivered through the `pipeline` MCP server's `review_submit`
+tool (`pipeline_review_submit`) — the TOOL CALL is the stage's output; your
+chat messages are NOT read. Call it with:
 
-VERDICT: clean
+- `verdict`: "clean" (nothing genuinely matters) or "findings"
+- `findings`: one entry per issue that genuinely matters — what is wrong,
+  why it matters, and what to change (the implement stage reads these; the
+  dashboard renders the list). Empty for a clean review.
+- `report`: your readable review prose (the panel shows it) — what you
+  covered and your conclusion.
 
-or
+Example:
+  review_submit(verdict="findings",
+                findings=["app.py:42 logs the session token in plaintext — redact it before the log sink"],
+                report="The diff is small; one security issue found.")
 
-VERDICT: findings
-
-Then a readable report — the structure is yours (suggested: what you
-covered, your conclusion). The only machine-read parts are the verdict
-line and a section headed exactly:
-
-# Feedback
-
-placed at the end, one bullet (`- `) per feedback item, each carrying
-enough detail to act on — what is wrong, why it matters, and what to
-change (the implement stage reads these; the dashboard renders the list).
-An item may span lines: a line that does not start a bullet folds into
-the item above it. Everything outside the section is the human-facing
-report — stray bullets in it are ignored. If the verdict is clean, omit
-the section.
-
-# Feedback
-- app.py:42 logs the session token in plaintext — redact it before the log sink"""
+Report only findings that genuinely matter — no nitpicks."""
 
 # Implement review — the common kind (an implement stage precedes the
 # review, so the compiler derives this one): the subject is the implement
@@ -135,14 +137,14 @@ read commands only, never modify files. Judge it on:
   coverage when no report is attached.
 
 Report only findings that genuinely matter — no nitpicks. If the diff is
-fine, output VERDICT: clean.
+fine, the verdict is "clean".
 
 """ + _REVIEW_CONTRACT
 
 # Plan review — derived when NO implement stage precedes the review (the
 # review sits after plan): the plan stage's OUTPUT is the subject, injected
-# into the prompt (there is no diff to run). Same output contract as
-# REVIEW's (the shared constant above — parse_review is kind-agnostic); an
+# into the prompt (there is no diff to run). Same reporting contract as
+# REVIEW's (the shared constant above — the node is kind-agnostic); an
 # empty/missing plan is itself a finding (the node injects a placeholder the
 # reviewer must report).
 PLAN_REVIEW = """You are a READ-ONLY plan reviewer in an autonomous coding
@@ -176,7 +178,7 @@ never modify files. Judge the plan on:
   changes.
 
 Report only findings that genuinely matter — no nitpicks. If the plan is
-fine, output VERDICT: clean.
+fine, the verdict is "clean".
 
 """ + _REVIEW_CONTRACT
 
@@ -227,35 +229,28 @@ keeping in the repo, so the next issue's testing stage inherits it.
 
 ## How to run it
 Read the diff first (`git diff {base}...HEAD`) — a docs-only change needs no
-boot (report VERDICT: pass with a note). Boot the system from this worktree
+boot (report verdict "pass" with a note). Boot the system from this worktree
 (pick a free port; the boot command is above if configured), then probe.
 Report every check with its evidence; a check you could not run is a
 FAILURE, never a silent pass.
 
-## Output contract
-Your FINAL message starts with exactly one verdict line:
+## Reporting contract
+Your result is delivered through the `pipeline` MCP server's `test_submit`
+tool (`pipeline_test_submit`) — the TOOL CALL is the stage's output; your
+chat messages are NOT read. Call it with:
 
-VERDICT: pass
+- `verdict`: "pass" or "fail"
+- `findings`: one entry per FAILED check (broken behavior, a red unit suite,
+  or a coverage gap on a changed surface) — each carrying its error/exit
+  code and the key output (the implement stage debugs from these; the
+  dashboard renders the list). Empty for a pass.
+- `report`: your readable test report (the panel shows it) — what you
+  checked, evidence, committed tests, teardown.
 
-or
-
-VERDICT: fail
-
-Then a readable report — the structure is yours (suggested: what you
-checked, CI gaps, conclusion, committed tests, teardown). The only
-machine-read parts are the verdict line and a section headed exactly:
-
-# Feedback
-
-placed at the end when the verdict is "fail" — one bullet (`- `) per
-failed check, carrying its error/exit code and the key output (the
-implement stage debugs from these; the dashboard renders the list). An
-item may span lines: a line that does not start a bullet folds into the
-item above it. Everything outside the section is the human-facing report —
-stray bullets in it are ignored. If the verdict is pass, omit the section.
-
-# Feedback
-- POST /api/build returned 500 (exit 1) — expected 200"""
+Example:
+  test_submit(verdict="fail",
+              findings=["POST /api/build returned 500 (exit 1) — expected 200"],
+              report="Booted the system; the changed endpoint is broken.")"""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
 Draft the pull request body — the pipeline creates the PR itself. You never
@@ -284,11 +279,16 @@ Testing: {test_summary}
 </evidence>
 
 ## Your task
-Output ONLY the pull request body as markdown — the pipeline posts it
-verbatim. It must contain:
+Write the pull request body as markdown — the pipeline posts it verbatim. It
+must contain:
 1. a summary of the plan,
 2. a summary of the diff
-3. the evidence above"""
+3. the evidence above
+
+## Reporting
+Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with
+the body as `body` — the TOOL CALL is the stage's output (your final chat
+message is NOT read). End your turn after the tool confirms."""
 
 CONFLICT = """The pull request for branch {branch} cannot merge: the base
 branch ({base}) has diverged and GitHub reports merge conflicts. The base has
@@ -303,7 +303,10 @@ already been fetched into this worktree.
 2. Resolve EVERY conflict — keep the intent of both sides, then re-run the
    test suite (make test) and fix anything it catches.
 3. Commit the merge resolution. Do NOT push — the pipeline pushes.
-4. End with a short summary of what you resolved."""
+4. Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`)
+   with a short summary of what you resolved as `body` — the pipeline
+   consumes the TOOL CALL (chat messages are not read) and pushes the
+   resolution."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
 
@@ -317,7 +320,8 @@ CONTINUE = """You are being re-run: {reason}.
 
 {injected_section}
 Continue the task exactly as briefed in your session history — same rules,
-same output contract (your FINAL message is what the pipeline consumes)."""
+same reporting contract: finish by calling your stage's `pipeline` MCP tool
+(the pipeline does NOT read chat messages)."""
 
 
 def render(override: str | None, default: str, **variables: str) -> str:

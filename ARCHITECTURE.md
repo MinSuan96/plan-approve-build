@@ -597,21 +597,22 @@ failure instead:
   (after the idempotent `ensure_worktree`). When it names them with
   `op == "push"`, they skip the agent-facing work entirely (sync, agent run,
   implement's artifact guard — the push publishes exactly the HEAD that
-  passed) and re-run ONLY the git step. The agent's final text — the resume
-  path's only missing input — is read back by `_recover_agent_text`: the
-  failed run's updates never committed, but `_track_session` wrote the
-  session id to the store BEFORE the wait, so the session is findable there
-  (`state.sessions` is the fallback). implement returns the recovered text
-  as `implement_summary`; test parses the verdict from it (the pass/fail/cap
+  passed) and re-run ONLY the git step. The agent's REPORT — the resume
+  path's only missing input — is recovered by `_recover_signal`: the failed
+  run's updates never committed, but its signal item is on file in the store
+  (the report may even have landed during the outage), so the result comes
+  back without re-prompting. implement returns the recovered output as
+  `implement_summary`; test routes the recovered verdict (the pass/fail/cap
   routing is unchanged); pr returns `pr_outcome: "resolved"`. The round-1
   pr push and every other git op (`ensure_worktree`'s best-effort pushes,
   branch-cut fetches, `sync_deploy_checkout`, start-of-node `sync_worktree`)
   carry NO marker — there the agent hasn't run, so a full-node retry IS the
   correct pipeline-only retry.
-- **The fallback contract.** When the tracked session is GONE (deleted
-  server-side), `_recover_agent_text` returns `None` and the node falls back
+- **The fallback contract.** When the agent's REPORT is gone (never made —
+  e.g. cleared), `_recover_signal` returns `None` and the node falls back
   to today's full run (the agent session is recreated with the full template,
-  the error rides as feedback) — loud via the timeline, never a crash.
+  the error rides as feedback) — loud via the timeline, never a crash. (The
+  session's liveness no longer matters: the report lives in the store.)
 - **Transient retry, first line of defense.** The same network ops retry
   flaky failures automatically before any of this ([§7](#7-git--workspace-lifecycle))
   — the resume markers are for the failures the retries could not absorb.
@@ -673,12 +674,13 @@ worktree fails loudly (stage escalation) — never a silent merge.
   what is NEW: a diff review's retry says "re-run git diff" (the reviewer
   fetches new code itself) plus the current test evidence; a plan review's
   retry carries the CURRENT plan content (otherwise it would re-review a
-  stale copy). Both kinds answer with the SAME verdict contract (ONE shared
-  template constant), so `parse_review` and the loop mechanics are
-  kind-agnostic. **N parallel reviewer sessions**
+  stale copy). Both kinds report through the SAME tool (`pipeline_review_submit`
+  — ONE shared template constant), so the review node and the loop mechanics
+  are kind-agnostic. **N parallel reviewer sessions**
   (`work.reviewers`, default 1; `run_parallel`; session keys `<stage>:<i>`).
-  The prompt includes the human `gate_note` channel. Each answer goes through
-  `parse_review` (below); findings are aggregated and tagged `[reviewer N]`.
+  The prompt includes the human `gate_note` channel. Each report arrives
+  structured (verdict + findings — [§6](#6-stage-execution)); findings are
+  aggregated and tagged `[reviewer N]`.
   Clean → next; findings → bounce (capped → escalation, reason
   `review_findings`). Bounce routing is unchanged: the nearest preceding
   implement stage, else the previous stage — so a review after `plan`
@@ -699,11 +701,11 @@ worktree fails loudly (stage escalation) — never a silent merge.
   bound by it"), not a category menu. Failed checks are: broken behavior, a
   red unit suite, and coverage gaps on CHANGED surfaces (a regression CI
   would not catch there); gaps found OUTSIDE the changed areas are advisory
-  (`## CI gaps` — they never fail the verdict). It answers with the verdict
-  contract (`VERDICT: pass` / `VERDICT: fail` + a `# Feedback` section
-  carrying the error codes — the SAME shape the review contracts have, one
-  parser): pass → the gate; fail → bounce to the implement stage with the
-  failed checks as `feedback`, capped → escalation (reason `test_failed`). A check
+  (`## CI gaps` — they never fail the verdict). It reports through
+  `pipeline_test_submit` (verdict `pass`/`fail` + the failed checks as
+  structured findings — [§6](#6-stage-execution)): pass → the gate; fail →
+  bounce to the implement stage with the failed checks as `feedback`, capped
+  → escalation (reason `test_failed`). A check
   that cannot run (system unbootable, surface unobservable) is a FAILURE,
   never a silent pass. Every test worth keeping is COMMITTED (test files +
   minimal wiring — product code stays off-limits, prompt-enforced; `.env`
@@ -781,38 +783,45 @@ worktree fails loudly (stage escalation) — never a silent merge.
   (`nodes/escalation.py`, see [§4](#4-the-compiler--routing)), whose `cancel`
   branch cleans up the same way.
 
-### The verdict contracts (`parse_review` / `parse_test`)
+### The reporting contract (the MCP signal bus)
 
-Both contracts are deliberately minimal — the machine-read parts are exactly
-two: the verdict line and the feedback region. The report around them is
-free-form markdown (suggested structure only):
+Agent stages do NOT report through chat messages — the **pipeline MCP server**
+(`mcp_server.py`, run with the stack as the `pipeline_mcp` container) is their
+primary channel to the system. Each stage's template ends with the tool
+contract; the agent's job is done when the TOOL answers, not when the session
+goes idle:
 
-- Reviewers (`REVIEW` / `PLAN_REVIEW` templates — ONE shared contract
-  constant, so both kinds parse identically): `VERDICT: clean` /
-  `VERDICT: findings`, then a readable report; the feedback — when the
-  verdict is "findings" — lives in a `# Feedback` section (a markdown header,
-  any level, case-insensitive, running to the next header or the end of the
-  message): `- ` bullets are the items and an explanation may span lines (a
-  non-bullet line folds into the item above it). The HEADER gates the
-  machine-read region — stray bullets in the report prose are ignored (the
-  failure mode the old tagged `<findings>` block existed to avoid).
-  `agents.py:parse_review` extracts
-  `("clean"|"findings", feedback list, summary)`; no verdict line →
-  **findings** with a `(verdict missing)` pseudo-finding — the safe side: the
-  loop bounces rather than shipping an unreviewed change. A "findings"
-  verdict with no (or an empty) section → the whole text as one pseudo-item:
-  old contract-shaped answers and user `work.prompt` overrides degrade to
-  that, never silently passing.
-- Test stage (`TEST` template): `VERDICT: pass` / `VERDICT: fail`, then a
-  readable report; failed checks — carrying their error/exit codes and the
-  key output — live in a `# Feedback` section, the SAME shape the reviewers'
-  contract has. Missing verdict → **fail** (the safe side: the loop bounces
-  rather than shipping an untested change); the section's items become
-  `test_findings` and ride `feedback` into the implement stage.
-- ONE parser (`agents.py:_parse_verdict`): `parse_review` and `parse_test`
-  are thin wrappers over it — the verdict words are the only difference
-  (`clean`/`findings` vs `pass`/`fail`); the section mechanics, the summary
-  rule, and the safe sides are identical.
+- **The tools** (bare names; the OpenCode server is registered as `pipeline`,
+  so agents see `pipeline_plan_submit` etc.): `plan_submit(plan)`,
+  `implement_submit(summary)`, `review_submit(verdict: clean|findings,
+  findings: list[str]|None, report)`, `test_submit(verdict: pass|fail,
+  findings, report)`, `pr_submit(body)`, and `report_error(message,
+  kind="fatal")` — allowed for every stage. The unified payload key is
+  `output` (the primary text); `verdict`/`findings` are the review/test
+  extras. The contract constants live in `mcp_signals.py` (shared by the
+  server and the prompt templates).
+- **The store IS the bus** — neither side calls the other. Before the prompt
+  is sent, `run_stage_agent` registers the session in the registry
+  (`pipeline/mcp/registry`, keyed by session id → `{thread_id, stage_id,
+  stage_key, kind, role, run_id, ...}`); the MCP server resolves the caller
+  from the request `_meta` (`ai.opencode/sessionID` — OpenCode sends it on
+  every tool call), checks the registry (unregistered sessions and the wrong
+  tool for a stage are rejected), and writes the report as a signal item
+  (`pipeline/mcp/signals/<thread_id>` → `<stage_key>`). The node polls that
+  item (~2s) until the signal or its deadline. An agent-reported error becomes
+  `AgentReportedError` → the `stage_error` escalation (the agent's message
+  rides into the retry feedback; the kind tags `escalation["error_kind"]`).
+- **The last message is never the output.** An agent that delegates to a
+  background agent and goes idle WITHOUT reporting is not done: the node
+  waits to its timeout (`AgentSignalTimeout` — the message points at
+  `opencode mcp list`, the usual cause). The timeout is the only safety net;
+  there is no nudge and no fail-fast.
+- **The machine-read parts are structured, never parsed from prose.** The
+  node-side normalizers (`_review_verdict` / `_test_verdict`) keep the old
+  contract's safe sides: an unusable verdict counts as findings/fail (the
+  loop bounces rather than shipping), and a findings verdict with no items
+  falls back to a report snippet. The prompt templates' report prose around
+  the tool call is free-form markdown.
 
 ### The session model (`run_stage_agent`)
 
@@ -820,7 +829,9 @@ free-form markdown (suggested structure only):
 
 - **Round 1 creates a fresh session** (keyed by `session_key or stage_id`;
   review uses `<stage>:<reviewer>` per parallel reviewer) with title,
-  directory, model, permissions, and metadata `{pipeline_stage, thread_id}`.
+  directory, model, permissions, and metadata `{pipeline_stage, session_key,
+  thread_id, kind}` (the stage's identity on the OpenCode side — UI links and
+  the bus's context carrier).
 - **Retries resume the SAME session with a `CONTINUE` continuation** — the
   agent remembers what it already did, so it is NOT re-briefed: the retry
   prompt carries only what is new (the reason + the feedback / human gate
@@ -868,16 +879,21 @@ free-form markdown (suggested structure only):
   id), and a re-run that finds the marker under the CURRENT `run_id` recovers
   instead of restarting: it verifies the prompt landed (`get_message` — a 404
   falls through to a fresh send), waits the in-flight agent out, and picks up
-  its final text. Recovery takes precedence over adoption; a marker under
+  its SIGNAL (the report may have landed while this run was dead — the
+  recovery path NEVER clears the signal; only the fresh-send path does, so a
+  stale report from an earlier run can never be picked up as this run's
+  result). Recovery takes precedence over adoption; a marker under
   ANOTHER run is stale AS AN INTENT (no recovery — the new run sends its own
   prompt), but its SESSION is adopted: retries always use the old session
   (above). A completed run consumes its marker (so a later round of the same
   run never recovers the finished one). A recovered/adopted session is a dead
   end when the server deleted it (a 404 recreates instead of sending into a
   void).
-- The run is `send_prompt` → `wait_until_idle` (timeout resolution:
-  `work.timeout` → `services.default_timeout` → the client's own 6000s cap)
-  → `get_final_text` (latest assistant text + the idle outcome).
+- The run is `send_prompt` → **wait for the agent's SIGNAL** (the MCP report
+  above — polled from the store, timeout resolution: `work.timeout` →
+  `services.default_timeout` → a 6000s fallback cap). The session going idle
+  ends nothing: the report is the only completion signal, and the timeout is
+  the only safety net.
 
 ### The shell-stage session (`run_stage_shell`)
 
@@ -1184,6 +1200,12 @@ clients through it:
   per stage id — a config with two verify stages gets the override on both.
 - `store` + `outputs_ns` / `sessions_ns` — pre-scoped namespaces for the
   shell-output side items and session tracking (unset in tests → writes skipped).
+- `user_id` + `signals_ns` / `mcp_registry_ns` + `signal_poll_interval` — the
+  MCP signal bus ([§6](#6-stage-execution)): the agent stages register their
+  sessions and poll their reports through these (the MCP server writes the
+  same items via the store HTTP API); the bus is MANDATORY — `run_stage_agent`
+  fails loudly when the wiring is missing (no fallback to reading the last
+  message).
 - `client_factory` / `github_factory` — injection seams so **tests** can wire
   mock transports (`tests/mock_opencode.py:mock_services`); production uses
   real HTTP. `client_for(role)` caches clients per role; `github_client()`
@@ -1217,27 +1239,53 @@ resumes the session with the built-in `CONTINUE` continuation (only what is
 new: the reason + injected feedback/note/previous failures), regardless of
 the override; a (re)created session (model change) still gets the full
 template. Dropping a
-**contract** variable (e.g. `{branch}` or the verdict contract in review/test)
-changes what the agent sees — review answers without the verdict contract
-fail safe to "findings", test answers fail safe to "fail".
+**contract** variable (e.g. `{branch}` or the reporting contract in
+review/test) changes what the agent sees — an override that drops the tool
+contract leaves the stage unable to report (it times out and escalates; the
+bus never falls back to reading prose).
 `feedback_section` renders the feedback block when
 present (empty string otherwise). Injected content (issue, plan, feedback,
 evidence) is wrapped in XML tags (``<issue>``, ``<plan>``, ``<feedback>``, …)
 so markdown headings inside the content can't be confused with the prompt's
 own structure; the templates' own sections (``## Your task``) stay plain
-markdown. BOTH verdict contracts share ONE shape — the verdict line plus a
-``# Feedback`` markdown section (bullets = items — the header gates the
-machine-read region, so stray prose bullets are inert) — parsed by ONE
-helper; the report around them is free-form. The review DIFF is not injected — the reviewer runs
+markdown. Every agent template ends with its **tool reporting contract**
+([§6](#6-stage-execution)): the stage reports through its `pipeline_*` MCP
+tool and ends its turn when the tool confirms — the report prose around the
+tool call is free-form markdown, and the machine-read parts (verdict,
+findings) travel structured. The review DIFF is not injected — the reviewer runs
 ``git diff`` itself; the exceptions are a PLAN review (``PLAN_REVIEW``: the
 plan IS the subject, injected tagged — an empty plan is itself a finding) and
 the test evidence that rides into an implement review when a test stage
 precedes it (injected tagged as ``<test_report>``). The `REVIEW`,
-`PLAN_REVIEW`, and `TEST` templates state the verdict contracts
-([§6](#6-stage-execution)) — the two review templates compose the SAME
-contract constant, so `parse_review` is kind-agnostic; the pr stage's
+`PLAN_REVIEW`, and `TEST` templates state their contracts — the two review
+templates compose the SAME contract constant, so the review node is
+kind-agnostic; the pr stage's
 `work.prompt` overrides the PR-BODY-DRAFTING prompt only — conflict resolution
 keeps the built-in `CONFLICT` template.
+
+### The pipeline MCP server (`mcp_server.py` / `mcp_signals.py`)
+
+The agent→system signaling bus as a service (the contract itself:
+[§6](#6-stage-execution)):
+
+- `mcp_signals.py` — the shared vocabulary: the registry/signals namespaces,
+  the `_meta` session key, the tool→stage-kind map, the payload builders
+  (`complete_payload` / `error_payload`), and the status constants. Imported
+  by BOTH the server and the node side (the prompt templates quote the tool
+  names), so the two sides can't drift.
+- `mcp_server.py` — an official-MCP-SDK (v2) server on Starlette's
+  streamable-HTTP app: one tool per stage kind (`plan_submit`,
+  `implement_submit`, `review_submit`, `test_submit`, `pr_submit`) plus
+  `report_error` (any stage). A pure-ASGI `BearerAuthMiddleware` gates
+  everything but `/health` (`MCP_AUTH_TOKEN` — the same secret the OpenCode
+  servers present). Each tool call resolves the caller's session from the
+  request `_meta`, looks it up in the registry, validates the tool against
+  the stage's kind, and writes the signal item — every failure answer is an
+  actionable string the agent sees (retry the call / tell the user), never a
+  crash. `StoreClient` talks to the Aegra store HTTP API (the same routes the
+  queue worker uses). Runs with the stack (`pipeline_mcp` in
+  `docker-compose.override.yml`); OpenCode connects to it as a remote MCP
+  server named `pipeline` (SETUP.md → "Pipeline MCP server").
 
 ## 9. Store layout
 
@@ -1262,6 +1310,8 @@ reference for where everything lives.
 | `pipeline/queue` | `<thread_id>` | `{"enqueued_at": <ISO-8601>}` (+ `"attempts"`, `"last_error"` while a dispatch is failing) — the FIFO issue queue: one item per queued thread, written by the dashboard's Start (enqueue), consumed by the queue worker (dispatch/prune); see [Issue queue](#issue-queue) |
 | `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item — the graph state keeps only the truncated tail; collection cap 4MB, store cap ~2MB with a `truncated` marker) |
 | `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` (+ `"run_id"`, `"message_id"` while the run's work is in flight) — the session id a stage created (agent stages AND the shell stages verify/deploy), recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state (and so the issue page can link the stage's session in the OpenCode web UI). The intent fields double as the crash-recovery marker: written before the prompt/send or the command's POST, consumed when the result is in hand — a re-enqueued run (same `run_id`) recovers its in-flight work instead of starting it twice ([§6](#6-stage-execution)) |
+| `pipeline/mcp/registry` | `<session id>` | `{"session", "thread_id", "user_id", "stage_id", "stage_key", "kind", "role", "run_id", "at"}` — the MCP server's authorization table: an agent stage registers its session BEFORE the prompt is sent, and the server rejects tool calls from unregistered sessions (stray agents cannot signal) ([§6](#6-stage-execution)) |
+| `pipeline/mcp/signals` | `<thread_id>` → `<stage_key>` | `{"status": "complete"\|"error", "output", ...}` (verdict/findings for review/test; `message`/`kind` for errors) — the agent's MCP report: the MCP server writes it, the node polls it (~2s) as the stage's result. Kept after consumption until the next fresh send clears it (crash recovery reads it back) |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, written by the factory on a thread's first RUN (never on state reads/updates); the new-issue page can pre-pin a thread before its first run |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
@@ -1389,9 +1439,13 @@ Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
   the Aegra CLI (`aegra dev` / `aegra up`) — committed, but treat as
   tool-managed.
 - `docker-compose.override.yml` — adds the dashboard service (port 3000,
-  `DASHBOARD_PASSWORD`, `AEGRA_URL=http://plan_approve_build:2026`) and the
+  `DASHBOARD_PASSWORD`, `AEGRA_URL=http://plan_approve_build:2026`), the
   queue-worker service (`python -m plan_approve_build.queue_worker`, same
-  `AEGRA_URL`, `QUEUE_POLL_INTERVAL`, `QUEUE_USER_ID`). Merged automatically
+  `AEGRA_URL`, `QUEUE_POLL_INTERVAL`, `QUEUE_USER_ID`), and the pipeline MCP
+  server (`python -m plan_approve_build.mcp_server`, port `MCP_PORT`
+  (default 2027), `AEGRA_URL`, `MCP_AUTH_TOKEN` — the bearer token the
+  OpenCode servers present; `/health` unauthenticated for the healthcheck).
+  Merged automatically
   by plain `docker compose up`; `aegra up` passes `-f` explicitly and does
   **not** merge overrides.
 
@@ -1406,9 +1460,11 @@ Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
 | `DASHBOARD_PASSWORD` | dashboard | the single shared login password (also signs the JWT) |
 | `DASHBOARD_PORT` | compose | dashboard host port (default 3000) |
 | `DASHBOARD_COOKIE_SECURE` | dashboard | override the session cookie's Secure flag |
-| `AEGRA_URL` | dashboard, queue worker | where the proxy / the dispatcher sends API calls |
+| `AEGRA_URL` | dashboard, queue worker, MCP server | where the proxy / the dispatcher / the store client sends API calls |
 | `QUEUE_POLL_INTERVAL` | queue worker | seconds between dispatch ticks (default 5) |
 | `QUEUE_USER_ID` | queue worker | the store user whose queue the worker serves (default `anonymous` — Aegra's no-auth mode) |
+| `MCP_AUTH_TOKEN` | MCP server | the shared bearer token — must match `PAB_MCP_TOKEN` on the OpenCode servers (default `change-me`; SET IT) |
+| `MCP_PORT` | MCP server / compose | the service's host port (default 2027) |
 | `LANGGRAPH_URL` | CLI / tests | server URL for integration tests (default `http://localhost:2026`) |
 | `PAB_OPENCODE_URL` | tests | an OpenCode server the store's `pipeline/servers` must point at (pipeline-dependent integration tests) |
 
@@ -1422,11 +1478,12 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip ships nothing — the PR stays open, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant; the `# Feedback` section parse incl. multiline folding, header gating, and the snippet fallback), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait + pick up, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's drafted body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates), and every `parse_review`/`parse_test` variant |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip ships nothing — the PR stays open, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy `release`-flag tolerance (ignored — topology decides), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; FIFO by `enqueued_at` (not creation time); slot holding (`busy`+`planning`, `interrupted`+`awaiting_gate`/`escalated` hold; `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); and the write surface — the worker writes nothing but queue-item prunes/updates and the demote |
-| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
+| `tests/test_mcp_server.py` | Unit tests of the **pipeline MCP server** (the Aegra store API faked at the transport level, user-scoping emulated): registry resolution, kind validation (the wrong tool for a stage is rejected; `report_error` is allowed everywhere), the signal writes, the actionable error strings (unregistered session, missing session id, store blip → retry), the tool SCHEMAS (the SDK `Context` never leaks into a tool's schema), and the bearer auth middleware (everything but `/health` gated) |
+| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `FakeStore` is the in-memory LangGraph store; `SignalBus` simulates the pipeline MCP server — on every mocked agent reply it converts the free-form verdict texts the tests script into the structured tool payloads and writes them where the node polls (the production parsers are gone — the tools' schemas ARE the contract); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
 
 Behavior worth knowing before changing code: the loop caps, the two note
 channels, the pin rules, the store-side session tracking, and the queue's

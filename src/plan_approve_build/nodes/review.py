@@ -16,10 +16,11 @@ WHAT is reviewed is derived from the TOPOLOGY (the compiler passes
   issue; REVIEW asks whether the implementation followed the plan AND
   solves the issue.
 
-Both kinds answer with the SAME verdict contract (``VERDICT: clean`` /
-``VERDICT: findings`` + a ``# Feedback`` section — one shared template
-constant), so ``parse_review`` is kind-agnostic; unparseable answers count
-as findings (the safe side). Findings bounce back to the nearest preceding
+Both kinds report through the SAME tool (``pipeline_review_submit``: verdict
++ findings + report — one shared contract constant in the prompt template),
+so the review node is kind-agnostic. An unusable report counts as findings
+(the safe side — the loop bounces rather than shipping an unreviewed change).
+Findings bounce back to the nearest preceding
 implement stage (else the previous stage — a plan review sits after plan, so
 its findings bounce to plan), then escalate. A clean review proceeds onward.
 """
@@ -33,7 +34,6 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
-    parse_review,
     permissions_for,
     repo_dir,
     run_parallel,
@@ -192,6 +192,7 @@ def make_review_node(
                         timeout=work.timeout,
                         thread_id=thread_id,
                         run_id=run_id,
+                        kind="review",
                     )
 
                 return fn
@@ -203,13 +204,14 @@ def make_review_node(
         sessions = dict(state.get("sessions") or {})
         all_findings: list[str] = []
         all_summaries: list[str] = []
-        for index, (_key, _fn), (text, _outcome, updates) in zip(
+        for index, (_key, _fn), (_output, payload, updates) in zip(
             range(count), tasks, results
         ):
             sessions.update(updates.get("sessions") or {})
-            verdict, findings, summary = parse_review(text)
+            verdict, findings = _review_verdict(payload)
             if verdict != "clean":
                 all_findings.extend(f"[reviewer {index + 1}] {f}" for f in findings)
+            summary = str(payload.get("output") or "").strip()
             if summary:
                 # Single reviewer: the summary verbatim; parallel reviewers:
                 # tagged like the findings (they're separate sessions).
@@ -265,3 +267,25 @@ def make_review_node(
         return updates_out
 
     return work_node(stage_id, review, services, kind="review")
+
+
+def _review_verdict(payload: dict) -> tuple[str, list[str]]:
+    """The reviewer's reported verdict + findings (the ``review_submit`` tool's
+    structured report — the machine-read parts arrive structured, never parsed
+    out of prose).
+
+    Safe-side normalization, mirroring the old text contract's behavior: an
+    unusable verdict counts as ``findings`` (the loop bounces rather than
+    shipping an unreviewed change), and a findings verdict with no items falls
+    back to a snippet of the report — the loop still bounces, and the raw text
+    still reaches the stage the items go to."""
+    verdict = payload.get("verdict")
+    findings = [
+        f for f in (payload.get("findings") or []) if isinstance(f, str) and f.strip()
+    ]
+    report = str(payload.get("output") or "").strip()
+    if verdict not in ("clean", "findings"):
+        return "findings", findings or [f"(verdict missing) {report[:800]}"]
+    if verdict == "findings" and not findings:
+        return "findings", [report[:800] or "(no findings reported)"]
+    return verdict, findings

@@ -9,6 +9,16 @@ tracking (``pipeline/sessions/<thread_id>``, written before the wait) is what
 the retry adopts it from. Session ids live in ``state.sessions`` keyed by
 stage id (review uses ``<stage>:<reviewer>`` keys for its parallel sessions).
 
+The SIGNAL contract (the pipeline MCP server, ``mcp_server.py``): an agent
+stage's result is NOT its last chat message — it is the signal the agent
+reports through the pipeline MCP server (``mcp_signals.py``). Before the
+prompt is sent the session is registered in the MCP registry and any stale
+signal for the stage key is cleared; the node then waits for the signal:
+``complete`` -> the payload IS the stage's output; ``error`` ->
+:class:`AgentReportedError` (the node fails into the stage_error escalation);
+nothing by the deadline -> :class:`AgentSignalTimeout` (the stage timeout —
+an idle session is NOT done: the agent may have delegated the work away).
+
 Worktrees: every dev-server stage runs in the issue's own worktree on branch
 ``issue/<slug>``, created once (by the first dev stage to run) and reused.
 
@@ -32,6 +42,7 @@ from uuid import uuid4
 
 from langchain_core.runnables import RunnableLambda
 
+from plan_approve_build.mcp_signals import STATUS_COMPLETE, STATUS_ERROR
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.client import OpenCodeError, parse_model_ref
 from plan_approve_build.state import PipelineState
@@ -303,79 +314,210 @@ def _store_run_output(
     )
 
 
-# A verdict contract's machine-read feedback lives in a ``# Feedback``
-# section: the header (any level, case-insensitive) GATES the machine-read
-# region — the content runs to the next header or the end of the message.
-# Stray bullets in the report prose are the old ``- ``-line convention's
-# failure mode; the header makes them inert. BOTH contracts share it: a
-# review's (clean/findings) and a test's (pass/fail) — one parser
-# (_parse_verdict below), one section shape.
-_FEEDBACK_SECTION = re.compile(
-    r"^#{1,6}[ \t]*feedback[ \t]*$(.*?)(?=^#{1,6}[ \t]|\Z)",
-    re.IGNORECASE | re.DOTALL | re.MULTILINE,
-)
+# -- the MCP signal bus -----------------------------------------------------------
+#
+# An agent stage's result is the signal its agent reports through the pipeline
+# MCP server (mcp_server.py) — NOT the session's last chat message (an idle
+# main agent that delegated its work away is exactly the false-completion this
+# replaces). The bus is two store namespaces (mcp_signals.py): the REGISTRY
+# (session id -> stage context, written here before the prompt is sent so the
+# MCP server can resolve and authorize every tool call) and the SIGNALS
+# (stage key -> the reported result, written by the MCP server, polled here).
 
 
-def _feedback_items(section_body: str) -> list[str]:
-    """Split a ``# Feedback`` section body into items.
+class AgentReportedError(RuntimeError):
+    """The agent reported a failure through the pipeline MCP server
+    (``report_error``). The stage fails: ``work_node`` turns this into the
+    stage_error escalation — ``message`` rides into the retry feedback (the
+    escalation's "continue" injects it) and ``kind`` tags the escalation
+    context. The agent stops after reporting (its prompt says so)."""
 
-    ``- `` bullets start items (the prefix stripped — the bullet IS the
-    contract's item marker); a following non-bullet line folds into the item
-    above it (an explanation may span lines); text before any bullet becomes
-    an item of its own. Forgiving by design: nothing inside the section is
-    dropped, and nothing outside it ever reaches here."""
-    items: list[str] = []
-    for line in section_body.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("- "):
-            items.append(stripped[2:].strip())
-        elif items:
-            items[-1] = f"{items[-1]} {stripped}"
-        else:
-            items.append(stripped)
-    return [item for item in items if item]
+    def __init__(self, message: str, kind: str = "fatal"):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
 
 
-def _parse_verdict(text: str, clean: str, findings: str) -> tuple[str, list[str], str]:
-    """ONE verdict-contract parser, shared by both stages — review
-    (``clean``/``findings``) and test (``pass``/``fail``) differ ONLY in the
-    verdict words. The contract: the verdict line, then the items in a
-    ``# Feedback`` section (bullets = items; explanations fold into the item
-    above); the summary is the report prose with the section removed.
-
-    The safe side, twice over: an unparseable verdict takes the ``findings``
-    answer (the loop bounces rather than shipping an unreviewed change or an
-    untested one), and a ``findings`` verdict with no (or an empty) section
-    falls back to a snippet of the whole answer — the loop still bounces,
-    and the raw text still reaches the stage the items go to."""
-    match = re.search(rf"VERDICT:\s*({clean}|{findings})", text or "", re.IGNORECASE)
-    if not match:
-        return findings, [f"(verdict missing) {(text or '').strip()[:800]}"], ""
-    rest = (text or "")[match.end() :]
-    if match.group(1).lower() == clean:
-        return clean, [], rest.strip()
-    section = _FEEDBACK_SECTION.search(rest)
-    if not section:
-        return findings, [(text or "").strip()[:800]], ""
-    items = _feedback_items(section.group(1))
-    summary = (rest[: section.start()] + "\n" + rest[section.end() :]).strip()
-    return findings, items or [(text or "").strip()[:800]], summary
+class AgentSignalTimeout(RuntimeError):
+    """The agent never reported within the stage's timeout. The deadline is
+    the ONLY safety net for a stuck or forgetful agent — an idle session is
+    NOT a completion (it may have delegated the work to a background agent)."""
 
 
-def parse_review(text: str) -> tuple[str, list[str], str]:
-    """Reviewer output contract -> ("clean"|"findings", feedback items, summary)."""
-    return _parse_verdict(text, "clean", "findings")
+# Fallback wait cap when nothing resolves a timeout (the old ``wait_until_idle``
+# path fell back to the client's own 6000s cap; the signal loop keeps the same
+# ceiling so an unconfigured stage is bounded, never endless).
+SIGNAL_WAIT_FALLBACK = 6000.0
 
 
-def parse_test(text: str) -> tuple[str, list[str], str]:
-    """Test-stage output contract -> ("pass"|"fail", failed checks, summary).
+def _require_signal_bus(services: Any, thread_id: str | None) -> None:
+    """The signal bus is MANDATORY for agent stages: without the store the
+    node could neither register the session (the MCP server rejects every tool
+    call without a registry entry) nor wait for the report. Fail loudly —
+    never silently fall back to reading the agent's last message."""
+    if (
+        services is None
+        or getattr(services, "store", None) is None
+        or getattr(services, "signals_ns", None) is None
+        or getattr(services, "mcp_registry_ns", None) is None
+        or not thread_id
+    ):
+        raise RuntimeError(
+            "pipeline MCP signal bus unavailable — the services carry no store "
+            "(or the run has no thread id): agent stages report their result "
+            "through the pipeline MCP server via store signals and cannot run "
+            "without the bus"
+        )
 
-    The failed checks ride ``feedback`` into the implement stage — each
-    carrying its error/exit code and the key output (the contract's content
-    requirement; the implement stage debugs from them)."""
-    return _parse_verdict(text, "pass", "fail")
+
+def _signal_namespace(services: Any, thread_id: str | None) -> tuple[str, ...] | None:
+    """The stage's signals namespace (``signals_ns + (<thread_id>,)``)."""
+    ns = getattr(services, "signals_ns", None)
+    if ns is None or not thread_id:
+        return None
+    return tuple(ns) + (str(thread_id),)
+
+
+def _register_stage_session(
+    services: Any,
+    thread_id: str | None,
+    session_id: str,
+    *,
+    stage_id: str,
+    stage_key: str,
+    kind: str | None,
+    role: str,
+    run_id: str | None,
+) -> None:
+    """Write the stage's MCP registry entry (session id -> stage context) —
+    the MCP server resolves every inbound tool call through it, so this MUST
+    happen BEFORE the prompt is sent (the agent can report any time during
+    its run). Re-written on every run (retries reuse the session; the fresh
+    ``run_id`` refreshes the entry). Best-effort by contract: a store blip
+    degrades to "the agent's tool calls are rejected as unregistered" — the
+    stage's timeout escalation surfaces it, never a crash."""
+    store = getattr(services, "store", None)
+    ns = getattr(services, "mcp_registry_ns", None)
+    if store is None or ns is None or not thread_id:
+        return
+    value: dict[str, Any] = {
+        "session": session_id,
+        "thread_id": str(thread_id),
+        "user_id": getattr(services, "user_id", "anonymous"),
+        "stage_id": stage_id,
+        "stage_key": stage_key,
+        "kind": kind,
+        "role": role,
+        "run_id": run_id,
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    try:
+        store.put(tuple(ns), str(session_id), value)
+    except Exception:  # noqa: BLE001 — best effort; the timeout escalation surfaces it
+        pass
+
+
+def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
+    """Remove any STALE signal for the stage key before a fresh send — a
+    signal from a previous run (same session, adopted on a retry) must never
+    be picked up as this run's result. Deleted when the store exposes
+    ``delete``; otherwise tombstoned (the wait only acts on complete/error
+    statuses, so a falsy one is inert). Best-effort by contract."""
+    ns = _signal_namespace(services, thread_id)
+    store = getattr(services, "store", None)
+    if store is None or ns is None:
+        return
+    try:
+        delete = getattr(store, "delete", None)
+        if callable(delete):
+            delete(ns, stage_key)
+            return
+        store.put(ns, stage_key, {"status": None})
+    except Exception:  # noqa: BLE001 — best effort
+        pass
+
+
+def _read_signal(services: Any, thread_id: str | None, stage_key: str) -> dict | None:
+    """The stage's current signal payload (``None`` when absent or
+    unreadable). Store errors read as "no signal YET" — the wait loop keeps
+    polling to the deadline (a store blip must not kill the stage); the
+    recovery paths treat it as "nothing recoverable"."""
+    ns = _signal_namespace(services, thread_id)
+    store = getattr(services, "store", None)
+    if store is None or ns is None:
+        return None
+    try:
+        item = store.get(ns, stage_key)
+    except Exception:  # noqa: BLE001 — no signal yet; the deadline decides
+        return None
+    value = getattr(item, "value", None) if item is not None else None
+    return value if isinstance(value, dict) else None
+
+
+def _wait_for_signal(
+    services: Any,
+    thread_id: str | None,
+    stage_key: str,
+    timeout_secs: float,
+    *,
+    stage_id: str = "",
+    role: str = "",
+) -> dict:
+    """Poll the stage's signal item until the agent's report lands.
+
+    The session going idle is NOT a completion criterion — the report IS (an
+    idle main agent that delegated its work away is the false-completion this
+    replaces), so the wait runs to the signal or the deadline, whichever comes
+    first. Raises :class:`AgentSignalTimeout` past the deadline (the stage's
+    timeout — ``work.timeout`` -> ``default_timeout`` -> the fallback cap)."""
+    interval = float(
+        getattr(services, "signal_poll_interval", 2.0) or 2.0
+    )
+    deadline = time.monotonic() + float(timeout_secs)
+    while True:
+        payload = _read_signal(services, thread_id, stage_key)
+        if payload is not None and payload.get("status") in (STATUS_COMPLETE, STATUS_ERROR):
+            return payload
+        if time.monotonic() >= deadline:
+            raise AgentSignalTimeout(
+                f"stage '{stage_id}' did not report within {timeout_secs:g}s — the agent "
+                f"never called its pipeline MCP tool (an idle session is NOT done: the work "
+                f"may have been delegated away). Check that the OpenCode server (role "
+                f"'{role}') has the pipeline MCP server registered (`opencode mcp list`) "
+                "and that the pipeline-mcp service is up."
+            )
+        time.sleep(interval)
+
+
+def _finish_signal(payload: dict) -> tuple[str, dict]:
+    """The wait's result: an ERROR signal raises :class:`AgentReportedError`
+    (the node fails into the escalation — the agent's message becomes the
+    error text); a COMPLETE one yields ``(output, payload)`` — ``output`` is
+    the payload's primary text (plan / summary / PR body / report)."""
+    if payload.get("status") == STATUS_ERROR:
+        raise AgentReportedError(
+            str(payload.get("message") or "the agent reported an error without a message"),
+            str(payload.get("kind") or "fatal"),
+        )
+    return str(payload.get("output") or ""), payload
+
+
+def _recover_signal(
+    services: Any, thread_id: str | None, stage_key: str
+) -> dict | None:
+    """The stage agent's reported result for the ``git_resume`` path — the
+    signal the agent reported through the MCP server (a consumed signal stays
+    on file until the stage's NEXT run clears it, so it survives the outage
+    that orphaned the push). ``None`` when no COMPLETE signal is on file: the
+    caller falls back to a full node run, never crashes.
+
+    Replaces the old session-text recovery (``get_final_text``): the report
+    lives in the store, so it is readable even when the session is gone —
+    the fallback fires only when the REPORT itself is missing."""
+    payload = _read_signal(services, thread_id, stage_key)
+    if payload and payload.get("status") == STATUS_COMPLETE:
+        return payload
+    return None
 
 
 # -- permissions ------------------------------------------------------------------
@@ -1523,42 +1665,6 @@ def _session_alive(client: Any, session_id: str) -> bool:
     return True
 
 
-def _recover_agent_text(
-    services: Any,
-    thread_id: str | None,
-    stage_id: str,
-    *,
-    role: str = "dev",
-    state: PipelineState | None = None,
-) -> str | None:
-    """Read back a stage agent's FINAL TEXT after the node died on a pipeline
-    git op (the ``state.git_resume`` path's only input).
-
-    The failed run's updates never committed to the graph state — but
-    :func:`_track_session` wrote the session id to the store
-    (``pipeline/sessions/<thread>/<stage>``) BEFORE the wait, so the session
-    is findable there (``state.sessions`` is the fallback for threads whose
-    tracking predates that). Returns ``None`` when the session is gone
-    (deleted server-side) or unreadable — the caller then falls back to a
-    full node run, never crashes."""
-    if services is None:
-        return None
-    session_id: str | None = None
-    tracked = _tracked_session(services, thread_id, stage_id)
-    if tracked and tracked.get("session"):
-        session_id = str(tracked["session"])
-        role = str(tracked.get("role") or role)
-    elif state is not None:
-        session_id = (state.get("sessions") or {}).get(stage_id)
-    if not session_id:
-        return None
-    try:
-        text, _outcome = services.client_for(role).get_final_text(session_id)
-    except Exception:  # noqa: BLE001 — session gone/unreadable: caller falls back
-        return None
-    return text or None
-
-
 def run_stage_agent(
     state: PipelineState,
     services: Any,
@@ -1575,8 +1681,9 @@ def run_stage_agent(
     thread_id: str | None = None,
     retry_prompt: str | None = None,
     run_id: str | None = None,
-) -> tuple[str, str | None, dict]:
-    """Run (or resume) the stage's agent session; returns (text, outcome, updates).
+    kind: str | None = None,
+) -> tuple[str, dict, dict]:
+    """Run (or resume) the stage's agent session; returns (output, signal, updates).
 
     Round 1 creates the session (with model/permissions/env); retries resume
     the SAME session — README: "retries resume the old session" — UNLESS the
@@ -1607,20 +1714,34 @@ def run_stage_agent(
     ``thread_id`` enables the store-side session tracking (see
     :func:`_track_session`) so a cancelled run's session stays interruptible.
 
+    The RESULT is the agent's MCP SIGNAL, never its last chat message: before
+    the prompt is sent the session is registered in the MCP registry (the
+    pipeline MCP server rejects tool calls from unregistered sessions) and any
+    STALE signal for the stage key is cleared; the run then waits for the
+    signal (:func:`_wait_for_signal`). ``complete`` -> ``(output, payload)``;
+    ``error`` -> :class:`AgentReportedError`; nothing by the deadline ->
+    :class:`AgentSignalTimeout` (the stage timeout — ``work.timeout`` ->
+    ``services.default_timeout`` -> the fallback cap).
+
     CRASH RECOVERY (``run_id``): a run that died mid-stage is re-enqueued by
     Aegra's lease reaper and the graph resumes at the last checkpoint — the
     node runs again and must NOT start a second agent run for the stage: the
     original prompt may still be generating (or have finished during the
-    outage). The store tracking doubles as the in-flight intent marker: when
-    it carries the CURRENT ``run_id`` (stable across the re-queue, new for a
-    new run) and the recorded prompt message exists, the run waits for the
-    in-flight agent and picks up its final text instead of sending anything.
-    A prompt that never landed (message 404) or an intent from ANOTHER run
-    falls through to the normal send. Recovery takes precedence over the
-    adoption above; without a ``run_id`` the adoption applies unchanged.
+    outage, its signal already on file). The store tracking doubles as the
+    in-flight intent marker: when it carries the CURRENT ``run_id`` (stable
+    across the re-queue, new for a new run) and the recorded prompt message
+    exists, the run waits for the in-flight agent's SIGNAL instead of sending
+    anything (the stale-signal clear is SKIPPED — the report may have landed
+    during the outage). A prompt that never landed (message 404) or an intent
+    from ANOTHER run falls through to the normal send. Recovery takes
+    precedence over the adoption above; without a ``run_id`` the adoption
+    applies unchanged.
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
+    # The signal bus is mandatory (fail BEFORE any session is created — an
+    # orphan session for a stage that can never report helps nobody).
+    _require_signal_bus(services, thread_id)
     key = session_key or stage_id
     client = services.client_for(role)
     if model is None:
@@ -1684,7 +1805,16 @@ def run_stage_agent(
             directory=directory,
             model=model,
             permissions=permissions,
-            metadata={"pipeline_stage": stage_id, "thread_id": thread_id},
+            # The metadata doubles as the stage's identity on the OpenCode
+            # side (UI links) AND the signal bus's context carrier: the MCP
+            # registry (written below) is what authorizes tool calls, but the
+            # session metadata keeps the stage resolvable in the web UI.
+            metadata={
+                "pipeline_stage": stage_id,
+                "session_key": key,
+                "thread_id": thread_id,
+                "kind": kind,
+            },
         )
         sessions[key] = session_id
         if env:
@@ -1704,27 +1834,50 @@ def run_stage_agent(
             client.interrupt_session(session_id)
         except Exception:  # noqa: BLE001 — best effort; the send below decides
             pass
+    # -- the signal bus ------------------------------------------------------
+    # The stage's result arrives as the agent's MCP report — register the
+    # session (the MCP server rejects tool calls from unregistered sessions)
+    # BEFORE any prompt is sent, and resolve the wait cap once for both the
+    # recovery and the fresh-send path below.
+    _register_stage_session(
+        services,
+        thread_id,
+        session_id,
+        stage_id=stage_id,
+        stage_key=key,
+        kind=kind,
+        role=role,
+        run_id=run_id,
+    )
     wait_timeout = effective_timeout(timeout, services)
+    wait_secs = wait_timeout if wait_timeout else SIGNAL_WAIT_FALLBACK
     if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
         # This run already sent its prompt (the intent marker carries the
         # current run_id — the session may be the state's own (a later
         # round) or the one just recovered): the agent run is in flight — or
-        # finished during the outage. Wait it out and pick the result up;
-        # never send twice.
+        # finished during the outage, its signal already on file. Wait for
+        # the SIGNAL; never send twice, and NEVER clear (the report may have
+        # landed while this run was dead).
         message_id = str(tracked["message_id"])
         try:
             landed = client.get_message(session_id, message_id) is not None
         except Exception:  # noqa: BLE001 — conservative: assume landed; never double-send
             landed = True
         if landed:
-            client.wait_until_idle(session_id, timeout=wait_timeout)
-            text, outcome = client.get_final_text(session_id)
+            payload = _wait_for_signal(
+                services, thread_id, key, wait_secs, stage_id=stage_id, role=role
+            )
             # The marker is consumed: a later round of the SAME run must send
             # its own prompt, not recover this one.
             _track_session(services, thread_id, key, session_id, role)
-            return text, outcome, {"sessions": sessions}
+            output, payload = _finish_signal(payload)
+            return output, payload, {"sessions": sessions}
         # 404: the intent was written but the prompt never landed — fall
         # through and send it fresh (the marker is rewritten below).
+    # A stale signal (the failed attempt's report, on the SAME adopted
+    # session) must never be picked up as THIS run's result: clear before the
+    # send, so the next signal on file can only be this run's.
+    _clear_signal(services, thread_id, key)
     # Track the session BEFORE the wait: a cancel during the wait would
     # otherwise leave it untracked and unstoppable. With ``run_id`` the
     # intent marker (this run + the prompt's message id) rides the same item
@@ -1746,14 +1899,18 @@ def run_stage_agent(
         (retry_prompt or prompt) if resumed else prompt,
         message_id=prompt_message_id,
     )
-    # Timeout resolution: work.timeout -> services.default_timeout -> the
-    # client's own cap (None).
-    client.wait_until_idle(session_id, timeout=wait_timeout)
-    text, outcome = client.get_final_text(session_id)
+    # The wait is the SIGNAL, not the session: the agent reports through the
+    # pipeline MCP server (the tool call lands in the store); the deadline is
+    # the stage timeout — an idle session without a report is NOT done (the
+    # agent may have delegated the work away).
+    payload = _wait_for_signal(
+        services, thread_id, key, wait_secs, stage_id=stage_id, role=role
+    )
     if run_id:
         # The work is in hand: clear the intent marker (see above).
         _track_session(services, thread_id, key, session_id, role)
-    return text, outcome, {"sessions": sessions}
+    output, payload = _finish_signal(payload)
+    return output, payload, {"sessions": sessions}
 
 
 def run_stage_shell(
@@ -1951,8 +2108,8 @@ def _session_model_matches(client: Any, session_id: str, model: Any) -> bool:
 
 
 def run_parallel(
-    prompts: list[tuple[str, Callable[[], tuple[str, str | None, dict]]]],
-) -> list[tuple[str, str | None, dict]]:
+    prompts: list[tuple[str, Callable[[], tuple[str, dict, dict]]]],
+) -> list[tuple[str, dict, dict]]:
     """Run ``(session_key, fn)`` pairs concurrently (parallel reviewers)."""
     if len(prompts) == 1:
         return [prompts[0][1]()]
@@ -2091,8 +2248,16 @@ def work_node(
         try:
             result = fn(state, config) or {}
         except Exception as exc:  # noqa: BLE001 - any failure escalates, not crashes
-            error = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, AgentReportedError):
+                # The agent reported a failure through the pipeline MCP
+                # server: its message IS the error (it rides into the retry
+                # feedback via the escalation context), its kind tags it.
+                error = exc.message
+            else:
+                error = f"{type(exc).__name__}: {exc}"
             escalation: dict = {"node": stage_id, "reason": "stage_error", "error": error}
+            if isinstance(exc, AgentReportedError):
+                escalation["error_kind"] = exc.kind
             resume = getattr(exc, "resume", None)
             if resume:
                 # PipelineGitError: a pipeline-owned git op failed AFTER the

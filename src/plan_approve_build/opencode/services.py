@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from plan_approve_build.mcp_signals import REGISTRY_NS, SIGNALS_NS
 from plan_approve_build.opencode.client import OpenCodeClient
 from plan_approve_build.opencode.github import GitHubClient
 from plan_approve_build.opencode.servers import ServerInfo, ServerRegistry
@@ -135,6 +136,22 @@ class PipelineServices:
     # starting it twice (see nodes/agents.py run_stage_agent/run_stage_shell).
     # Unset in tests (tracking skipped).
     sessions_ns: tuple[str, ...] | None = None
+    # The store user these namespaces are scoped under (``user_scoped`` root):
+    # the registry/signal items the pipeline MCP server reads and writes
+    # through the Aegra HTTP API land under the authenticated identity — the
+    # two sides meet only when both are the same user (single-tenant:
+    # "anonymous", like the queue worker's QUEUE_USER_ID).
+    user_id: str = "anonymous"
+    # Pre-scoped MCP signal-bus namespaces (mcp_signals.py): agent stages
+    # register each session under ``mcp_registry_ns`` (key = OpenCode session
+    # id) BEFORE the prompt is sent and wait for the stage's signal under
+    # ``signals_ns + (<thread_id>,)`` (key = stage key). Unset -> agent
+    # stages fail loudly (the signal bus is mandatory, never optional).
+    mcp_registry_ns: tuple[str, ...] | None = None
+    signals_ns: tuple[str, ...] | None = None
+    # Seconds between signal polls while an agent stage waits for its report
+    # (the store is the bus; the poll is a cheap keyed read).
+    signal_poll_interval: float = 2.0
     client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
     github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
     _clients: dict[str, OpenCodeClient] = field(default_factory=dict, repr=False)
@@ -239,4 +256,11 @@ class PipelineServices:
             # so Stop can interrupt a session whose run was cancelled before
             # the id reached the graph state.
             sessions_ns=user_scoped(user_id, ("pipeline", "sessions")),
+            # The MCP signal bus (mcp_signals.py): the session registry the
+            # pipeline MCP server resolves tool calls through, and the signals
+            # namespace it reports stage results into. Both scoped under the
+            # same user root the HTTP API scopes the server's writes by.
+            user_id=user_id,
+            mcp_registry_ns=user_scoped(user_id, REGISTRY_NS),
+            signals_ns=user_scoped(user_id, SIGNALS_NS),
         )

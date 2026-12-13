@@ -14,6 +14,7 @@ import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
+from mock_opencode import FakeStore as _FakeStore
 from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
 from plan_approve_build.nodes.agents import issue_branch_candidates
@@ -870,9 +871,10 @@ def test_agents_never_see_the_github_token():
     pr_session = result["sessions"]["pr"]
     assert mock.sessions[pr_session]["env"] == {}
     prompts = mock.prompts_for(pr_session)
-    assert "ONLY the pull request body" in prompts[0]
+    assert "pipeline_pr_submit" in prompts[0]  # the reporting contract
     assert "GITHUB_TOKEN" not in prompts[0]
-    # GitHub received exactly what the agent drafted.
+    # GitHub received exactly what the agent reported (the signal's output —
+    # the bus converts the mocked reply verbatim for the pr kind).
     assert gh.pulls[result["pr_number"]]["body"] == mock.sessions[pr_session]["responses"][-1]
 
 
@@ -1190,7 +1192,7 @@ def test_plan_review_reviews_the_plan_output():
     result = graph.invoke(_initial(), cfg)
 
     # The plan ran; the reviewer's FIRST prompt carries the plan text inside
-    # <plan> tags + the verdict contract — and no git-diff instruction.
+    # <plan> tags + the reporting contract — and no git-diff instruction.
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["review_status"] == "clean"
     plan_text = result["plan"]
@@ -1198,8 +1200,9 @@ def test_plan_review_reviews_the_plan_output():
     review_prompt = mock.prompts_for(result["sessions"]["review:0"])[0]
     assert plan_text in review_prompt
     assert "<plan>" in review_prompt and "</plan>" in review_prompt
-    assert "VERDICT: clean" in review_prompt and "VERDICT: findings" in review_prompt
-    assert "# Feedback" in review_prompt  # the machine-read section contract
+    assert "pipeline_review_submit" in review_prompt  # the reporting contract
+    assert '"clean"' in review_prompt and '"findings"' in review_prompt
+    assert "# Feedback" not in review_prompt  # the text-section contract is gone
     assert "git diff" not in review_prompt  # nothing to diff
     # The timeline records what was reviewed.
     review_events = [e for e in result["timeline"] if e["node"] == "review"]
@@ -1341,7 +1344,7 @@ def test_review_after_test_injects_the_test_report_as_evidence():
     assert "429s past the limit" in review_prompt  # the test report's content
     assert "<test_report>" in review_prompt and "</test_report>" in review_prompt
     assert "git diff" in review_prompt  # the SUBJECT is still the diff
-    assert "VERDICT: clean" in review_prompt  # the contract, unchanged
+    assert "pipeline_review_submit" in review_prompt  # the reporting contract
     review_events = [e for e in result["timeline"] if e["node"] == "review"]
     assert review_events[-1]["delta"]["target"] == "diff"
 
@@ -1376,8 +1379,8 @@ def test_diff_review_without_a_test_stage_gets_no_evidence():
 
 
 def test_review_prompt_templates():
-    """Both review templates render with the SAME output contract (ONE
-    shared constant composed into both — parse_review is kind-agnostic);
+    """Both review templates render with the SAME reporting contract (ONE
+    shared constant composed into both — the review node is kind-agnostic);
     the diff template carries the git-diff instructions, the plan template
     carries none (there is no diff)."""
     from plan_approve_build.nodes import prompts
@@ -1410,7 +1413,8 @@ def test_review_prompt_templates():
     # The contract is ONE constant composed into both templates.
     assert diff_text.endswith(prompts._REVIEW_CONTRACT)
     assert plan_text.endswith(prompts._REVIEW_CONTRACT)
-    assert "# Feedback" in diff_text and "# Feedback" in plan_text
+    assert "pipeline_review_submit" in diff_text and "pipeline_review_submit" in plan_text
+    assert "VERDICT:" not in diff_text and "VERDICT:" not in plan_text
     assert "<findings>" not in diff_text and "<findings>" not in plan_text
 
 
@@ -1510,7 +1514,7 @@ def test_test_failure_bounces_once_then_passes():
 def test_test_prompt_carries_the_ci_evidence_from_state():
     """The test prompt shows the verify stage's ACTUAL result — the command
     and exit code straight from state, never a hardcoded line — as
-    display-only evidence, plus the diff base and the verdict contract."""
+    display-only evidence, plus the diff base and the reporting contract."""
     graph, cfg, mock, gh = _full_graph("ci-evidence")
     graph.invoke(_initial(), cfg)  # plan -> gate1
     result = graph.invoke(
@@ -1522,7 +1526,7 @@ def test_test_prompt_carries_the_ci_evidence_from_state():
     assert "<ci_evidence>" in prompt
     assert "make test — exit 0" in prompt
     assert "already run by the verify stage" in prompt
-    assert "VERDICT: pass" in prompt  # the output contract
+    assert "pipeline_test_submit" in prompt  # the reporting contract
     assert "git diff main...HEAD" in prompt  # the resolved diff base
     assert "INTEGRATION and REGRESSION" in prompt  # the scope framing
 
@@ -1911,7 +1915,7 @@ def test_test_prompt_requires_teardown():
     assert "keeps running after you finish" not in text  # no keep-alive
     assert "EPHEMERAL" in text
     assert "tear down" in text
-    assert "VERDICT: pass" in text and "VERDICT: fail" in text
+    assert "pipeline_test_submit" in text  # the reporting contract
 
 
 def test_test_prompt_carries_the_gap_and_commit_contract():
@@ -1920,9 +1924,9 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     not bound by it; run the ENTIRE inherited live suite; commit every test
     worth keeping (PAB pushes); route coverage gaps (a gap on a CHANGED
     surface fails the verdict, advisory gaps elsewhere never fail). The
-    machine-read contract is the verdict line + the # Feedback section — the
-    SAME shape the review contracts have — and the report around it is
-    free-form markdown (no taxonomy, no per-line format rules)."""
+    machine-read contract is the structured ``test_submit`` report (verdict +
+    findings) — and the report prose around it is free-form markdown (no
+    taxonomy, no per-line format rules)."""
     from plan_approve_build.nodes import prompts
 
     text = prompts.render(
@@ -1941,8 +1945,8 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     assert "ENTIRE inherited suite" in text  # no filtered subsets
     assert "coverage gap on" in text and "CHANGED surface" in text  # the failing tier
     assert "## CI gaps" in text  # the advisory tier
-    assert "# Feedback" in text  # the section contract, as review's
-    assert "VERDICT: pass" in text and "VERDICT: fail" in text
+    assert "pipeline_test_submit" in text  # the reporting contract
+    assert '"pass"' in text and '"fail"' in text
     assert "do NOT push" in text  # the pipeline pushes the agent's commits
     # No taxonomy, no block contract: the old tag vocabulary is gone.
     assert "[ci-gap]" not in text
@@ -2364,25 +2368,12 @@ def test_stop_continue_reuses_the_tracked_interrupted_session():
     assert "IMPLEMENTATION stage" not in prompts[1]
 
 
-class _FakeStore:
-    """Minimal stand-in for the Aegra store: ``put(ns, key, value)`` +
-    ``search(prefix, limit=...)`` -> items with ``.key`` / ``.value``."""
-
-    def __init__(self):
-        self.items: dict[tuple[tuple[str, ...], str], object] = {}
-
-    def put(self, namespace, key, value):
-        self.items[(tuple(namespace), key)] = value
-
-    def search(self, namespace_prefix, limit=10, **_kwargs):
-        prefix = tuple(namespace_prefix)
-        out = [
-            type("Item", (), {"key": key, "value": value})()
-            for (ns, key), value in self.items.items()
-            if ns[: len(prefix)] == prefix
-        ]
-        return out[:limit]
-
+# The store double is the SHARED FakeStore (tests/mock_opencode.py — put /
+# get / search / delete, the sync subset the nodes' session tracking and the
+# signal bus use); it is imported at the top as ``_FakeStore``. ``mock_services``
+# wires one into the services AND the signal bus (which resolves the store per
+# report through the services — swapping ``services.store`` here keeps the
+# simulation on the swapped store).
 
 SESSIONS_NS = ("users", "anonymous", "pipeline", "sessions")
 
@@ -2461,8 +2452,12 @@ def test_clear_tracked_sessions_wipes_only_the_threads_items():
     falsy session as "no session"); OTHER threads' items are untouched."""
     from plan_approve_build.nodes.agents import clear_tracked_sessions
 
+    class _TombstoneStore(_FakeStore):
+        # The store exposes no ``delete``: the wipe tombstones instead.
+        delete = None  # type: ignore[assignment]
+
     services, mock, gh = mock_services()
-    store = _FakeStore()
+    store = _TombstoneStore()
     services.store = store
     services.sessions_ns = SESSIONS_NS
     store.put(SESSIONS_NS + ("tid-a",), "plan", {"session": "s1", "role": "dev"})
@@ -2700,18 +2695,32 @@ def test_stop_kills_a_running_shell_stage_command():
 
 def test_agent_stage_recovers_its_in_flight_run_after_a_restart():
     """A crash re-run (same run_id) of an agent stage whose prompt already
-    landed picks the agent's result up from the OLD session — it never
-    creates a new session and never sends the prompt twice."""
+    landed picks the agent's result up from its SIGNAL — it never creates a
+    new session and never sends the prompt twice."""
     from plan_approve_build.nodes.agents import run_stage_agent
 
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
     services.sessions_ns = SESSIONS_NS
-    # The session the crashed run created — tracked before its wait, exactly
-    # as run_stage_agent does (intent: run "run-1", prompt message "msg-1").
+    # The session the crashed run created — registered (the bus resolves the
+    # report through it) and tracked before its wait, exactly as
+    # run_stage_agent does (intent: run "run-1", prompt message "msg-1").
     client = services.client_for("dev")
     session_id = client.create_session(title="plan")
+    store.put(
+        services.mcp_registry_ns,
+        session_id,
+        {
+            "session": session_id,
+            "thread_id": "tid-crash",
+            "stage_id": "plan",
+            "stage_key": "plan",
+            "kind": "plan",
+            "role": "dev",
+            "run_id": "run-1",
+        },
+    )
     client.send_prompt(session_id, "PLANNING stage: write the plan", message_id="msg-1")
     store.put(
         SESSIONS_NS + ("tid-crash",),
@@ -2720,7 +2729,7 @@ def test_agent_stage_recovers_its_in_flight_run_after_a_restart():
     )
 
     state = {"sessions": {}}  # the crash never committed the session id
-    text, _outcome, updates = run_stage_agent(
+    text, _signal, updates = run_stage_agent(
         state,
         services,
         role="dev",
@@ -2729,9 +2738,9 @@ def test_agent_stage_recovers_its_in_flight_run_after_a_restart():
         thread_id="tid-crash",
         run_id="run-1",
     )
-    # Picked up the in-flight run's result from the OLD session...
+    # Picked up the in-flight run's result from the OLD session's signal...
     assert updates["sessions"]["plan"] == session_id
-    assert text  # the agent's reply came back
+    assert text  # the agent's report came back
     # ...without a second prompt: the session holds exactly the one.
     assert len(mock.prompts_for(session_id)) == 1
     # The intent was consumed (a later round of the run sends its own prompt).
@@ -3192,7 +3201,7 @@ def test_shell_stage_starts_fresh_once_the_tracking_is_cleared():
 def test_agent_stage_recovers_later_round_work_with_the_session_in_state():
     """Round 2+ of the SAME run: the session is in state (an earlier round
     committed it), but THIS run's prompt is in flight — a crash re-run
-    recovers it (wait + pick up), never re-sending the prompt."""
+    recovers it (wait for the signal), never re-sending the prompt."""
     from plan_approve_build.nodes.agents import run_stage_agent
 
     services, mock, gh = mock_services()
@@ -3201,6 +3210,21 @@ def test_agent_stage_recovers_later_round_work_with_the_session_in_state():
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
     session_id = client.create_session(title="implement")
+    # The crashed run had registered the session (the bus resolves its
+    # reports through the registry) BEFORE the prompts landed.
+    store.put(
+        services.mcp_registry_ns,
+        session_id,
+        {
+            "session": session_id,
+            "thread_id": "tid-round2",
+            "stage_id": "implement",
+            "stage_key": "implement",
+            "kind": "implement",
+            "role": "dev",
+            "run_id": "run-1",
+        },
+    )
     client.send_prompt(session_id, "IMPLEMENTATION stage: round 1", message_id="msg-r1")
     # Round 2's prompt landed and is in flight; the intent marker names it.
     client.send_prompt(session_id, "CONTINUE: round 2", message_id="msg-r2")
@@ -3211,7 +3235,7 @@ def test_agent_stage_recovers_later_round_work_with_the_session_in_state():
     )
     state = {"sessions": {"implement": session_id}}  # round 1 committed it
 
-    text, _outcome, updates = run_stage_agent(
+    text, _signal, updates = run_stage_agent(
         state,
         services,
         role="dev",
@@ -3224,7 +3248,7 @@ def test_agent_stage_recovers_later_round_work_with_the_session_in_state():
     assert updates["sessions"]["implement"] == session_id
     # Round 2's prompt was NOT re-sent: exactly the two prompts (r1 + r2).
     assert len(mock.prompts_for(session_id)) == 2
-    assert text  # the recovered run's reply came back
+    assert text  # the recovered run's signal came back
 
 
 def test_shell_stage_recovers_later_round_work_with_the_session_in_state():
@@ -3922,257 +3946,347 @@ def test_branch_cleanup_failure_is_best_effort():
 
 
 # --------------------------------------------------------------------------
-# parse_review: verdict + # Feedback items + the summary prose (panel display)
+# The MCP signal bus: agents report through the pipeline MCP server — the
+# store registry authorizes the call, the signal item IS the stage's result
+# (the last chat message is never read). The bus double (mock_opencode)
+# converts the mocked agent's free-form replies into the structured payloads
+# the tools deliver; the tests below cover the conversion, the node-side
+# wait/clear/error/timeout semantics, and the escalation routing.
 # --------------------------------------------------------------------------
 
 
-def test_parse_review_clean_with_summary():
-    from plan_approve_build.nodes.agents import parse_review
+def test_signal_bus_converts_review_verdict_text():
+    """The mocked reviewer's free-form reply becomes the structured
+    review_submit payload: verdict + findings items + the report prose (the
+    old summary semantics: the report WITHOUT the machine-read parts)."""
+    from mock_opencode import _verdict_payload
 
-    verdict, findings, summary = parse_review(
-        "VERDICT: clean\n\nThe diff is small and follows the plan."
-    )
-    assert verdict == "clean"
-    assert findings == []
-    assert summary == "The diff is small and follows the plan."
+    ident = {"session_id": "s", "stage_id": "review", "stage_key": "review:0"}
+    p = _verdict_payload("VERDICT: clean\n\nThe diff is small.", "review", ident)
+    assert p["status"] == "complete"
+    assert p["verdict"] == "clean" and p["findings"] == []
+    assert p["output"] == "The diff is small."
 
-
-def test_parse_review_clean_without_summary():
-    """Verdict-only answers still parse — empty summary."""
-    from plan_approve_build.nodes.agents import parse_review
-
-    verdict, findings, summary = parse_review("VERDICT: clean")
-    assert verdict == "clean"
-    assert findings == []
-    assert summary == ""
-
-
-def test_parse_review_findings_with_summary():
-    from plan_approve_build.nodes.agents import parse_review
-
-    verdict, findings, summary = parse_review(
+    p = _verdict_payload(
         "VERDICT: findings\n\n"
         "The change is close, but the limiter has an off-by-one error.\n\n"
         "# Feedback\n"
         "- off-by-one in the limiter\n"
-        "- unvalidated input"
+        "- unvalidated input",
+        "review",
+        ident,
     )
-    assert verdict == "findings"
-    assert findings == ["off-by-one in the limiter", "unvalidated input"]
-    # The summary is the prose, WITHOUT the feedback section.
-    assert summary == "The change is close, but the limiter has an off-by-one error."
+    assert p["verdict"] == "findings"
+    assert p["findings"] == ["off-by-one in the limiter", "unvalidated input"]
+    assert p["output"] == "The change is close, but the limiter has an off-by-one error."
 
 
-def test_parse_review_findings_without_summary():
-    from plan_approve_build.nodes.agents import parse_review
+def test_signal_bus_converts_test_verdict_text():
+    """The test kind's report keeps the FULL text (the old test_output
+    semantics); the failed checks come from the # Feedback section."""
+    from mock_opencode import _verdict_payload
 
-    verdict, findings, summary = parse_review(
-        "VERDICT: findings\n\n# Feedback\n- naming nit"
+    ident = {"session_id": "s", "stage_id": "t", "stage_key": "t"}
+    p = _verdict_payload("VERDICT: pass\n\nBooted ok.", "test", ident)
+    assert p["verdict"] == "pass" and p["findings"] == []
+    assert p["output"] == "VERDICT: pass\n\nBooted ok."
+
+    p = _verdict_payload(
+        "VERDICT: fail\n\n## Checked\n- Boot ok.\n\n# Feedback\n"
+        "- POST /api/build returned 500 (exit 1) — expected 200",
+        "test",
+        ident,
     )
+    assert p["verdict"] == "fail"
+    assert p["findings"] == ["POST /api/build returned 500 (exit 1) — expected 200"]
+    assert p["output"].startswith("VERDICT: fail")
+
+
+def test_signal_bus_missing_verdict_is_the_safe_side():
+    """An unparseable reply degrades the way the old parser did: the bouncy
+    answer with a (verdict missing) item — the loop never ships on noise."""
+    from mock_opencode import _verdict_payload
+
+    ident = {"session_id": "s", "stage_id": "review", "stage_key": "review:0"}
+    p = _verdict_payload("I think it looks fine to me", "review", ident)
+    assert p["verdict"] == "findings"
+    assert p["findings"][0].startswith("(verdict missing)")
+
+    p = _verdict_payload("seems fine", "test", ident)
+    assert p["verdict"] == "fail"  # the test kind's bouncy word
+    assert p["findings"][0].startswith("(verdict missing)")
+
+
+def test_run_stage_agent_registers_the_session_before_sending():
+    """The registry entry (what authorizes the agent's MCP tool calls) is
+    written BEFORE the prompt is sent — and carries the stage's full identity
+    (thread, stage, key, kind, role). The bus then reports through it: the
+    signal IS the output."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = services.store
+    text, signal, updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        kind="plan",
+        thread_id="tid-reg",
+    )
+    sid = updates["sessions"]["plan"]
+    reg = store.items.get((tuple(services.mcp_registry_ns), sid))
+    assert reg is not None
+    assert reg["thread_id"] == "tid-reg"
+    assert reg["stage_id"] == "plan" and reg["stage_key"] == "plan"
+    assert reg["kind"] == "plan" and reg["role"] == "dev"
+    assert signal["status"] == "complete"
+    assert text == signal["output"]
+
+
+def test_run_stage_agent_clears_a_stale_signal_before_sending():
+    """A signal on file from an EARLIER run (the adopted session's report)
+    must never be picked up as this run's result: the fresh send clears it
+    first, so the next signal on file can only be this run's."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = services.store
+    sig_ns = tuple(services.signals_ns) + ("tid-stale-sig",)
+    store.put(sig_ns, "plan", {"status": "complete", "output": "STALE-REPORT"})
+
+    text, _signal, _updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        kind="plan",
+        thread_id="tid-stale-sig",
+    )
+    assert text != "STALE-REPORT"
+    assert text  # this run's report came back
+    assert store.items[(sig_ns, "plan")]["output"] == text
+
+
+def _error_reporter(services, message, kind):
+    """An ``on_prompt`` hook that reports an ERROR signal (the agent called
+    ``report_error`` instead of its submit tool)."""
+    from plan_approve_build.mcp_signals import error_payload
+
+    def report_error(sid, text):
+        store = services.store
+        item = store.get(tuple(services.mcp_registry_ns), sid)
+        reg = item.value if item else {}
+        store.put(
+            tuple(services.signals_ns) + (reg.get("thread_id"),),
+            reg.get("stage_key"),
+            error_payload(message, kind),
+        )
+
+    return report_error
+
+
+def test_run_stage_agent_raises_on_an_error_signal():
+    """The agent reported a failure (report_error): the stage raises
+    AgentReportedError with the agent's message + kind — work_node turns it
+    into the stage_error escalation."""
+    from plan_approve_build.nodes.agents import AgentReportedError, run_stage_agent
+
+    services, mock, gh = mock_services()
+    mock.on_prompt = _error_reporter(services, "the repo is unreachable", "blocked")
+    with pytest.raises(AgentReportedError) as ei:
+        run_stage_agent(
+            {"sessions": {}},
+            services,
+            role="dev",
+            stage_id="plan",
+            prompt="PLANNING stage: write the plan",
+            kind="plan",
+            thread_id="tid-err",
+        )
+    assert ei.value.message == "the repo is unreachable"
+    assert ei.value.kind == "blocked"
+
+
+def test_run_stage_agent_times_out_without_a_signal():
+    """No report by the deadline: AgentSignalTimeout — the stage timeout is
+    the ONLY safety net (an idle session is not done), and the message points
+    at the MCP registration (the usual cause)."""
+    from plan_approve_build.nodes.agents import AgentSignalTimeout, run_stage_agent
+
+    services, mock, gh = mock_services()
+    mock.on_prompt = None  # the agent never reports
+    services.signal_poll_interval = 0.05
+    with pytest.raises(AgentSignalTimeout) as ei:
+        run_stage_agent(
+            {"sessions": {}},
+            services,
+            role="dev",
+            stage_id="plan",
+            prompt="PLANNING stage: write the plan",
+            kind="plan",
+            thread_id="tid-silent",
+            timeout=0.3,
+        )
+    assert "did not report" in str(ei.value)
+    assert "opencode mcp list" in str(ei.value)
+
+
+def test_run_stage_agent_requires_the_signal_bus():
+    """Services without the store: agent stages fail LOUDLY (the signal bus
+    is mandatory — never a silent fallback to reading the last message)."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    services.store = None
+    with pytest.raises(RuntimeError, match="signal bus unavailable"):
+        run_stage_agent(
+            {"sessions": {}},
+            services,
+            role="dev",
+            stage_id="plan",
+            prompt="PLANNING stage: write the plan",
+            kind="plan",
+            thread_id="tid-nobus",
+        )
+
+
+def test_review_verdict_safe_sides():
+    """The review node's normalization of the reported payload (the old
+    parser's safe sides, kept): an unusable verdict counts as findings, and
+    a findings verdict with no items falls back to a report snippet."""
+    from plan_approve_build.nodes.review import _review_verdict
+
+    assert _review_verdict({"verdict": "clean", "output": "x"}) == ("clean", [])
+    verdict, findings = _review_verdict({"output": "no verdict here"})
     assert verdict == "findings"
-    assert findings == ["naming nit"]
-    assert summary == ""
-
-
-def test_parse_review_missing_verdict_is_findings():
-    """The safe side: an unparseable verdict bounces the loop, never ships."""
-    from plan_approve_build.nodes.agents import parse_review
-
-    verdict, findings, summary = parse_review("I think it looks fine to me")
-    assert verdict == "findings"
-    assert len(findings) == 1
     assert findings[0].startswith("(verdict missing)")
-    assert summary == ""
-
-
-def test_parse_review_legacy_answers_degrade_to_a_snippet():
-    """OLD-contract answers (tagged ``- `` lines, no ``# Feedback`` section —
-    what a user prompt override may still produce) hit the safe side: the
-    whole answer becomes ONE snippet item — the loop still bounces, and the
-    raw text still reaches the implement stage."""
-    from plan_approve_build.nodes.agents import parse_review
-
-    verdict, findings, summary = parse_review(
-        "VERDICT: findings\n\n"
-        "## Reviewed\n"
-        "The limiter change end to end — the diff and the touched files.\n\n"
-        "## Conclusion\n"
-        "The change is close, but the limiter has an off-by-one error.\n"
-        "- [correctness] off-by-one in the limiter"
-    )
+    verdict, findings = _review_verdict({"verdict": "findings", "output": "the report"})
     assert verdict == "findings"
-    assert len(findings) == 1
-    assert findings[0].startswith("VERDICT: findings")
-    assert "[correctness] off-by-one" in findings[0]
-    assert summary == ""
+    assert findings == ["the report"]
 
 
-# --------------------------------------------------------------------------
-# parse_test: verdict + failed checks (error codes) + the report prose
-# --------------------------------------------------------------------------
+def test_test_verdict_safe_sides():
+    """Same for the test stage: an unusable verdict counts as fail."""
+    from plan_approve_build.nodes.test import _test_verdict
 
-
-def test_parse_test_pass_with_summary():
-    from plan_approve_build.nodes.agents import parse_test
-
-    verdict, findings, summary = parse_test(
-        "VERDICT: pass\n\n"
-        "## Checked\n"
-        "1. Boot ok — the health endpoint responds.\n\n"
-        "## Conclusion\n"
-        "The change behaves as the issue promises."
-    )
-    assert verdict == "pass"
-    assert findings == []
-    assert "## Checked" in summary
-    assert "behaves as the issue promises" in summary
-
-
-def test_parse_test_fail_with_findings_and_summary():
-    from plan_approve_build.nodes.agents import parse_test
-
-    verdict, findings, summary = parse_test(
-        "VERDICT: fail\n\n"
-        "## Checked\n"
-        "Boot ok — the health endpoint responds.\n\n"
-        "## Conclusion\n"
-        "The changed endpoint is broken.\n\n"
-        "# Feedback\n"
-        "- POST /api/build returned 500 (exit 1) — expected 200\n"
-        "- the checkout flow shows an error toast"
-    )
+    assert _test_verdict({"verdict": "pass", "output": "x"}) == ("pass", [])
+    verdict, findings = _test_verdict({"output": "no verdict here"})
     assert verdict == "fail"
-    assert findings == [
-        "POST /api/build returned 500 (exit 1) — expected 200",
-        "the checkout flow shows an error toast",
-    ]
-    # The summary keeps the prose sections, WITHOUT the feedback section.
-    assert "## Conclusion" in summary
-    assert "POST /api/build" not in summary
-
-
-def test_parse_test_missing_verdict_is_fail():
-    """The safe side: an unparseable verdict bounces the loop, never ships."""
-    from plan_approve_build.nodes.agents import parse_test
-
-    verdict, findings, summary = parse_test("The system seems to work fine")
-    assert verdict == "fail"
-    assert len(findings) == 1
     assert findings[0].startswith("(verdict missing)")
-    assert summary == ""
+    verdict, findings = _test_verdict({"verdict": "fail", "output": "broken"})
+    assert verdict == "fail"
+    assert findings == ["broken"]
 
 
-def test_parse_review_feedback_section():
-    """The section contract: bullets under ``# Feedback`` are the items; the
-    report around them — prose bullets INCLUDED — stays summary. The header
-    GATES the machine-read region (the old ``- ``-line convention's failure
-    mode: every stray markdown bullet became a finding and bounced the
-    loop)."""
-    from plan_approve_build.nodes.agents import parse_review
-
-    verdict, findings, summary = parse_review(
-        "VERDICT: findings\n\n"
-        "## Reviewed\n"
-        "- The limiter change, end to end.\n"
-        "- The touched files.\n\n"
-        "# Feedback\n"
-        "- off-by-one in the limiter\n"
-        "- unvalidated input"
+def test_agent_error_report_escalates_with_the_agents_message():
+    """Graph level: the agent reports an error through the bus -> the stage
+    fails into the escalation decision point with the agent's message as the
+    error (it rides into the retry feedback) and the kind tagged."""
+    services, mock, gh = mock_services()
+    mock.on_prompt = _error_reporter(services, "the repo is unreachable", "blocked")
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
     )
-    assert verdict == "findings"
-    assert findings == ["off-by-one in the limiter", "unvalidated input"]
-    assert "## Reviewed" in summary
-    assert "- The limiter change, end to end." in summary
-    assert "off-by-one in the limiter" not in summary
-    assert "# Feedback" not in summary
+    cfg = {"configurable": {"thread_id": "agent-error"}}
+    result = graph.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert intr["reason"] == "stage_error"
+    assert intr["error"] == "the repo is unreachable"  # the agent's words
+    assert result["status"] == "escalated"
+    assert result["escalation"]["error_kind"] == "blocked"
+    assert result["stage_error"]["error"] == "the repo is unreachable"
 
 
-def test_parse_review_feedback_multiline_items():
-    """An item may span lines: a non-bullet line folds into the item above
-    it (the explanation carries the detail). Plain text before any bullet
-    becomes an item of its own — nothing inside the section is dropped."""
-    from plan_approve_build.nodes.agents import parse_review
-
-    verdict, findings, _ = parse_review(
-        "VERDICT: findings\n\n# Feedback\n"
-        "- off-by-one in the limiter\n"
-        "  The window check uses > instead of >=, so the last request of each\n"
-        "  window slips through.\n"
+def test_agent_that_never_reports_times_out_into_escalation():
+    """Graph level: the agent goes idle WITHOUT reporting (the delegated-work
+    case) -> the stage waits to its timeout -> escalation. The last message
+    is never mistaken for the result."""
+    services, mock, gh = mock_services()
+    mock.on_prompt = None
+    services.signal_poll_interval = 0.05
+    config = PipelineConfig.model_validate(
+        {
+            "name": "silent",
+            "stages": [{"id": "plan", "kind": "plan", "work": {"timeout": 1}}],
+        }
     )
-    assert verdict == "findings"
-    assert findings == [
-        "off-by-one in the limiter The window check uses > instead of >=, "
-        "so the last request of each window slips through."
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "silent-agent"}}
+    result = graph.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert intr["reason"] == "stage_error"
+    assert "did not report" in intr["error"]
+
+
+def test_parallel_reviewers_report_independently():
+    """Two reviewers, two sessions, two signals: each registers under its own
+    ``<stage>:<i>`` key (the bus resolves each report through ITS registry
+    entry) and the node aggregates the structured reports — the findings carry
+    their reviewer tag into the bounce."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "review-parallel",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "review", "kind": "review", "work": {"reviewers": 2}},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "review-parallel-1"}}
+
+    def respond(text, sid):
+        first = _stage_of(mock, sid)
+        if "READ-ONLY" in first:
+            meta = mock.sessions.get(sid, {}).get("metadata") or {}
+            round_n = len(mock.prompts_for(sid))
+            if str(meta.get("session_key", "")).endswith(":1") and round_n == 1:
+                return (
+                    "VERDICT: findings\n\n"
+                    "The limiter has an off-by-one.\n\n"
+                    "# Feedback\n"
+                    "- off-by-one in the limiter — the last request slips through"
+                )
+            return "VERDICT: clean\n\nThe diff is fine."
+        return mock.default_respond(text, sid)
+
+    mock.respond = respond
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    # implement -> review x2 (reviewer 2 finds) -> bounce -> implement again
+    # -> review x2 (clean) -> gate2.
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    assert result["review_status"] == "clean"  # the second round came back clean
+    assert result["attempts"] == {"plan": 1, "implement": 2, "review": 2}
+
+    # The two reviewers are separate sessions, each registered under its own
+    # stage key (what let the bus route each report to its own signal).
+    store = services.store
+    regs = [
+        value
+        for (ns, _key), value in store.items.items()
+        if ns == tuple(services.mcp_registry_ns) and value.get("stage_id") == "review"
     ]
+    assert sorted(r["stage_key"] for r in regs) == ["review:0", "review:1"]
+    assert all(r["kind"] == "review" for r in regs)
+    assert result["sessions"]["review:0"] != result["sessions"]["review:1"]
 
-
-def test_parse_review_feedback_section_ends_at_the_next_header():
-    """The section runs to the NEXT header: whatever follows it is report
-    prose, not feedback."""
-    from plan_approve_build.nodes.agents import parse_review
-
-    verdict, findings, summary = parse_review(
-        "VERDICT: findings\n\n# Feedback\n- item one\n\n"
-        "## Conclusion\n"
-        "Everything else is fine."
-    )
-    assert verdict == "findings"
-    assert findings == ["item one"]
-    assert "## Conclusion" in summary
-    assert "item one" not in summary
-
-
-def test_parse_test_feedback_section_ignores_prose_bullets():
-    """Only the section's bullets are failed checks — `- ` bullets in a FAIL
-    report's prose stay prose (the header GATES the machine-read region, the
-    same contract shape review's has)."""
-    from plan_approve_build.nodes.agents import parse_test
-
-    verdict, findings, summary = parse_test(
-        "VERDICT: fail\n\n"
-        "## Checked\n"
-        "- Boot ok — the health endpoint responds.\n"
-        "- Inherited suite: 12 passed.\n\n"
-        "# Feedback\n"
-        "- POST /api/build returned 500 (exit 1) — expected 200"
-    )
-    assert verdict == "fail"
-    assert findings == ["POST /api/build returned 500 (exit 1) — expected 200"]
-    assert "- Boot ok" in summary
-    assert "# Feedback" not in summary
-
-
-def test_parse_test_legacy_answers_degrade_to_a_snippet():
-    """OLD-contract answers (a ``<failed_checks>`` block or bare ``- `` lines,
-    no ``# Feedback`` section — what a user prompt override may still
-    produce) hit the safe side: the whole answer becomes ONE snippet item —
-    the loop still bounces, and the raw text still reaches the implement
-    stage."""
-    from plan_approve_build.nodes.agents import parse_test
-
-    verdict, findings, summary = parse_test(
-        "VERDICT: fail\n\n"
-        "The endpoint is broken.\n\n"
-        "<failed_checks>\n"
-        "[api] POST /api/build returned 500 (exit 1) — expected 200\n"
-        "</failed_checks>"
-    )
-    assert verdict == "fail"
-    assert len(findings) == 1
-    assert findings[0].startswith("VERDICT: fail")
-    assert "[api] POST /api/build returned 500" in findings[0]
-    assert summary == ""
-
-
-def test_parse_test_fail_without_items_is_safe():
-    """A fail verdict whose report yields no items bounces with the whole
-    text — the safe side, as ever."""
-    from plan_approve_build.nodes.agents import parse_test
-
-    verdict, findings, _ = parse_test("VERDICT: fail\n\nThe endpoint is broken.")
-    assert verdict == "fail"
-    assert len(findings) == 1
-    assert "The endpoint is broken." in findings[0]
+    # The tagged findings rode the bounce into the implement retry.
+    impl_prompts = mock.prompts_for(result["sessions"]["implement"])
+    assert len(impl_prompts) == 2
+    assert "[reviewer 2]" in impl_prompts[1]
+    assert "off-by-one in the limiter" in impl_prompts[1]
 
 
 # --------------------------------------------------------------------------
@@ -4357,7 +4471,7 @@ def test_implement_push_failure_continue_retries_only_the_push():
     """The pipeline-only retry contract, end to end: the implement agent
     finishes and commits, PAB's push fails -> the escalation carries the
     resume point -> "continue" re-runs ONLY the push (no new agent prompt),
-    the summary is the recovered final text, the marker is consumed."""
+    the summary is the recovered signal's output, the marker is consumed."""
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
@@ -4423,8 +4537,8 @@ def test_implement_push_failure_continue_retries_only_the_push():
 
 def test_test_stage_push_failure_continue_retries_only_the_push():
     """Same contract on the testing server: the test agent's report is
-    recovered from its session, the push re-runs, the verdict is parsed from
-    the recovered text (pass routing unchanged)."""
+    recovered from its signal, the push re-runs, the verdict rides the
+    recovered signal (pass routing unchanged)."""
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
@@ -4469,8 +4583,8 @@ def test_test_stage_push_failure_continue_retries_only_the_push():
 def test_test_stage_push_resume_capped_fail_verdict():
     """The resume path's verdict routing is UNCHANGED: a recovered FAIL
     verdict at the round cap returns the full fail_capped result (findings +
-    bounce feedback + the test_failed escalation) — parsed from the
-    RECOVERED text, with no new agent prompt."""
+    bounce feedback + the test_failed escalation) — carried by the RECOVERED
+    signal, with no new agent prompt."""
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
@@ -4482,7 +4596,8 @@ def test_test_stage_push_resume_capped_fail_verdict():
     mock.remote_branches.add(branch)
 
     # The agent's (already finished) testing run reported FAIL — its session
-    # is the tracked one; the resume path must parse THIS text.
+    # is the tracked one, registered (the bus resolves the report through it);
+    # the resume path must recover THIS report.
     fail_text = (
         "VERDICT: fail\n\n"
         "## Checked\n- Boot ok — the health endpoint responds.\n\n"
@@ -4492,6 +4607,18 @@ def test_test_stage_push_resume_capped_fail_verdict():
     mock.respond = lambda text, sid: fail_text
     client = services.client_for("test")
     t_session = client.create_session(title="t")
+    store.put(
+        services.mcp_registry_ns,
+        t_session,
+        {
+            "session": t_session,
+            "thread_id": "test-resume-capped",
+            "stage_id": "t",
+            "stage_key": "t",
+            "kind": "test",
+            "role": "test",
+        },
+    )
     client.send_prompt(t_session, "run the tests")  # seeds the fail report
     store.put(
         SESSIONS_NS + ("test-resume-capped",), "t", {"session": t_session, "role": "test"}
@@ -4507,7 +4634,7 @@ def test_test_stage_push_resume_capped_fail_verdict():
         cfg,
     )
     # The resume path: NO new prompt; the verdict comes from the recovered
-    # text; the cap routes exactly as a fresh fail would.
+    # SIGNAL; the cap routes exactly as a fresh fail would.
     assert len(mock.prompts_for(t_session)) == 1  # agent NOT re-prompted
     assert result["test_status"] == "fail_capped"
     assert result["test_findings"] == ["POST /api/build returned 500 (exit 1) — expected 200"]
@@ -4605,11 +4732,13 @@ def test_pr_conflict_push_failure_continue_retries_only_the_push():
     assert result["attempts"]["pr"] == 1  # fresh budget, one resume run
 
 
-def test_resume_falls_back_to_a_full_run_when_the_session_is_gone():
-    """Fallback contract: the tracked session was deleted server-side — the
-    resume path recovers nothing, falls back to the FULL node run (the agent
-    session is recreated, the error reaches its prompt), and the timeline
-    records the fallback. Never a crash."""
+def test_resume_falls_back_to_a_full_run_when_the_report_is_lost():
+    """Fallback contract: recovery is keyed on the agent's SIGNAL — when the
+    report itself is gone (never made / cleared), the resume path recovers
+    nothing and falls back to the FULL node run (the agent session is
+    recreated, the error reaches its prompt), and the timeline records the
+    fallback. Never a crash. (The session's liveness no longer matters: the
+    report lives in the store, readable even when the session is gone.)"""
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
@@ -4636,7 +4765,11 @@ def test_resume_falls_back_to_a_full_run_when_the_session_is_gone():
     item = store.items.get((SESSIONS_NS + ("impl-push-fallback",), "implement"))
     implement_session = item["session"]
 
-    # The session is GONE server-side (deleted; the store tracking is stale).
+    # The agent's REPORT is gone (the signal item — the recovery source; the
+    # session itself may or may not exist — it no longer matters).
+    store.items.pop(
+        (tuple(services.signals_ns) + ("impl-push-fallback",), "implement"), None
+    )
     mock.sessions.pop(implement_session)
 
     result = g.invoke(Command(resume={"action": "continue"}), cfg)
