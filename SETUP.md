@@ -272,6 +272,11 @@ with the server password). The stage kind fixes the server role:
   (`VERDICT:` line + `# Feedback` section for review/test) live in the file.
   Agents with shell commit their own file; the pipeline commits for the
   shell-less plan stage and the parallel reviewers, and pushes best-effort.
+  The poll's probes are shell-family specific — the pipeline fingerprints the
+  server once (PowerShell servers, e.g. a Windows dev box, get PowerShell
+  probe commands; the read-back is UTF-8-safe in both families) — and a
+  probe that breaks escalates loudly after 20 consecutive failures instead
+  of polling forever.
 - **Panel evidence**: what each stage shows on the thread page is stored in
   state — implement keeps the agent's summary-file content
   (`implement_summary`),

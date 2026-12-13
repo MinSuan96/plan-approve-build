@@ -85,6 +85,7 @@ class OpenCodeClient:
             transport=transport,
         )
         self._wait_timeout = wait_timeout
+        self._shell_family: str | None = None
 
     @property
     def wait_timeout(self) -> float:
@@ -237,6 +238,39 @@ class OpenCodeClient:
         self._request("PUT", f"/api/session/{session_id}/environment", json={"variables": variables})
 
     # -- shell -----------------------------------------------------------------
+
+    def shell_family(self) -> str:
+        """The shell family this server executes commands in: ``"powershell"``
+        or ``"posix"`` — fingerprinted ONCE per client and cached.
+
+        The summary-file contract's probes (size / read-back / pre-delete) are
+        shell-family specific: the two families disagree on syntax (``wc -c < f``
+        is a PARSE ERROR in PowerShell; ``rm -f`` is an ambiguous parameter
+        there — ``-f`` matches both -Force and -Filter), and a probe that fails
+        for the wrong reason must never masquerade as "file not there". The
+        fingerprint is a trivial ``echo`` whose shell STATUS response names the
+        executable (verified against v2.5.0). Servers that report no shell
+        (mocks, older versions) are POSIX — the universal default.
+
+        A failed fingerprint is NOT cached (the next call retries): a transient
+        blip must not pin a wrong family for the client's lifetime."""
+        if self._shell_family is None:
+            try:
+                shell_id = self.run_shell("echo pab-shell-fingerprint")
+                status: dict[str, Any] = {}
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    status = self.shell_status(shell_id)
+                    if status.get("status") in ("exited", "killed"):
+                        break
+                    time.sleep(0.05)
+                path = str(status.get("shell") or "").lower()
+            except Exception:  # noqa: BLE001 — unreachable: don't cache a guess
+                return "posix"
+            self._shell_family = (
+                "powershell" if ("powershell" in path or "pwsh" in path) else "posix"
+            )
+        return self._shell_family
 
     def run_shell(self, command: str, *, cwd: str | None = None, timeout: int | None = None) -> str:
         """Start a shell command; returns the shell id (status: running)."""

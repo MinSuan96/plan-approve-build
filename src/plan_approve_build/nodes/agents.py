@@ -1495,6 +1495,53 @@ def _summary_diagnostics(client: Any, session_id: str) -> str:
     )
 
 
+def _ps_quote(value: str) -> str:
+    """A single-quoted PowerShell literal (embedded quotes doubled)."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _summary_probe_command(path: str, family: str) -> str:
+    """The size probe: prints the file's byte size or ``MISSING`` — and ALWAYS
+    exits 0, so a non-zero exit means the PROBE broke (wrong shell family,
+    quoting), never "file not there". The families disagree on syntax: a bare
+    ``wc -c < f`` is a PARSE ERROR under PowerShell (the Windows dev server's
+    shell) — it exited 1 on every tick while the file sat there, and the poll
+    mistook that for "not yet" forever."""
+    if family == "powershell":
+        p = _ps_quote(path)
+        return (
+            f"if (Test-Path -LiteralPath {p}) "
+            f"{{ (Get-Item -LiteralPath {p}).Length }} else {{ 'MISSING' }}"
+        )
+    return f'if [ -f "{path}" ]; then wc -c < "{path}"; else echo MISSING; fi'
+
+
+def _summary_read_command(path: str, family: str) -> str:
+    """The content read-back. PowerShell's ``cat`` alias is Get-Content, which
+    decodes BOM-less UTF-8 as ANSI (mojibake) and whose console encoding may
+    not be UTF-8 — the PS form sets the output encoding and reads explicitly
+    as UTF-8 (verified byte-exact through the client's httpx)."""
+    if family == "powershell":
+        return (
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+            f"Get-Content -LiteralPath {_ps_quote(path)} -Raw -Encoding UTF8"
+        )
+    return f'cat "{path}"'
+
+
+def _summary_delete_command(path: str, family: str) -> str:
+    """The pre-send freshness delete (``rm -f`` semantics: a missing file is
+    fine). ``rm -f`` is NOT portable — PowerShell rejects ``-f`` as an
+    ambiguous parameter (Force vs Filter) and leaves the file IN PLACE, which
+    would let a stale file read as fresh output after an attempt-reset."""
+    if family == "powershell":
+        return (
+            f"Remove-Item -LiteralPath {_ps_quote(path)} "
+            f"-Force -ErrorAction SilentlyContinue"
+        )
+    return f'rm -f "{path}"'
+
+
 def _wait_for_summary(
     client: Any,
     services: Any,
@@ -1513,17 +1560,23 @@ def _wait_for_summary(
     background agent leaves the session idle while the work runs). A NEW idle
     message with an error outcome fails fast (the run died; the file will not
     come); a new idle with any other outcome keeps the poll going (the run
-    finished — delegated work may still write the file). Probe errors are
-    tolerated as "not yet" up to ``_SUMMARY_PROBE_FAILURE_CAP`` consecutive
-    failures (a transient blip must not escalate a finished agent; a dead
-    server must not poll forever).
+    finished — delegated work may still write the file). Probe failures (a
+    non-zero exit counts too — the probe ALWAYS exits 0 with either the size
+    or the ``MISSING`` sentinel, so anything else means the probe BROKE) are
+    tolerated up to ``_SUMMARY_PROBE_FAILURE_CAP`` consecutive failures (a
+    transient blip must not escalate a finished agent; a dead or
+    wrong-shell-family probe must not poll forever).
 
     The deadline passing raises a RuntimeError carrying diagnostics —
     :func:`work_node` turns it into the ``stage_error`` escalation. There is
     NO fallback to the final message: an unprovable completion never ships.
     """
+    family = client.shell_family()
+    probe_cmd = _summary_probe_command(path, family)
+    read_cmd = _summary_read_command(path, family)
     last_size = -1
     probe_failures = 0
+    last_probe_error = ""
     while True:
         # Fail fast on a NEW idle message with an error outcome (newest-first:
         # the first idle not in the pre-send snapshot is this run's).
@@ -1545,21 +1598,30 @@ def _wait_for_summary(
                 )
             break  # a new non-error idle: the run finished; keep polling for
             # the file (delegated work may still write it) until the deadline
-        # Probe the file's size (one shell per tick; POSIX-safe).
+        # Probe the file's size (one shell per tick). The probe is
+        # shell-family specific and ALWAYS exits 0 with either the byte size
+        # or the MISSING sentinel — so a non-zero exit or unparseable output
+        # means the PROBE broke (a wrong-family command once polled forever:
+        # every probe "succeeded" with empty stdout and read as "not yet").
         try:
-            code, out = client.run_shell_command(
-                f'wc -c < "{path}"', cwd=directory, timeout=60
-            )
+            code, out = client.run_shell_command(probe_cmd, cwd=directory, timeout=60)
+            if code != 0:
+                raise RuntimeError(f"probe exited {code}: {(out or '').strip()[:160]}")
             stripped = (out or "").strip()
-            size = int(stripped.split()[-1]) if code == 0 and stripped else 0
+            token = stripped.split()[-1] if stripped else ""
+            if token.upper() == "MISSING":
+                size = 0  # legitimately absent: keep polling, NOT a failure
+            else:
+                size = int(token)  # ValueError → probe failure
             probe_failures = 0
-        except Exception:  # noqa: BLE001 — transient: retry until the cap
+        except Exception as exc:  # noqa: BLE001 — transient: retry until the cap
             probe_failures += 1
+            last_probe_error = f"{type(exc).__name__}: {exc}"
             if probe_failures >= _SUMMARY_PROBE_FAILURE_CAP:
                 raise RuntimeError(
                     f"summary file probe failed {_SUMMARY_PROBE_FAILURE_CAP} "
-                    f"time(s) in a row ({path}) — the OpenCode server may be "
-                    f"unreachable"
+                    f"time(s) in a row ({path}, shell family '{family}'): "
+                    f"{last_probe_error}"
                 )
             size = 0
         if size > 0 and size == last_size:
@@ -1571,7 +1633,7 @@ def _wait_for_summary(
             # Only a MISSING/EMPTY file keeps the poll going.
             try:
                 code, content = client.run_shell_command(
-                    f'cat "{path}"', cwd=directory, timeout=120
+                    read_cmd, cwd=directory, timeout=120
                 )
                 if code == 0:
                     return _scrub(content[:SUMMARY_READ_CAP], services)
@@ -1838,8 +1900,11 @@ def _recover_agent_text(
     summary_dir = tracked.get("summary_directory")
     if summary_path and summary_dir:
         try:
-            code, content = services.client_for(role).run_shell_command(
-                f'cat "{summary_path}"', cwd=summary_dir, timeout=60
+            client = services.client_for(role)
+            code, content = client.run_shell_command(
+                _summary_read_command(summary_path, client.shell_family()),
+                cwd=summary_dir,
+                timeout=60,
             )
             if code == 0 and (content or "").strip():
                 return _scrub(content[:SUMMARY_READ_CAP], services)
@@ -2078,10 +2143,16 @@ def run_stage_agent(
         # through and send it fresh (the marker is rewritten below).
     # Freshness: clear the CURRENT attempt's path before the send — a stale
     # file there (an escalation `continue` reset the attempt count, so `n`
-    # can repeat) must never be read as fresh output. ``rm -f`` semantics: a
-    # missing file is fine; an unreachable server raises loudly (the send
-    # below would fail the same way).
-    client.run_shell_command(f'rm -f "{summary_path}"', cwd=directory, timeout=60)
+    # can repeat) must never be read as fresh output. Delete semantics: a
+    # missing file is fine — the command is shell-family specific because
+    # ``rm -f`` is an AMBIGUOUS parameter under PowerShell (Force vs Filter)
+    # and would leave the file IN PLACE. An unreachable server raises loudly
+    # (the send below would fail the same way).
+    client.run_shell_command(
+        _summary_delete_command(summary_path, client.shell_family()),
+        cwd=directory,
+        timeout=60,
+    )
     # Track the session BEFORE the wait: a cancel during the wait would
     # otherwise leave it untracked and unstoppable. With ``run_id`` the
     # intent marker (this run + the prompt's message id) rides the same item

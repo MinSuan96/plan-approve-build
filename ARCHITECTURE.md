@@ -859,16 +859,27 @@ then **POLLS for the file** as the node's completion signal:
   capped at the store's 2MB) → that IS the stage output. A NEW idle message
   (not in the pre-send snapshot) with an error outcome FAILS FAST; any other
   new idle keeps the poll going (delegated work may still write the file).
-  Transient probe errors are tolerated (bounded consecutive failures, then
-  loud). Missing file at the deadline → `RuntimeError` with diagnostics (idle
+  The probes are SHELL-FAMILY SPECIFIC (`client.shell_family()` fingerprints
+  the server once — the shell status response names the executable): POSIX
+  gets `if [ -f … ]; then wc -c < …; else echo MISSING; fi`, PowerShell (the
+  Windows dev server's shell) gets `Test-Path`/`Get-Item`, and the read-back
+  is encoding-safe in both (PowerShell's `cat` alias decodes BOM-less UTF-8
+  as ANSI). Both probe forms ALWAYS exit 0 with either the size or the
+  `MISSING` sentinel — so a non-zero exit or unparseable output is a PROBE
+  FAILURE, counted toward the bounded consecutive-failure cap, then loud (a
+  wrong-family command once polled forever: `wc -c <` is a PowerShell parse
+  error and its empty stdout read as "file not yet" while the summary file
+  sat on disk). Missing file at the deadline → `RuntimeError` with diagnostics (idle
   outcome + last-message tail) → `work_node`'s `stage_error` escalation.
   **There is NO fallback to the final message** — an unprovable completion
   never ships. The deadline reuses the existing timeout resolution
   (`work.timeout` → `services.default_timeout` → the client's 6000s cap).
-- **Pre-delete freshness**: the current attempt's path is `rm -f`'d before
-  the send — a stale file there (an escalation `continue` resets the attempt
-  count, so `n` can repeat) must never be read as fresh output. The RECOVERY
-  path (below) never pre-deletes: a file on disk is this attempt's work.
+- **Pre-delete freshness**: the current attempt's path is deleted before the
+  send (shell-family specific — `rm -f` is an AMBIGUOUS parameter under
+  PowerShell, Force vs Filter, and leaves the file IN PLACE) — a stale file
+  there (an escalation `continue` resets the attempt count, so `n` can repeat)
+  must never be read as fresh output. The RECOVERY path (below) never
+  pre-deletes: a file on disk is this attempt's work.
 - **Phase-1 commit ownership** (`persist_summaries`, pre-proxy): agents with
   shell commit their own summary file (the contract says so); the pipeline
   commits for the shell-less plan stage and the parallel reviewers (one commit
@@ -1241,7 +1252,15 @@ timeouts raise `OpenCodeTimeout`. Routes used:
 shell is interrupted and `OpenCodeTimeout` raised) and collects the FULL
 output by following cursor pages (`shell_output_full`, capped at 4MB — above
 the store's 2MB side-item cap so the store's `truncated` marker stays
-authoritative). `run_session_shell_command` is the session-scoped variant
+authoritative). `shell_family()` fingerprints the server's shell ONCE per
+client and caches it (a trivial `echo` whose status response names the
+executable; `powershell`/`pwsh` in the path → `"powershell"`, anything else —
+including a server that reports no shell at all — → `"posix"`; a FAILED
+fingerprint is not cached, so a transient blip can't pin a wrong family):
+the summary-file probes are family-specific because the two families
+disagree on syntax (`wc -c <` is a parse error under PowerShell; `rm -f` an
+ambiguous parameter there — both verified against the live v2.5.0 server).
+`run_session_shell_command` is the session-scoped variant
 (POST blocks until the command exits; the result is read back from the
 session's shell message — exit code + `shellID` — and the FULL output comes
 from the shell resource, location-scoped to the session's working directory;

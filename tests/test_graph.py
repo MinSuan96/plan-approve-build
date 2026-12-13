@@ -752,11 +752,15 @@ def test_full_pipeline_skip_deploy_does_not_ship():
     # The decision records WHICH stage was skipped ("approve and skip deploy").
     assert result["gate"] == {"action": "skip", "note": None, "skip": "deploy"}
     # Nothing shipped: no merge call, no deploy command, no merge outcome —
-    # and the PR is still open.
+    # and the PR is still open. (The deploy PLACEHOLDER's text, not a bare
+    # "echo": the shell-family fingerprint is also an `echo` command.)
     assert gh.merged == []
     assert result.get("merge_outcome") is None
     assert result.get("deploy_output") is None
-    assert not any("echo" in shell["command"] for shell in mock.shells.values())
+    assert not any(
+        "no deploy command configured" in shell["command"]
+        for shell in mock.shells.values()
+    )
     assert result["pr_number"] == 1
 
 
@@ -4863,6 +4867,9 @@ def test_wait_for_summary_fails_fast_on_an_error_idle():
     from plan_approve_build.nodes.agents import _wait_for_summary
 
     class _Stub:
+        def shell_family(self):
+            return "posix"
+
         def get_messages(self, sid):
             return [{"id": "m-new", "type": "idle", "outcome": "error"}]
 
@@ -4883,6 +4890,9 @@ def test_wait_for_summary_fails_fast_on_an_error_idle():
     calls = {"n": 0}
 
     class _NoFileStub:
+        def shell_family(self):
+            return "posix"
+
         def get_messages(self, sid):
             return [{"id": "m-old", "type": "idle", "outcome": "error"}]
 
@@ -4891,7 +4901,7 @@ def test_wait_for_summary_fails_fast_on_an_error_idle():
 
         def run_shell_command(self, cmd, **kw):
             calls["n"] += 1
-            return (1, "")  # the file never appears
+            return (0, "MISSING\n")  # the file never appears (the sentinel)
 
     with pytest.raises(RuntimeError, match="did not appear"):
         _wait_for_summary(
@@ -4915,6 +4925,9 @@ def test_wait_for_summary_tolerates_transient_probe_failures():
     calls = {"n": 0}
 
     class _Stub:
+        def shell_family(self):
+            return "posix"
+
         def get_messages(self, sid):
             return []
 
@@ -4942,11 +4955,14 @@ def test_wait_for_summary_waits_for_a_growing_file():
     idx = {"i": 0}
 
     class _Stub:
+        def shell_family(self):
+            return "posix"
+
         def get_messages(self, sid):
             return []
 
         def run_shell_command(self, cmd, **kw):
-            if cmd.startswith("wc -c"):
+            if "wc -c" in cmd:
                 size = script[min(idx["i"], len(script) - 1)]
                 idx["i"] += 1
                 return (0, f"{size}\n")
@@ -5033,3 +5049,151 @@ def test_persist_summaries_push_failure_is_a_delta_note():
         thread_id="t1", stage_id="plan", branch="issue/x",
     )
     assert "best-effort push failed" in delta.get("summary_push", "")
+
+
+# --------------------------------------------------------------------------
+# Shell portability (the Windows-server regression): the probes/read/delete
+# are shell-family specific and a BREAKING probe is a failure, never a silent
+# "file not yet". The bare POSIX forms died on the live v2.5.0 server — its
+# shell is PowerShell, where `wc -c < f` is a parse error and `rm -f` an
+# ambiguous parameter — and the node polled forever for a file the agent had
+# already written.
+# --------------------------------------------------------------------------
+
+
+def test_summary_commands_are_shell_family_specific():
+    """The command builders — both families, exact shapes (verified against
+    the live server). Neither family's forms may collide with the other's
+    syntax."""
+    from plan_approve_build.nodes.agents import (
+        _ps_quote,
+        _summary_delete_command,
+        _summary_probe_command,
+        _summary_read_command,
+    )
+
+    p = ".pab/t1/plan/output1.md"
+    # POSIX family.
+    assert _summary_probe_command(p, "posix") == (
+        f'if [ -f "{p}" ]; then wc -c < "{p}"; else echo MISSING; fi'
+    )
+    assert _summary_read_command(p, "posix") == f'cat "{p}"'
+    assert _summary_delete_command(p, "posix") == f'rm -f "{p}"'
+    # PowerShell family.
+    assert _summary_probe_command(p, "powershell") == (
+        f"if (Test-Path -LiteralPath '{p}') "
+        f"{{ (Get-Item -LiteralPath '{p}').Length }} else {{ 'MISSING' }}"
+    )
+    assert _summary_read_command(p, "powershell") == (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        f"Get-Content -LiteralPath '{p}' -Raw -Encoding UTF8"
+    )
+    assert _summary_delete_command(p, "powershell") == (
+        f"Remove-Item -LiteralPath '{p}' -Force -ErrorAction SilentlyContinue"
+    )
+    # Embedded single quotes are doubled inside PS literals.
+    assert _ps_quote("it's") == "'it''s'"
+
+
+def test_shell_family_fingerprint():
+    """The client fingerprints the server's shell family from the status
+    response's `shell` field — cached after the first call; a server that
+    reports no field is posix; a FAILED fingerprint is not cached (a transient
+    blip must not pin a wrong family for the client's lifetime)."""
+    from mock_opencode import MockOpenCode
+    from plan_approve_build.opencode.client import OpenCodeClient
+
+    mock = MockOpenCode()  # shell_path "/bin/sh"
+    client = OpenCodeClient("http://mock.test", None, transport=mock.transport())
+    assert client.shell_family() == "posix"
+    assert client.shell_family() == "posix"
+    # One fingerprint command, not one per call.
+    assert sum(1 for s in mock.shells.values() if s["command"].startswith("echo ")) == 1
+
+    mock.shell_path = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE"
+    ps_client = OpenCodeClient("http://mock.test", None, transport=mock.transport())
+    assert ps_client.shell_family() == "powershell"
+
+    mock2 = MockOpenCode()
+    mock2.shell_path = "/usr/bin/pwsh"
+    pwsh_client = OpenCodeClient("http://mock.test", None, transport=mock2.transport())
+    assert pwsh_client.shell_family() == "powershell"
+
+    mock3 = MockOpenCode()
+    silent = OpenCodeClient("http://mock.test", None, transport=mock3.transport())
+    silent.shell_status = lambda sid: {"status": "exited"}  # no "shell" field
+    assert silent.shell_family() == "posix"
+
+    dead = OpenCodeClient("http://127.0.0.1:1", None, timeout=0.5)
+    assert dead.shell_family() == "posix"  # unreachable: a guess, not cached
+    assert dead._shell_family is None
+
+
+def test_powershell_family_completes_end_to_end():
+    """The Windows-server regression, end to end: the mock reports
+    powershell.exe, so the pipeline probes/reads/deletes with the PS forms and
+    the node COMPLETES on the agent's summary file (the bare POSIX commands
+    failed on every tick against the real server, and the node polled forever
+    for a file that was already on disk)."""
+    services, mock, gh = mock_services()
+    mock.shell_path = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE"
+    g = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "ps-family"}})
+
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["plan"] == (
+        "1. Read the code.\n2. Make the smallest change.\n3. Verify with make test."
+    )
+    # The PS forms were what ran — no bare POSIX probe/read/delete slipped
+    # through (those are exactly the commands that broke on Windows).
+    cmds = [s["command"] for s in mock.shells.values()]
+    assert any("Test-Path" in c for c in cmds)
+    assert any("Get-Content" in c for c in cmds)
+    assert not any(c.startswith(("wc -c", "rm -f", "cat ")) for c in cmds)
+
+
+def test_powershell_pre_delete_removes_a_stale_file():
+    """The pre-send delete under PowerShell: `rm -f` is an ambiguous parameter
+    there (exit 1, file LEFT IN PLACE — verified against the live server),
+    which would let a stale file read as fresh output after an attempt-reset.
+    The Remove-Item form deletes it."""
+    from mock_opencode import MockOpenCode
+    from plan_approve_build.nodes.agents import _summary_delete_command
+    from plan_approve_build.opencode.client import OpenCodeClient
+
+    mock = MockOpenCode()
+    mock.shell_path = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.EXE"
+    client = OpenCodeClient("http://mock.test", None, transport=mock.transport())
+    rel = ".pab/t1/plan/output1.md"
+    key = mock._abs("/wt/demo", rel)
+    mock.files[key] = "STALE CONTENT"
+    code, _out = client.run_shell_command(
+        _summary_delete_command(rel, client.shell_family()), cwd="/wt/demo", timeout=10
+    )
+    assert code == 0
+    assert key not in mock.files  # GONE (the `rm -f` form would have left it)
+
+
+def test_a_broken_probe_escalates_instead_of_polling_forever():
+    """The silent-hole regression: a probe that exits non-zero (the real
+    Windows server answered the bare `wc -c < f` with a PowerShell parse
+    error) is a PROBE FAILURE — counted toward the cap and escalated loudly —
+    never a silent "file not yet". This exact shape kept the plan node running
+    for 20+ minutes past a summary file the agent had already written."""
+    services, mock, gh = mock_services()
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if "MISSING" in c or "Test-Path" in c:  # the size probe: always breaks
+            return (1, "The '<' operator is reserved for future use.")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    g = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "broken-probe"}})
+
+    assert result["status"] == "escalated"
+    error = result["stage_error"]["error"]
+    assert "probe failed 20" in error  # the cap, loudly
+    assert "shell family 'posix'" in error  # the diagnostic names the family
+    assert "reserved for future use" in error  # and the probe's own failure

@@ -73,6 +73,10 @@ class MockOpenCode:
         self.remote_branches: set[str] = set()  # refs/remotes/origin names
         self.base_branches = {"main", "master"}
         self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
+        # The executable the shell status response names — the client's
+        # shell-family fingerprint reads it ("/bin/sh" -> posix). Tests set a
+        # powershell.exe path to exercise the Windows-server probe forms.
+        self.shell_path = "/bin/sh"
         self.respond = None  # callable(prompt_text, session_id) -> str | None
         self.fail_prompts_remaining = 0
         # -- the summary-file virtual FS (the agent output contract) ----------
@@ -177,8 +181,48 @@ class MockOpenCode:
     def default_shell(self, command: str, cwd: str | None) -> tuple[int, str]:
         cmd = (command or "").strip()
         # -- summary-file probes (the agent output contract) ------------------
-        # The poll's size probe / read-back and the pre-send delete. A missing
-        # file exits 1 (like the real `wc -c < missing` / `cat missing`).
+        # The poll's size probe / read-back and the pre-send delete, in BOTH
+        # shell families. The family-aware size probes ALWAYS exit 0 with
+        # either the byte size or the MISSING sentinel (a non-zero exit means
+        # the PROBE broke — the real Windows server answered `wc -c < f` with
+        # a PowerShell parse error, which used to read as "file not there"
+        # forever). The bare POSIX forms below keep the legacy semantics (a
+        # missing file exits 1, like the real `wc -c < missing` / `cat missing`).
+        m = re.fullmatch(
+            r'if \[ -f "([^"]+)" \]; then wc -c < "\1"; else echo MISSING; fi', cmd
+        )
+        if m:
+            content = self.files.get(self._abs(cwd, m.group(1)))
+            return (0, f"{len(content)}\n") if content is not None else (0, "MISSING\n")
+        m = re.fullmatch(
+            r"if \(Test-Path -LiteralPath '(.+)'\) "
+            r"\{ \(Get-Item -LiteralPath '\1'\)\.Length \} "
+            r"else \{ 'MISSING' \}",
+            cmd,
+        )
+        if m:
+            content = self.files.get(self._abs(cwd, m.group(1).replace("''", "'")))
+            return (0, f"{len(content)}\n") if content is not None else (0, "MISSING\n")
+        m = re.fullmatch(
+            r"\[Console\]::OutputEncoding=\[Text\.Encoding\]::UTF8; "
+            r"Get-Content -LiteralPath '(.+)' -Raw -Encoding UTF8",
+            cmd,
+        )
+        if m:
+            content = self.files.get(self._abs(cwd, m.group(1).replace("''", "'")))
+            return (0, content) if content is not None else (1, "")
+        m = re.fullmatch(
+            r"Remove-Item -LiteralPath '(.+)' -Force -ErrorAction SilentlyContinue",
+            cmd,
+        )
+        if m:
+            self.files.pop(self._abs(cwd, m.group(1).replace("''", "'")), None)
+            return (0, "")
+        if cmd == "echo pab-shell-fingerprint":
+            # The shell-family fingerprint (the ONLY echo the pipeline issues —
+            # a generic `echo` handler would swallow the catch-all's "ok" that
+            # unmatched commands (like DEPLOY_PLACEHOLDER) rely on).
+            return (0, "pab-shell-fingerprint\n")
         m = re.fullmatch(r'wc -c < "([^"]+)"', cmd)
         if m:
             content = self.files.get(self._abs(cwd, m.group(1)))
@@ -569,6 +613,9 @@ class MockOpenCode:
                         "id": m.group(1),
                         "status": shell.get("status", "exited"),
                         "exit": shell.get("exit", 0),
+                        # The real status response names the shell executable —
+                        # the client's shell_family() fingerprint reads it.
+                        "shell": self.shell_path,
                     }
                 }
             )
