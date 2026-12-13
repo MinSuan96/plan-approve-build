@@ -61,7 +61,7 @@ You work in a git worktree on branch {branch}.
 Implement the plan in this worktree.
 
 Rules:
-- Run the test suite (make test) before finishing; fix failures.
+- Run the test suite before finishing; fix failures.
 - Commit your work with a descriptive message. Do NOT push — the pipeline
   pushes your commits.
 - Do NOT create a pull request.
