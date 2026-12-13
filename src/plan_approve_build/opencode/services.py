@@ -29,9 +29,17 @@ transports; production uses the defaults (real HTTP).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from plan_approve_build.mcp_signals import (
+    CHUNK_SECS,
+    EVENTS_NS,
+    FALLBACK_CHUNKS,
+    REGISTRY_NS,
+    SIGNALS_NS,
+)
 from plan_approve_build.opencode.client import OpenCodeClient
 from plan_approve_build.opencode.github import GitHubClient
 from plan_approve_build.opencode.servers import ServerInfo, ServerRegistry
@@ -135,9 +143,61 @@ class PipelineServices:
     # starting it twice (see nodes/agents.py run_stage_agent/run_stage_shell).
     # Unset in tests (tracking skipped).
     sessions_ns: tuple[str, ...] | None = None
+    # The store user these namespaces are scoped under (``user_scoped`` root):
+    # the registry/signal items the pipeline MCP server reads and writes
+    # through the Aegra HTTP API land under the authenticated identity — the
+    # two sides meet only when both are the same user (single-tenant:
+    # "anonymous", like the queue worker's QUEUE_USER_ID).
+    user_id: str = "anonymous"
+    # Pre-scoped MCP signal-bus namespaces (mcp_signals.py): agent stages
+    # register each session under ``mcp_registry_ns`` (key = OpenCode session
+    # id) BEFORE the prompt is sent and wait for the stage's signal under
+    # ``signals_ns + (<thread_id>,)`` (key = stage key). Unset -> agent
+    # stages fail loudly (the signal bus is mandatory, never optional).
+    mcp_registry_ns: tuple[str, ...] | None = None
+    signals_ns: tuple[str, ...] | None = None
+    # Pre-scoped halt-marker namespace (stop/delete events — mcp_signals.
+    # EVENTS_NS): the dashboard's Stop/Delete writes ``events_ns/
+    # (<thread_id>,) -> halt``; waiting nodes read it on every store-check
+    # iteration (the Redis poke is only the wake-up — the marker is the
+    # truth). Unset -> halt reads degrade to "no halt" (the stop still lands
+    # through the work_node entry check).
+    events_ns: tuple[str, ...] | None = None
+    # Seconds between signal polls when the event bus is unavailable (or
+    # unconfigured): the store-polling fallback cadence — the degradation
+    # floor the event-driven wait falls back to (never worse than polling).
+    signal_poll_interval: float = 2.0
+    # Event-bus wake pacing (nodes/agents.py:_wait_via_events): the node
+    # listens for a Redis poke for ``signal_chunk_secs`` (the deadline is
+    # checked every window) and re-reads the store every
+    # ``signal_fallback_chunks`` idle windows. Injectable for tests.
+    signal_chunk_secs: float = CHUNK_SECS
+    signal_fallback_chunks: int = FALLBACK_CHUNKS
+    # The Redis event bus (wake-up pokes — mcp_signals.event_channel):
+    # ``redis_url`` (env REDIS_URL; the API container already carries it for
+    # Aegra's broker) builds a lazy sync client; ``redis`` is an injected
+    # client (tests' FakeRedis). Neither -> pure store polling (today's
+    # behavior). The store markers remain the truth — Redis only says
+    # "look now", so a missing bus degrades, never breaks.
+    redis_url: str | None = None
+    redis: Any = None
+    _lazy_redis: Any = field(default=None, init=False, repr=False)
     client_factory: Callable[[ServerInfo], OpenCodeClient] | None = None
     github_factory: Callable[[GitHubConfig], GitHubClient] | None = None
     _clients: dict[str, OpenCodeClient] = field(default_factory=dict, repr=False)
+
+    def redis_client(self) -> Any | None:
+        """The sync Redis client for the event-bus wake-ups (``None`` when
+        unconfigured — callers degrade to store polling, never crash)."""
+        if self.redis is not None:
+            return self.redis
+        if not self.redis_url:
+            return None
+        if self._lazy_redis is None:
+            import redis as redis_lib
+
+            self._lazy_redis = redis_lib.Redis.from_url(self.redis_url)
+        return self._lazy_redis
 
     def client_for(self, role: str) -> OpenCodeClient:
         """The (cached) OpenCode client for a server role."""
@@ -239,4 +299,15 @@ class PipelineServices:
             # so Stop can interrupt a session whose run was cancelled before
             # the id reached the graph state.
             sessions_ns=user_scoped(user_id, ("pipeline", "sessions")),
+            # The MCP signal bus (mcp_signals.py): the session registry the
+            # pipeline MCP server resolves tool calls through, and the signals
+            # namespace it reports stage results into. Both scoped under the
+            # same user root the HTTP API scopes the server's writes by.
+            user_id=user_id,
+            mcp_registry_ns=user_scoped(user_id, REGISTRY_NS),
+            signals_ns=user_scoped(user_id, SIGNALS_NS),
+            events_ns=user_scoped(user_id, EVENTS_NS),
+            # The event-bus wake-ups: the API container already carries
+            # REDIS_URL (Aegra's broker) — unset -> pure store polling.
+            redis_url=os.environ.get("REDIS_URL"),
         )

@@ -17,8 +17,9 @@ implement stage's (zero commits is a valid outcome; the next issue's testing
 stage inherits the suite). New tests stay excluded from the unit suite — the
 agent re-runs it once after committing to prove it.
 
-It answers with the verdict contract (``VERDICT: pass`` / ``VERDICT: fail``
-+ a ``# Feedback`` section carrying the error codes); a failure bounces to
+It reports through the ``pipeline_test_submit`` MCP tool (``verdict`` pass/fail
++ the failed checks as structured items carrying their error codes); a failure
+bounces to
 the implement stage with those items as feedback — up to MAX_ROUNDS, then
 escalate (reason ``test_failed``). The
 report lands in ``test_output``; the gate after this stage is where the
@@ -40,12 +41,11 @@ from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
-    _recover_agent_text,
+    _recover_signal,
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
     load_full_output,
-    parse_test,
     permissions_for,
     push_branch,
     repo_command,
@@ -97,31 +97,34 @@ def make_test_node(
 
         # PIPELINE-ONLY RETRY (git_resume marker): a previous attempt of THIS
         # node finished the agent's testing — its tests are committed in the
-        # worktree — and died on PAB's push. Recover the agent's report and
-        # re-run ONLY the git step (ahead-count + push); the verdict is parsed
-        # from the recovered text, so the pass/fail/cap routing is unchanged.
+        # worktree — and died on PAB's push. Recover the agent's reported
+        # result and re-run ONLY the git step (ahead-count + push); the verdict
+        # rides the recovered signal, so the pass/fail/cap routing is unchanged.
         resume = state.get("git_resume")
         resume = resume if isinstance(resume, dict) else {}
         resume_events: list[dict] = []
-        text: str | None = None
+        signal: dict | None = None
         sess: dict = {}
         if resume.get("stage") == stage_id and resume.get("op") == "push":
-            text = _recover_agent_text(services, thread_id, stage_id, role="test", state=state)
-            if text is None:
-                # Fallback contract: the tracked session is gone (deleted
-                # server-side) — the report can't be recovered. Run the node
-                # normally (the agent session is recreated with the full
-                # template); loud via the timeline, never a crash.
+            # The agent's reported result (its MCP signal — verdict and
+            # failed checks come back STRUCTURED, so the pass/fail/cap
+            # routing is unchanged).
+            signal = _recover_signal(services, thread_id, stage_id)
+            if signal is None:
+                # Fallback contract: the agent's report is missing (never
+                # made / cleared) — the testing result can't be recovered.
+                # Run the node normally (the agent session is recreated with
+                # the full template); loud via the timeline, never a crash.
                 resume_events.append(
                     timeline_event(
                         stage_id,
                         {
                             "resumed_push": False,
-                            "note": "agent session lost — falling back to a full node run",
+                            "note": "agent report lost — falling back to a full node run",
                         },
                     )
                 )
-        if text is None:
+        if signal is None:
             # Boot fresh code: a human may have pushed to the issue branch since
             # this worktree was checked out (PAB fetches; the agent never pulls).
             sync_worktree(
@@ -185,7 +188,7 @@ def make_test_node(
                 "head, and confirm each previous finding is addressed",
                 injected,
             )
-            text, _outcome, sess = run_stage_agent(
+            _text, signal, sess = run_stage_agent(
                 state,
                 services,
                 role="test",
@@ -198,6 +201,7 @@ def make_test_node(
                 timeout=work.timeout,
                 thread_id=thread_id,
                 run_id=run_id,
+                kind="test",
             )
 
         # The test agent authors live tests and commits them (test files are
@@ -227,7 +231,10 @@ def make_test_node(
                     resume={"stage": stage_id, "op": "push", "role": "test"},
                 )
 
-        verdict, findings, _summary = parse_test(text)
+        # The agent's reported result: the structured verdict + failed checks
+        # (safe-side normalization), the report prose for the panel.
+        text = str(signal.get("output") or "")
+        verdict, findings = _test_verdict(signal)
         attempts = bump_attempts(state, stage_id)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
         capped = verdict == "fail" and bounce_attempts >= max_rounds
@@ -282,6 +289,28 @@ def make_test_node(
         return updates
 
     return work_node(stage_id, test, services, kind="test")
+
+
+def _test_verdict(signal: dict) -> tuple[str, list[str]]:
+    """The testing agent's reported verdict + failed checks (the
+    ``test_submit`` tool's structured report — the machine-read parts arrive
+    structured, never parsed out of prose).
+
+    Safe-side normalization, mirroring the old text contract's behavior: an
+    unusable verdict counts as ``fail`` (the loop bounces rather than shipping
+    an untested change), and a fail verdict with no items falls back to a
+    snippet of the report — the loop still bounces, and the raw text still
+    reaches the implement stage."""
+    verdict = signal.get("verdict")
+    findings = [
+        f for f in (signal.get("findings") or []) if isinstance(f, str) and f.strip()
+    ]
+    report = str(signal.get("output") or "").strip()
+    if verdict not in ("pass", "fail"):
+        return "fail", findings or [f"(verdict missing) {report[:800]}"]
+    if verdict == "fail" and not findings:
+        return "fail", [report[:800] or "(no failed checks reported)"]
+    return verdict, findings
 
 
 def _ci_evidence_section(

@@ -8,6 +8,19 @@
       "docs-langchain": {
         "type": "remote",
         "url": "https://docs.langchain.com/mcp"
+      },
+      "playwright": {
+        "type": "local",
+        "command": ["npx", "@playwright/mcp@latest", "--headless"],
+        "enabled": true
+      },
+      "pipeline": {
+        "type": "remote",
+        "url": "http://100.70.158.125:2027/mcp",
+        "oauth": false,
+        "headers": {
+          "Authorization": "Bearer pab96"
+        }
       }
     }
   }

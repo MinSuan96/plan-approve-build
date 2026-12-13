@@ -612,11 +612,13 @@ def test_repo_name_resolves_to_nested_existing_checkout():
 
 
 class FakeStore:
-    """Minimal BaseStore stand-in: aget/aput + sync put/search over an
-    in-memory dict (search mirrors tests/test_graph.py's _FakeStore)."""
+    """Minimal BaseStore stand-in: aget/aput + sync put/get/search/delete over
+    an in-memory dict (the sync API mirrors mock_opencode.FakeStore — the
+    signal bus and the session tracking use it on the node side)."""
 
     def __init__(self, items=None):
         self.items = items or {}
+        self.deleted: list[tuple[tuple[str, ...], str]] = []
 
     async def aget(self, namespace, key):
         value = self.items.get((tuple(namespace), key))
@@ -629,6 +631,16 @@ class FakeStore:
 
     def put(self, namespace, key, value):
         self.items[(tuple(namespace), key)] = value
+
+    def get(self, namespace, key):
+        value = self.items.get((tuple(namespace), key))
+        if value is None:
+            return None
+        return SimpleNamespace(key=key, value=value)
+
+    def delete(self, namespace, key):
+        self.deleted.append((tuple(namespace), key))
+        self.items.pop((tuple(namespace), key), None)
 
     def search(self, namespace_prefix, limit=10, **_kwargs):
         prefix = tuple(namespace_prefix)
@@ -698,6 +710,18 @@ def test_services_load_from_store():
     assert services.registry.get("test").url == "http://test:4097"
     assert services.github.owner == "octo"
     assert services.github.token == "tok"
+    # The MCP signal bus namespaces (agent stages register + wait through
+    # them; the pipeline MCP server writes the same items via the store API).
+    assert services.user_id == "anonymous"
+    assert services.sessions_ns == ("users", "anonymous", "pipeline", "sessions")
+    assert services.signals_ns == ("users", "anonymous", "pipeline", "mcp", "signals")
+    assert services.mcp_registry_ns == (
+        "users",
+        "anonymous",
+        "pipeline",
+        "mcp",
+        "registry",
+    )
     # Unconfigured role -> actionable error.
     with pytest.raises(LookupError, match="no OpenCode server configured"):
         services.registry.get("production")

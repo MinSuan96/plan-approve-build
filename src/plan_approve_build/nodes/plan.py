@@ -74,7 +74,7 @@ def make_plan_node(
                 state.get("feedback"), "feedback from the previous round"
             ),
         )
-        text, _outcome, sess = run_stage_agent(
+        text, _signal, sess = run_stage_agent(
             state,
             services,
             role="dev",
@@ -87,6 +87,7 @@ def make_plan_node(
             timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
+            kind="plan",
         )
 
         rnd = state.get("round", 0) + 1

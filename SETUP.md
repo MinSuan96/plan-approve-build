@@ -319,6 +319,82 @@ rulesets — is in [ARCHITECTURE.md](ARCHITECTURE.md):
 [#7 git & workspace lifecycle](ARCHITECTURE.md#7-git--workspace-lifecycle),
 [#8 OpenCode integration layer](ARCHITECTURE.md#8-opencode-integration-layer).
 
+## 5b. Pipeline MCP server (agent → system signaling)
+
+Agent stages do NOT report through chat messages — the **pipeline MCP
+server** is their primary channel to the system. An agent calls its stage
+tool (`pipeline_plan_submit`, `pipeline_implement_submit`,
+`pipeline_review_submit`, `pipeline_test_submit`, `pipeline_pr_submit`, or
+`pipeline_report_error`), and the node waits for THAT report instead of the
+session going idle — an idle main agent that delegated its work to a
+background agent is no longer mistaken for a finished stage. The last chat
+message is never read as a stage's output; the stage timeout remains the
+safety net for an agent that never reports.
+
+The server runs with the stack (`pipeline_mcp` in
+`docker-compose.override.yml` — plain `docker compose up -d`) and talks to
+the pipeline through the LangGraph store (the bus): nodes register each stage
+session before the prompt is sent; the server records the agent's report as a
+signal item and pokes the thread's Redis event channel so the waiting node
+wakes in milliseconds (no `REDIS_URL` → the node falls back to store
+polling). No component calls the pipeline API directly. Stop and Delete ride
+the same bus: the dashboard writes the thread's halt marker and a blocked
+node bails/ends at once instead of spinning to its stage timeout.
+
+### Register it on every OpenCode server (one-time, required)
+
+Every OpenCode server that hosts agent stages (dev, testing, production) must
+reach the pipeline MCP server. On each server's machine (with
+`PAB_MCP_TOKEN` set in the OpenCode server's environment to the SAME value as
+`MCP_AUTH_TOKEN` in the pipeline's `.env`):
+
+```sh
+opencode mcp add pipeline --global \
+  --url http://<pipeline-host>:2027/mcp \
+  --header 'Authorization=Bearer {env:PAB_MCP_TOKEN}'
+```
+
+The entry must disable OAuth (the bearer token IS the credential):
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "pipeline": {
+        "type": "remote",
+        "url": "http://<pipeline-host>:2027/mcp",
+        "oauth": false,
+        "headers": { "Authorization": "Bearer {env:PAB_MCP_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+**The server name must be `pipeline`** — prompts reference the tools by their
+normalized names (`pipeline_<tool>`). Verify with `opencode mcp list` (status
+`connected`). The URL must be reachable FROM the OpenCode server (the stack's
+host IP on your LAN/Tailscale when the stack runs in Docker elsewhere); the
+host port is `MCP_PORT` (default 2027).
+
+### Failure modes
+
+- **An OpenCode server without the registration**: its agents cannot call the
+  tools — the stage waits to its timeout and escalates with a message pointing
+  at `opencode mcp list`. It never completes silently.
+- **The MCP service is down**: tool calls answer with a retryable error the
+  agent sees; the stage escalates on its timeout.
+- **The bus is mandatory**: agent stages fail loudly when the signal bus is
+  not configured — there is no fallback to reading the last message.
+- **Redis (the wake-up layer) is down or unconfigured**: everything degrades
+  to store polling — reports, stops, and deletes still land, within the ~2s
+  fallback cadence instead of milliseconds. Nothing new to install: the
+  stack's Redis already runs for Aegra's broker; `pipeline_mcp` and the API
+  service both point at it (`REDIS_URL`).
+- **Rollout note**: this changed how every agent stage reports — drain
+  in-flight issues (or cancel them) before deploying, and register the MCP
+  server on the OpenCode servers before the first run.
+
 ## 6. Dashboard
 
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive

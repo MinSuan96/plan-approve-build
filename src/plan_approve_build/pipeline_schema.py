@@ -98,8 +98,10 @@ class WorkSettings(BaseModel):
     model: str | dict | None = None
     # Agent stages: prompt override — replaces the hardcoded template.
     # Variables ({issue}, {branch}, ...) are still interpolated when present;
-    # an override that drops them changes what the agent sees (review: the
-    # verdict contract must be kept or reviews fail safe to "findings").
+    # an override that drops them changes what the agent sees (review/test:
+    # the REPORTING contract must be kept — an override that drops the tool
+    # contract leaves the agent unable to report, and the stage fails safe to
+    # its timeout escalation).
     # The override applies to the stage's FIRST round only: a retry resumes
     # the session with the built-in continuation prompt (just what is new —
     # the feedback / code change), not a re-brief.

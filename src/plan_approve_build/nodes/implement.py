@@ -16,7 +16,7 @@ from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
-    _recover_agent_text,
+    _recover_signal,
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
@@ -65,8 +65,11 @@ def make_implement_node(
         resume = resume if isinstance(resume, dict) else {}
         resume_events: list[dict] = []
         if resume.get("stage") == stage_id and resume.get("op") == "push":
-            text = _recover_agent_text(services, thread_id, stage_id, role="dev", state=state)
-            if text is not None:
+            # The agent's reported result (its MCP signal — kept on file
+            # after consumption until this stage's next run clears it).
+            signal = _recover_signal(services, thread_id, stage_id)
+            if signal is not None:
+                text = str(signal.get("output") or "")
                 push_branch(
                     services,
                     "dev",
@@ -87,16 +90,16 @@ def make_implement_node(
                         timeline_event(stage_id, {"status": status, "resumed_push": True})
                     ],
                 }
-            # Fallback contract: the tracked session is gone (deleted
-            # server-side) — the completed work can't be recovered. Run the
-            # node normally (the agent session is recreated with the full
-            # template); loud via the timeline, never a crash.
+            # Fallback contract: the agent's report is missing (the signal was
+            # never made / cleared) — the completed work can't be recovered.
+            # Run the node normally (the agent session is recreated with the
+            # full template); loud via the timeline, never a crash.
             resume_events.append(
                 timeline_event(
                     stage_id,
                     {
                         "resumed_push": False,
-                        "note": "agent session lost — falling back to a full node run",
+                        "note": "agent report lost — falling back to a full node run",
                     },
                 )
             )
@@ -121,7 +124,7 @@ def make_implement_node(
             "your implementation was sent back",
             prompts.feedback_section(state.get("feedback"), "feedback to address"),
         )
-        text, _outcome, sess = run_stage_agent(
+        text, _signal, sess = run_stage_agent(
             state,
             services,
             role="dev",
@@ -134,6 +137,7 @@ def make_implement_node(
             timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
+            kind="implement",
         )
 
         # Artifact guard: the agent must have COMMITTED its work. A stalled
@@ -182,8 +186,8 @@ def make_implement_node(
         return {
             "feedback": None,
             "status": status,
-            # The agent's final message — its summary of what changed (the
-            # IMPLEMENT prompt asks for it); the panel renders it verbatim.
+            # The agent's REPORTED summary (its MCP signal — the implement
+            # prompt asks for it); the panel renders it verbatim.
             "implement_summary": text,
             "attempts": bump_attempts(state, stage_id),
             # Consumed on use (the fallback path above ran with a marker set).

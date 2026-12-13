@@ -35,3 +35,36 @@ services:
       - QUEUE_USER_ID=${QUEUE_USER_ID:-anonymous}
     depends_on:
       - plan_approve_build
+
+  # Pipeline MCP server — the agent→system signalling bus: agent stages
+  # report their results through it (the LangGraph store IS the bus — see
+  # plan_approve_build/mcp_server.py). OpenCode servers connect to it as a
+  # remote MCP server (SETUP.md → "Pipeline MCP server"); the shared token
+  # must match PAB_MCP_TOKEN on those servers.
+  pipeline_mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: plan_approve_build-mcp
+    restart: unless-stopped
+    command: ["python", "-m", "plan_approve_build.mcp_server"]
+    ports:
+      - "${MCP_PORT:-2027}:${MCP_PORT:-2027}"
+    environment:
+      - AEGRA_URL=http://plan_approve_build:2026
+      - MCP_AUTH_TOKEN=pab96
+      - MCP_PORT=${MCP_PORT:-2027}
+      # The event bus's wake-up layer (Redis pub/sub): the server pokes the
+      # thread's channel after every store-marker write; the waiting nodes
+      # listen instead of polling. Unset -> store-polling only (the API
+      # container carries REDIS_URL already — Aegra's broker).
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      - plan_approve_build
+      - redis
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:${MCP_PORT:-2027}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
