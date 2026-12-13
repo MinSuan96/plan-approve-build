@@ -239,3 +239,36 @@ def test_numeric_thread_appears_in_issues_api(api: httpx.Client) -> None:
         assert (row.get("values") or {}).get("status") == "draft"
     finally:
         _drop_thread(api, tid)
+
+
+def test_malformed_counter_starts_at_one(api: httpx.Client) -> None:
+    """The route's readSeq degradation: a malformed persisted counter (not an
+    int >= 1) reads as 1 — numbering starts fresh rather than wedging or
+    crashing. Same contract the CLI helper's module pins; this is the ROUTE's
+    own read path, over HTTP."""
+    _drop_thread(api, "1")
+    r = api.put(
+        f"{STACK}/store/items",
+        json={"namespace": META_NS, "key": SEQ_KEY, "value": {"next": "lots"}},
+    )
+    assert r.status_code < 300, f"counter seed failed: {r.status_code} {r.text}"
+    try:
+        tid = _allocate(api)
+        assert tid == "1", tid
+        assert _read_seq(api) == {"next": 2}, _read_seq(api)
+    finally:
+        _drop_thread(api, "1")
+
+
+def test_counter_ahead_of_threads_is_not_rewound(api: httpx.Client) -> None:
+    """Monotonic numbering at the route level: a counter AHEAD of every
+    thread (e.g. left behind by deleted issues) is not rewound to a "free"
+    lower number — the allocation returns the counter's number."""
+    _drop_thread(api, "5")
+    _seed_seq(api, 5)
+    try:
+        tid = _allocate(api)
+        assert tid == "5", tid
+        assert _read_seq(api) == {"next": 6}, _read_seq(api)
+    finally:
+        _drop_thread(api, "5")

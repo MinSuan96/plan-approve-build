@@ -183,3 +183,39 @@ def test_deleted_numbers_are_not_reused(stack):
     finally:
         for tid in ("1", "2"):
             _drop(stack, tid)
+
+
+def test_cli_start_allocates_numeric_id_and_pauses_at_a_decision_point(stack, capsys):
+    """The CLI's REAL command path end-to-end: ``cli.py start`` (cmd_start —
+    the full wiring, not just the allocator helpers) allocates the counter's
+    next number from a fresh counter of 1, creates the thread under that
+    explicit numeric id, runs the pipeline against the mock OpenCode server,
+    and prints the numeric thread id — the issue's "start from 1" on the CLI
+    surface. The counter is written back after the create (``{"next": 2}``).
+
+    The run pauses at a decision point (an interrupt); WHICH one depends on
+    the issue's repo — cmd_start's run input predates the repo picker and
+    carries none, so the plan stage's worktree setup fails loudly and lands
+    at the ESCALATION decision point (pre-existing CLI behavior, untouched
+    by this change — the gate-pause path with a repo is proven by the queue
+    and draft modules). The numeric-id contract is what this test pins."""
+    _drop(stack, "1")
+    _seed_seq(stack, 1)
+    try:
+        import argparse
+
+        import cli
+
+        args = argparse.Namespace(url=STACK, issue="Add a numeric-id smoke check")
+        rc = asyncio.run(cli.cmd_start(args))
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "thread_id: 1" in out, out
+        assert stack.client.get(f"{STACK}/threads/1").status_code == 200
+        st = stack.state("1")
+        interrupts = st.get("interrupts") or []
+        assert len(interrupts) == 1, f"run should pause at a decision point: {st}"
+        # The allocator wrote the counter back after the successful create.
+        assert _read_seq(stack) == {"next": 2}, _read_seq(stack)
+    finally:
+        _drop(stack, "1")
