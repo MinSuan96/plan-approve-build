@@ -346,7 +346,12 @@ def build_app(store: StoreClient, token: str):
     """The served app: the MCP Streamable HTTP endpoint (``/mcp``) + the
     health route, behind the Bearer middleware."""
     server = build_server(store)
-    mcp_app = server.streamable_http_app()
+    # host="0.0.0.0" (not the SDK's default "127.0.0.1") so the SDK does NOT
+    # auto-enable DNS-rebinding protection, which would reject any request
+    # whose Host header is not loopback (e.g. clients connecting via the
+    # Tailscale/LAN IP → 421 Invalid Host header). The Bearer token below is
+    # the gate; uvicorn binds 0.0.0.0 in main() anyway.
+    mcp_app = server.streamable_http_app(host="0.0.0.0")
     return BearerAuthMiddleware(mcp_app, token)
 
 
