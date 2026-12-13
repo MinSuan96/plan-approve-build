@@ -41,7 +41,7 @@ PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 ## Your task
 Read the repository and produce a concrete implementation plan for this issue.
 
-Rules:
+## Rules
 The plan is delivered through the summary file (contract below) — write it
 there, self-contained; a human approver reads it verbatim."""
 
@@ -60,7 +60,7 @@ You work in a git worktree on branch {branch}.
 ## Your task
 Implement the plan in this worktree.
 
-Rules:
+## Rules
 - Run the test suite before finishing; fix failures.
 - Commit your work with a descriptive message. Do NOT push — the pipeline
   pushes your commits.
