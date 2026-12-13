@@ -1260,6 +1260,13 @@ fingerprint is not cached, so a transient blip can't pin a wrong family):
 the summary-file probes are family-specific because the two families
 disagree on syntax (`wc -c <` is a parse error under PowerShell; `rm -f` an
 ambiguous parameter there — both verified against the live v2.5.0 server).
+COVERAGE: the posix bucket is the whole Unix story (sh/bash/zsh/dash — every
+probe is POSIX-standard) PLUS Windows' Git Bash (third in OpenCode v2's
+Windows chain pwsh → PowerShell → Git Bash → cmd.exe), so the two families
+cover every shell OpenCode finds on Windows except last-resort cmd.exe.
+cmd (or a $SHELL of fish/csh) is deliberately not a third family: probes
+fail there, every failure counts toward the cap, and the escalation names
+the executable — a loud, diagnosable boundary instead of silent polling.
 `run_session_shell_command` is the session-scoped variant
 (POST blocks until the command exits; the result is read back from the
 session's shell message — exit code + `shellID` — and the FULL output comes

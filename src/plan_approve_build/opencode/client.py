@@ -86,6 +86,7 @@ class OpenCodeClient:
         )
         self._wait_timeout = wait_timeout
         self._shell_family: str | None = None
+        self._shell_path: str = ""
 
     @property
     def wait_timeout(self) -> float:
@@ -252,6 +253,18 @@ class OpenCodeClient:
         executable (verified against v2.5.0). Servers that report no shell
         (mocks, older versions) are POSIX — the universal default.
 
+        COVERAGE: the posix bucket IS the Unix story (sh, bash, zsh, dash —
+        every probe is POSIX-standard) and Windows' Git Bash (third in
+        OpenCode v2's Windows discovery chain: pwsh → Windows PowerShell →
+        Git Bash → cmd.exe); with the powershell bucket (5.1 AND 7) those
+        cover every shell OpenCode finds on Windows EXCEPT its last-resort
+        cmd.exe. cmd.exe (or a $SHELL of fish/csh) is deliberately NOT a
+        third family: the probes fail there, every failure counts toward the
+        cap, and the escalation names the executable (:attr:`shell_path`) —
+        a loud, immediately diagnosable boundary instead of silent polling.
+        (OpenCode's own cmd path mangles quoted arguments — e.g.
+        anomalyco/opencode#64573 — so cmd is doubly unsuitable for probes.)
+
         A failed fingerprint is NOT cached (the next call retries): a transient
         blip must not pin a wrong family for the client's lifetime."""
         if self._shell_family is None:
@@ -264,13 +277,22 @@ class OpenCodeClient:
                     if status.get("status") in ("exited", "killed"):
                         break
                     time.sleep(0.05)
-                path = str(status.get("shell") or "").lower()
+                raw = str(status.get("shell") or "")
+                path = raw.lower()
             except Exception:  # noqa: BLE001 — unreachable: don't cache a guess
                 return "posix"
+            self._shell_path = raw
             self._shell_family = (
                 "powershell" if ("powershell" in path or "pwsh" in path) else "posix"
             )
         return self._shell_family
+
+    @property
+    def shell_path(self) -> str:
+        """The executable the shell-family fingerprint saw (``""`` when
+        unknown or the fingerprint failed) — escalation diagnostics name it so
+        a misclassified shell (cmd.exe, fish) is obvious at a glance."""
+        return self._shell_path
 
     def run_shell(self, command: str, *, cwd: str | None = None, timeout: int | None = None) -> str:
         """Start a shell command; returns the shell id (status: running)."""

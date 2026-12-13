@@ -1618,10 +1618,15 @@ def _wait_for_summary(
             probe_failures += 1
             last_probe_error = f"{type(exc).__name__}: {exc}"
             if probe_failures >= _SUMMARY_PROBE_FAILURE_CAP:
+                # The executable rides the diagnostic: a misclassified shell
+                # (cmd.exe, fish — neither is a happy-path family) is obvious
+                # at a glance instead of needing log archaeology.
+                executable = str(getattr(client, "shell_path", "") or "")
                 raise RuntimeError(
                     f"summary file probe failed {_SUMMARY_PROBE_FAILURE_CAP} "
-                    f"time(s) in a row ({path}, shell family '{family}'): "
-                    f"{last_probe_error}"
+                    f"time(s) in a row ({path}, shell family '{family}'"
+                    + (f", executable {executable!r}" if executable else "")
+                    + f"): {last_probe_error}"
                 )
             size = 0
         if size > 0 and size == last_size:

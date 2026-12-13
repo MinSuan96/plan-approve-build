@@ -5124,9 +5124,25 @@ def test_shell_family_fingerprint():
     silent.shell_status = lambda sid: {"status": "exited"}  # no "shell" field
     assert silent.shell_family() == "posix"
 
+    # The boundary cases: cmd.exe is NOT a happy-path family (OpenCode's
+    # last-resort Windows shell) — it classifies as posix, its probes fail,
+    # and the escalation names the executable. Git Bash IS posix — the
+    # correct bucket (third in OpenCode's Windows discovery chain).
+    mock4 = MockOpenCode()
+    mock4.shell_path = r"C:\WINDOWS\system32\cmd.exe"
+    cmd_client = OpenCodeClient("http://mock.test", None, transport=mock4.transport())
+    assert cmd_client.shell_family() == "posix"
+    assert cmd_client.shell_path.lower().endswith("cmd.exe")
+
+    mock5 = MockOpenCode()
+    mock5.shell_path = r"C:\Program Files\Git\bin\bash.exe"
+    git_bash = OpenCodeClient("http://mock.test", None, transport=mock5.transport())
+    assert git_bash.shell_family() == "posix"
+
     dead = OpenCodeClient("http://127.0.0.1:1", None, timeout=0.5)
     assert dead.shell_family() == "posix"  # unreachable: a guess, not cached
     assert dead._shell_family is None
+    assert dead.shell_path == ""  # nothing fingerprinted: no executable to name
 
 
 def test_powershell_family_completes_end_to_end():
@@ -5196,4 +5212,5 @@ def test_a_broken_probe_escalates_instead_of_polling_forever():
     error = result["stage_error"]["error"]
     assert "probe failed 20" in error  # the cap, loudly
     assert "shell family 'posix'" in error  # the diagnostic names the family
+    assert "'/bin/sh'" in error  # ...and the executable (cmd/fish misclassifications are obvious)
     assert "reserved for future use" in error  # and the probe's own failure
