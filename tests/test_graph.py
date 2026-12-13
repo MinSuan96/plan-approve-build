@@ -562,9 +562,13 @@ def test_escalation_restart_starts_fresh_sessions_and_branch():
     assert "PLANNING stage" in prompts[0]
     assert "You are being re-run" not in prompts[0]
     # The tracking item now carries the FRESH session (the wiped trail was
-    # re-written by the restarted stage, not the old one).
+    # re-written by the restarted stage, not the old one). The item also
+    # rides the summary-file pointers (the git_resume recovery reads them
+    # back) — the assertion stays on the session identity.
     item = store.items.get((SESSIONS_NS + ("esc-restart-fresh",), "plan"))
-    assert item == {"session": s2, "role": "dev"}
+    assert item is not None
+    assert item["session"] == s2
+    assert item["role"] == "dev"
     # The cleanup outcomes ride the escalation's timeline event.
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
     assert esc[-1]["delta"]["worktrees"] == "removed dev"
@@ -604,7 +608,9 @@ def test_escalation_restart_after_reject_starts_fresh():
     assert len(prompts) == 1
     assert "PLANNING stage" in prompts[0]
     item = store.items.get((SESSIONS_NS + ("esc-restart-reject",), "plan"))
-    assert item == {"session": s2, "role": "dev"}
+    assert item is not None
+    assert item["session"] == s2
+    assert item["role"] == "dev"
 
 
 def test_escalation_restart_with_new_title_cuts_a_new_branch():
@@ -870,7 +876,7 @@ def test_agents_never_see_the_github_token():
     pr_session = result["sessions"]["pr"]
     assert mock.sessions[pr_session]["env"] == {}
     prompts = mock.prompts_for(pr_session)
-    assert "ONLY the pull request body" in prompts[0]
+    assert "pull request body" in prompts[0]
     assert "GITHUB_TOKEN" not in prompts[0]
     # GitHub received exactly what the agent drafted.
     assert gh.pulls[result["pr_number"]]["body"] == mock.sessions[pr_session]["responses"][-1]
@@ -1817,7 +1823,10 @@ def test_prompt_override_replaces_the_template():
     g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
     result = g.invoke(_initial(), {"configurable": {"thread_id": "po"}})
     prompts = mock.prompts_for(result["sessions"]["plan"])
-    assert prompts[0] == f"CUSTOM: plan this — {ISSUE}"
+    # The override replaces the template — and the engine-appended summary
+    # contract still rides behind it (an override can't drop the contract).
+    assert prompts[0].startswith(f"CUSTOM: plan this — {ISSUE}")
+    assert "Summary file — your official output" in prompts[0]
     assert "PLANNING stage" not in prompts[0]
 
 
@@ -1838,7 +1847,10 @@ def test_prompt_override_with_stray_braces_is_used_verbatim():
     g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
     result = g.invoke(_initial(), {"configurable": {"thread_id": "po2"}})
     prompts = mock.prompts_for(result["sessions"]["plan"])
-    assert prompts[0] == raw  # verbatim, no interpolation, no crash
+    # Verbatim (no interpolation, no crash) — with the summary contract
+    # appended by the engine behind it.
+    assert prompts[0].startswith(raw)
+    assert "Summary file — your official output" in prompts[0]
 
 
 def test_injected_content_is_tag_encapsulated():
@@ -2328,13 +2340,17 @@ def test_stop_continue_reuses_the_tracked_interrupted_session():
     )
     g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
     cfg = {"configurable": {"thread_id": "stop-adopt-1"}}
-    g.invoke(_initial(), cfg)  # plan runs -> gate1 interrupt
+    first = g.invoke(_initial(), cfg)  # plan runs -> gate1 interrupt
 
     # The cancelled first attempt's session: tracked in the store ONLY (the
     # node never returned, so state.sessions never carried it) — seeded with
-    # its IMPLEMENTATION prompt so the mock answers verdicts off it.
+    # its IMPLEMENTATION prompt so the mock answers verdicts off it. It
+    # carries the worktree directory like any real orphan (the contract
+    # simulation writes the summary file relative to the session's dir).
     client = services.client_for("dev")
-    orphan_session = client.create_session(title="implement")
+    orphan_session = client.create_session(
+        title="implement", directory=first["worktree"]
+    )
     client.send_prompt(
         orphan_session, "IMPLEMENTATION stage: implement the plan", message_id="msg-1"
     )
@@ -2402,11 +2418,17 @@ def test_track_session_writes_the_store_at_creation():
     _text, _outcome, updates = run_stage_agent(
         state, services, role="dev", stage_id="pr", prompt="push and open the PR",
         thread_id="tid-track",
+        directory="/repo/demo",
+        summary_path=".pab/tid-track/pr/output1.md",
     )
     item = store.items.get((SESSIONS_NS + ("tid-track",), "pr"))
     assert item is not None
     assert item["session"] == updates["sessions"]["pr"]
     assert item["role"] == "dev"
+    # The summary-file pointers ride the tracking (the git_resume recovery
+    # reads them back after a failed push).
+    assert item["summary_path"] == ".pab/tid-track/pr/output1.md"
+    assert item["summary_directory"] == "/repo/demo"
 
 
 def test_stop_interrupts_a_session_only_tracked_in_the_store():
@@ -2711,8 +2733,14 @@ def test_agent_stage_recovers_its_in_flight_run_after_a_restart():
     # The session the crashed run created — tracked before its wait, exactly
     # as run_stage_agent does (intent: run "run-1", prompt message "msg-1").
     client = services.client_for("dev")
-    session_id = client.create_session(title="plan")
+    session_id = client.create_session(title="plan", directory="/repo/demo")
     client.send_prompt(session_id, "PLANNING stage: write the plan", message_id="msg-1")
+    # The agent wrote its summary during the outage — the raw seed prompt
+    # above carries no contract, so place the file the poll looks for. The
+    # recovery path must NOT pre-delete it (a file on disk is this attempt's
+    # work).
+    summary_path = ".pab/tid-crash/plan/output1.md"
+    mock.files[mock._abs("/repo/demo", summary_path)] = "PLAN (recovered)"
     store.put(
         SESSIONS_NS + ("tid-crash",),
         "plan",
@@ -2728,15 +2756,22 @@ def test_agent_stage_recovers_its_in_flight_run_after_a_restart():
         prompt="PLANNING stage: write the plan",
         thread_id="tid-crash",
         run_id="run-1",
+        directory="/repo/demo",
+        summary_path=summary_path,
     )
     # Picked up the in-flight run's result from the OLD session...
     assert updates["sessions"]["plan"] == session_id
-    assert text  # the agent's reply came back
+    assert text == "PLAN (recovered)"  # the summary file came back
     # ...without a second prompt: the session holds exactly the one.
     assert len(mock.prompts_for(session_id)) == 1
-    # The intent was consumed (a later round of the run sends its own prompt).
+    # The intent was consumed (a later round of the run sends its own prompt);
+    # the summary pointers ride on (the git_resume recovery reads them back).
     item = store.items.get((SESSIONS_NS + ("tid-crash",), "plan"))
-    assert item == {"session": session_id, "role": "dev"}
+    assert item is not None
+    assert item["session"] == session_id
+    assert item["role"] == "dev"
+    assert "run_id" not in item
+    assert item["summary_path"] == summary_path
 
 
 def test_agent_stage_sends_fresh_when_the_prompt_never_landed():
@@ -2750,7 +2785,7 @@ def test_agent_stage_sends_fresh_when_the_prompt_never_landed():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    session_id = client.create_session(title="plan")
+    session_id = client.create_session(title="plan", directory="/repo/demo")
     # The intent names a message that does NOT exist (the send never landed).
     store.put(
         SESSIONS_NS + ("tid-never",),
@@ -2766,9 +2801,13 @@ def test_agent_stage_sends_fresh_when_the_prompt_never_landed():
         prompt="PLANNING stage: write the plan",
         thread_id="tid-never",
         run_id="run-1",
+        directory="/repo/demo",
+        summary_path=".pab/tid-never/plan/output1.md",
     )
     assert updates["sessions"]["plan"] == session_id  # the recovered session
-    assert mock.prompts_for(session_id) == ["PLANNING stage: write the plan"]
+    prompts = mock.prompts_for(session_id)
+    assert len(prompts) == 1
+    assert prompts[0].startswith("PLANNING stage: write the plan")
 
 
 def test_agent_stage_adopts_the_tracked_session_on_a_new_run():
@@ -2787,7 +2826,7 @@ def test_agent_stage_adopts_the_tracked_session_on_a_new_run():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    old_session = client.create_session(title="plan")
+    old_session = client.create_session(title="plan", directory="/repo/demo")
     client.send_prompt(old_session, "PLANNING stage: round 1", message_id="msg-1")
     store.put(
         SESSIONS_NS + ("tid-stale",),
@@ -2804,17 +2843,21 @@ def test_agent_stage_adopts_the_tracked_session_on_a_new_run():
         retry_prompt="CONTINUE: the plan was sent back",
         thread_id="tid-stale",
         run_id="run-NEW",
+        directory="/repo/demo",
+        summary_path=".pab/tid-stale/plan/output1.md",
     )
     # The OLD session is adopted (retries always use the old session) ...
     assert updates["sessions"]["plan"] == old_session
     # ... with the CONTINUATION — the stale intent was not recovered (its
     # prompt was not re-picked-up), the new run sent its own: the session
     # holds the round-1 prompt + this run's continuation, and the old run's
-    # prompt was never re-sent a second time.
-    assert mock.prompts_for(old_session) == [
-        "PLANNING stage: round 1",
-        "CONTINUE: the plan was sent back",
-    ]
+    # prompt was never re-sent a second time. The summary contract rides
+    # EVERY sent prompt (the attempt's path is always current).
+    prompts = mock.prompts_for(old_session)
+    assert len(prompts) == 2
+    assert prompts[0].startswith("PLANNING stage: round 1")
+    assert prompts[1].startswith("CONTINUE: the plan was sent back")
+    assert "Summary file — your official output" in prompts[1]
     # The adopted session is interrupted best-effort first (a dead run's
     # agent generation may still be in flight — the interrupt is a no-op on
     # a completed session).
@@ -2836,7 +2879,7 @@ def test_agent_stage_starts_fresh_once_the_tracking_is_cleared():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    old_session = client.create_session(title="plan")
+    old_session = client.create_session(title="plan", directory="/repo/demo")
     client.send_prompt(old_session, "PLANNING stage: round 1", message_id="msg-1")
     store.put(
         SESSIONS_NS + ("tid-stale",),
@@ -2854,12 +2897,16 @@ def test_agent_stage_starts_fresh_once_the_tracking_is_cleared():
         retry_prompt="CONTINUE: the plan was sent back",
         thread_id="tid-stale",
         run_id="run-NEW",
+        directory="/repo/demo",
+        summary_path=".pab/tid-stale/plan/output1.md",
     )
     new_session = updates["sessions"]["plan"]
     assert new_session != old_session  # a FRESH session — the trail is wiped
     # The old session was left alone; the new one got the FULL prompt.
     assert len(mock.prompts_for(old_session)) == 1
-    assert mock.prompts_for(new_session) == ["PLANNING stage: round 1"]
+    prompts = mock.prompts_for(new_session)
+    assert len(prompts) == 1
+    assert prompts[0].startswith("PLANNING stage: round 1")
 
 
 def test_agent_stage_adopts_the_tracked_session_with_no_run_id():
@@ -2874,7 +2921,7 @@ def test_agent_stage_adopts_the_tracked_session_with_no_run_id():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    old_session = client.create_session(title="implement")
+    old_session = client.create_session(title="implement", directory="/repo/demo")
     client.send_prompt(old_session, "IMPLEMENTATION stage: round 1", message_id="msg-1")
     store.put(
         SESSIONS_NS + ("tid-bare",),
@@ -2890,12 +2937,14 @@ def test_agent_stage_adopts_the_tracked_session_with_no_run_id():
         prompt="IMPLEMENTATION stage: round 1",
         retry_prompt="CONTINUE: your implementation was sent back",
         thread_id="tid-bare",
+        directory="/repo/demo",
+        summary_path=".pab/tid-bare/implement/output1.md",
     )
     assert updates["sessions"]["implement"] == old_session  # adopted, not fresh
-    assert mock.prompts_for(old_session) == [
-        "IMPLEMENTATION stage: round 1",
-        "CONTINUE: your implementation was sent back",
-    ]
+    prompts = mock.prompts_for(old_session)
+    assert len(prompts) == 2
+    assert prompts[0].startswith("IMPLEMENTATION stage: round 1")
+    assert prompts[1].startswith("CONTINUE: your implementation was sent back")
 
 
 def test_agent_stage_falls_back_to_a_fresh_session_when_adopting_a_dead_one():
@@ -2909,7 +2958,7 @@ def test_agent_stage_falls_back_to_a_fresh_session_when_adopting_a_dead_one():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    dead_session = client.create_session(title="plan")
+    dead_session = client.create_session(title="plan", directory="/repo/demo")
     client.delete_session(dead_session)
     store.put(
         SESSIONS_NS + ("tid-adopt-dead",),
@@ -2925,10 +2974,14 @@ def test_agent_stage_falls_back_to_a_fresh_session_when_adopting_a_dead_one():
         prompt="PLANNING stage: write the plan",
         retry_prompt="CONTINUE: the plan was sent back",
         thread_id="tid-adopt-dead",
+        directory="/repo/demo",
+        summary_path=".pab/tid-adopt-dead/plan/output1.md",
     )
     session_id = updates["sessions"]["plan"]
     assert session_id != dead_session  # a FRESH session
-    assert mock.prompts_for(session_id) == ["PLANNING stage: write the plan"]
+    prompts = mock.prompts_for(session_id)
+    assert len(prompts) == 1
+    assert prompts[0].startswith("PLANNING stage: write the plan")
 
 
 def test_agent_stage_recreates_an_adopted_session_on_a_model_change():
@@ -2942,7 +2995,7 @@ def test_agent_stage_recreates_an_adopted_session_on_a_model_change():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    old_session = client.create_session(title="plan")  # no model pinned
+    old_session = client.create_session(title="plan", directory="/repo/demo")  # no model pinned
     client.send_prompt(old_session, "PLANNING stage: round 1", message_id="msg-1")
     store.put(
         SESSIONS_NS + ("tid-adopt-model",),
@@ -2959,6 +3012,8 @@ def test_agent_stage_recreates_an_adopted_session_on_a_model_change():
         retry_prompt="CONTINUE: the plan was sent back",
         model="anthropic/claude-sonnet-4-5",
         thread_id="tid-adopt-model",
+        directory="/repo/demo",
+        summary_path=".pab/tid-adopt-model/plan/output1.md",
     )
     new_session = updates["sessions"]["plan"]
     assert new_session != old_session  # recreated on the new model
@@ -2968,7 +3023,9 @@ def test_agent_stage_recreates_an_adopted_session_on_a_model_change():
         "id": "claude-sonnet-4-5",
     }
     # The fresh session gets the FULL prompt, never the continuation.
-    assert mock.prompts_for(new_session) == ["PLANNING stage: write the plan"]
+    prompts = mock.prompts_for(new_session)
+    assert len(prompts) == 1
+    assert prompts[0].startswith("PLANNING stage: write the plan")
 
 
 def test_agent_stage_recovers_a_session_gone_from_the_server():
@@ -2982,7 +3039,7 @@ def test_agent_stage_recovers_a_session_gone_from_the_server():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    dead_session = client.create_session(title="plan")
+    dead_session = client.create_session(title="plan", directory="/repo/demo")
     client.delete_session(dead_session)
     store.put(
         SESSIONS_NS + ("tid-gone",),
@@ -2998,6 +3055,8 @@ def test_agent_stage_recovers_a_session_gone_from_the_server():
         prompt="PLANNING stage: write the plan",
         thread_id="tid-gone",
         run_id="run-1",
+        directory="/repo/demo",
+        summary_path=".pab/tid-gone/plan/output1.md",
     )
     session_id = updates["sessions"]["plan"]
     assert session_id != dead_session  # a FRESH session
@@ -3200,9 +3259,14 @@ def test_agent_stage_recovers_later_round_work_with_the_session_in_state():
     services.store = store
     services.sessions_ns = SESSIONS_NS
     client = services.client_for("dev")
-    session_id = client.create_session(title="implement")
+    session_id = client.create_session(title="implement", directory="/repo/demo")
     client.send_prompt(session_id, "IMPLEMENTATION stage: round 1", message_id="msg-r1")
     # Round 2's prompt landed and is in flight; the intent marker names it.
+    # The agent wrote round 2's summary during the outage (the raw seed
+    # prompts carry no contract, so place the file the poll looks for — the
+    # recovery path never pre-deletes it).
+    summary_path = ".pab/tid-round2/implement/output1.md"
+    mock.files[mock._abs("/repo/demo", summary_path)] = "ROUND-2 SUMMARY (recovered)"
     client.send_prompt(session_id, "CONTINUE: round 2", message_id="msg-r2")
     store.put(
         SESSIONS_NS + ("tid-round2",),
@@ -3220,11 +3284,13 @@ def test_agent_stage_recovers_later_round_work_with_the_session_in_state():
         retry_prompt="CONTINUE: round 2",
         thread_id="tid-round2",
         run_id="run-1",
+        directory="/repo/demo",
+        summary_path=summary_path,
     )
     assert updates["sessions"]["implement"] == session_id
     # Round 2's prompt was NOT re-sent: exactly the two prompts (r1 + r2).
     assert len(mock.prompts_for(session_id)) == 2
-    assert text  # the recovered run's reply came back
+    assert text == "ROUND-2 SUMMARY (recovered)"  # the summary file came back
 
 
 def test_shell_stage_recovers_later_round_work_with_the_session_in_state():
@@ -3312,7 +3378,10 @@ def test_full_flow_stays_coherent_with_a_run_id():
     result = graph.invoke(_initial(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     item = store.items.get((SESSIONS_NS + ("run-id-flow",), "plan"))
-    assert item == {"session": result["sessions"]["plan"], "role": "dev"}
+    assert item is not None
+    assert item["session"] == result["sessions"]["plan"]
+    assert item["role"] == "dev"
+    assert "run_id" not in item  # the marker was consumed
     result = graph.invoke(_approve(), cfg)
     assert result["status"] == "done"
 
@@ -4399,16 +4468,16 @@ def test_implement_push_failure_continue_retries_only_the_push():
     assert result["status"] == "done"
     assert len(mock.prompts_for(implement_session)) == 1  # agent NOT re-prompted
     assert pushes["n"] == 1  # the failed push was the only one scripted to fail
-    # The re-push really happened and landed: three HEAD pushes ran — the
-    # plan stage's best-effort branch push (ok), the scripted failure, and
-    # the successful resume push (the done cleanup's `git push --delete` is
-    # a different command shape).
+    # The re-push really happened and landed: four HEAD pushes ran — the
+    # plan stage's best-effort branch push (ok), the plan stage's summary
+    # push (ok), the scripted failure, and the successful resume push (the
+    # done cleanup's `git push --delete` is a different command shape).
     head_pushes = [
         s
         for s in mock.shells.values()
         if s["command"].startswith("git push") and "HEAD:refs/heads/" in s["command"]
     ]
-    assert len(head_pushes) == 3
+    assert len(head_pushes) == 4
     assert head_pushes[-1]["exit"] == 0  # the resume push landed
     assert result["implement_summary"] == "Implemented the change and committed."
     assert result["git_resume"] is None  # consumed on use
@@ -4541,9 +4610,12 @@ def test_git_resume_marker_naming_another_stage_is_ignored():
     # A tracked session from an EARLIER run (the marker names implement —
     # this "t" stage must not honor it). Seeded with the real TEST-template
     # prompt: the mock resolves the verdict from the session's FIRST prompt,
-    # so the adopted session keeps answering with the pass verdict.
+    # so the adopted session keeps answering with the pass verdict. It
+    # carries the test worktree directory (the adoption's contract
+    # simulation writes the summary file relative to the session's dir —
+    # "/wt/0" is the first worktree this mock's test stage materializes).
     client = services.client_for("test")
-    t_session = client.create_session(title="t")
+    t_session = client.create_session(title="t", directory="/wt/0")
     client.send_prompt(t_session, "TESTING stage: run the tests")
     store.put(
         SESSIONS_NS + ("test-resume-ignored",), "t", {"session": t_session, "role": "test"}
@@ -4636,8 +4708,11 @@ def test_resume_falls_back_to_a_full_run_when_the_session_is_gone():
     item = store.items.get((SESSIONS_NS + ("impl-push-fallback",), "implement"))
     implement_session = item["session"]
 
-    # The session is GONE server-side (deleted; the store tracking is stale).
+    # The session is GONE server-side (deleted; the store tracking is stale)
+    # AND its summary file went with it — the resume path recovers NOTHING
+    # (the file comes first, the final text second) and falls back.
     mock.sessions.pop(implement_session)
+    mock.files.clear()
 
     result = g.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["status"] == "done"
@@ -4690,3 +4765,271 @@ def test_restart_clears_the_resume_marker():
     assert result["git_resume"] is None  # the stale marker is gone
     assert result["attempts"] == {"plan": 1}  # fresh budget, plan ran once
     assert result["branch"] == BRANCH  # a fresh branch was cut
+
+# --------------------------------------------------------------------------
+# The summary-file output model: the file IS the output and the completion
+# signal — poll semantics, freshness, fail-fast, permission scoping, and the
+# Phase-1 commit/push bookkeeping.
+# --------------------------------------------------------------------------
+
+
+def test_summary_rel_path_shape():
+    """The path scheme: attempt-numbered, reviewer-sub-keyed, thread-scoped."""
+    from plan_approve_build.nodes.agents import summary_rel_path
+
+    assert summary_rel_path("t1", "plan", 1) == ".pab/t1/plan/output1.md"
+    assert summary_rel_path("t1", "review", 2, reviewer=0) == ".pab/t1/review/output2-0.md"
+
+
+def test_the_node_output_is_the_file_not_the_chat_message():
+    """The happy path, proven: the session's reply (the OLD output channel)
+    is NOT what lands in state — the summary FILE's content is. The handler
+    answers the poll's ``cat`` with file-only content; the mock's agent reply
+    says something else entirely."""
+    services, mock, gh = mock_services()
+    g = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith('cat "'):
+            return (0, "FILE CONTENT — the official output")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "file-output"}})
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["plan"] == "FILE CONTENT — the official output"
+    # The agent's chat reply (the default PLAN response) never became output.
+    assert "Read the code" not in result["plan"]
+
+
+def test_missing_summary_file_escalates_the_node():
+    """The completion contract, negatively — the false-completion bug's fix:
+    the session goes idle (the mock's default history says "succeeded") but
+    the summary file never appears. The node does NOT complete on idle; it
+    escalates at the deadline with diagnostics naming the path it waited for.
+    Idle is a diagnostic, never the signal."""
+    services, mock, gh = mock_services()
+    mock.write_summaries = False  # agents that never write their file
+    config = PipelineConfig.model_validate(
+        {
+            "name": "missing-summary",
+            "stages": [
+                {"id": "plan", "kind": "plan", "work": {"timeout": 1}},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "missing-summary"}})
+    assert result["status"] == "escalated"
+    error = result["stage_error"]["error"]
+    assert "did not appear" in error
+    assert ".pab/missing-summary/plan/output1.md" in error  # the path it waited for
+
+
+def test_stale_summary_file_is_pre_deleted_before_the_send():
+    """Freshness: a stale file at the CURRENT attempt's path (an escalation
+    `continue` resets the attempt count — `n` can repeat) is deleted before
+    the send, so the poll can only ever read THIS attempt's write."""
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    summary_path = ".pab/tid-fresh/plan/output1.md"
+    # A stale file at the path attempt 1 will use (left by a crashed run).
+    mock.files[mock._abs("/repo/demo", summary_path)] = "STALE CONTENT"
+    text, _outcome, _updates = run_stage_agent(
+        {"sessions": {}},
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        thread_id="tid-fresh",
+        directory="/repo/demo",
+        summary_path=summary_path,
+    )
+    # The send's contract simulation wrote the fresh reply — the stale file
+    # is gone; the poll read the NEW content, not the stale one.
+    assert text == "1. Read the code.\n2. Make the smallest change.\n3. Verify with make test."
+
+
+def test_wait_for_summary_fails_fast_on_an_error_idle():
+    """A NEW idle message with an error outcome (the agent run died) ends the
+    poll immediately — the deadline is not burned waiting for a file that
+    will never come. Idles from BEFORE the send (the pre-send snapshot) are
+    older history: they never fail the run out."""
+    import time
+
+    from plan_approve_build.nodes.agents import _wait_for_summary
+
+    class _Stub:
+        def get_messages(self, sid):
+            return [{"id": "m-new", "type": "idle", "outcome": "error"}]
+
+        def get_final_text(self, sid):
+            return ("the agent exploded", "error")
+
+        def run_shell_command(self, cmd, **kw):
+            raise AssertionError("the poll must not probe after a dead run")
+
+    with pytest.raises(RuntimeError, match="idle outcome 'error'"):
+        _wait_for_summary(
+            _Stub(), None, "s", "/d", ".pab/x/output1.md",
+            deadline=time.monotonic() + 60,
+            seen_message_ids=set(),
+        )
+
+    # A PRE-SEND idle (in the snapshot) is not this run's — no fail-fast on it.
+    calls = {"n": 0}
+
+    class _NoFileStub:
+        def get_messages(self, sid):
+            return [{"id": "m-old", "type": "idle", "outcome": "error"}]
+
+        def get_final_text(self, sid):
+            return ("", None)
+
+        def run_shell_command(self, cmd, **kw):
+            calls["n"] += 1
+            return (1, "")  # the file never appears
+
+    with pytest.raises(RuntimeError, match="did not appear"):
+        _wait_for_summary(
+            _NoFileStub(), None, "s", "/d", ".pab/x/output1.md",
+            deadline=time.monotonic() + 0.2,
+            seen_message_ids={"m-old"},
+        )
+
+
+def test_wait_for_summary_tolerates_transient_probe_failures():
+    """A transient server blip during the probe does not escalate a node
+    whose agent finished: bounded consecutive probe failures are tolerated,
+    then the poll raises loudly (a dead server must not poll forever)."""
+    import time
+
+    from plan_approve_build.nodes.agents import (
+        _SUMMARY_PROBE_FAILURE_CAP,
+        _wait_for_summary,
+    )
+
+    calls = {"n": 0}
+
+    class _Stub:
+        def get_messages(self, sid):
+            return []
+
+        def run_shell_command(self, cmd, **kw):
+            calls["n"] += 1
+            raise RuntimeError("connection reset")
+
+    with pytest.raises(RuntimeError, match="probe failed"):
+        _wait_for_summary(
+            _Stub(), None, "s", "/d", ".pab/x/output1.md",
+            deadline=time.monotonic() + 60,
+            seen_message_ids=set(),
+        )
+    assert calls["n"] == _SUMMARY_PROBE_FAILURE_CAP
+
+
+def test_wait_for_summary_waits_for_a_growing_file():
+    """A file the agent is still writing (size growing between probes) is not
+    read mid-write: the poll waits for the size to settle, then reads."""
+    import time
+
+    from plan_approve_build.nodes.agents import _wait_for_summary
+
+    script = [0, 10, 20, 20]  # empty -> appearing -> growing -> settled
+    idx = {"i": 0}
+
+    class _Stub:
+        def get_messages(self, sid):
+            return []
+
+        def run_shell_command(self, cmd, **kw):
+            if cmd.startswith("wc -c"):
+                size = script[min(idx["i"], len(script) - 1)]
+                idx["i"] += 1
+                return (0, f"{size}\n")
+            if cmd.startswith("cat "):
+                return (0, "FINAL CONTENT")
+            return (0, "")
+
+    text = _wait_for_summary(
+        _Stub(), None, "s", "/d", ".pab/x/output1.md",
+        deadline=time.monotonic() + 60,
+        seen_message_ids=set(),
+    )
+    assert text == "FINAL CONTENT"
+    # The mid-write sizes never produced a read: one `cat`, at the settle.
+    assert idx["i"] == 4
+
+
+def test_permissions_scope_summary_writes_for_read_only_kinds():
+    """The path-scoped exception: plan/review keep the broad edit deny and
+    gain ONE allow — ``*.pab/*`` — AFTER it (OpenCode rules are last-match-
+    wins). The edit-allowing kinds need no rule (broad edit access)."""
+    from plan_approve_build.nodes.agents import permissions_for
+
+    allow = {"action": "edit", "resource": "*.pab/*", "effect": "allow"}
+    deny_edit = {"action": "edit", "resource": "*", "effect": "deny"}
+    for kind in ("plan", "review"):
+        rules = permissions_for(kind)
+        assert allow in rules, kind
+        assert deny_edit in rules, kind
+        # Last-match-wins: the allow must come AFTER the broad deny.
+        assert rules.index(allow) > rules.index(deny_edit), kind
+    for kind in ("test", "implement", "pr"):
+        assert allow not in (permissions_for(kind) or []), kind
+
+
+def test_persist_summaries_commits_and_pushes():
+    """Phase-1 bookkeeping: an uncommitted summary is committed on the
+    agent's behalf (the loud delta note) and pushed best-effort; an already
+    committed file draws no note (the push still publishes)."""
+    from plan_approve_build.nodes.agents import persist_summaries
+
+    services, mock, gh = mock_services()
+    state = {"repo": "demo", "branch": "issue/x"}
+    path = ".pab/t1/plan/output1.md"
+    abs_path = mock._abs("/repo/demo", path)
+    mock.files[abs_path] = "summary content"
+
+    delta = persist_summaries(
+        services, "dev", state, "/repo/demo", [path],
+        thread_id="t1", stage_id="plan", branch="issue/x",
+    )
+    assert delta.get("summary_commit") == "pipeline committed the agent's summary file"
+    assert abs_path in mock.committed_files
+    assert mock.commits == ["pab(t1): plan summary"]
+    # The best-effort push landed on origin.
+    assert "issue/x" in mock.remote_branches
+
+    # Second pass: the file is committed — no note (the push still runs).
+    delta2 = persist_summaries(
+        services, "dev", state, "/repo/demo", [path],
+        thread_id="t1", stage_id="plan", branch="issue/x",
+    )
+    assert "summary_commit" not in delta2
+
+
+def test_persist_summaries_push_failure_is_a_delta_note():
+    """The push is best-effort by contract: a failing push never fails the
+    node — the note rides the delta (the node's own push site, if any, is
+    the loud one)."""
+    from plan_approve_build.nodes.agents import persist_summaries
+
+    services, mock, gh = mock_services()
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git push"):
+            return (1, "remote: error: failed to push some refs (mock failure)")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    delta = persist_summaries(
+        services, "dev", {"repo": "demo", "branch": "issue/x"},
+        "/repo/demo", [".pab/t1/plan/output1.md"],
+        thread_id="t1", stage_id="plan", branch="issue/x",
+    )
+    assert "best-effort push failed" in delta.get("summary_push", "")

@@ -12,6 +12,16 @@ agent is needed. Script the behavior via the hooks:
   through the SAME handler and records the shell message in
   ``mock.shell_messages`` (shells also land in ``mock.shells``, tagged with
   their ``session``);
+- ``mock.files`` — the virtual filesystem for the summary-file contract:
+  normalized-absolute path -> content. Every prompt whose text carries the
+  summary contract (``Write your summary to `<path>``` ) gets the reply
+  WRITTEN to that path (session-directory-relative) — simulating a
+  contract-following agent — and the node's poll finds it. Set
+  ``mock.write_summaries = False`` to simulate agents that don't write
+  (the missing-file escalation tests);
+- ``mock.staged`` / ``mock.committed_files`` / ``mock.commits`` — commit
+  bookkeeping for ``persist_summaries`` (``git add`` / ``git commit`` /
+  ``git log -1 -- <path>`` simulation);
 - ``mock.fail_prompts_remaining`` — next N prompts raise (hard-failure tests);
 - ``mock.fail_worktree_removal`` — worktree removals fail (cleanup tests);
   ``mock.removed_worktrees`` records what the cleanup deleted;
@@ -65,6 +75,20 @@ class MockOpenCode:
         self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
         self.respond = None  # callable(prompt_text, session_id) -> str | None
         self.fail_prompts_remaining = 0
+        # -- the summary-file virtual FS (the agent output contract) ----------
+        # Normalized ABSOLUTE path (cwd + "/" + worktree-relative path) ->
+        # content. The prompt handler WRITES the reply to the contract's path
+        # (a contract-following agent); the shell handler answers the poll's
+        # probes (wc -c / cat) and the pre-delete (rm -f).
+        self.files: dict[str, str] = {}
+        # Set False: agents that DON'T write their summary file (the
+        # missing-file escalation tests).
+        self.write_summaries = True
+        # Commit bookkeeping for persist_summaries: staged (git add),
+        # committed (git commit / git log -1 -- <path>), and the messages.
+        self.staged: set[str] = set()
+        self.committed_files: set[str] = set()
+        self.commits: list[str] = []
         # Next N SHELL runs raise (the verify/deploy hard-failure tests): the
         # shell endpoints answer 500 like a dead OpenCode server mid-command.
         self.fail_shells_remaining = 0
@@ -77,6 +101,29 @@ class MockOpenCode:
         self.interrupts: list[str] = []
         self._sid = 0
         self._shid = 0
+
+    # -- virtual filesystem helpers -------------------------------------------
+
+    @staticmethod
+    def _abs(cwd: str | None, rel: str) -> str:
+        """Normalize (cwd, worktree-relative path) -> the virtual-FS key.
+
+        Separators normalize to slashes; a missing cwd keys the path alone
+        (the shell probes always carry the session's worktree as cwd)."""
+        base = (cwd or "").replace("\\", "/").rstrip("/")
+        rel = (rel or "").replace("\\", "/").lstrip("/")
+        return f"{base}/{rel}" if base else rel
+
+    def _simulate_agent_summary(self, text: str, session_id: str, response: str) -> None:
+        """A contract-following agent: the summary file named in the prompt's
+        contract appears, holding the reply. Prompts without the contract
+        (raw ``client.send_prompt`` in tests) write nothing."""
+        if not self.write_summaries:
+            return
+        match = re.search(r"Write your summary to `([^`]+)`", text or "")
+        directory = (self.sessions.get(session_id) or {}).get("directory")
+        if match and directory:
+            self.files[self._abs(directory, match.group(1))] = response
 
     # -- default scripted behavior ------------------------------------------
 
@@ -129,6 +176,39 @@ class MockOpenCode:
 
     def default_shell(self, command: str, cwd: str | None) -> tuple[int, str]:
         cmd = (command or "").strip()
+        # -- summary-file probes (the agent output contract) ------------------
+        # The poll's size probe / read-back and the pre-send delete. A missing
+        # file exits 1 (like the real `wc -c < missing` / `cat missing`).
+        m = re.fullmatch(r'wc -c < "([^"]+)"', cmd)
+        if m:
+            content = self.files.get(self._abs(cwd, m.group(1)))
+            return (0, str(len(content))) if content is not None else (1, "")
+        m = re.fullmatch(r'cat "([^"]+)"', cmd)
+        if m:
+            content = self.files.get(self._abs(cwd, m.group(1)))
+            return (0, content) if content is not None else (1, "")
+        m = re.fullmatch(r'rm -f "([^"]+)"', cmd)
+        if m:
+            self.files.pop(self._abs(cwd, m.group(1)), None)
+            return (0, "")
+        # -- commit bookkeeping (persist_summaries) ---------------------------
+        if cmd.startswith("git add -- "):
+            for path in re.findall(r'"([^"]+)"', cmd):
+                self.staged.add(self._abs(cwd, path))
+            return (0, "")
+        m = re.fullmatch(r'git commit -m "([^"]*)"', cmd)
+        if m:
+            self.committed_files |= self.staged
+            self.staged = set()
+            self.commits.append(m.group(1))
+            return (0, "")
+        m = re.fullmatch(r'git log -1 --format=%H -- "([^"]+)"', cmd)
+        if m:
+            # Committed -> the sha; uncommitted -> exit 0 with NO output (the
+            # real git shape persist_summaries checks).
+            if self._abs(cwd, m.group(1)) in self.committed_files:
+                return (0, "0" * 40)
+            return (0, "")
         if cmd.startswith("git show-ref"):
             ref = cmd.split("refs/")[-1].strip()
             if ref.startswith("heads/"):
@@ -335,6 +415,9 @@ class MockOpenCode:
             sess["prompts"].append(text)
             response = self.respond(text, sid) if self.respond else self.default_respond(text, sid)
             sess["responses"].append(response)
+            # The contract-following agent writes its summary file (the node's
+            # poll finds it); see the module docstring.
+            self._simulate_agent_summary(text, sid, response)
             message = {
                 "id": message_id,
                 "session": sid,

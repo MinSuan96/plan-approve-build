@@ -18,10 +18,14 @@ WHAT is reviewed is derived from the TOPOLOGY (the compiler passes
 
 Both kinds answer with the SAME verdict contract (``VERDICT: clean`` /
 ``VERDICT: findings`` + a ``# Feedback`` section — one shared template
-constant), so ``parse_review`` is kind-agnostic; unparseable answers count
-as findings (the safe side). Findings bounce back to the nearest preceding
-implement stage (else the previous stage — a plan review sits after plan, so
-its findings bounce to plan), then escalate. A clean review proceeds onward.
+constant) written into each reviewer's SUMMARY FILE (``.pab/<thread>/
+<stage>/output<n>-<i>.md`` — the node polls for them; reviewers do NOT commit
+(they share the worktree's git index), the pipeline commits every reviewer's
+file once all finish), so ``parse_review`` is kind-agnostic; unparseable
+answers count as findings (the safe side). Findings bounce back to the
+nearest preceding implement stage (else the previous stage — a plan review
+sits after plan, so its findings bounce to plan), then escalate. A clean
+review proceeds onward.
 """
 
 from __future__ import annotations
@@ -35,9 +39,11 @@ from plan_approve_build.nodes.agents import (
     ensure_worktree,
     parse_review,
     permissions_for,
+    persist_summaries,
     repo_dir,
     run_parallel,
     run_stage_agent,
+    summary_rel_path,
     sync_worktree,
     work_node,
 )
@@ -171,12 +177,21 @@ def make_review_node(
                 gate_feedback_section + f"\n<plan>\n{plan}\n</plan>\n",
             )
 
+        # The reviewers' summary files — attempt-numbered, sub-keyed per
+        # reviewer (parallel sessions share the stage's dir): the contract
+        # carries each one's exact path; the node polls for them.
+        attempt = (state.get("attempts") or {}).get(stage_id, 0) + 1
+        summary_paths = [
+            summary_rel_path(thread_id, stage_id, attempt, reviewer=i)
+            for i in range(work.reviewers or 1)
+        ]
         count = work.reviewers or 1
         tasks = []
         for i in range(count):
             session_key = f"{stage_id}:{i}"
+            summary_path = summary_paths[i]
 
-            def make_fn(key: str = session_key) -> object:
+            def make_fn(key: str = session_key, spath: str = summary_path) -> object:
                 def fn():
                     return run_stage_agent(
                         state,
@@ -192,6 +207,8 @@ def make_review_node(
                         timeout=work.timeout,
                         thread_id=thread_id,
                         run_id=run_id,
+                        summary_path=spath,
+                        summary_commit=prompts.SUMMARY_COMMIT_REVIEWERS,
                     )
 
                 return fn
@@ -203,10 +220,14 @@ def make_review_node(
         sessions = dict(state.get("sessions") or {})
         all_findings: list[str] = []
         all_summaries: list[str] = []
+        summary_infos: list[dict] = []
         for index, (_key, _fn), (text, _outcome, updates) in zip(
             range(count), tasks, results
         ):
             sessions.update(updates.get("sessions") or {})
+            summary_infos.append(
+                {"path": summary_paths[index], "chars": len(text or "")}
+            )
             verdict, findings, summary = parse_review(text)
             if verdict != "clean":
                 all_findings.extend(f"[reviewer {index + 1}] {f}" for f in findings)
@@ -216,6 +237,21 @@ def make_review_node(
                 all_summaries.append(
                     f"[reviewer {index + 1}]\n{summary}" if count > 1 else summary
                 )
+
+        # Phase-1 bookkeeping: reviewers do NOT commit (parallel sessions
+        # share the worktree's git index) — the pipeline commits every
+        # reviewer's file in one commit and pushes it (best-effort). The
+        # notes ride the node's OWN timeline event.
+        persist_delta = persist_summaries(
+            services,
+            "dev",
+            state,
+            worktree,
+            summary_paths,
+            thread_id=thread_id,
+            stage_id=stage_id,
+            branch=wt_updates.get("branch") or state.get("branch", ""),
+        )
 
         attempts = bump_attempts(state, stage_id)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
@@ -252,8 +288,10 @@ def make_review_node(
                         "reviewers": count,
                         "findings": len(all_findings),
                         "target": target,
+                        "summaries": summary_infos,
+                        **persist_delta,
                     },
-                )
+                ),
             ],
         }
         if capped:

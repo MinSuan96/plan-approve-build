@@ -155,6 +155,9 @@ class MockServerApp:
             },
             "interrupts": list(m.interrupts),
             "rules": self.rules,
+            "files": dict(m.files),
+            "committed_files": sorted(m.committed_files),
+            "commits": list(m.commits),
         }
 
     def _reset(self) -> None:
@@ -177,6 +180,11 @@ class MockServerApp:
         m.commit_count = 1
         m.respond = None
         m.shell_handler = None
+        m.files = {}
+        m.staged = set()
+        m.committed_files = set()
+        m.commits = []
+        m.write_summaries = True
         self.rules = []
 
     def _set_rules(self, rules: list[dict]) -> None:

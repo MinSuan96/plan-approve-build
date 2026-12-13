@@ -16,9 +16,9 @@ REAL ``time.sleep`` backoff — which is where the change could still bite:
 - the implement stage's push failure escalates with the ``resume`` payload
   on the interrupt the dashboard consumes; "continue" re-pushes WITHOUT
   re-prompting the agent (mock prompt counter), recovers the summary from
-  the session over HTTP (store-side tracking item -> ``get_final_text``),
-  consumes ``git_resume``, and the timeline records the pipeline-only
-  retry;
+  the agent's SUMMARY FILE over HTTP (store-side tracking pointers -> the
+  file on disk), consumes ``git_resume``, and the timeline records the
+  pipeline-only retry;
 - the marker is human-gated: a second failed re-push escalates AGAIN (no
   automatic continue);
 - the test stage's resume parses the verdict from the RECOVERED report;
@@ -240,12 +240,14 @@ def test_implement_push_failure_continue_retries_only_the_push(stack):
     # NO new prompt: the agent's completed work is kept, never re-prompted.
     sessions = stack.mock_state()["sessions"]
     assert len(sessions[implement_session]["prompts"]) == 1, "the agent was re-prompted"
-    # Three HEAD pushes: the (swallowed) branch cut, the scripted failure,
-    # and the resume push — which LANDED (exit 0, last).
+    # Four HEAD pushes: the (swallowed) branch cut, the (swallowed) plan
+    # summary push, the scripted failure, and the resume push — which
+    # LANDED (exit 0, last).
     pushes = _head_push_shells(stack)
-    assert len(pushes) == 3, f"expected 3 HEAD pushes: {[p['exit'] for p in pushes]}"
+    assert len(pushes) == 4, f"expected 4 HEAD pushes: {[p['exit'] for p in pushes]}"
     assert pushes[-1]["exit"] == 0, "the resume push must land"
-    # The summary is the RECOVERED final text (read back over HTTP).
+    # The summary is the RECOVERED summary file (read back over HTTP through
+    # the store-side tracking pointers).
     assert values["implement_summary"] == "Implemented the change and committed."
     assert values.get("git_resume") is None, "the marker is consumed on use"
     assert values.get("stage_error") is None
@@ -284,16 +286,18 @@ def test_resume_push_failing_again_escalates_again(stack):
     # The agent was never re-prompted across either attempt.
     implement_session = _session_with_first_prompt(stack, "IMPLEMENTATION stage")
     assert len(stack.mock_state()["sessions"][implement_session]["prompts"]) == 1
-    # Three HEAD pushes: branch cut, first failure, resume failure. No
-    # fourth — the second escalation happened BEFORE any re-run.
-    assert len(_head_push_shells(stack)) == 3
+    # Four HEAD pushes: branch cut, plan summary push, first failure, resume
+    # failure. No fifth — the second escalation happened BEFORE any re-run.
+    assert len(_head_push_shells(stack)) == 4
 
 
 def test_test_stage_push_resume_recovers_the_verdict(stack):
     """The testing server's resume site: the test agent's report is
     recovered from its session, ONLY the push re-runs, and the pass/fail
     routing parses the RECOVERED text (verdict unchanged)."""
-    stack.mock_shell_script([dict(PUSH_FAILURE, ordinal=3)])  # the TEST push fails
+    # The TEST push is the FOURTH HEAD push (branch cut, plan summary push,
+    # implement push, test push) — that one fails.
+    stack.mock_shell_script([dict(PUSH_FAILURE, ordinal=4)])
     config = stack.put_config(
         "it-resume-test", [PLAN_STAGE, GATE1, IMPLEMENT_STAGE, TEST_STAGE]
     )
@@ -322,7 +326,7 @@ def test_test_stage_push_resume_recovers_the_verdict(stack):
     sessions = stack.mock_state()["sessions"]
     assert len(sessions[test_session]["prompts"]) == 1, "the test agent was re-prompted"
     pushes = _head_push_shells(stack)
-    assert len(pushes) == 4, f"expected 4 HEAD pushes: {[p['exit'] for p in pushes]}"
+    assert len(pushes) == 5, f"expected 5 HEAD pushes: {[p['exit'] for p in pushes]}"
     assert pushes[-1]["exit"] == 0, "the resume push must land"
     assert values["test_status"] == "pass", values.get("test_status")
     assert "VERDICT: pass" in (values.get("test_output") or ""), "the RECOVERED report"

@@ -7,6 +7,13 @@ pipeline parses the result (review verdicts, test verdicts), or is free-form
 where a human reads the output (plan). A RETRY of a resumed session gets the
 short :data:`CONTINUE` prompt instead — only what is new — not a re-brief.
 
+EVERY agent prompt additionally carries the summary-file contract
+(:func:`summary_contract`, appended by ``run_stage_agent`` — an override can't
+drop it): the agent's OUTPUT is a markdown file it writes
+(``.pab/<thread>/<stage>/output<n>.md``), which the pipeline POLLS for as its
+completion signal and reads verbatim — the chat message is not consumed. The
+verdict contracts below therefore describe the FILE's content.
+
 Injected content (issue, plan, feedback, evidence, commands) is wrapped in
 XML tags (``<issue>``, ``<plan>``, ``<feedback>``, ``<evidence>``, …) so
 markdown headings inside the content can't be confused with the prompt's own
@@ -35,7 +42,8 @@ PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 Read the repository and produce a concrete implementation plan for this issue.
 
 Rules:
-Output ONLY the plan — a human approver sees it verbatim."""
+The plan is delivered through the summary file (contract below) — write it
+there, self-contained; a human approver reads it verbatim."""
 
 IMPLEMENT = """You are the IMPLEMENTATION stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
@@ -57,7 +65,7 @@ Rules:
 - Commit your work with a descriptive message. Do NOT push — the pipeline
   pushes your commits.
 - Do NOT create a pull request.
-- End with a short summary of what you changed."""
+- Write your summary of what changed into the summary file (contract below)."""
 
 # The review output contract — ONE constant, composed into BOTH review
 # templates (:data:`REVIEW` and :data:`PLAN_REVIEW`): the verdict contract
@@ -65,7 +73,7 @@ Rules:
 # constant is what keeps it that way (the two templates used to duplicate it
 # and police the duplication with a comment).
 _REVIEW_CONTRACT = """## Output contract
-Your FINAL message starts with exactly one verdict line:
+Your summary file starts with exactly one verdict line:
 
 VERDICT: clean
 
@@ -97,7 +105,8 @@ the section.
 # base flow: implement -> verify -> test -> review) — evidence about the
 # change, not the subject; empty when there is none.
 REVIEW = """You are a READ-ONLY code reviewer in an autonomous coding pipeline.
-Your session is denied file edits — you review, you never change code.
+Your session is denied file edits — you review, you never change code (the
+summary file in the contract below is the only writable path).
 
 <issue>
 {issue}
@@ -147,7 +156,7 @@ fine, output VERDICT: clean.
 # reviewer must report).
 PLAN_REVIEW = """You are a READ-ONLY plan reviewer in an autonomous coding
 pipeline. Your session is denied file edits — you review, you never change
-code.
+code (the summary file in the contract below is the only writable path).
 
 <issue>
 {issue}
@@ -233,7 +242,7 @@ Report every check with its evidence; a check you could not run is a
 FAILURE, never a silent pass.
 
 ## Output contract
-Your FINAL message starts with exactly one verdict line:
+Your summary file starts with exactly one verdict line:
 
 VERDICT: pass
 
@@ -259,7 +268,8 @@ stray bullets in it are ignored. If the verdict is pass, omit the section.
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
 Draft the pull request body — the pipeline creates the PR itself. You never
-call the GitHub API, never push, and never modify files.
+call the GitHub API and never push; your only file writes are the summary
+file named in the contract below.
 
 <issue>
 {issue}
@@ -284,8 +294,8 @@ Testing: {test_summary}
 </evidence>
 
 ## Your task
-Output ONLY the pull request body as markdown — the pipeline posts it
-verbatim. It must contain:
+Write the pull request body as markdown into the summary file (contract
+below) — the pipeline posts it verbatim. It must contain:
 1. a summary of the plan,
 2. a summary of the diff
 3. the evidence above"""
@@ -303,7 +313,8 @@ already been fetched into this worktree.
 2. Resolve EVERY conflict — keep the intent of both sides, then re-run the
    test suite (make test) and fix anything it catches.
 3. Commit the merge resolution. Do NOT push — the pipeline pushes.
-4. End with a short summary of what you resolved."""
+4. Write a short summary of what you resolved into the summary file
+   (contract below)."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
 
@@ -317,7 +328,59 @@ CONTINUE = """You are being re-run: {reason}.
 
 {injected_section}
 Continue the task exactly as briefed in your session history — same rules,
-same output contract (your FINAL message is what the pipeline consumes)."""
+same output contract (your summary FILE is what the pipeline consumes)."""
+
+
+# -- the summary-file contract ---------------------------------------------------
+#
+# Every agent stage's OUTPUT is a markdown file the pipeline polls for (the
+# completion signal — see nodes/agents.py), not the agent's chat message.
+# run_stage_agent APPENDS this contract to every prompt it sends (template,
+# work.prompt override, or CONTINUE), so an override can't drop it — and the
+# attempt-numbered path is always the CURRENT one (a retry re-sends it with
+# the new attempt's path).
+#
+# The commit instruction varies by stage (Phase 1, pre-proxy ownership):
+# agents with shell commit their own file; the shell-less plan stage has the
+# pipeline commit for it; the parallel reviewers must NOT commit (they share
+# one worktree's git index — the pipeline commits every reviewer's file once
+# all reviewers finish).
+SUMMARY_COMMIT_OWN = (
+    "Commit the file with your work (`git add` + `git commit`; the pipeline "
+    "pushes — you do NOT push)."
+)
+SUMMARY_COMMIT_PIPELINE = (
+    "The pipeline commits this file for you — just write it (your session "
+    "has no shell)."
+)
+SUMMARY_COMMIT_REVIEWERS = (
+    "Do NOT commit it — parallel reviewers share the worktree's git index; "
+    "the pipeline commits every reviewer's file once all reviewers finish."
+)
+
+
+def summary_contract(path: str, commit: str) -> str:
+    """The summary-file contract appended to EVERY agent prompt.
+
+    ``path`` is worktree-relative (``.pab/<thread>/<stage>/output<n>.md``);
+    ``commit`` is one of the ``SUMMARY_COMMIT_*`` instructions. The mock test
+    server extracts the path from the backticks — keep that shape stable."""
+    return (
+        "\n\n## Summary file — your official output\n"
+        "\n"
+        "The pipeline consumes a markdown FILE, not your chat message. "
+        "When (and only when) your work is complete:\n"
+        "\n"
+        f"1. Write your summary to `{path}` (relative to this worktree).\n"
+        f"2. {commit}\n"
+        "3. End your turn. Do NOT delegate writing this file to a "
+        "background task — the pipeline polls for the file, and the node "
+        "completes when it appears.\n"
+        "\n"
+        "Everything the approver and the next stages need from you goes in "
+        "this file — it is read verbatim as your output. Your final chat "
+        "message is NOT consumed."
+    )
 
 
 def render(override: str | None, default: str, **variables: str) -> str:

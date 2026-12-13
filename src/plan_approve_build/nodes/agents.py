@@ -9,6 +9,18 @@ tracking (``pipeline/sessions/<thread_id>``, written before the wait) is what
 the retry adopts it from. Session ids live in ``state.sessions`` keyed by
 stage id (review uses ``<stage>:<reviewer>`` keys for its parallel sessions).
 
+THE SUMMARY FILE IS THE OUTPUT (and the completion signal): every agent
+prompt carries the summary contract (:func:`plan_approve_build.nodes.prompts.
+summary_contract`, appended by :func:`run_stage_agent`); the agent writes its
+summary to ``.pab/<thread>/<stage>/output<n>.md`` and the node POLLS for that
+file — the session going idle is NOT the signal (an agent that delegates to a
+background agent leaves the session idle while the work runs, which used to
+complete nodes wrongly). Missing file at the deadline is a loud escalation,
+never a silent fallback to the final message. :func:`persist_summaries` keeps
+the committed file committed (Phase-1 ownership: agents with shell commit
+their own; the pipeline commits for the shell-less plan stage and the parallel
+reviewers) and best-effort pushes.
+
 Worktrees: every dev-server stage runs in the issue's own worktree on branch
 ``issue/<slug>``, created once (by the first dev stage to run) and reused.
 
@@ -32,11 +44,45 @@ from uuid import uuid4
 
 from langchain_core.runnables import RunnableLambda
 
+from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.client import OpenCodeError, parse_model_ref
 from plan_approve_build.state import PipelineState
 
 FEEDBACK_TRUNCATE_CHARS = 2_000
+
+# -- the summary-file contract (the agent output channel) -------------------------
+#
+# Every agent stage's output is a markdown file the agent writes and the node
+# POLLS for — the completion signal (see the module docstring). The path is
+# attempt-numbered so a rerun never collides with a previous attempt's file;
+# the pre-send delete (run_stage_agent) keeps the CURRENT attempt's path free
+# of stale content (an escalation `continue` resets the attempt count, so `n`
+# can repeat).
+
+SUMMARY_POLL_INTERVAL = 3.0  # seconds between polls (tests patch this)
+# Content cap on the read-back — matches the store's side-item cap, so a
+# pathological summary can't bloat the checkpoint beyond what the store holds.
+SUMMARY_READ_CAP = 2_000_000
+# Consecutive probe errors before a loud failure: a transient blip must not
+# escalate a node whose agent finished, but a dead server must not poll
+# forever either (20 ticks ≈ 60s at the default interval).
+_SUMMARY_PROBE_FAILURE_CAP = 20
+# Idle outcomes that mean the agent run DIED — the file will not come, so the
+# poll fails fast instead of burning the deadline. Deliberately CONSERVATIVE:
+# anything not listed (including unknown future outcomes) keeps polling.
+_SUMMARY_ERROR_OUTCOMES = frozenset({"error", "failed", "aborted"})
+
+
+def summary_rel_path(
+    thread_id: str, stage_id: str, attempt: int, *, reviewer: int | None = None
+) -> str:
+    """The stage's summary-file path (worktree-relative):
+    ``.pab/<thread_id>/<stage_id>/output<n>.md`` — ``n`` is the ATTEMPT number
+    (computed BEFORE the prompt: ``attempts.get(stage, 0) + 1``). Parallel
+    reviewers sub-key (``reviewer=i``): ``output<n>-<i>.md``."""
+    suffix = f"-{reviewer}" if reviewer is not None else ""
+    return f".pab/{thread_id}/{stage_id}/output{attempt}{suffix}.md"
 
 
 # -- small utilities ----------------------------------------------------------
@@ -394,6 +440,16 @@ def permissions_for(kind: str) -> list[dict] | None:
     in the sandbox worktree) and denied for the others (plan/review are pure
     reading; the test stage's committed tests must never embed secrets).
 
+    THE SUMMARY FILE: every session writes its output to
+    ``.pab/<thread>/<stage>/output<n>.md`` (the contract appended to its
+    prompt). The edit-allowing kinds need no rule for it; the read-only kinds
+    (plan, review) get ONE path-scoped exception — ``edit *.pab/* allow``
+    AFTER the broad deny (OpenCode rules are last-match-wins, and ``*``
+    crosses ``/``, so the pattern matches both the worktree-relative and the
+    canonical-absolute form). Everything outside ``.pab/`` stays denied:
+    reviewers review, planners plan — the summary file is the only writable
+    path.
+
     The pr session's shell/edit access serves the merge-conflict resolution
     path (round 2+: local merge, ``make test``, commit); its drafting round
     uses neither. No session EVER receives the GitHub token — PAB owns all
@@ -410,12 +466,15 @@ def permissions_for(kind: str) -> list[dict] | None:
     no_questions = [{"action": "question", "resource": "*", "effect": "deny"}]
     deny_edit = {"action": "edit", "resource": "*", "effect": "deny"}
     deny_shell = {"action": "shell", "resource": "*", "effect": "deny"}
+    # The summary-file exception (last-match-wins: it must come AFTER deny).
+    allow_summary = {"action": "edit", "resource": "*.pab/*", "effect": "allow"}
 
     if kind == "plan":
-        return [deny_edit, deny_shell, *deny_env, *no_questions]
+        return [deny_edit, deny_shell, *deny_env, *no_questions, allow_summary]
     if kind == "review":
-        # Shell allowed (the reviewer runs git diff itself); edits denied.
-        return [deny_edit, *deny_env, *no_questions]
+        # Shell allowed (the reviewer runs git diff itself); edits denied
+        # except the summary file.
+        return [deny_edit, *deny_env, *no_questions, allow_summary]
     if kind == "test":
         # Edits ALLOWED — the test stage authors live tests and commits them
         # (PAB pushes); the "test files only, never product code" scope is
@@ -1406,6 +1465,213 @@ def cleanup_branches(
 # -- agent runs ---------------------------------------------------------------------
 
 
+def _snapshot_message_ids(client: Any, session_id: str) -> set[str]:
+    """The session's message ids BEFORE the send — the poll's fail-fast check
+    reads only NEW idle messages (a resumed session carries previous runs'
+    idles; those must not fail this run out). Best-effort: an unreadable
+    history degrades to deadline-only waiting."""
+    try:
+        return {
+            str(m.get("id"))
+            for m in client.get_messages(session_id)
+            if m.get("id")
+        }
+    except Exception:  # noqa: BLE001 — best effort
+        return set()
+
+
+def _summary_diagnostics(client: Any, session_id: str) -> str:
+    """Best-effort context for the missing-summary escalation: the latest idle
+    outcome + the last assistant message's tail. The final text may be EMPTY
+    (the agent can end on a tool call) — ``get_final_text`` raises then, and
+    the diagnostics degrade to the outcome alone. Never raises."""
+    try:
+        text, outcome = client.get_final_text(session_id)
+    except Exception:  # noqa: BLE001
+        text, outcome = "", None
+    return (
+        f"last idle outcome: {outcome or 'unknown'}; "
+        f"last assistant message: {tail(text or '', 300)!r}"
+    )
+
+
+def _wait_for_summary(
+    client: Any,
+    services: Any,
+    session_id: str,
+    directory: str,
+    path: str,
+    *,
+    deadline: float,
+    seen_message_ids: set[str],
+) -> str:
+    """Poll for the agent's summary file; return its (token-scrubbed) content.
+
+    THE COMPLETION SIGNAL: the file exists, is non-empty, and its size is
+    STABLE across two consecutive probes (the agent's write has settled) —
+    the session going idle is deliberately NOT the signal (a delegated
+    background agent leaves the session idle while the work runs). A NEW idle
+    message with an error outcome fails fast (the run died; the file will not
+    come); a new idle with any other outcome keeps the poll going (the run
+    finished — delegated work may still write the file). Probe errors are
+    tolerated as "not yet" up to ``_SUMMARY_PROBE_FAILURE_CAP`` consecutive
+    failures (a transient blip must not escalate a finished agent; a dead
+    server must not poll forever).
+
+    The deadline passing raises a RuntimeError carrying diagnostics —
+    :func:`work_node` turns it into the ``stage_error`` escalation. There is
+    NO fallback to the final message: an unprovable completion never ships.
+    """
+    last_size = -1
+    probe_failures = 0
+    while True:
+        # Fail fast on a NEW idle message with an error outcome (newest-first:
+        # the first idle not in the pre-send snapshot is this run's).
+        try:
+            messages = client.get_messages(session_id)
+        except Exception:  # noqa: BLE001 — diagnostics are best-effort
+            messages = []
+        for message in messages:
+            if message.get("type") != "idle":
+                continue
+            if str(message.get("id")) in seen_message_ids:
+                break  # older history — nothing new to react to
+            outcome = str(message.get("outcome") or "").lower()
+            if outcome in _SUMMARY_ERROR_OUTCOMES:
+                raise RuntimeError(
+                    f"agent run failed (idle outcome '{outcome}') before "
+                    f"writing the summary file {path} — "
+                    f"{_summary_diagnostics(client, session_id)}"
+                )
+            break  # a new non-error idle: the run finished; keep polling for
+            # the file (delegated work may still write it) until the deadline
+        # Probe the file's size (one shell per tick; POSIX-safe).
+        try:
+            code, out = client.run_shell_command(
+                f'wc -c < "{path}"', cwd=directory, timeout=60
+            )
+            stripped = (out or "").strip()
+            size = int(stripped.split()[-1]) if code == 0 and stripped else 0
+            probe_failures = 0
+        except Exception:  # noqa: BLE001 — transient: retry until the cap
+            probe_failures += 1
+            if probe_failures >= _SUMMARY_PROBE_FAILURE_CAP:
+                raise RuntimeError(
+                    f"summary file probe failed {_SUMMARY_PROBE_FAILURE_CAP} "
+                    f"time(s) in a row ({path}) — the OpenCode server may be "
+                    f"unreachable"
+                )
+            size = 0
+        if size > 0 and size == last_size:
+            # Stable and non-empty: read the content back (bounded by the
+            # client's shell-output collection cap; sliced to the store's).
+            # Whitespace-only content IS accepted — a settled file is the
+            # agent's output, even a degenerate one (the verdict parsers'
+            # safe sides handle it: a missing verdict bounces, never ships).
+            # Only a MISSING/EMPTY file keeps the poll going.
+            try:
+                code, content = client.run_shell_command(
+                    f'cat "{path}"', cwd=directory, timeout=120
+                )
+                if code == 0:
+                    return _scrub(content[:SUMMARY_READ_CAP], services)
+            except Exception:  # noqa: BLE001 — fall through to the next tick
+                pass
+        last_size = size
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                f"summary file {path} did not appear within the stage timeout "
+                f"— the agent finished (or stalled) without writing it. "
+                f"{_summary_diagnostics(client, session_id)}"
+            )
+        time.sleep(SUMMARY_POLL_INTERVAL)
+
+
+def _persist_summaries_shell(
+    client: Any,
+    directory: str,
+    paths: list[str],
+    *,
+    thread_id: str,
+    stage_id: str,
+) -> str | None:
+    """Commit summary files that are NOT committed yet (Phase-1 ownership:
+    the pipeline commits for the shell-less plan stage and the parallel
+    reviewers). Returns a timeline-note string, or None when nothing was
+    committed / the check could not run."""
+    uncommitted: list[str] = []
+    for path in paths:
+        try:
+            code, out = client.run_shell_command(
+                f'git log -1 --format=%H -- "{path}"', cwd=directory, timeout=60
+            )
+        except Exception:  # noqa: BLE001 — best effort: the note says so
+            return "summary-commit check failed (server unreachable)"
+        if code != 0 or not (out or "").strip():
+            uncommitted.append(path)
+    if not uncommitted:
+        return None
+    try:
+        added = " ".join(f'"{p}"' for p in uncommitted)
+        client.run_shell_command(f"git add -- {added}", cwd=directory, timeout=120)
+        code, out = client.run_shell_command(
+            f'git commit -m "pab({thread_id}): {stage_id} summary"',
+            cwd=directory,
+            timeout=120,
+        )
+        if code == 0:
+            return "pipeline committed the agent's summary file"
+        return f"could not commit the summary file (exit {code}): {tail(out, 200)}"
+    except Exception as exc:  # noqa: BLE001
+        return f"could not commit the summary file: {tail(str(exc), 200)}"
+
+
+def persist_summaries(
+    services: Any,
+    role: str,
+    state: PipelineState,
+    directory: str | None,
+    paths: list[str],
+    *,
+    thread_id: str,
+    stage_id: str,
+    branch: str = "",
+    push: bool = True,
+) -> dict:
+    """Phase-1 summary-file bookkeeping (pre-proxy): keep the committed file
+    committed, and publish it.
+
+    - verify each summary file is COMMITTED; the uncommitted ones are committed
+      on the agent's behalf (loud via the returned delta — a contract violation,
+      not fatal: the output text is already in hand);
+    - ``push`` (default): best-effort push so the commit reaches origin even
+      when the stage has no push site of its own (plan, review, pr-draft).
+      ``push=False`` leaves the push to the node's own site (implement/test/
+      pr-conflict carry resume markers right after).
+
+    Best-effort throughout — a bookkeeping failure never fails the node.
+    Returns a DELTA FRAGMENT to merge into the node's OWN timeline event
+    (keys ``summary_commit`` / ``summary_push``, present only when there is
+    something to report) — the timeline stays curated: one event per node
+    run, no bookkeeping events of its own.
+    """
+    delta: dict = {}
+    if not paths or not directory or services is None:
+        return delta
+    client = services.client_for(role)
+    note = _persist_summaries_shell(
+        client, directory, paths, thread_id=thread_id, stage_id=stage_id
+    )
+    if note:
+        delta["summary_commit"] = note
+    if push and branch:
+        try:
+            push_branch(services, role, state, branch, directory)
+        except Exception as exc:  # noqa: BLE001 — best effort by contract
+            delta["summary_push"] = f"best-effort push failed: {tail(str(exc), 200)}"
+    return delta
+
+
 def _track_session(
     services: Any,
     thread_id: str | None,
@@ -1414,6 +1680,8 @@ def _track_session(
     role: str,
     run_id: str | None = None,
     message_id: str | None = None,
+    summary_path: str | None = None,
+    summary_directory: str | None = None,
 ) -> None:
     """Record a stage's session id in the store the moment it exists.
 
@@ -1432,6 +1700,11 @@ def _track_session(
     :func:`run_stage_agent` / :func:`run_stage_shell`. Omitting ``run_id``
     (re)writes the item WITHOUT the intent fields — that is also how a run
     consumes its marker once the work is in hand.
+
+    ``summary_path``/``summary_directory`` ride alongside (NOT intent fields —
+    they survive the consume rewrite): the ``git_resume`` recovery reads the
+    agent's summary file back through them when a pipeline push failed AFTER
+    the agent's work was done.
     Best-effort: a store failure never breaks the agent run.
     """
     store = getattr(services, "store", None)
@@ -1442,6 +1715,9 @@ def _track_session(
     if run_id:
         value["run_id"] = run_id
         value["message_id"] = message_id
+    if summary_path:
+        value["summary_path"] = summary_path
+        value["summary_directory"] = summary_directory
     try:
         store.put(tuple(ns) + (str(thread_id),), stage_key, value)
     except Exception:  # noqa: BLE001 — best effort
@@ -1531,25 +1807,45 @@ def _recover_agent_text(
     role: str = "dev",
     state: PipelineState | None = None,
 ) -> str | None:
-    """Read back a stage agent's FINAL TEXT after the node died on a pipeline
+    """Read back a stage agent's output after the node died on a pipeline
     git op (the ``state.git_resume`` path's only input).
 
     The failed run's updates never committed to the graph state — but
-    :func:`_track_session` wrote the session id to the store
-    (``pipeline/sessions/<thread>/<stage>``) BEFORE the wait, so the session
-    is findable there (``state.sessions`` is the fallback for threads whose
-    tracking predates that). Returns ``None`` when the session is gone
-    (deleted server-side) or unreadable — the caller then falls back to a
-    full node run, never crashes."""
+    :func:`_track_session` wrote the session id AND the summary-file pointers
+    to the store (``pipeline/sessions/<thread>/<stage>``) BEFORE the wait, so
+    both are findable there (``state.sessions`` is the fallback for threads
+    whose tracking predates that).
+
+    PREFERENCE: the SUMMARY FILE on disk (the agent's official output — the
+    git_resume path runs after a failed push, so the agent's work is done and
+    its file is the authoritative text), then the session's final message
+    (legacy fallback — sessions whose tracking predates the summary pointers,
+    or a file that went missing). Returns ``None`` when neither is readable —
+    the caller then falls back to a full node run, never crashes."""
     if services is None:
         return None
     session_id: str | None = None
-    tracked = _tracked_session(services, thread_id, stage_id)
-    if tracked and tracked.get("session"):
+    tracked = _tracked_session(services, thread_id, stage_id) or {}
+    if tracked.get("session"):
         session_id = str(tracked["session"])
         role = str(tracked.get("role") or role)
     elif state is not None:
         session_id = (state.get("sessions") or {}).get(stage_id)
+
+    # The summary file first (the tracking item carries its pointers — they
+    # survive the consume rewrite precisely for this path).
+    summary_path = tracked.get("summary_path")
+    summary_dir = tracked.get("summary_directory")
+    if summary_path and summary_dir:
+        try:
+            code, content = services.client_for(role).run_shell_command(
+                f'cat "{summary_path}"', cwd=summary_dir, timeout=60
+            )
+            if code == 0 and (content or "").strip():
+                return _scrub(content[:SUMMARY_READ_CAP], services)
+        except Exception:  # noqa: BLE001 — file gone/unreadable: fall through
+            pass
+
     if not session_id:
         return None
     try:
@@ -1566,6 +1862,8 @@ def run_stage_agent(
     role: str,
     stage_id: str,
     prompt: str,
+    summary_path: str,
+    summary_commit: str = "",
     model: str | dict | None = None,
     directory: str | None = None,
     permissions: list[dict] | None = None,
@@ -1577,6 +1875,26 @@ def run_stage_agent(
     run_id: str | None = None,
 ) -> tuple[str, str | None, dict]:
     """Run (or resume) the stage's agent session; returns (text, outcome, updates).
+
+    THE RETURNED ``text`` IS THE SUMMARY FILE'S CONTENT — the agent's official
+    output (module docstring). ``summary_path`` (worktree-relative,
+    ``.pab/<thread>/<stage>/output<n>.md``) is the COMPLETION SIGNAL: this
+    function appends the summary contract
+    (:func:`plan_approve_build.nodes.prompts.summary_contract`) to the prompt
+    it sends and POLLS for the file instead of waiting for the session to go
+    idle — idle is not a trustworthy signal (an agent that delegates to a
+    background agent leaves the session idle while the work runs). Missing
+    file at the deadline → a loud escalation (via :func:`work_node`), NEVER a
+    fallback to the final message. ``summary_commit`` is the contract's
+    commit instruction (a ``prompts.SUMMARY_COMMIT_*`` constant — the nodes
+    pass the one their stage's ownership calls for).
+
+    The contract is appended to EVERY sent prompt — CONTINUE continuations
+    included: the attempt number is IN the path, so a retry always points at
+    the CURRENT attempt's file. The current attempt's path is cleared
+    (``rm -f``) before the send, so a stale file there (an escalation
+    ``continue`` resets the attempt count — ``n`` can repeat) is never read
+    as fresh output.
 
     Round 1 creates the session (with model/permissions/env); retries resume
     the SAME session — README: "retries resume the old session" — UNLESS the
@@ -1613,14 +1931,27 @@ def run_stage_agent(
     original prompt may still be generating (or have finished during the
     outage). The store tracking doubles as the in-flight intent marker: when
     it carries the CURRENT ``run_id`` (stable across the re-queue, new for a
-    new run) and the recorded prompt message exists, the run waits for the
-    in-flight agent and picks up its final text instead of sending anything.
-    A prompt that never landed (message 404) or an intent from ANOTHER run
-    falls through to the normal send. Recovery takes precedence over the
-    adoption above; without a ``run_id`` the adoption applies unchanged.
+    new run) and the recorded prompt message exists, the run POLLS THE SUMMARY
+    FILE instead of sending anything — no pre-delete, no re-send: a file
+    already on disk is THIS attempt's work (it may even have been written
+    during the outage). A prompt that never landed (message 404) or an intent
+    from ANOTHER run falls through to the normal send. Recovery takes
+    precedence over the adoption above; without a ``run_id`` the adoption
+    applies unchanged.
     """
     if services is None:
         raise RuntimeError("OpenCode services not configured")
+    if not directory:
+        raise RuntimeError(
+            "run_stage_agent needs the worktree directory — the summary-file "
+            "poll reads and pre-deletes through it"
+        )
+    if not summary_path:
+        raise RuntimeError(
+            "run_stage_agent needs a summary_path — the polled output file "
+            "(nodes/agents.summary_rel_path)"
+        )
+    contract = prompts.summary_contract(summary_path, summary_commit)
     key = session_key or stage_id
     client = services.client_for(role)
     if model is None:
@@ -1704,27 +2035,53 @@ def run_stage_agent(
             client.interrupt_session(session_id)
         except Exception:  # noqa: BLE001 — best effort; the send below decides
             pass
+    # Timeout resolution: work.timeout -> services.default_timeout -> the
+    # client's own cap. The deadline bounds the SUMMARY poll (the completion
+    # signal) — idle is diagnostic only.
     wait_timeout = effective_timeout(timeout, services)
+    wait_cap = wait_timeout if wait_timeout is not None else client.wait_timeout
     if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
         # This run already sent its prompt (the intent marker carries the
         # current run_id — the session may be the state's own (a later
         # round) or the one just recovered): the agent run is in flight — or
-        # finished during the outage. Wait it out and pick the result up;
-        # never send twice.
+        # finished during the outage. Poll the summary file out; never send
+        # twice, never pre-delete (a file on disk is THIS attempt's work).
         message_id = str(tracked["message_id"])
         try:
             landed = client.get_message(session_id, message_id) is not None
         except Exception:  # noqa: BLE001 — conservative: assume landed; never double-send
             landed = True
         if landed:
-            client.wait_until_idle(session_id, timeout=wait_timeout)
-            text, outcome = client.get_final_text(session_id)
+            text = _wait_for_summary(
+                client,
+                services,
+                session_id,
+                directory,
+                summary_path,
+                deadline=time.monotonic() + wait_cap,
+                seen_message_ids=_snapshot_message_ids(client, session_id),
+            )
             # The marker is consumed: a later round of the SAME run must send
-            # its own prompt, not recover this one.
-            _track_session(services, thread_id, key, session_id, role)
-            return text, outcome, {"sessions": sessions}
+            # its own prompt, not recover this one. The summary pointers ride
+            # on (a later git_resume recovery reads them back).
+            _track_session(
+                services,
+                thread_id,
+                key,
+                session_id,
+                role,
+                summary_path=summary_path,
+                summary_directory=directory,
+            )
+            return text, "succeeded", {"sessions": sessions}
         # 404: the intent was written but the prompt never landed — fall
         # through and send it fresh (the marker is rewritten below).
+    # Freshness: clear the CURRENT attempt's path before the send — a stale
+    # file there (an escalation `continue` reset the attempt count, so `n`
+    # can repeat) must never be read as fresh output. ``rm -f`` semantics: a
+    # missing file is fine; an unreachable server raises loudly (the send
+    # below would fail the same way).
+    client.run_shell_command(f'rm -f "{summary_path}"', cwd=directory, timeout=60)
     # Track the session BEFORE the wait: a cancel during the wait would
     # otherwise leave it untracked and unstoppable. With ``run_id`` the
     # intent marker (this run + the prompt's message id) rides the same item
@@ -1740,20 +2097,40 @@ def run_stage_agent(
         role,
         run_id=run_id,
         message_id=prompt_message_id,
+        summary_path=summary_path,
+        summary_directory=directory,
     )
     client.send_prompt(
         session_id,
-        (retry_prompt or prompt) if resumed else prompt,
+        ((retry_prompt or prompt) if resumed else prompt) + contract,
         message_id=prompt_message_id,
     )
-    # Timeout resolution: work.timeout -> services.default_timeout -> the
-    # client's own cap (None).
-    client.wait_until_idle(session_id, timeout=wait_timeout)
-    text, outcome = client.get_final_text(session_id)
+    # THE COMPLETION SIGNAL: the summary file — not the session going idle
+    # (a delegated background agent leaves the session idle while the work
+    # runs; the poll is what makes completion trustworthy). Missing at the
+    # deadline → RuntimeError with diagnostics → work_node's escalation.
+    text = _wait_for_summary(
+        client,
+        services,
+        session_id,
+        directory,
+        summary_path,
+        deadline=time.monotonic() + wait_cap,
+        seen_message_ids=_snapshot_message_ids(client, session_id),
+    )
     if run_id:
-        # The work is in hand: clear the intent marker (see above).
-        _track_session(services, thread_id, key, session_id, role)
-    return text, outcome, {"sessions": sessions}
+        # The work is in hand: clear the intent marker (the summary pointers
+        # ride on — the git_resume recovery reads them back).
+        _track_session(
+            services,
+            thread_id,
+            key,
+            session_id,
+            role,
+            summary_path=summary_path,
+            summary_directory=directory,
+        )
+    return text, "succeeded", {"sessions": sessions}
 
 
 def run_stage_shell(

@@ -1,13 +1,16 @@
 """PR stage — the agent drafts the PR body; the pipeline opens the PR.
 
 Round 1: the agent (draft-only — no GitHub API, no push, no token) writes the
-PR body from the issue/plan/implement summary/diffstat/evidence in its prompt;
-the NODE creates the PR via the GitHub API (deterministic, auditable — the PR
-number/url come straight from the response). Round 2+ (merge conflicts — the
-merge node after the pr gate found the PR dirty): the SAME session is resumed
-to resolve them — PAB has fetched, the agent merges and resolves LOCALLY
-(tests included), and the node pushes. A resolved conflict is NOT auto-merged:
-the gate re-approves it and the merge retries.
+PR body into its SUMMARY FILE (``.pab/<thread>/pr/output<n>.md`` — the node
+polls for it as the completion signal and reads it back) from the
+issue/plan/implement summary/diffstat/evidence in its prompt; the NODE creates
+the PR via the GitHub API (deterministic, auditable — the PR number/url come
+straight from the response). Round 2+ (merge conflicts — the merge node after
+the pr gate found the PR dirty): the SAME session is resumed to resolve them
+(the resolution notes go to the next attempt-numbered summary file) — PAB has
+fetched, the agent merges and resolves LOCALLY (tests included), and the node
+pushes. A resolved conflict is NOT auto-merged: the gate re-approves it and
+the merge retries.
 
 Retry contract: a retry of the DRAFTING round resumes the session with the
 short CONTINUE continuation carrying the feedback — the full PR template is
@@ -39,10 +42,12 @@ from plan_approve_build.nodes.agents import (
     detect_base_branch,
     ensure_worktree,
     permissions_for,
+    persist_summaries,
     push_branch,
     repo_dir,
     repo_name,
     run_stage_agent,
+    summary_rel_path,
     sync_worktree,
     work_node,
 )
@@ -74,6 +79,13 @@ def make_pr_node(
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
         branch = wt_updates.get("branch") or state.get("branch", "")
+
+        # The summary file's path (attempt-numbered): the DRAFTING round's PR
+        # body AND the conflict round's resolution notes are written there (the
+        # contract carries the path; the node polls for it as the completion
+        # signal). Round 1 -> output1.md; a conflict rerun -> output2.md ...
+        attempt = (state.get("attempts") or {}).get(stage_id, 0) + 1
+        summary_path = summary_rel_path(thread_id, stage_id, attempt)
 
         dev_client = services.client_for("dev")
         # Target resolution: the issue's explicit selection wins, then the
@@ -139,6 +151,10 @@ def make_pr_node(
                 branch=branch,
                 base=base,
             )
+            # The resolution notes land in the summary file (informational —
+            # the node's outcome is the resolved marker); the agent commits
+            # it with the resolution, an uncommitted one is committed here
+            # (the note rides the node's own timeline event).
             _text, _outcome, sess = run_stage_agent(
                 state,
                 services,
@@ -151,6 +167,19 @@ def make_pr_node(
                 timeout=work.timeout,
                 thread_id=thread_id,
                 run_id=run_id,
+                summary_path=summary_path,
+                summary_commit=prompts.SUMMARY_COMMIT_OWN,
+            )
+            persist_delta = persist_summaries(
+                services,
+                "dev",
+                state,
+                worktree,
+                [summary_path],
+                thread_id=thread_id,
+                stage_id=stage_id,
+                branch=branch,
+                push=False,  # the resume-marked push below publishes everything
             )
             push_branch(
                 services,
@@ -168,7 +197,17 @@ def make_pr_node(
                 "git_resume": None,  # consumed on use
                 **wt_updates,
                 **sess,
-                "timeline": [timeline_event(stage_id, {"status": "running", "resolved": True})],
+                "timeline": [
+                    timeline_event(
+                        stage_id,
+                        {
+                            "status": "running",
+                            "resolved": True,
+                            "summary": {"path": summary_path},
+                            **persist_delta,
+                        },
+                    ),
+                ],
             }
 
         # Round 1: draft the body (agent) — the node opens the PR. The github
@@ -216,6 +255,10 @@ def make_pr_node(
             "your pull-request body draft was sent back",
             prompts.feedback_section(state.get("feedback"), "feedback to address"),
         )
+        # The drafted body IS the summary file's content: the agent writes it
+        # there (and commits it); the node reads it back and posts it. An
+        # uncommitted file is committed on the agent's behalf, then pushed
+        # (best-effort) so the repo record carries it before the PR opens.
         body, _outcome, sess = run_stage_agent(
             state,
             services,
@@ -229,6 +272,18 @@ def make_pr_node(
             timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
+            summary_path=summary_path,
+            summary_commit=prompts.SUMMARY_COMMIT_OWN,
+        )
+        persist_delta = persist_summaries(
+            services,
+            "dev",
+            state,
+            worktree,
+            [summary_path],
+            thread_id=thread_id,
+            stage_id=stage_id,
+            branch=branch,
         )
 
         title = (
@@ -252,8 +307,9 @@ def make_pr_node(
         return {
             "pr_number": pr_number,
             "pr_url": pull.get("html_url"),
-            # The body the agent drafted (what GitHub shows) — the panel
-            # renders it so the description is visible without opening the PR.
+            # The body the agent drafted in its summary file (what GitHub
+            # shows) — the panel renders it so the description is visible
+            # without opening the PR.
             "pr_description": pull.get("body") or body,
             "pr_outcome": "created",
             "status": status,
@@ -264,7 +320,15 @@ def make_pr_node(
             **wt_updates,
             **sess,
             "timeline": [
-                timeline_event(stage_id, {"status": status, "pr": pull.get("html_url")})
+                timeline_event(
+                    stage_id,
+                    {
+                        "status": status,
+                        "pr": pull.get("html_url"),
+                        "summary": {"path": summary_path, "chars": len(body or "")},
+                        **persist_delta,
+                    },
+                ),
             ],
         }
 

@@ -86,6 +86,13 @@ class OpenCodeClient:
         )
         self._wait_timeout = wait_timeout
 
+    @property
+    def wait_timeout(self) -> float:
+        """The client's own wait cap (seconds) — the ceiling an agent stage's
+        summary poll falls back to when neither ``work.timeout`` nor the
+        services' default timeout resolves."""
+        return self._wait_timeout
+
     # -- low-level ---------------------------------------------------------
 
     def _request(

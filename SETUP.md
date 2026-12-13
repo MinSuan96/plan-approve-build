@@ -262,8 +262,19 @@ with the server password). The stage kind fixes the server role:
   `pipeline/meta` / `default_shell_timeout` → 900s. The stage's prompt comes
   from `work.prompt` if set, otherwise the hardcoded template in
   `nodes/prompts.py`.
+- **Summary-file outputs**: an agent stage's output is a markdown FILE the
+  agent writes as its last action — `.pab/<issue>/<stage>/output<n>.md`
+  (committed to the issue branch; n = the attempt number) — and the pipeline
+  POLLS for that file as the completion signal: the file's content IS the
+  stage output, and a missing file at the stage timeout escalates rather than
+  completing the node (a session going idle is deliberately not the signal —
+  an agent can delegate to a background task). The verdict contracts
+  (`VERDICT:` line + `# Feedback` section for review/test) live in the file.
+  Agents with shell commit their own file; the pipeline commits for the
+  shell-less plan stage and the parallel reviewers, and pushes best-effort.
 - **Panel evidence**: what each stage shows on the thread page is stored in
-  state — implement keeps the agent's final message (`implement_summary`),
+  state — implement keeps the agent's summary-file content
+  (`implement_summary`),
   review keeps the reviewers' summary (`review_summary`; the verdict contract
   asks for a verdict line, a free-form report, and the feedback in a
   `# Feedback` section — the panel renders the summary and a "Findings (N)"
@@ -280,7 +291,9 @@ with the server password). The stage kind fixes the server role:
   gate never echoes an earlier gate's. While the pr stage resolves a merge
   conflict, `conflict` is set and the pr panel shows a warning.
 - **Permissions**: per-session rulesets — plan denies edits and shell;
-  review denies edits (shell allowed — reviewers run `git diff`); test keeps
+  review denies edits (shell allowed — reviewers run `git diff`); both get
+  ONE path-scoped exception: `edit *.pab/*` (their summary file — the rules
+  are last-match-wins, everything outside `.pab/` stays denied); test keeps
   shell AND edits (it authors live tests and commits them — "test files only"
   is prompt-enforced); `.env` reads denied for plan/review/test (committed
   tests must never embed secrets). **No session

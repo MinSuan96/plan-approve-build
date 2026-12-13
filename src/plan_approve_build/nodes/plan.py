@@ -3,7 +3,13 @@
 Round 1 creates the stage's OpenCode session; gate rejects resume that SAME
 session with a short continuation prompt carrying the note (the full brief is
 already in the session — a retry never re-injects the template). The session
-is read-only (no edits, no shell): planning reads code, it never changes it.
+is read-only (no edits, no shell): planning reads code, it never changes it —
+the ONE writable path is the summary file (``.pab/`` edit-allow), which the
+pipeline commits on the agent's behalf (no shell to commit with).
+
+The plan IS the summary file's content: the node polls for
+``.pab/<thread>/plan/output<n>.md`` (the completion signal) and reads it back
+as ``state.plan``.
 """
 
 from __future__ import annotations
@@ -14,7 +20,9 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     ensure_worktree,
     permissions_for,
+    persist_summaries,
     run_stage_agent,
+    summary_rel_path,
     sync_worktree,
     work_node,
 )
@@ -74,6 +82,10 @@ def make_plan_node(
                 state.get("feedback"), "feedback from the previous round"
             ),
         )
+        # The summary file IS the plan: attempt-numbered path (computed
+        # BEFORE the prompt — the contract carries it; the node polls it).
+        attempt = (state.get("attempts") or {}).get(stage_id, 0) + 1
+        summary_path = summary_rel_path(thread_id, stage_id, attempt)
         text, _outcome, sess = run_stage_agent(
             state,
             services,
@@ -87,6 +99,21 @@ def make_plan_node(
             timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
+            summary_path=summary_path,
+            summary_commit=prompts.SUMMARY_COMMIT_PIPELINE,
+        )
+        # Phase-1 bookkeeping: the plan agent has no shell — the pipeline
+        # commits its summary file and pushes it (best-effort). The notes ride
+        # the node's OWN timeline event (the timeline stays curated).
+        persist_delta = persist_summaries(
+            services,
+            "dev",
+            state,
+            worktree,
+            [summary_path],
+            thread_id=thread_id,
+            stage_id=stage_id,
+            branch=wt_updates.get("branch") or state.get("branch", ""),
         )
 
         rnd = state.get("round", 0) + 1
@@ -99,7 +126,17 @@ def make_plan_node(
             "attempts": bump_attempts(state, stage_id),
             **wt_updates,
             **sess,
-            "timeline": [timeline_event(stage_id, {"status": status, "round": rnd})],
+            "timeline": [
+                timeline_event(
+                    stage_id,
+                    {
+                        "status": status,
+                        "round": rnd,
+                        "summary": {"path": summary_path, "chars": len(text)},
+                        **persist_delta,
+                    },
+                ),
+            ],
         }
 
     return work_node(stage_id, plan, services, kind="plan")

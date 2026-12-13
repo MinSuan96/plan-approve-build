@@ -452,15 +452,22 @@ carries its own payload.
 
 **Stage outputs (panel evidence)**
 
+Every AGENT stage's output is its **summary file's content** — `.pab/<thread_id>/<stage_id>/output<n>.md`,
+the markdown file the agent writes as its last action (n = the attempt number;
+parallel reviewers sub-key: `output<n>-<i>.md`). The file is COMMITTED to the
+issue branch, and the node POLLS for it as the stage's completion signal — the
+session going idle is never the signal ([§6](#6-stage-execution)). Shell
+stages (verify/deploy) keep their raw command output.
+
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `plan` | `str` | plan-stage agent output |
-| `test_output` | `str` | test-stage report: verdict, checklist, advisory CI gaps, committed tests, teardown confirmation |
+| `plan` | `str` | the plan agent's summary-file content |
+| `test_output` | `str` | test-stage report (the agent's summary file): verdict, checklist, advisory CI gaps, committed tests, teardown confirmation |
 | `verify_output` | `str` | latest CI output — a SHORT preview tail (the dashboard's minimized output; the FULL output goes to a store side item, [§9](#9-store-layout)) |
 | `verify_command` | `str \| None` | the CI command that ran |
 | `verify_exit` | `int \| None` | the CI command's exit code — the test stage shows it as display-only `<ci_evidence>` (its gap-audit reference; its own unit-suite run only proves its committed tests stayed excluded, never to re-judge CI) |
-| `implement_summary` | `str \| None` | the implement agent's final message (what changed) |
-| `review_summary` | `str \| None` | reviewers' summary prose |
+| `implement_summary` | `str \| None` | the implement agent's summary-file content (what changed) |
+| `review_summary` | `str \| None` | reviewers' summary prose (parsed from each reviewer's summary file) |
 | `review_findings` | `list[str]` | aggregated findings (empty = clean) |
 | `test_findings` | `list[str]` | failed test checks (empty = pass); each item carries its error code / exit code — broken behaviors and coverage gaps alike — they ride `feedback` into implement when a failure bounces |
 | `pr_number`, `pr_url`, `pr_description` | `int?`, `str?`, `str?` | PR identity + its body as created on GitHub |
@@ -627,19 +634,26 @@ worktree fails loudly (stage escalation) — never a silent merge.
 
 - **plan** (`plan.py:make_plan_node`) — ensures the dev worktree
   ([§7](#7-git--workspace-lifecycle)), renders the `PLAN` prompt (issue +
-  feedback section), runs the agent with the read-only `permissions_for
-  ("plan")` ruleset. Output: `plan`, `round + 1`, `feedback` cleared.
+  feedback section), runs the agent with the `permissions_for("plan")`
+  ruleset (read-only + the path-scoped `.pab/*` edit allow — the summary
+  file). The plan IS the summary file's content; the pipeline commits it on
+  the agent's behalf (no shell to commit with) and pushes it best-effort.
+  Output: `plan`, `round + 1`, `feedback` cleared.
 - **implement** (`implement.py:make_implement_node`) — same worktree/prompt
-  pattern (issue, plan, branch, feedback). Then an **artifact guard**:
-  `git rev-list --count <base>..HEAD` must be > 0 — a stalled agent that
-  "finishes" with zero changes fails loudly (stage_error escalation) instead
-  of burning CI/review rounds on an empty diff. The guard's reference is the
+  pattern (issue, plan, branch, feedback). The agent commits its summary file
+  with its work (an uncommitted one is committed on its behalf — best-effort,
+  no push of its own). Then an **artifact guard**:
+  `git rev-list --count <base>..HEAD -- . ':(exclude).pab'` must be > 0 — a
+  stalled agent that "finishes" with zero changes fails loudly (stage_error
+  escalation) instead of burning CI/review rounds on an empty diff. The
+  `.pab/` exclusion matters: summary commits are pipeline bookkeeping and
+  must never mask an empty diff. The guard's reference is the
   branch point: `origin/<base_branch>` when the issue picked one, else the
   detected base. Then **PAB pushes** the agent's commits (`push_branch` — the
   agent never pushes; it holds no credentials; the push carries the resume
   marker — a failed push escalates with a resume point and "continue"
   re-runs ONLY the push, see [the pipeline-only git retry](#pipeline-only-git-retry-git_resume)). Output:
-  `implement_summary` (the agent's final message), `feedback` cleared.
+  `implement_summary` (the agent's summary-file content), `feedback` cleared.
 - **verify** (`verify.py:make_verify_node`) — plain CI, **no agent**: a shell
   command in the worktree, resolved **repo override (Settings → Repo commands)
   → `work.command` → `make test`**, run **in a tracked OpenCode session**
@@ -674,11 +688,16 @@ worktree fails loudly (stage escalation) — never a silent merge.
   fetches new code itself) plus the current test evidence; a plan review's
   retry carries the CURRENT plan content (otherwise it would re-review a
   stale copy). Both kinds answer with the SAME verdict contract (ONE shared
-  template constant), so `parse_review` and the loop mechanics are
-  kind-agnostic. **N parallel reviewer sessions**
+  template constant) written into each reviewer's **summary file**
+  (`.pab/<thread>/<stage>/output<n>-<i>.md` — the node polls for them; the
+  reviewers do NOT commit, they share the worktree's git index), so
+  `parse_review` and the loop mechanics are kind-agnostic. **N parallel
+  reviewer sessions**
   (`work.reviewers`, default 1; `run_parallel`; session keys `<stage>:<i>`).
-  The prompt includes the human `gate_note` channel. Each answer goes through
-  `parse_review` (below); findings are aggregated and tagged `[reviewer N]`.
+  The prompt includes the human `gate_note` channel. Each summary file goes
+  through `parse_review` (below); findings are aggregated and tagged
+  `[reviewer N]`; the pipeline commits every reviewer's file in one commit
+  and pushes it best-effort.
   Clean → next; findings → bounce (capped → escalation, reason
   `review_findings`). Bounce routing is unchanged: the nearest preceding
   implement stage, else the previous stage — so a review after `plan`
@@ -702,7 +721,8 @@ worktree fails loudly (stage escalation) — never a silent merge.
   (`## CI gaps` — they never fail the verdict). It answers with the verdict
   contract (`VERDICT: pass` / `VERDICT: fail` + a `# Feedback` section
   carrying the error codes — the SAME shape the review contracts have, one
-  parser): pass → the gate; fail → bounce to the implement stage with the
+  parser) written into its **summary file** (the node polls for it as the
+  completion signal): pass → the gate; fail → bounce to the implement stage with the
   failed checks as `feedback`, capped → escalation (reason `test_failed`). A check
   that cannot run (system unbootable, surface unobservable) is a FAILURE,
   never a silent pass. Every test worth keeping is COMMITTED (test files +
@@ -719,10 +739,12 @@ worktree fails loudly (stage escalation) — never a silent merge.
 - **pr** (`pr.py:make_pr_node`) — the merge target resolves as
   `state.target_branch` → `work.base` → auto-detect (main/master), and is
   validated against origin before anything depends on it (a typo fails loudly
-  here, not as a GitHub 422). Round 1: the agent **drafts the PR body
-  only** (prompt: issue, plan, implement summary, diffstat, evidence;
-  contract: output ONLY the body markdown — no API calls, no push, no edits);
-  the NODE creates the PR via `GitHubClient.create_pull` (deterministic —
+  here, not as a GitHub 422). Round 1: the agent **drafts the PR body into
+  its summary file** (`.pab/<thread>/pr/output<n>.md` — the node polls for
+  it; prompt: issue, plan, implement summary, diffstat, evidence; contract:
+  the body markdown lives in the file — no API calls, no push); the NODE
+  creates the PR via `GitHubClient.create_pull` from the file's content
+  (deterministic —
   the number/url come straight from the response; the token never reaches
   the session). Output: `pr_number`, `pr_url`, `pr_description`,
   `pr_outcome: "created"`. A retry of the drafting round RESUMES the session
@@ -784,7 +806,9 @@ worktree fails loudly (stage escalation) — never a silent merge.
 ### The verdict contracts (`parse_review` / `parse_test`)
 
 Both contracts are deliberately minimal — the machine-read parts are exactly
-two: the verdict line and the feedback region. The report around them is
+two: the verdict line and the feedback region. They are written into the
+agent's **summary file** (the parsers are fed the file's content — they are
+pure text parsing, kind- and channel-agnostic). The report around them is
 free-form markdown (suggested structure only):
 
 - Reviewers (`REVIEW` / `PLAN_REVIEW` templates — ONE shared contract
@@ -816,7 +840,44 @@ free-form markdown (suggested structure only):
 
 ### The session model (`run_stage_agent`)
 
-`agents.py:run_stage_agent` is how every agent stage talks to OpenCode:
+`agents.py:run_stage_agent` is how every agent stage talks to OpenCode. The
+agent's OUTPUT is its **summary file** — `.pab/<thread_id>/<stage_id>/output<n>.md`
+(`n` = the attempt number, computed before the prompt; parallel reviewers
+sub-key: `output<n>-<i>.md`) — a markdown file the agent writes as its last
+action and COMMITS to the issue branch. `run_stage_agent` appends the
+**summary contract** (`prompts.summary_contract`, engine-appended to every
+sent prompt — template, `work.prompt` override, or `CONTINUE` — so an override
+can't drop it) naming the exact path + the stage's commit instruction, and
+then **POLLS for the file** as the node's completion signal:
+
+- **The file is the signal — idle is NOT**: `wait_until_idle` is gone from
+  the agent path. A session that goes idle while a DELEGATED background agent
+  is still working used to complete the node wrongly (the false-completion
+  bug); the poll waits for the artifact instead. The loop (`_wait_for_summary`,
+  ~3s ticks): the file exists, is non-empty, and its size is STABLE across two
+  consecutive probes (the write has settled) → read it back (token-scrubbed,
+  capped at the store's 2MB) → that IS the stage output. A NEW idle message
+  (not in the pre-send snapshot) with an error outcome FAILS FAST; any other
+  new idle keeps the poll going (delegated work may still write the file).
+  Transient probe errors are tolerated (bounded consecutive failures, then
+  loud). Missing file at the deadline → `RuntimeError` with diagnostics (idle
+  outcome + last-message tail) → `work_node`'s `stage_error` escalation.
+  **There is NO fallback to the final message** — an unprovable completion
+  never ships. The deadline reuses the existing timeout resolution
+  (`work.timeout` → `services.default_timeout` → the client's 6000s cap).
+- **Pre-delete freshness**: the current attempt's path is `rm -f`'d before
+  the send — a stale file there (an escalation `continue` resets the attempt
+  count, so `n` can repeat) must never be read as fresh output. The RECOVERY
+  path (below) never pre-deletes: a file on disk is this attempt's work.
+- **Phase-1 commit ownership** (`persist_summaries`, pre-proxy): agents with
+  shell commit their own summary file (the contract says so); the pipeline
+  commits for the shell-less plan stage and the parallel reviewers (one commit
+  for all reviewer files — they share the worktree's git index) and pushes
+  best-effort where the stage has no push site of its own. An uncommitted
+  file is committed on the agent's behalf with a loud timeline note (merged
+  into the node's own event).
+
+The session mechanics around it:
 
 - **Round 1 creates a fresh session** (keyed by `session_key or stage_id`;
   review uses `<stage>:<reviewer>` per parallel reviewer) with title,
@@ -857,7 +918,11 @@ free-form markdown (suggested structure only):
   would otherwise lose the id and the Stop button could not interrupt the
   orphan (the agent would keep editing files). It is also what makes
   "retries always use the old session" true after a hard failure (above),
-  and `clear_tracked_sessions` wipes it on `restart`.
+  and `clear_tracked_sessions` wipes it on `restart`. The agent stages' items
+  ALSO carry the summary-file pointers (`summary_path` + `summary_directory`)
+  — they survive the consume rewrite, so the `git_resume` recovery reads the
+  agent's summary file back through them (`_recover_agent_text` prefers the
+  file, falls back to the session's final text).
 - **Crash recovery (the `run_id` intent marker)**: a run whose worker dies
   (Aegra's `LeaseReaper` re-enqueues it — the `run_id` is stable across the
   re-queue and new for a new run) resumes at the last checkpoint and the node
@@ -867,17 +932,20 @@ free-form markdown (suggested structure only):
   message id it is written BEFORE `send_prompt` (which is idempotent on that
   id), and a re-run that finds the marker under the CURRENT `run_id` recovers
   instead of restarting: it verifies the prompt landed (`get_message` — a 404
-  falls through to a fresh send), waits the in-flight agent out, and picks up
-  its final text. Recovery takes precedence over adoption; a marker under
-  ANOTHER run is stale AS AN INTENT (no recovery — the new run sends its own
-  prompt), but its SESSION is adopted: retries always use the old session
+  falls through to a fresh send), then POLLS THE SUMMARY FILE (no re-send, no
+  pre-delete — a file already on disk, possibly written during the outage,
+  IS the recovered output). Recovery takes precedence over adoption; a marker
+  under ANOTHER run is stale AS AN INTENT (no recovery — the new run sends its
+  own prompt), but its SESSION is adopted: retries always use the old session
   (above). A completed run consumes its marker (so a later round of the same
   run never recovers the finished one). A recovered/adopted session is a dead
   end when the server deleted it (a 404 recreates instead of sending into a
   void).
-- The run is `send_prompt` → `wait_until_idle` (timeout resolution:
-  `work.timeout` → `services.default_timeout` → the client's own 6000s cap)
-  → `get_final_text` (latest assistant text + the idle outcome).
+- The run is `send_prompt` (with the summary contract appended) → the
+  summary-file poll (timeout resolution: `work.timeout` →
+  `services.default_timeout` → the client's own 6000s cap) → the file's
+  content is the returned text. `get_final_text` survives only for the
+  timeout diagnostics, the legacy recovery fallback, and the escalation card.
 
 ### The shell-stage session (`run_stage_shell`)
 
@@ -1064,14 +1132,33 @@ then cuts the branch/worktree on its first execution.
   the dashboard's `/api/worktrees/cleanup` route (a TS mirror of the
   helpers).
 
+### Summary files in the repo (`.pab/`)
+
+Every agent stage's output is a committed markdown file:
+`.pab/<thread_id>/<stage_id>/output<n>.md` on the issue branch (n = the
+attempt number; parallel reviewers sub-key: `output<n>-<i>.md`). The agent
+writes it as its last action (the contract `run_stage_agent` appends to
+every prompt) and — Phase 1 ownership — the agent commits it when it has
+shell; the pipeline commits on behalf for the shell-less plan stage and the
+parallel reviewers, and pushes best-effort where the stage has no push site
+of its own (`persist_summaries`; a failed push rides the node's timeline
+event, never fails it). Consequences worth knowing: the files appear in the
+PR diff (reviewers/testers are told `.pab/` is pipeline bookkeeping), they
+land on the target branch when the PR merges, and branch deletion at the
+terminals discards them if the PR never merged — the node has already read
+them into state + the store side items by then, so the pipeline record is
+safe. The implement artifact guard excludes them
+(`':(exclude).pab'` pathspec): summary commits must never mask a stalled
+agent's empty diff.
+
 ### Per-session permissions (`permissions_for`)
 
 Applied on top of the agent's own rules at session creation:
 
 | Kind | Rules |
 | --- | --- |
-| `plan` | deny edit, deny shell, deny `.env` reads, deny questions |
-| `review` | deny edit, deny `.env` reads, deny questions (shell allowed — the reviewer runs `git diff` itself) |
+| `plan` | deny edit, deny shell, deny `.env` reads, deny questions — **plus ONE path-scoped allow: `edit *.pab/*`** (the summary file; rules are last-match-wins, the allow comes after the broad deny) |
+| `review` | deny edit, deny `.env` reads, deny questions (shell allowed — the reviewer runs `git diff` itself) — **plus the same `edit *.pab/*` allow** |
 | `test` | allow edit (authors live tests and commits them — "test files only, never product code" is prompt-enforced), deny `.env` reads, deny questions (shell allowed — it boots and probes things) |
 | `implement`, `pr` | allow `.env` reads (sandbox worktree), deny questions |
 | `verify`, `deploy` | no ruleset — the stages run no agent; their command runs in a session created without permissions (nothing is ever prompted) |
@@ -1083,7 +1170,15 @@ token**: PAB owns all network git (clone/fetch/push through one-shot
 authenticated URLs — never persisted in `.git/config`, session env, or prompt
 text) and creates the PR itself from the pr agent's drafted body. The pr
 session's shell/edit access serves the merge-conflict resolution path (round
-2+); its drafting round uses neither.
+2+); its drafting round writes only the summary file.
+
+The `*.pab/*` allow is the summary-file contract's permission half: every
+agent writes its output to `.pab/<thread>/<stage>/output<n>.md`, so the
+read-only kinds (plan, review) need exactly that one path writable —
+everything outside `.pab/` stays denied (reviewers review, planners plan).
+The edit-allowing kinds (test, implement, pr) need no rule. Verify the
+matching against the live servers (the resource pattern crosses `/` and
+matches both the worktree-relative and the canonical-absolute form).
 
 ### Security posture & trade-offs
 
@@ -1153,7 +1248,11 @@ from the shell resource, location-scoped to the session's working directory;
 on timeout the shell is killed via `DELETE /api/shell/{id}`). Note: the
 session shell's body takes no cwd — the command runs in the session's
 working directory. `get_final_text` returns the latest run's assistant text +
-the idle outcome. `parse_model_ref` accepts `"provider/model-id"` (split on
+the idle outcome (it RAISES when the final message is empty — the agent may
+end on a tool call; every call site tolerates that: the agent stages no
+longer read their output through it — the summary-file poll replaced it — it
+survives for the timeout diagnostics, the legacy recovery fallback, and the
+escalation card). `parse_model_ref` accepts `"provider/model-id"` (split on
 the FIRST slash) or `{providerID, id}`.
 
 ### `ServerRegistry` / `ServerInfo` (`opencode/servers.py`)
@@ -1239,6 +1338,18 @@ contract constant, so `parse_review` is kind-agnostic; the pr stage's
 `work.prompt` overrides the PR-BODY-DRAFTING prompt only — conflict resolution
 keeps the built-in `CONFLICT` template.
 
+**The summary-file contract is engine-appended, not a template variable**:
+`prompts.summary_contract(path, commit)` — the exact `.pab/` path + the
+stage's commit instruction (`SUMMARY_COMMIT_OWN` for the agent-committed
+kinds, `SUMMARY_COMMIT_PIPELINE` for the shell-less plan stage,
+`SUMMARY_COMMIT_REVIEWERS` for the parallel reviewers) — is appended by
+`run_stage_agent` to EVERY prompt it sends (template, override, or
+`CONTINUE`), so no override can drop it and a retry always carries the
+CURRENT attempt's path. The templates' own wording follows: the verdict
+contracts describe the FILE's content ("Your summary file starts with
+exactly one verdict line…"), and the task lines point at the file
+("Write the pull request body … into the summary file").
+
 ## 9. Store layout
 
 All namespaces are relative — the Aegra HTTP API auto-scopes them under
@@ -1260,8 +1371,8 @@ reference for where everything lives.
 | `pipeline/meta` | `queue_paused` | `{"paused": true}` — the dispatcher's pause flag (the `/queue` page's "Stop queue" / "Start queue"; missing/malformed → not paused; while paused the worker dispatches nothing; the graph never reads it) |
 | `pipeline/meta` | `thread_seq` | `{"next": n}` — the numeric thread-id counter: new threads get ids `"1"`, `"2"`, … allocated from this value (incremented past any number whose thread already exists), persisted at allocation time by the dashboard's `/api/thread-id` route and by `cli.py start`; missing/malformed → 1. It lives in the same Postgres-backed store as the threads, so numbering survives restarts and redeploys; **old threads keep their UUIDs — no migration, numbering starts at 1** |
 | `pipeline/queue` | `<thread_id>` | `{"enqueued_at": <ISO-8601>}` (+ `"attempts"`, `"last_error"` while a dispatch is failing) — the FIFO issue queue: one item per queued thread, written by the dashboard's Start (enqueue), consumed by the queue worker (dispatch/prune); see [Issue queue](#issue-queue) |
-| `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item — the graph state keeps only the truncated tail; collection cap 4MB, store cap ~2MB with a `truncated` marker) |
-| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` (+ `"run_id"`, `"message_id"` while the run's work is in flight) — the session id a stage created (agent stages AND the shell stages verify/deploy), recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state (and so the issue page can link the stage's session in the OpenCode web UI). The intent fields double as the crash-recovery marker: written before the prompt/send or the command's POST, consumed when the result is in hand — a re-enqueued run (same `run_id`) recovers its in-flight work instead of starting it twice ([§6](#6-stage-execution)) |
+| `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a work stage's FULL output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item — shell stages write their raw command output; agent stages write their summary-file content per run via `work_node`, keyed `<stage_id>` (latest) + `<stage_id>#<run>` (every superseded run); collection cap 4MB, store cap ~2MB with a `truncated` marker) |
+| `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` (+ `"run_id"`, `"message_id"` while the run's work is in flight; agent stages also carry `"summary_path"` + `"summary_directory"` — the output file's pointers, surviving the consume rewrite so the `git_resume` recovery reads them back) — the session id a stage created (agent stages AND the shell stages verify/deploy), recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state (and so the issue page can link the stage's session in the OpenCode web UI). The intent fields double as the crash-recovery marker: written before the prompt/send or the command's POST, consumed when the result is in hand — a re-enqueued run (same `run_id`) recovers its in-flight work instead of starting it twice ([§6](#6-stage-execution)) |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, written by the factory on a thread's first RUN (never on state reads/updates); the new-issue page can pre-pin a thread before its first run |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |

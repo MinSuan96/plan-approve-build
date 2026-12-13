@@ -5,9 +5,15 @@ findings) with a short continuation prompt carrying the feedback — the full
 brief is already in the session, never re-injected. The agent commits; PAB
 pushes — the agent never opens a PR (that's the pr stage).
 
+The stage output is the agent's SUMMARY FILE (``.pab/<thread>/implement/
+output<n>.md``, committed by the agent, polled by the node) — read back as
+``implement_summary``. The artifact guard EXCLUDES ``.pab/`` commits: summary
+bookkeeping must never mask a stalled agent's empty diff.
+
 When PAB's push fails AFTER the agent committed, the escalation carries a
 resume point (``state.git_resume``): "continue" re-runs ONLY the push — the
-agent's completed work is kept, never re-prompted.
+agent's completed work is kept, never re-prompted (the summary file rides the
+store-side tracking pointers, so the recovered text IS the file's content).
 """
 
 from __future__ import annotations
@@ -21,9 +27,11 @@ from plan_approve_build.nodes.agents import (
     detect_base_branch,
     ensure_worktree,
     permissions_for,
+    persist_summaries,
     push_branch,
     repo_dir,
     run_stage_agent,
+    summary_rel_path,
     sync_worktree,
     work_node,
 )
@@ -121,6 +129,10 @@ def make_implement_node(
             "your implementation was sent back",
             prompts.feedback_section(state.get("feedback"), "feedback to address"),
         )
+        # The summary file IS the stage output: attempt-numbered path (the
+        # contract carries it; the node polls for it as the completion signal).
+        attempt = (state.get("attempts") or {}).get(stage_id, 0) + 1
+        summary_path = summary_rel_path(thread_id, stage_id, attempt)
         text, _outcome, sess = run_stage_agent(
             state,
             services,
@@ -134,12 +146,31 @@ def make_implement_node(
             timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
+            summary_path=summary_path,
+            summary_commit=prompts.SUMMARY_COMMIT_OWN,
+        )
+        # Phase-1 bookkeeping: the agent commits its own summary file (the
+        # contract); an uncommitted one is committed here on its behalf (the
+        # note rides the node's own timeline event). No push — the node's
+        # own guarded push below publishes everything.
+        persist_delta = persist_summaries(
+            services,
+            "dev",
+            state,
+            worktree,
+            [summary_path],
+            thread_id=thread_id,
+            stage_id=stage_id,
+            branch=branch,
+            push=False,
         )
 
         # Artifact guard: the agent must have COMMITTED its work. A stalled
         # agent can "finish" with a sentence and zero changes — that sails
         # through CI and burns review rounds on an empty diff. Fail loudly
         # instead (stage_error escalation: switch model + continue, or cancel).
+        # The count EXCLUDES .pab/ — summary commits are pipeline bookkeeping;
+        # they must never mask a stalled agent's empty diff.
         client = services.client_for("dev")
         # The guard counts the agent's commits on top of the branch point:
         # the issue's explicit base (origin ref, validated at branch creation)
@@ -151,7 +182,8 @@ def make_implement_node(
             else detect_base_branch(client, repo_dir(services, "dev", state))
         )
         code, count_out = client.run_shell_command(
-            f"git rev-list --count {base}..HEAD", cwd=worktree
+            f"git rev-list --count {base}..HEAD -- . ':(exclude).pab'",
+            cwd=worktree,
         )
         try:
             commits = int((count_out or "").strip())
@@ -182,8 +214,8 @@ def make_implement_node(
         return {
             "feedback": None,
             "status": status,
-            # The agent's final message — its summary of what changed (the
-            # IMPLEMENT prompt asks for it); the panel renders it verbatim.
+            # The summary file's content — the agent's summary of what changed
+            # (the contract asks for it); the panel renders it verbatim.
             "implement_summary": text,
             "attempts": bump_attempts(state, stage_id),
             # Consumed on use (the fallback path above ran with a marker set).
@@ -192,7 +224,14 @@ def make_implement_node(
             **sess,
             "timeline": [
                 *resume_events,
-                timeline_event(stage_id, {"status": status}),
+                timeline_event(
+                    stage_id,
+                    {
+                        "status": status,
+                        "summary": {"path": summary_path, "chars": len(text)},
+                        **persist_delta,
+                    },
+                ),
             ],
         }
 
