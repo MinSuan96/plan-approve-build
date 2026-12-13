@@ -1709,6 +1709,7 @@ dependencies = [
     { name = "langgraph-sdk" },
     { name = "mcp" },
     { name = "pytest" },
+    { name = "redis" },
     { name = "uvicorn" },
 ]
 
@@ -1723,6 +1724,7 @@ requires-dist = [
     { name = "langgraph-sdk", specifier = ">=0.4.14" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "pytest", specifier = ">=9.2.0" },
+    { name = "redis", specifier = ">=8.2.0" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
 

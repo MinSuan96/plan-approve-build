@@ -33,6 +33,8 @@ never re-prompted for work it already completed.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -42,10 +44,22 @@ from uuid import uuid4
 
 from langchain_core.runnables import RunnableLambda
 
-from plan_approve_build.mcp_signals import STATUS_COMPLETE, STATUS_ERROR
+from plan_approve_build.mcp_signals import (
+    CHUNK_SECS,
+    FALLBACK_CHUNKS,
+    HALT_KEY,
+    STATUS_COMPLETE,
+    STATUS_DELETED,
+    STATUS_ERROR,
+    STATUS_STOPPED,
+    event_channel,
+    poke_message,
+)
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.opencode.client import OpenCodeError, parse_model_ref
 from plan_approve_build.state import PipelineState
+
+log = logging.getLogger("plan_approve_build.nodes.agents")
 
 FEEDBACK_TRUNCATE_CHARS = 2_000
 
@@ -344,6 +358,24 @@ class AgentSignalTimeout(RuntimeError):
     NOT a completion (it may have delegated the work to a background agent)."""
 
 
+class StageStopped(RuntimeError):
+    """The thread was stopped while the stage waited (the dashboard's halt
+    marker — ``events_ns/<thread_id> -> halt``, status "stopped" — landed
+    while this node waited for the report). The node bails into the SAME
+    "stopped" escalation work_node's entry check produces: the human gets the
+    decision point as always (continue / restart / cancel)."""
+
+
+class ThreadDeleted(RuntimeError):
+    """The thread was DELETED while the stage waited (the dashboard's halt
+    marker, status "deleted"). The thread and its checkpoint are gone: an
+    escalation would have no audience and continuing would git against a
+    deleted worktree — so this one RE-RAISES past work_node's escalation
+    wrapper: the run simply ends here (the only failure in the pipeline that
+    does not become a decision point, because there is no thread to decide
+    on)."""
+
+
 # Fallback wait cap when nothing resolves a timeout (the old ``wait_until_idle``
 # path fell back to the client's own 6000s cap; the signal loop keeps the same
 # ceiling so an unconfigured stage is bounded, never endless).
@@ -420,9 +452,14 @@ def _register_stage_session(
 def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
     """Remove any STALE signal for the stage key before a fresh send — a
     signal from a previous run (same session, adopted on a retry) must never
-    be picked up as this run's result. Deleted when the store exposes
-    ``delete``; otherwise tombstoned (the wait only acts on complete/error
-    statuses, so a falsy one is inert). Best-effort by contract."""
+    be picked up as this run's result — and the thread's HALT marker (a stop
+    that landed before this fresh send is consumed here: "continue" after a
+    stop must not immediately re-bail — the escalation already happened and
+    the continue IS the human's answer to it; the crash-RECOVERY path never
+    calls this, so a stop that landed during the outage still applies).
+    Deleted when the store exposes ``delete``; otherwise tombstoned (the
+    readers only act on complete/error/stopped statuses, so a falsy one is
+    inert). Best-effort by contract."""
     ns = _signal_namespace(services, thread_id)
     store = getattr(services, "store", None)
     if store is None or ns is None:
@@ -431,8 +468,15 @@ def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
         delete = getattr(store, "delete", None)
         if callable(delete):
             delete(ns, stage_key)
-            return
-        store.put(ns, stage_key, {"status": None})
+        else:
+            store.put(ns, stage_key, {"status": None})
+        events_ns = getattr(services, "events_ns", None)
+        if events_ns is not None and thread_id:
+            halt_ns = tuple(events_ns) + (str(thread_id),)
+            if callable(delete):
+                delete(halt_ns, HALT_KEY)
+            else:
+                store.put(halt_ns, HALT_KEY, {"status": None})
     except Exception:  # noqa: BLE001 — best effort
         pass
 
@@ -454,6 +498,87 @@ def _read_signal(services: Any, thread_id: str | None, stage_key: str) -> dict |
     return value if isinstance(value, dict) else None
 
 
+def _read_halt(services: Any, thread_id: str | None) -> dict | None:
+    """The thread's HALT marker (``events_ns/<thread_id> -> halt``): the
+    dashboard's Stop/Delete buttons write it; a waiting node reads it on
+    every store-check iteration (status "stopped" -> :class:`StageStopped`,
+    "deleted" -> :class:`ThreadDeleted`). Same contract as :func:`_read_signal`:
+    ``None`` when absent or unreadable (a store blip reads as "no halt yet")."""
+    ns = getattr(services, "events_ns", None)
+    store = getattr(services, "store", None)
+    if store is None or ns is None or not thread_id:
+        return None
+    try:
+        item = store.get(tuple(ns) + (str(thread_id),), HALT_KEY)
+    except Exception:  # noqa: BLE001 — no halt yet; the deadline decides
+        return None
+    value = getattr(item, "value", None) if item is not None else None
+    return value if isinstance(value, dict) else None
+
+
+def _check_halt(services: Any, thread_id: str | None) -> None:
+    """Raise on the thread's halt marker (Stop -> :class:`StageStopped`,
+    Delete -> :class:`ThreadDeleted`). Called on every store-check iteration
+    of both wait loops, BEFORE the signal read: the user's intent outranks a
+    concurrent completion (a stop/delete pressed while the agent's report
+    lands still wins)."""
+    halt = _read_halt(services, thread_id)
+    if halt is None:
+        return
+    status = halt.get("status")
+    if status == STATUS_STOPPED:
+        raise StageStopped(
+            "stopped by user — the halt marker landed while the stage waited "
+            "for its report"
+        )
+    if status == STATUS_DELETED:
+        raise ThreadDeleted(
+            "thread deleted by user — the run ends (no escalation: the thread "
+            "and its checkpoint are gone)"
+        )
+
+
+def _redis_bus_client(services: Any) -> Any | None:
+    """The sync Redis client for the event-bus wake-ups (``None`` when the
+    services don't provide one — the wait degrades to store polling, never
+    crashes)."""
+    getter = getattr(services, "redis_client", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter()
+    except Exception:  # noqa: BLE001 — a broken bus client degrades, never crashes
+        return None
+
+
+def _publish_halt_poke(services: Any, thread_id: str | None) -> None:
+    """Best-effort event-bus poke for a halt marker another component wrote
+    (the dashboard's Stop button): a node blocked on this thread wakes and
+    re-reads the marker at once instead of waiting for its fallback cadence.
+    A poke that reaches no subscriber is harmless — the marker is in the
+    store and the wait's fallback read finds it (the degradation floor)."""
+    client = _redis_bus_client(services)
+    if client is None or not thread_id:
+        return
+    try:
+        client.publish(
+            event_channel(str(thread_id)),
+            json.dumps(poke_message(STATUS_STOPPED)),
+        )
+    except Exception:  # noqa: BLE001 — best effort by contract
+        pass
+
+
+def _signal_timeout_message(stage_id: str, timeout_secs: float, role: str) -> str:
+    return (
+        f"stage '{stage_id}' did not report within {timeout_secs:g}s — the agent "
+        f"never called its pipeline MCP tool (an idle session is NOT done: the work "
+        f"may have been delegated away). Check that the OpenCode server (role "
+        f"'{role}') has the pipeline MCP server registered (`opencode mcp list`) "
+        "and that the pipeline-mcp service is up."
+    )
+
+
 def _wait_for_signal(
     services: Any,
     thread_id: str | None,
@@ -463,28 +588,139 @@ def _wait_for_signal(
     stage_id: str = "",
     role: str = "",
 ) -> dict:
-    """Poll the stage's signal item until the agent's report lands.
+    """Wait for the agent's report until the signal or the deadline.
 
     The session going idle is NOT a completion criterion — the report IS (an
     idle main agent that delegated its work away is the false-completion this
-    replaces), so the wait runs to the signal or the deadline, whichever comes
-    first. Raises :class:`AgentSignalTimeout` past the deadline (the stage's
-    timeout — ``work.timeout`` -> ``default_timeout`` -> the fallback cap)."""
-    interval = float(
-        getattr(services, "signal_poll_interval", 2.0) or 2.0
+    replaces). Raises :class:`AgentSignalTimeout` past the deadline (the
+    stage's timeout — ``work.timeout`` -> ``default_timeout`` -> the fallback
+    cap).
+
+    WAKE-UP: with an event bus (Redis) configured, the node listens on the
+    thread's channel — publishers poke it after writing the store marker —
+    and re-reads the store on every poke (milliseconds). Without pokes (Redis
+    down, or unconfigured) it re-reads the store on a fallback cadence: the
+    degradation floor equals the old pure-polling interval, never worse."""
+    timeout_secs = float(timeout_secs)
+    deadline = time.monotonic() + timeout_secs
+    client = _redis_bus_client(services)
+    if client is not None:
+        try:
+            return _wait_via_events(
+                client,
+                services,
+                thread_id,
+                stage_key,
+                deadline,
+                timeout_secs,
+                stage_id=stage_id,
+                role=role,
+            )
+        except AgentSignalTimeout:
+            raise  # the deadline is the deadline — never degrade past it
+        except Exception as exc:  # noqa: BLE001 — a bus failure degrades to polling
+            log.warning(
+                "event-bus wait failed (stage '%s', thread %s): %s — degrading "
+                "to store polling",
+                stage_id,
+                thread_id,
+                exc,
+            )
+    return _wait_via_polling(
+        services, thread_id, stage_key, deadline, timeout_secs,
+        stage_id=stage_id, role=role,
     )
-    deadline = time.monotonic() + float(timeout_secs)
+
+
+def _wait_via_events(
+    client: Any,
+    services: Any,
+    thread_id: str | None,
+    stage_key: str,
+    deadline: float,
+    timeout_secs: float,
+    *,
+    stage_id: str,
+    role: str,
+) -> dict:
+    """The event-driven wait: listen for pokes on the thread's channel; on a
+    poke (or every ``signal_fallback_chunks``-th idle window) re-read the
+    store — the marker is the truth, the poke body is never parsed. The
+    deadline is checked EVERY window, so a timeout fires within one chunk.
+    Bus-level failures propagate to :func:`_wait_for_signal`, which degrades
+    them to polling."""
+    chunk = float(getattr(services, "signal_chunk_secs", CHUNK_SECS) or CHUNK_SECS)
+    fallback_every = max(
+        1, int(getattr(services, "signal_fallback_chunks", FALLBACK_CHUNKS) or FALLBACK_CHUNKS)
+    )
+    pubsub = client.pubsub()
+    pubsub.subscribe(event_channel(thread_id))
+    try:
+        idle_windows = 0
+        skip_read = False
+        while True:
+            if skip_read:
+                # An idle window not yet due for the fallback read: clock only.
+                if time.monotonic() >= deadline:
+                    raise AgentSignalTimeout(
+                        _signal_timeout_message(stage_id, timeout_secs, role)
+                    )
+            else:
+                _check_halt(services, thread_id)
+                payload = _read_signal(services, thread_id, stage_key)
+                if payload is not None and payload.get("status") in (
+                    STATUS_COMPLETE,
+                    STATUS_ERROR,
+                ):
+                    return payload
+                if time.monotonic() >= deadline:
+                    raise AgentSignalTimeout(
+                        _signal_timeout_message(stage_id, timeout_secs, role)
+                    )
+                idle_windows = 0
+            skip_read = False
+            msg = pubsub.get_message(timeout=chunk)
+            if msg is not None:
+                # A poke: re-read the store immediately (also resets the
+                # fallback cadence — the poke IS the activity).
+                skip_read = False
+                idle_windows = 0
+                continue
+            # Window ended without a poke: schedule the fallback read.
+            idle_windows += 1
+            if idle_windows >= fallback_every:
+                idle_windows = 0
+            else:
+                skip_read = True
+    finally:
+        try:
+            pubsub.close()
+        except Exception:  # noqa: BLE001 — teardown is best effort
+            pass
+
+
+def _wait_via_polling(
+    services: Any,
+    thread_id: str | None,
+    stage_key: str,
+    deadline: float,
+    timeout_secs: float,
+    *,
+    stage_id: str,
+    role: str,
+) -> dict:
+    """The store-polling wait — the degradation floor (no event bus
+    configured, or the bus failed mid-wait). Identical semantics to the old
+    sleep-poll loop."""
+    interval = float(getattr(services, "signal_poll_interval", 2.0) or 2.0)
     while True:
+        _check_halt(services, thread_id)
         payload = _read_signal(services, thread_id, stage_key)
         if payload is not None and payload.get("status") in (STATUS_COMPLETE, STATUS_ERROR):
             return payload
         if time.monotonic() >= deadline:
             raise AgentSignalTimeout(
-                f"stage '{stage_id}' did not report within {timeout_secs:g}s — the agent "
-                f"never called its pipeline MCP tool (an idle session is NOT done: the work "
-                f"may have been delegated away). Check that the OpenCode server (role "
-                f"'{role}') has the pipeline MCP server registered (`opencode mcp list`) "
-                "and that the pipeline-mcp service is up."
+                _signal_timeout_message(stage_id, timeout_secs, role)
             )
         time.sleep(interval)
 
@@ -2223,6 +2459,13 @@ def work_node(
     human gets continue (fresh budget) / restart / cancel as always. A flag
     naming a DIFFERENT stage (a stop that raced past its node) is cleared so
     it can never fire on an unrelated later run.
+
+    The dashboard's stop button ALSO writes the thread's halt marker
+    (``events_ns/<thread> -> halt``), which the agent stages' wait loops read
+    on every store-check iteration: a node blocked mid-wait bails through the
+    SAME "stopped" dict below (the event bus's poke wakes it in milliseconds;
+    the fallback cadence covers a lost poke). The entry bail publishes a poke
+    too (best effort) so a concurrently-blocked original node wakes at once.
     """
     archive_fields, clear_fields = stage_output_fields(kind) if kind else ((), ())
 
@@ -2230,6 +2473,10 @@ def work_node(
         if state.get("stop_request") == stage_id:
             thread_id = (config or {}).get("configurable", {}).get("thread_id")
             _interrupt_stage_sessions(services, state, stage_id, thread_id)
+            # Variant E: wake any node blocked on this thread's halt marker
+            # (the follow-up run's entry is where a stop lands when the
+            # original node hasn't seen the marker yet).
+            _publish_halt_poke(services, thread_id)
             error = "stopped by user"
             return {
                 "stage_error": {"node": stage_id, "error": error},
@@ -2248,6 +2495,36 @@ def work_node(
         try:
             result = fn(state, config) or {}
         except Exception as exc:  # noqa: BLE001 - any failure escalates, not crashes
+            if isinstance(exc, ThreadDeleted):
+                # The thread (and its checkpoint) is GONE — the dashboard
+                # deleted the issue while this node waited. An escalation
+                # would have no audience and continuing would git against a
+                # deleted worktree: re-raise — the run ends here. The ONLY
+                # failure in the pipeline that does not become a decision
+                # point (there is no thread left to decide on).
+                raise
+            if isinstance(exc, StageStopped):
+                # The user stopped the thread WHILE this node waited for the
+                # report (the halt marker landed mid-wait): interrupt the
+                # stage's sessions (the agent may still be generating) and
+                # bail with the SAME "stopped" dict the entry check returns —
+                # both paths converge on one decision point.
+                thread_id = (config or {}).get("configurable", {}).get("thread_id")
+                _interrupt_stage_sessions(services, state, stage_id, thread_id)
+                error = "stopped by user"
+                return {
+                    "stage_error": {"node": stage_id, "error": error},
+                    "escalation": {
+                        "node": stage_id,
+                        "reason": "stopped",
+                        "error": error,
+                    },
+                    "status": "escalated",
+                    "stop_request": None,
+                    "timeline": [
+                        timeline_event(stage_id, {"status": "escalated", "error": error})
+                    ],
+                }
             if isinstance(exc, AgentReportedError):
                 # The agent reported a failure through the pipeline MCP
                 # server: its message IS the error (it rides into the retry

@@ -47,6 +47,7 @@ Env: ``AEGRA_URL`` (default ``http://localhost:2026``), ``MCP_AUTH_TOKEN``
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Any, Literal
@@ -62,8 +63,10 @@ from plan_approve_build.mcp_signals import (
     STATUS_ERROR,
     TOOL_KINDS,
     SIGNALS_NS,
+    event_channel,
     complete_payload,
     error_payload,
+    poke_message,
 )
 
 log = logging.getLogger("plan_approve_build.mcp_server")
@@ -120,6 +123,44 @@ class StoreClient:
         r.raise_for_status()
 
 
+# -- the event-bus publisher -------------------------------------------------------
+
+
+class SignalPublisher:
+    """Best-effort Redis poke publisher (the event bus's wake-up layer —
+    ``mcp_signals.event_channel``): after a store-marker write, tells the
+    waiting node "look now". A lost poke only costs latency (the node's
+    fallback cadence re-reads the store), so a publish failure is logged,
+    never raised. ``redis_url=None`` / no client -> publishing is a no-op
+    (the stack runs store-polling, exactly like before the bus)."""
+
+    def __init__(self, redis_url: str | None = None, client: Any = None):
+        self._redis = client
+        if self._redis is None and redis_url:
+            from redis import asyncio as redis_asyncio
+
+            self._redis = redis_asyncio.from_url(redis_url)
+
+    async def publish(
+        self, thread_id: str, status: str, stage_key: str | None = None
+    ) -> None:
+        if self._redis is None or not thread_id:
+            return
+        try:
+            await self._redis.publish(
+                event_channel(str(thread_id)),
+                json.dumps(poke_message(status, stage_key)),
+            )
+        except Exception as exc:  # noqa: BLE001 — best effort by contract
+            log.warning(
+                "signal poke publish failed (thread %s, status %s): %s — the "
+                "node's fallback read covers it",
+                thread_id,
+                status,
+                exc,
+            )
+
+
 # -- the tool core ------------------------------------------------------------------
 
 
@@ -138,7 +179,13 @@ def _session_id(ctx: Context | None) -> str | None:
     return str(sid) if sid else None
 
 
-async def _submit(store: StoreClient, session_id: str | None, tool: str, payload: dict) -> str:
+async def _submit(
+    store: StoreClient,
+    session_id: str | None,
+    tool: str,
+    payload: dict,
+    publisher: SignalPublisher | None = None,
+) -> str:
     """Resolve the calling session, authorize it for ``tool``, and record the
     signal. Returns the ack/error string the AGENT sees (a plain string, not a
     protocol error — the model can read it and react: call the right tool,
@@ -186,6 +233,13 @@ async def _submit(store: StoreClient, session_id: str | None, tool: str, payload
             f"ERROR: the result could not be recorded (store write failed: {exc}). "
             "Retry the same tool call."
         )
+    # The event-bus wake: the marker is in the store (the truth); the poke
+    # tells the waiting node to look NOW (best effort — a lost poke only
+    # costs the node its fallback-cadence latency).
+    if publisher is not None:
+        await publisher.publish(
+            str(reg["thread_id"]), str(payload.get("status") or ""), reg.get("stage_key")
+        )
     log.info(
         "signal recorded: session=%s stage=%s tool=%s status=%s",
         session_id,
@@ -207,11 +261,13 @@ async def _submit(store: StoreClient, session_id: str | None, tool: str, payload
 # -- the server ---------------------------------------------------------------------
 
 
-def build_server(store: StoreClient) -> MCPServer:
+def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -> MCPServer:
     """The pipeline MCP server: one submit tool per agent stage kind + the
     error reporter. Tool names are BARE (``plan_submit``) — OpenCode
     normalizes them as ``<server>_<tool>`` under the registered server name
-    (``pipeline``), which is what the prompt templates reference."""
+    (``pipeline``), which is what the prompt templates reference. The
+    ``publisher`` (event bus) is best-effort: every tool pokes the waiting
+    node after its store write."""
     server = MCPServer(name=SERVER_NAME, instructions=INSTRUCTIONS)
 
     @server.tool()
@@ -219,7 +275,9 @@ def build_server(store: StoreClient) -> MCPServer:
         """Submit the PLAN stage's result. Call this when the implementation
         plan is final — the tool call IS the stage's output (the pipeline does
         not read chat messages); a human approver sees `plan` verbatim."""
-        return await _submit(store, _session_id(ctx), "plan_submit", complete_payload(plan))
+        return await _submit(
+            store, _session_id(ctx), "plan_submit", complete_payload(plan), publisher
+        )
 
     @server.tool()
     async def implement_submit(summary: str, ctx: Context) -> str:
@@ -227,7 +285,11 @@ def build_server(store: StoreClient) -> MCPServer:
         you changed (the work itself is committed in the worktree — the
         pipeline pushes it). The tool call IS the stage's output."""
         return await _submit(
-            store, _session_id(ctx), "implement_submit", complete_payload(summary)
+            store,
+            _session_id(ctx),
+            "implement_submit",
+            complete_payload(summary),
+            publisher,
         )
 
     @server.tool()
@@ -247,6 +309,7 @@ def build_server(store: StoreClient) -> MCPServer:
             _session_id(ctx),
             "review_submit",
             complete_payload(report, verdict=verdict, findings=findings or []),
+            publisher,
         )
 
     @server.tool()
@@ -266,6 +329,7 @@ def build_server(store: StoreClient) -> MCPServer:
             _session_id(ctx),
             "test_submit",
             complete_payload(report, verdict=verdict, findings=findings or []),
+            publisher,
         )
 
     @server.tool()
@@ -274,7 +338,9 @@ def build_server(store: StoreClient) -> MCPServer:
         verbatim and creates the PR itself). Also the report for conflict-
         resolution runs (a short summary of what you resolved). The tool call
         IS the stage's output."""
-        return await _submit(store, _session_id(ctx), "pr_submit", complete_payload(body))
+        return await _submit(
+            store, _session_id(ctx), "pr_submit", complete_payload(body), publisher
+        )
 
     @server.tool()
     async def report_error(
@@ -288,7 +354,11 @@ def build_server(store: StoreClient) -> MCPServer:
         fails the stage and escalates to a human; STOP working after calling
         this — do not retry or continue."""
         return await _submit(
-            store, _session_id(ctx), "report_error", error_payload(message, kind or "fatal")
+            store,
+            _session_id(ctx),
+            "report_error",
+            error_payload(message, kind or "fatal"),
+            publisher,
         )
 
     @server.custom_route("/health", methods=["GET"])
@@ -342,10 +412,12 @@ class BearerAuthMiddleware:
         await self._app(scope, receive, send)
 
 
-def build_app(store: StoreClient, token: str):
+def build_app(
+    store: StoreClient, token: str, publisher: SignalPublisher | None = None
+):
     """The served app: the MCP Streamable HTTP endpoint (``/mcp``) + the
     health route, behind the Bearer middleware."""
-    server = build_server(store)
+    server = build_server(store, publisher)
     # host="0.0.0.0" (not the SDK's default "127.0.0.1") so the SDK does NOT
     # auto-enable DNS-rebinding protection, which would reject any request
     # whose Host header is not loopback (e.g. clients connecting via the
@@ -368,8 +440,10 @@ def main() -> None:  # pragma: no cover — the process entrypoint
     port = int(os.environ.get("MCP_PORT", "2027"))
     logging.basicConfig(level=os.environ.get("MCP_LOG_LEVEL", "INFO").upper())
     store = StoreClient(url)
+    # The event bus (Redis wake-up pokes): unset -> store-polling only.
+    publisher = SignalPublisher(os.environ.get("REDIS_URL"))
     log.info("pipeline MCP server on :%d/mcp (Aegra: %s)", port, url)
-    uvicorn.run(build_app(store, token), host="0.0.0.0", port=port)
+    uvicorn.run(build_app(store, token, publisher), host="0.0.0.0", port=port)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -800,22 +800,46 @@ goes idle:
   `output` (the primary text); `verdict`/`findings` are the review/test
   extras. The contract constants live in `mcp_signals.py` (shared by the
   server and the prompt templates).
-- **The store IS the bus** — neither side calls the other. Before the prompt
-  is sent, `run_stage_agent` registers the session in the registry
-  (`pipeline/mcp/registry`, keyed by session id → `{thread_id, stage_id,
-  stage_key, kind, role, run_id, ...}`); the MCP server resolves the caller
-  from the request `_meta` (`ai.opencode/sessionID` — OpenCode sends it on
-  every tool call), checks the registry (unregistered sessions and the wrong
+- **The store IS the bus — Redis is the wake-up** — neither side calls the
+  other. Before the prompt is sent, `run_stage_agent` registers the session in
+  the registry (`pipeline/mcp/registry`, keyed by session id → `{thread_id,
+  stage_id, stage_key, kind, role, run_id, ...}`); the MCP server resolves the
+  caller from the request `_meta` (`ai.opencode/sessionID` — OpenCode sends it
+  on every tool call), checks the registry (unregistered sessions and the wrong
   tool for a stage are rejected), and writes the report as a signal item
-  (`pipeline/mcp/signals/<thread_id>` → `<stage_key>`). The node polls that
-  item (~2s) until the signal or its deadline. An agent-reported error becomes
-  `AgentReportedError` → the `stage_error` escalation (the agent's message
-  rides into the retry feedback; the kind tags `escalation["error_kind"]`).
+  (`pipeline/mcp/signals/<thread_id>` → `<stage_key>`). The node waits on that
+  item **event-driven**: after the store write the server publishes a thin poke
+  on the thread's Redis channel (`pipeline:events:<thread_id>`), the waiting
+  node listens instead of sleeping, and re-reads the store on every poke
+  (milliseconds). Pub/sub has no persistence, so a lost poke only costs
+  latency: the wait re-reads the store on a fallback cadence (every 2nd 1s
+  window — the no-Redis degradation floor equals the old 2s poll), and the
+  deadline is checked every window (a timeout fires within one chunk). No
+  `REDIS_URL` → pure store polling (the old behavior). An agent-reported error
+  becomes `AgentReportedError` → the `stage_error` escalation (the agent's
+  message rides into the retry feedback; the kind tags
+  `escalation["error_kind"]`).
 - **The last message is never the output.** An agent that delegates to a
   background agent and goes idle WITHOUT reporting is not done: the node
   waits to its timeout (`AgentSignalTimeout` — the message points at
   `opencode mcp list`, the usual cause). The timeout is the only safety net;
   there is no nudge and no fail-fast.
+- **Human events ride the same bus — the HALT marker.** The dashboard's Stop
+  and Delete buttons write a thread-level marker (`pipeline/events/<thread_id>`
+  → `halt` → `{status: "stopped"|"deleted", at}`); the wait loops read it on
+  every store-check iteration, BEFORE the signal read (the user's intent
+  outranks a concurrent completion). **Stop** → `StageStopped` → the same
+  "stopped" escalation the `work_node` entry check produces (sessions
+  interrupted; the human gets the decision point) — a node blocked mid-wait
+  bails at once instead of spinning to its stage timeout (the follow-up run's
+  `stop_request` entry bail remains the authoritative path; both converge, and
+  the entry bail pokes the channel so a concurrently-blocked node wakes too).
+  **Delete** → `ThreadDeleted` — the ONE failure that re-raises past
+  `work_node`'s escalation wrapper: the thread and its checkpoint are gone, so
+  the run simply ends (an escalation would have no audience). The halt is
+  cleared by the fresh-send clear (a stale stop can never re-fire on a later
+  run; "continue" after a stop IS the human's answer) and SURVIVES crash
+  recovery (a stop that landed during the outage still applies).
 - **The machine-read parts are structured, never parsed from prose.** The
   node-side normalizers (`_review_verdict` / `_test_verdict`) keep the old
   contract's safe sides: an unusable verdict counts as findings/fail (the
@@ -1202,10 +1226,22 @@ clients through it:
   shell-output side items and session tracking (unset in tests → writes skipped).
 - `user_id` + `signals_ns` / `mcp_registry_ns` + `signal_poll_interval` — the
   MCP signal bus ([§6](#6-stage-execution)): the agent stages register their
-  sessions and poll their reports through these (the MCP server writes the
+  sessions and wait on their reports through these (the MCP server writes the
   same items via the store HTTP API); the bus is MANDATORY — `run_stage_agent`
   fails loudly when the wiring is missing (no fallback to reading the last
   message).
+- `events_ns` — the pre-scoped halt-marker namespace (`pipeline/events/
+  <thread_id>` → `halt`): the dashboard's Stop/Delete writes it, the wait
+  loops read it on every store-check iteration (stop → "stopped" escalation;
+  delete → the run ends). Unset → halt reads degrade to "no halt" (the stop
+  still lands through the `work_node` entry check).
+- `redis_url` (env `REDIS_URL` — the API container already carries it for
+  Aegra's broker) + `redis` (injected client; tests' `FakeRedis`) +
+  `redis_client()` — the event bus's wake-up layer: lazy sync client, `None`
+  when unconfigured (pure store polling). `signal_chunk_secs` (1.0) /
+  `signal_fallback_chunks` (2) pace the event-driven wait (listen window /
+  fallback store-read cadence — the no-Redis degradation floor equals the old
+  2s poll); `signal_poll_interval` paces the polling loop itself.
 - `client_factory` / `github_factory` — injection seams so **tests** can wire
   mock transports (`tests/mock_opencode.py:mock_services`); production uses
   real HTTP. `client_for(role)` caches clients per role; `github_client()`
@@ -1268,11 +1304,14 @@ keeps the built-in `CONFLICT` template.
 The agent→system signaling bus as a service (the contract itself:
 [§6](#6-stage-execution)):
 
-- `mcp_signals.py` — the shared vocabulary: the registry/signals namespaces,
-  the `_meta` session key, the tool→stage-kind map, the payload builders
-  (`complete_payload` / `error_payload`), and the status constants. Imported
-  by BOTH the server and the node side (the prompt templates quote the tool
-  names), so the two sides can't drift.
+- `mcp_signals.py` — the shared vocabulary: the registry/signals/events
+  namespaces, the `_meta` session key, the tool→stage-kind map, the payload
+  builders (`complete_payload` / `error_payload` / `poke_message`), the
+  event-channel naming (`event_channel`), the wait pacing constants
+  (`CHUNK_SECS` / `FALLBACK_CHUNKS`), and the status constants
+  (complete/error/stopped/deleted). Imported by BOTH the server and the node
+  side (the prompt templates quote the tool names), so the two sides can't
+  drift.
 - `mcp_server.py` — an official-MCP-SDK (v2) server on Starlette's
   streamable-HTTP app: one tool per stage kind (`plan_submit`,
   `implement_submit`, `review_submit`, `test_submit`, `pr_submit`) plus
@@ -1283,9 +1322,14 @@ The agent→system signaling bus as a service (the contract itself:
   the stage's kind, and writes the signal item — every failure answer is an
   actionable string the agent sees (retry the call / tell the user), never a
   crash. `StoreClient` talks to the Aegra store HTTP API (the same routes the
-  queue worker uses). Runs with the stack (`pipeline_mcp` in
-  `docker-compose.override.yml`); OpenCode connects to it as a remote MCP
-  server named `pipeline` (SETUP.md → "Pipeline MCP server").
+  queue worker uses). `SignalPublisher` (`redis.asyncio`, env `REDIS_URL`)
+  pokes the thread's event channel after EVERY successful store write —
+  best effort: a lost poke only costs the node its fallback-cadence
+  latency, so a publish failure is logged, never raised (and no
+  `REDIS_URL` → the stack runs store-polling only). Runs with the stack
+  (`pipeline_mcp` in `docker-compose.override.yml`); OpenCode connects to it
+  as a remote MCP server named `pipeline` (SETUP.md → "Pipeline MCP
+  server").
 
 ## 9. Store layout
 
@@ -1311,7 +1355,8 @@ reference for where everything lives.
 | `pipeline/outputs` | `<thread_id>` → `<stage_id>` | a shell stage's FULL command output `{"stage", "command", "exit", "output", "truncated", "chars"}` (best-effort side item — the graph state keeps only the truncated tail; collection cap 4MB, store cap ~2MB with a `truncated` marker) |
 | `pipeline/sessions` | `<thread_id>` → `<stage_key>` | `{"session", "role"}` (+ `"run_id"`, `"message_id"` while the run's work is in flight) — the session id a stage created (agent stages AND the shell stages verify/deploy), recorded the moment it exists so Stop can interrupt a session whose run was cancelled before the id reached the graph state (and so the issue page can link the stage's session in the OpenCode web UI). The intent fields double as the crash-recovery marker: written before the prompt/send or the command's POST, consumed when the result is in hand — a re-enqueued run (same `run_id`) recovers its in-flight work instead of starting it twice ([§6](#6-stage-execution)) |
 | `pipeline/mcp/registry` | `<session id>` | `{"session", "thread_id", "user_id", "stage_id", "stage_key", "kind", "role", "run_id", "at"}` — the MCP server's authorization table: an agent stage registers its session BEFORE the prompt is sent, and the server rejects tool calls from unregistered sessions (stray agents cannot signal) ([§6](#6-stage-execution)) |
-| `pipeline/mcp/signals` | `<thread_id>` → `<stage_key>` | `{"status": "complete"\|"error", "output", ...}` (verdict/findings for review/test; `message`/`kind` for errors) — the agent's MCP report: the MCP server writes it, the node polls it (~2s) as the stage's result. Kept after consumption until the next fresh send clears it (crash recovery reads it back) |
+| `pipeline/mcp/signals` | `<thread_id>` → `<stage_key>` | `{"status": "complete"\|"error", "output", ...}` (verdict/findings for review/test; `message`/`kind` for errors) — the agent's MCP report: the MCP server writes it, the node waits on it event-driven (the server pokes the thread's Redis channel after the write; the node re-reads the store on the poke and on a fallback cadence) as the stage's result. Kept after consumption until the next fresh send clears it (crash recovery reads it back) |
+| `pipeline/events` | `<thread_id>` → `halt` | `{"status": "stopped"\|"deleted", "at"}` — the thread-level HALT marker: the dashboard's Stop / Delete buttons write it; a waiting node reads it on every store-check iteration (before the signal read — the user's intent outranks a concurrent completion). "stopped" bails into the "stopped" escalation (sessions interrupted); "deleted" ends the run (ThreadDeleted re-raises — the thread and checkpoint are gone). Cleared by the fresh-send clear (a stale stop can never re-fire; "continue" after a stop IS the answer); SURVIVES crash recovery (a stop during the outage still applies). The dashboard also sweeps it (with the signals + registry items) when the issue is deleted |
 | `pipeline/pins` | `<thread_id>` | `{"name", "config"}` — name + snapshot, written by the factory on a thread's first RUN (never on state reads/updates); the new-issue page can pre-pin a thread before its first run |
 | `pipeline/servers` | `dev` / `test` / `production` | OpenCode server: `{"url", "password", "workspace"}` (legacy `repo_directory` still reads as the workspace) |
 | `pipeline/github` | `config` | `{"owner", "token"}` — the release flow (PR merge, conflict checks); the repo is an issue property, passed per call |
@@ -1392,9 +1437,9 @@ Pages and the store namespaces they edit:
 
 | Page | What it does | Store namespaces |
 | --- | --- | --- |
-| `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; deletes the issue's worktrees + a thread's pins + checkpoints + its queue item on issue delete |
+| `/issues` | issue list + "needs your attention"; a batched `/api/issues` route (server-side fan-out + pagination, cached attention rows) replaces the old N+1 pattern | reads threads via the Aegra API; on issue delete: writes the thread's HALT marker (`pipeline/events` — a blocked node ends its run instead of git-ing against a deleted worktree), then deletes the issue's worktrees + a thread's pins + checkpoints + its queue item + its MCP bus items (signals, halt, registry sweep) |
 | `/issues/new` | markdown issue entry; repo picker (fed by the curated selection) + pipeline-config picker + model picker. Submitting creates a **draft** thread with a **numeric id** (`"1"`, `"2"`, …) allocated from the persisted `pipeline/meta` → `thread_seq` counter via `/api/thread-id` (skips occupied numbers, retried on 409) — created WITH `graph_id` in its metadata (Aegra only associates the graph at run creation, so a direct state write on a never-run thread would 400 without it), then the state is written directly (`status: "draft"`), NO run starts, so no stage runs and no branch/worktree is cut until the user starts the thread on its page (a failed submit deletes the orphan thread) | reads `pipeline/meta` → `repos`, `pipeline/configs`; **writes `pipeline/pins`** — pins the chosen config before the first run (a model override pins a snapshot with `work.model` set on the agent stages) |
-| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, minimized/full shell output toggle (lazy-loaded from the store side item), live SSE timeline. A **draft** issue shows a "Not started" banner with the **Start** button — Start **enqueues** the issue (status → `queued` + a `pipeline/queue` item; no run yet — the queue worker starts it, see [Issue queue](#issue-queue)); a **queued** issue shows its queue position ("In queue — position N of M") plus a **Start now** override that starts the run immediately, bypassing the queue. New timeline events toast as nodes finish (history seeds silently); "needs your attention" entries toast once when they newly appear on `/issues`. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins, `pipeline/queue`); gate/escalation decisions and stops go out as run commands; enqueue/Start-now/delete touch `pipeline/queue` |
+| `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed; every panel whose stage has a tracked session — agent stages AND verify/deploy — carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (continue / restart / rewrite / mark done / cancel), Stop button, minimized/full shell output toggle (lazy-loaded from the store side item), live SSE timeline. A **draft** issue shows a "Not started" banner with the **Start** button — Start **enqueues** the issue (status → `queued` + a `pipeline/queue` item; no run yet — the queue worker starts it, see [Issue queue](#issue-queue)); a **queued** issue shows its queue position ("In queue — position N of M") plus a **Start now** override that starts the run immediately, bypassing the queue. New timeline events toast as nodes finish (history seeds silently); "needs your attention" entries toast once when they newly appear on `/issues`. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins, `pipeline/queue`); gate/escalation decisions and stops go out as run commands — **Stop ALSO writes the thread's HALT marker** (`pipeline/events` → `halt`, status "stopped": a node blocked mid-wait bails at once into the same "stopped" escalation instead of spinning to its stage timeout; best effort — the follow-up run's `stop_request` entry bail remains the authoritative path); **Delete writes the marker (status "deleted") before pulling the worktrees** (the blocked node ends its run — no escalation: the thread is going away) and sweeps the thread's MCP bus items (signals + halt + a registry sweep by `value.thread_id`); enqueue/Start-now/delete touch `pipeline/queue` |
 | `/queue` | the queue page: every waiting issue in dispatch order (rank, thread, title, repo, pipeline config, enqueued time, failed-attempt badge) + the issues holding a concurrency slot (read-only — per-issue stop stays on the thread page); **Stop queue / Start queue** (the `queue_paused` flag), **Start next now**, per-item **Start now** / **Remove** (back to draft) + bulk remove with per-failure reporting; filters by repo / status / pipeline config + title search; toasts when the dispatcher starts a queued issue between polls. A batched `/api/queue` route (server-side fan-out, like `/api/issues`) joins the queue items with thread states, pins, and meta | reads `pipeline/queue`, `pipeline/pins`, `pipeline/meta` (via `/api/queue`); **writes `pipeline/meta` → `queue_paused`**; start-now/remove mirror the thread page's sequences (item delete best-effort — the worker prunes; remove = state `queued` → `draft` first, race check surfaced) |
 | `/pipeline` | named configs: topology view (node chain, per-node settings drawer — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
 | `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), the queue section (concurrent-issue limit + how many issues are queued right now), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands`; reads `pipeline/queue` (the queued count) |
@@ -1444,8 +1489,10 @@ Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
   `AEGRA_URL`, `QUEUE_POLL_INTERVAL`, `QUEUE_USER_ID`), and the pipeline MCP
   server (`python -m plan_approve_build.mcp_server`, port `MCP_PORT`
   (default 2027), `AEGRA_URL`, `MCP_AUTH_TOKEN` — the bearer token the
-  OpenCode servers present; `/health` unauthenticated for the healthcheck).
-  Merged automatically
+  OpenCode servers present, `REDIS_URL=redis://redis:6379/0` — the event
+  bus's wake-up layer + `depends_on: redis`; `/health` unauthenticated for
+  the healthcheck). The API service already carries `REDIS_URL` (Aegra's
+  broker) — the graph's event-bus waits pick it up from the same env. Merged automatically
   by plain `docker compose up`; `aegra up` passes `-f` explicitly and does
   **not** merge overrides.
 
@@ -1455,7 +1502,7 @@ Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
 | --- | --- | --- |
 | `PORT` | server | API port (default 2026) |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_HOST` / `POSTGRES_PORT` | server | must match the container `aegra dev` creates |
-| `DATABASE_URL`, `REDIS_URL`, `REDIS_BROKER_ENABLED` | server | external Postgres/Redis overrides (`aegra serve` / production) |
+| `DATABASE_URL`, `REDIS_URL`, `REDIS_BROKER_ENABLED` | server | external Postgres/Redis overrides (`aegra serve` / production). `REDIS_URL` is ALSO the event bus's wake-up layer: the API service (Aegra's broker) and the MCP server (poke publisher) both use it; the graph's waits degrade to store polling when it's unset |
 | `AUTH_TYPE` | server | auth mode (compose default `noop`) |
 | `DASHBOARD_PASSWORD` | dashboard | the single shared login password (also signs the JWT) |
 | `DASHBOARD_PORT` | compose | dashboard host port (default 3000) |
@@ -1478,12 +1525,12 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip ships nothing — the PR stays open, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip ships nothing — the PR stays open, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy `release`-flag tolerance (ignored — topology decides), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; FIFO by `enqueued_at` (not creation time); slot holding (`busy`+`planning`, `interrupted`+`awaiting_gate`/`escalated` hold; `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); and the write surface — the worker writes nothing but queue-item prunes/updates and the demote |
-| `tests/test_mcp_server.py` | Unit tests of the **pipeline MCP server** (the Aegra store API faked at the transport level, user-scoping emulated): registry resolution, kind validation (the wrong tool for a stage is rejected; `report_error` is allowed everywhere), the signal writes, the actionable error strings (unregistered session, missing session id, store blip → retry), the tool SCHEMAS (the SDK `Context` never leaks into a tool's schema), and the bearer auth middleware (everything but `/health` gated) |
-| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `FakeStore` is the in-memory LangGraph store; `SignalBus` simulates the pipeline MCP server — on every mocked agent reply it converts the free-form verdict texts the tests script into the structured tool payloads and writes them where the node polls (the production parsers are gone — the tools' schemas ARE the contract); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
+| `tests/test_mcp_server.py` | Unit tests of the **pipeline MCP server** (the Aegra store API faked at the transport level, user-scoping emulated): registry resolution, kind validation (the wrong tool for a stage is rejected; `report_error` is allowed everywhere), the signal writes, the actionable error strings (unregistered session, missing session id, store blip → retry), the event-bus publisher (the poke rides AFTER the store write with the marker's status + stage key; a publish failure never fails the submit; no Redis → publishing is a no-op), the tool SCHEMAS (the SDK `Context` never leaks into a tool's schema), and the bearer auth middleware (everything but `/health` gated) |
+| `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `FakeStore` is the in-memory LangGraph store; `FakeRedis`/`FakePubSub` are the event bus's wake-up double (publish queues a poke; the wait loop drains it — no sockets, no timing); `SignalBus` simulates the pipeline MCP server — on every mocked agent reply it converts the free-form verdict texts the tests script into the structured tool payloads, writes them where the node waits, AND pokes the thread's channel (the production parsers are gone — the tools' schemas ARE the contract); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
 
 Behavior worth knowing before changing code: the loop caps, the two note
 channels, the pin rules, the store-side session tracking, and the queue's

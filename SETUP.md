@@ -335,7 +335,11 @@ The server runs with the stack (`pipeline_mcp` in
 `docker-compose.override.yml` — plain `docker compose up -d`) and talks to
 the pipeline through the LangGraph store (the bus): nodes register each stage
 session before the prompt is sent; the server records the agent's report as a
-signal item the node polls. No component calls the pipeline API directly.
+signal item and pokes the thread's Redis event channel so the waiting node
+wakes in milliseconds (no `REDIS_URL` → the node falls back to store
+polling). No component calls the pipeline API directly. Stop and Delete ride
+the same bus: the dashboard writes the thread's halt marker and a blocked
+node bails/ends at once instead of spinning to its stage timeout.
 
 ### Register it on every OpenCode server (one-time, required)
 
@@ -382,6 +386,11 @@ host port is `MCP_PORT` (default 2027).
   agent sees; the stage escalates on its timeout.
 - **The bus is mandatory**: agent stages fail loudly when the signal bus is
   not configured — there is no fallback to reading the last message.
+- **Redis (the wake-up layer) is down or unconfigured**: everything degrades
+  to store polling — reports, stops, and deletes still land, within the ~2s
+  fallback cadence instead of milliseconds. Nothing new to install: the
+  stack's Redis already runs for Aegra's broker; `pipeline_mcp` and the API
+  service both point at it (`REDIS_URL`).
 - **Rollout note**: this changed how every agent stage reports — drain
   in-flight issues (or cancel them) before deploying, and register the MCP
   server on the OpenCode servers before the first run.

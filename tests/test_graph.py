@@ -2683,6 +2683,228 @@ def test_stop_kills_a_running_shell_stage_command():
     assert mock.shells[shid]["status"] == "killed"
 
 
+# -- Stop via the event bus (the halt marker) ----------------------------------
+# The dashboard's Stop button writes the thread's halt marker (the store) in
+# ADDITION to cancel + follow-up: a node blocked in a wait loop reads it on
+# every store-check iteration and bails at once — instead of spinning to the
+# stage timeout. The follow-up run's entry bail (stop_request) remains the
+# authoritative path; both converge on the same "stopped" escalation.
+
+
+def test_stop_marker_bails_a_waiting_stage():
+    """The event-bus stop: the halt marker lands while the stage is WAITING
+    for its report (the hook replaces the bus — the agent never reports) ->
+    the wait loop reads the marker and the node bails into the SAME
+    "stopped" escalation the entry check produces. The stop stopped the WORK
+    too: the stage's session (store-tracked before the wait) is interrupted."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "stop-wait",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "stop-wait-1"}}
+
+    def halt_writer(sid, text):
+        # The stop lands DURING the prompt (the user pressed Stop while the
+        # agent was mid-run): the marker is on file before the wait starts.
+        services.store.put(
+            tuple(services.events_ns) + ("stop-wait-1",),
+            "halt",
+            {"status": "stopped", "at": "2026-12-14T00:00:00+00:00"},
+        )
+
+    mock.on_prompt = halt_writer  # replaces the bus: the agent never reports
+    result = g.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert intr["reason"] == "stopped"
+    assert intr["error"] == "stopped by user"
+    assert result["status"] == "escalated"
+    tracked = services.store.items.get((SESSIONS_NS + ("stop-wait-1",), "plan"))
+    assert tracked is not None
+    assert tracked["session"] in mock.interrupts
+
+
+def test_stale_halt_cleared_by_a_fresh_send():
+    """The halt lifecycle: a stop that landed BEFORE the stage's fresh send
+    is consumed by the clear — "continue" after a stop IS the human's answer
+    to the escalation, so the re-run must NOT immediately re-bail. The
+    agent's normal report completes the stage (gate1, not stopped)."""
+    services, mock, gh = mock_services()
+    services.store.put(
+        tuple(services.events_ns) + ("stale-halt",),
+        "halt",
+        {"status": "stopped", "at": "2026-12-14T00:00:00+00:00"},
+    )
+    config = PipelineConfig.model_validate(
+        {
+            "name": "stale-halt",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "stale-halt"}})
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["status"] == "awaiting_gate"
+
+
+def test_halt_survives_crash_recovery():
+    """A stop that landed during the outage still applies: the recovery path
+    (run_id match) NEVER clears the halt — the re-enqueued run's wait reads
+    the marker and bails (StageStopped), not the agent's report."""
+    from plan_approve_build.nodes.agents import StageStopped, run_stage_agent
+
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    mock.on_prompt = None  # the agent never reports (outage)
+    client = services.client_for("dev")
+    session_id = client.create_session(title="plan")
+    store.put(
+        services.mcp_registry_ns,
+        session_id,
+        {
+            "session": session_id,
+            "thread_id": "tid-halt-recover",
+            "stage_id": "plan",
+            "stage_key": "plan",
+            "kind": "plan",
+            "role": "dev",
+            "run_id": "run-1",
+        },
+    )
+    client.send_prompt(session_id, "PLANNING stage: write the plan", message_id="msg-1")
+    store.put(
+        SESSIONS_NS + ("tid-halt-recover",),
+        "plan",
+        {"session": session_id, "role": "dev", "run_id": "run-1", "message_id": "msg-1"},
+    )
+    # The stop landed during the outage: the marker is on file.
+    store.put(
+        tuple(services.events_ns) + ("tid-halt-recover",),
+        "halt",
+        {"status": "stopped", "at": "2026-12-14T00:00:00+00:00"},
+    )
+
+    with pytest.raises(StageStopped):
+        run_stage_agent(
+            {"sessions": {}},
+            services,
+            role="dev",
+            stage_id="plan",
+            prompt="PLANNING stage: write the plan",
+            kind="plan",
+            thread_id="tid-halt-recover",
+            run_id="run-1",
+        )
+
+
+def test_stop_poke_publishes_on_entry_bail():
+    """Variant E: the follow-up run's entry bail pokes the thread's event
+    channel — a node blocked on the halt marker wakes at once (the poke is
+    best effort; the marker in the store is what the node acts on)."""
+    import json
+
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "stop-poke",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "stop-poke-1"}}
+    result = g.invoke({**_initial(), "stop_request": "plan"}, cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["reason"] == "stopped"
+    pokes = [
+        json.loads(msg)
+        for ch, msg in services.redis.published
+        if ch == "pipeline:events:stop-poke-1"
+    ]
+    assert pokes and pokes[0]["status"] == "stopped"
+
+
+# -- Delete via the event bus (the halt marker, status "deleted") ----------------
+# The dashboard's Delete button writes the same halt marker (status
+# "deleted") BEFORE pulling the worktrees: a node blocked in a wait loop
+# ENDS the run — ThreadDeleted re-raises past work_node's escalation wrapper
+# (the thread and its checkpoint are gone; an escalation would have no
+# audience, and continuing would git against a deleted worktree).
+
+
+def test_delete_marker_ends_a_waiting_stage():
+    """The event-bus delete: the halt marker lands while the stage waits ->
+    the run ENDS with ThreadDeleted (no escalation, no next stage), never
+    proceeding to the gate."""
+    from plan_approve_build.nodes.agents import ThreadDeleted
+
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "delete-wait",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "delete-wait-1"}}
+
+    def delete_writer(sid, text):
+        services.store.put(
+            tuple(services.events_ns) + ("delete-wait-1",),
+            "halt",
+            {"status": "deleted", "at": "2026-12-14T00:00:00+00:00"},
+        )
+
+    mock.on_prompt = delete_writer  # replaces the bus: the agent never reports
+    with pytest.raises(ThreadDeleted):
+        g.invoke(_initial(), cfg)
+
+
+def test_delete_marker_wins_over_a_concurrent_report():
+    """The user's intent outranks a concurrent completion: a complete signal
+    AND the deleted halt both on file -> the wait raises ThreadDeleted (the
+    halt is checked BEFORE the signal read)."""
+    from plan_approve_build.mcp_signals import complete_payload
+    from plan_approve_build.nodes.agents import ThreadDeleted, _wait_for_signal
+
+    services, mock, gh = mock_services()
+    services.signal_chunk_secs = 0.05
+    # Both markers land before the wait starts.
+    services.store.put(
+        tuple(services.signals_ns) + ("delete-race",),
+        "plan",
+        complete_payload("the report that will never be read"),
+    )
+    services.store.put(
+        tuple(services.events_ns) + ("delete-race",),
+        "halt",
+        {"status": "deleted", "at": "2026-12-14T00:00:00+00:00"},
+    )
+    with pytest.raises(ThreadDeleted):
+        _wait_for_signal(
+            services, "delete-race", "plan", 5, stage_id="plan", role="dev"
+        )
+
+
 # --------------------------------------------------------------------------
 # Crash recovery: a run that died mid-stage is re-enqueued by Aegra's lease
 # reaper and the graph resumes at the last checkpoint — the node runs again
@@ -4150,6 +4372,115 @@ def test_run_stage_agent_requires_the_signal_bus():
             prompt="PLANNING stage: write the plan",
             kind="plan",
             thread_id="tid-nobus",
+        )
+
+
+def _late_reporter(services, thread_id, stage_key, payload, *, poke=True, delay=0.1):
+    """A reporter thread: writes the stage's signal to the store AFTER a
+    delay (and pokes the event bus unless told not to) — the wait must pick
+    it up from there, the way the MCP server does (marker first, poke after).
+    Returns the started thread (callers join it)."""
+    import json
+    import threading
+    import time
+
+    from plan_approve_build.mcp_signals import event_channel, poke_message
+
+    def run():
+        time.sleep(delay)
+        services.store.put(
+            tuple(services.signals_ns) + (str(thread_id),), stage_key, payload
+        )
+        if poke:
+            services.redis.publish(
+                event_channel(str(thread_id)),
+                json.dumps(poke_message(str(payload.get("status") or ""), stage_key)),
+            )
+
+    t = threading.Thread(target=run)
+    t.start()
+    return t
+
+
+def test_wait_for_signal_wakes_on_the_poke():
+    """The event-driven wait: the report lands AFTER the wait starts, and the
+    poke rides the thread's channel. The fallback read is disabled (a huge
+    chunk count), so the ONLY wake source is the poke — the node wakes on it
+    and reads the store (the marker is the truth; the poke body is never
+    parsed)."""
+    from plan_approve_build.mcp_signals import complete_payload
+    from plan_approve_build.nodes.agents import _wait_for_signal
+
+    services, mock, gh = mock_services()
+    services.signal_chunk_secs = 0.05
+    services.signal_fallback_chunks = 10**9  # fallback effectively off
+
+    t = _late_reporter(
+        services, "wake-poke", "plan", complete_payload("late report")
+    )
+    payload = _wait_for_signal(
+        services, "wake-poke", "plan", 5, stage_id="plan", role="dev"
+    )
+    t.join()
+    assert payload["status"] == "complete"
+    assert payload["output"] == "late report"
+
+
+def test_wait_for_signal_falls_back_without_pokes():
+    """Redis is up but the pokes are lost (or never published): the fallback
+    cadence's store read still picks the report up — the degradation floor.
+    No poke is sent; only the periodic store read can find the marker."""
+    from plan_approve_build.mcp_signals import complete_payload
+    from plan_approve_build.nodes.agents import _wait_for_signal
+
+    services, mock, gh = mock_services()
+    services.signal_chunk_secs = 0.02
+    services.signal_fallback_chunks = 2  # fallback read every 2nd idle window
+
+    t = _late_reporter(
+        services, "wake-fallback", "plan", complete_payload("quiet report"),
+        poke=False,
+    )
+    payload = _wait_for_signal(
+        services, "wake-fallback", "plan", 5, stage_id="plan", role="dev"
+    )
+    t.join()
+    assert payload["output"] == "quiet report"
+
+
+def test_wait_for_signal_degrades_to_polling_without_redis():
+    """No event bus configured (no client, no URL): the wait is the old
+    store-polling loop — same semantics, the poll interval paces it."""
+    from plan_approve_build.mcp_signals import complete_payload
+    from plan_approve_build.nodes.agents import _wait_for_signal
+
+    services, mock, gh = mock_services()
+    services.redis = None
+    services.redis_url = None
+    services.signal_poll_interval = 0.02
+
+    t = _late_reporter(
+        services, "wake-poll", "plan", complete_payload("polled report"),
+        poke=False,
+    )
+    payload = _wait_for_signal(
+        services, "wake-poll", "plan", 5, stage_id="plan", role="dev"
+    )
+    t.join()
+    assert payload["output"] == "polled report"
+
+
+def test_wait_for_signal_times_out_on_the_event_loop():
+    """The deadline is checked EVERY window on the event loop (the chunk only
+    bounds its punctuality): a silent agent still escalates, never hangs."""
+    from plan_approve_build.nodes.agents import AgentSignalTimeout, _wait_for_signal
+
+    services, mock, gh = mock_services()
+    services.signal_chunk_secs = 0.05
+    services.signal_fallback_chunks = 2
+    with pytest.raises(AgentSignalTimeout, match="did not report"):
+        _wait_for_signal(
+            services, "wake-timeout", "plan", 0.2, stage_id="plan", role="dev"
         )
 
 

@@ -54,8 +54,14 @@ services:
       - AEGRA_URL=http://plan_approve_build:2026
       - MCP_AUTH_TOKEN=pab96
       - MCP_PORT=${MCP_PORT:-2027}
+      # The event bus's wake-up layer (Redis pub/sub): the server pokes the
+      # thread's channel after every store-marker write; the waiting nodes
+      # listen instead of polling. Unset -> store-polling only (the API
+      # container carries REDIS_URL already — Aegra's broker).
+      - REDIS_URL=redis://redis:6379/0
     depends_on:
       - plan_approve_build
+      - redis
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:${MCP_PORT:-2027}/health || exit 1"]
       interval: 30s

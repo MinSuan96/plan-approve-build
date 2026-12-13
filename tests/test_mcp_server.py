@@ -19,12 +19,23 @@ import httpx
 
 from plan_approve_build.mcp_server import (
     BearerAuthMiddleware,
+    SignalPublisher,
     StoreClient,
     _session_id,
     _submit,
     build_server,
 )
 from plan_approve_build.mcp_signals import REGISTRY_NS, STATUS_COMPLETE, STATUS_ERROR
+
+
+class FakeAsyncRedis:
+    """The publisher-side Redis double: records every poke (channel, message)."""
+
+    def __init__(self):
+        self.published: list[tuple[str, str]] = []
+
+    async def publish(self, channel, message):
+        self.published.append((channel, message))
 
 REGISTRY = ("users", "anonymous", *REGISTRY_NS)  # what the HTTP API scopes to
 SIGNALS = ("users", "anonymous", "pipeline", "mcp", "signals")
@@ -199,6 +210,75 @@ def test_failed_store_write_tells_the_agent_to_retry():
     assert ack.startswith("ERROR")
     assert "Retry the same tool call" in ack
     assert aegra.signal() is None
+
+
+# -- the event-bus publisher --------------------------------------------------------
+
+
+def test_submit_publishes_a_poke_after_the_store_write():
+    """The wake-up layer: after the marker is in the store (the truth), the
+    server pokes the thread's channel — the waiting node re-reads on the poke
+    (milliseconds instead of the fallback cadence)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")  # thread "7", stage_key "review:0"
+    store = StoreClient("http://aegra", transport=aegra.transport())
+    redis = FakeAsyncRedis()
+    publisher = SignalPublisher(client=redis)
+
+    async def go():
+        return await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "report"},
+            publisher,
+        )
+
+    ack = _run(go())
+    assert ack.startswith("Recorded")
+    assert len(redis.published) == 1
+    channel, message = redis.published[0]
+    assert channel == "pipeline:events:7"
+    body = json.loads(message)
+    assert body["status"] == STATUS_COMPLETE
+    assert body["stage_key"] == "review:0"
+    # The marker is in the store AND the poke rode after it (store-first
+    # ordering: a node woken by the poke always finds the marker).
+    assert aegra.signal() is not None
+
+
+def test_publish_failure_never_fails_the_submit():
+    """Redis down: the poke is lost by contract — the ack still succeeds (the
+    store write is the truth; the node's fallback cadence covers the rest)."""
+
+    class BrokenRedis:
+        async def publish(self, channel, message):
+            raise RuntimeError("redis down")
+
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+    publisher = SignalPublisher(client=BrokenRedis())
+
+    async def go():
+        return await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "x"},
+            publisher,
+        )
+
+    assert _run(go()).startswith("Recorded")
+
+
+def test_publisher_without_redis_is_a_noop():
+    """Unconfigured event bus (no REDIS_URL, no client): publishing does
+    nothing and raises nothing — the stack runs store-polling only."""
+    publisher = SignalPublisher()
+    _run(publisher.publish("7", STATUS_COMPLETE, "review:0"))
+    publisher2 = SignalPublisher(redis_url=None)
+    _run(publisher2.publish("7", STATUS_COMPLETE, "review:0"))
 
 
 # -- the server: tool schemas --------------------------------------------------------

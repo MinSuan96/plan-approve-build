@@ -42,10 +42,56 @@ SIGNALS_NS = ("pipeline", "mcp", "signals")
 # the Bearer token authenticates; the session id routes.
 SESSION_META_KEY = "ai.opencode/sessionID"
 
-# Signal statuses. A node acts ONLY on these two; anything else (a tombstone
-# from the stale-signal clear, a malformed item) is ignored until the deadline.
+# Signal statuses. A node acts ONLY on the two complete statuses; anything
+# else (a tombstone from the stale-signal clear, a malformed item) is ignored
+# until the deadline.
 STATUS_COMPLETE = "complete"
 STATUS_ERROR = "error"
+
+# The HALT statuses (thread-level marker ``events_ns/<thread_id> -> halt``):
+# the dashboard's Stop / Delete buttons write them; a waiting node reads the
+# marker on every store-check iteration. "stopped" bails the stage into the
+# "stopped" escalation (the user decision point); "deleted" exits the stage
+# quietly (the thread and its checkpoint are gone — an escalation would have
+# nowhere to land).
+STATUS_STOPPED = "stopped"
+STATUS_DELETED = "deleted"
+
+# Relative namespace for the halt marker (user-scoped by the callers, like
+# every ``pipeline/*`` namespace): one item per thread, key ``halt``.
+EVENTS_NS = ("pipeline", "events")
+HALT_KEY = "halt"
+
+
+# -- the event bus (Redis wake-up pokes) ----------------------------------------
+#
+# The store remains the truth: every marker above is what a node acts on. The
+# Redis channel is a WAKE-UP layer — the publisher pokes "look at the store
+# now" after writing the marker, and the waiting node listens instead of
+# sleeping between polls. Pub/sub has no persistence, so a lost poke only
+# costs latency: the wait re-reads the store on every poke AND on a fallback
+# cadence (the no-Redis degradation floor equals the old poll interval).
+
+def event_channel(thread_id: str) -> str:
+    """The wake-up channel for a thread — every event that can release a
+    waiting node on it rides the same channel (the node re-reads the store
+    markers, so the message body is never parsed)."""
+    return f"pipeline:events:{thread_id}"
+
+
+# Wait-loop pacing: the node listens for a poke for one CHUNK window (the
+# deadline is checked every window — a timeout fires within one chunk), and
+# re-reads the store on every FALLBACK_CHUNKS-th idle window when no poke
+# arrived (the degradation floor when Redis is down or unconfigured).
+CHUNK_SECS = 1.0
+FALLBACK_CHUNKS = 2
+
+
+def poke_message(status: str, stage_key: str | None = None) -> dict[str, Any]:
+    """The poke published alongside a store marker: ``{status, stage_key,
+    at}``. Nodes treat ANY message on the thread's channel as a wake-up —
+    the body is for debuggability, never parsed (the store is the truth)."""
+    return {"status": status, "stage_key": stage_key, "at": now_iso()}
 
 # MCP tool name -> the stage kind it belongs to (``None``: ANY registered
 # stage may call it). The server validates the calling session's registered

@@ -42,7 +42,7 @@ from typing import Any
 
 import httpx
 
-from plan_approve_build.mcp_signals import complete_payload
+from plan_approve_build.mcp_signals import complete_payload, event_channel, poke_message
 
 
 class MockOpenCode:
@@ -715,6 +715,50 @@ class FakeStore:
         self.items.pop((tuple(namespace), key), None)
 
 
+class FakePubSub:
+    """The subscriber half of :class:`FakeRedis`: drains the channel's queued
+    pokes (``get_message`` returns the oldest, or ``None`` — the wait loop's
+    "window ended" case; no real sockets, no timing, tests drive the loop)."""
+
+    def __init__(self, redis: "FakeRedis"):
+        self._redis = redis
+        self.channel: str | None = None
+        self.closed = False
+
+    def subscribe(self, channel: str) -> None:
+        self.channel = channel
+
+    def get_message(self, timeout: float | None = None) -> dict | None:
+        queue = self._redis.channels.get(self.channel or "", [])
+        if queue:
+            return {"type": "message", "channel": self.channel, "data": queue.pop(0)}
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeRedis:
+    """Stand-in for the event-bus Redis client: ``publish`` queues a poke on
+    the thread's channel (subscribers drain it via :class:`FakePubSub`);
+    ``published`` records every poke for assertions. The real pub/sub drops
+    messages published with no subscriber — the wait loop never relies on
+    that (it re-reads the store on its own cadence), so the double's simpler
+    queueing is faithful enough: a lost poke is modeled by NOT publishing."""
+
+    def __init__(self) -> None:
+        self.channels: dict[str, list[Any]] = {}
+        self.published: list[tuple[str, Any]] = []
+
+    def publish(self, channel: str, message: Any) -> int:
+        self.published.append((channel, message))
+        self.channels.setdefault(channel, []).append(message)
+        return 1
+
+    def pubsub(self) -> FakePubSub:
+        return FakePubSub(self)
+
+
 # The old text-contract parsing, TEST-ONLY: the mocked agent still answers in
 # the free-form verdict texts the tests script; the bus converts them to the
 # structured payloads the real MCP tools deliver (the production parsers are
@@ -829,6 +873,22 @@ class SignalBus:
         else:
             payload = complete_payload(text or "", **identity)
         store.put(tuple(signals_ns) + (str(thread_id),), str(stage_key), payload)
+        # The event-bus poke — the real MCP server's second step: the marker
+        # is in the store (the truth); the poke tells a waiting node "look
+        # now". Best effort (a lost poke only costs the node its fallback
+        # cadence) — and a test that wants the degradation path simply sets
+        # ``services.redis = None``.
+        redis = getattr(services, "redis", None)
+        if redis is not None:
+            try:
+                redis.publish(
+                    event_channel(str(thread_id)),
+                    json.dumps(
+                        poke_message(str(payload.get("status") or ""), str(stage_key))
+                    ),
+                )
+            except Exception:  # noqa: BLE001 — best effort by contract
+                pass
 
 
 # -- services wiring -----------------------------------------------------------------
@@ -874,6 +934,11 @@ def mock_services(
         sessions_ns=("users", "anonymous", "pipeline", "sessions"),
         signals_ns=("users", "anonymous", "pipeline", "mcp", "signals"),
         mcp_registry_ns=("users", "anonymous", "pipeline", "mcp", "registry"),
+        events_ns=("users", "anonymous", "pipeline", "events"),
+        # The event bus's wake-up layer (Redis pub/sub double): the bus pokes
+        # after every store write, so the waits run event-driven like
+        # production. ``None`` -> the pure store-polling degradation path.
+        redis=FakeRedis(),
     )
     mock.on_prompt = SignalBus(services).report
     return services, mock, gh

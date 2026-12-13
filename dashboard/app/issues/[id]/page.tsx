@@ -91,6 +91,18 @@ const QUEUE_NS = ["pipeline", "queue"];
 // Per-thread side items cleaned up when the issue is deleted.
 const SESSIONS_NS = ["pipeline", "sessions"];
 const OUTPUTS_NS = ["pipeline", "outputs"];
+// The halt marker (thread-level): Stop/Delete write ["pipeline","events",
+// <thread_id>] -> "halt" = {status, at}. A node blocked in a stage's wait
+// loop reads it on every store-check iteration — a mid-wait stop bails in
+// milliseconds (event-bus poke) / within the fallback cadence instead of
+// spinning to the stage timeout. The follow-up run's entry bail (the
+// stop_request flag) remains the authoritative path.
+const EVENTS_NS = ["pipeline", "events"];
+// The pipeline MCP server's bus items (cleaned up on delete so they never
+// accumulate): the session registry (keyed by OpenCode session id — swept by
+// value.thread_id) and the per-thread signal items.
+const MCP_REGISTRY_NS = ["pipeline", "mcp", "registry"];
+const MCP_SIGNALS_NS = ["pipeline", "mcp", "signals"];
 const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
 const WORK_STAGE_KINDS = new Set([
   "plan",
@@ -853,6 +865,18 @@ export default function ThreadDetailPage() {
     // finally's refresh — the failure is set AFTER it (decide()'s ordering).
     let failure: string | null = null;
     try {
+      // Halt marker FIRST (event bus): the running node's wait loop reads it
+      // — a blocked node bails at once instead of spinning to its stage
+      // timeout. Best effort: the cancel + follow-up run below remain the
+      // authoritative path (the node entry bails on stop_request).
+      try {
+        await storePut([...EVENTS_NS, threadId], "halt", {
+          status: "stopped",
+          at: new Date().toISOString(),
+        });
+      } catch {
+        // best effort — the stop below still runs
+      }
       // The run to cancel: the only active one on this thread.
       const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
       if (!runsRes.ok) throw new Error(`runs fetch failed: ${runsRes.status}`);
@@ -928,6 +952,19 @@ export default function ThreadDetailPage() {
       } catch {
         // best effort — the thread deletion below is what matters
       }
+      // 1a. Halt marker (event bus): a node blocked in a stage's wait loop
+      // reads it on its next store-check iteration and ENDS the run (no
+      // escalation — the thread is going away) instead of git-ing against
+      // the worktree about to be deleted beneath it. Best effort: the
+      // deletion below is what matters.
+      try {
+        await storePut([...EVENTS_NS, threadId], "halt", {
+          status: "deleted",
+          at: new Date().toISOString(),
+        });
+      } catch {
+        // best effort — the deletion below is what matters
+      }
       // 1b. delete the issue's worktrees while the state still names them
       // (best effort — a cleanup failure is reported, never blocking).
       try {
@@ -976,6 +1013,23 @@ export default function ThreadDetailPage() {
       }
       await removeSideItems(SESSIONS_NS);
       await removeSideItems(OUTPUTS_NS);
+      // The pipeline MCP bus items for this thread (else they accumulate):
+      // the per-thread signals + the halt marker (namespaces carry the
+      // thread id), and the session registry (keyed by session id — swept
+      // by value.thread_id). Best effort, like everything above.
+      await removeSideItems(MCP_SIGNALS_NS);
+      await removeSideItems(EVENTS_NS);
+      try {
+        const regs = await storeSearch(MCP_REGISTRY_NS, 500);
+        for (const item of regs) {
+          const v = item.value as { thread_id?: string } | null;
+          if (v && v.thread_id === threadId) {
+            await storeDelete(MCP_REGISTRY_NS, item.key);
+          }
+        }
+      } catch {
+        // best effort
+      }
       router.push("/issues");
     } catch (e) {
       setError(String(e));

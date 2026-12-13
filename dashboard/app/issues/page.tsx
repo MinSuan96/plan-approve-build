@@ -16,7 +16,7 @@ import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
-import { storeDelete, storeSearch } from "@/lib/store";
+import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
 import { IconAlertTriangle, IconPause, IconPlus, IconTrash, IconX } from "@/components/icons";
 
@@ -228,9 +228,11 @@ export default function IssuesPage() {
   }, [page, pageCount]);
 
   /** Delete one thread + its store side items (pin — else it orphans and
-   * blocks config deletes — plus its queue item, session-tracking, and
-   * full-output items).
-   * The issue's WORKTREES are deleted first (the thread state names them;
+   * blocks config deletes — plus its queue item, session-tracking,
+   * full-output, and pipeline-MCP bus items). A HALT marker goes down FIRST:
+   * a node blocked in a stage's wait loop ends its run on its next store-check
+   * read instead of git-ing against the worktree about to be deleted beneath
+   * it. The issue's WORKTREES are deleted next (the thread state names them;
    * cleanup is best-effort and never blocks the deletion — failures come back
    * in the result for the caller to report). Side-item cleanup is best-effort
    * too; a thread-delete failure propagates. */
@@ -238,6 +240,14 @@ export default function IssuesPage() {
     threadId: string,
   ): Promise<CleanupResult | null> {
     let cleanup: CleanupResult | null = null;
+    try {
+      await storePut(["pipeline", "events", threadId], "halt", {
+        status: "deleted",
+        at: new Date().toISOString(),
+      });
+    } catch {
+      /* best effort — the deletion below is what matters */
+    }
     try {
       cleanup = await cleanupIssueWorktrees(threadId);
     } catch {
@@ -257,10 +267,16 @@ export default function IssuesPage() {
     } catch {
       /* best effort */
     }
-    // Session/output items live at <ns>/<thread_id> with the stage as the
-    // KEY — delete via the item's own (full) namespace, not the bare prefix
-    // (the bare prefix + stage key would delete the wrong item or nothing).
-    for (const ns of [["pipeline", "sessions"], ["pipeline", "outputs"]] as const) {
+    // Session/output/signal/halt items live at <ns>/<thread_id> with the
+    // stage (or "halt") as the KEY — delete via the item's own (full)
+    // namespace, not the bare prefix (the bare prefix + key would delete the
+    // wrong item or nothing).
+    for (const ns of [
+      ["pipeline", "sessions"],
+      ["pipeline", "outputs"],
+      ["pipeline", "mcp", "signals"],
+      ["pipeline", "events"],
+    ] as const) {
       try {
         const items = await storeSearch([...ns], 500);
         for (const item of items) {
@@ -271,6 +287,19 @@ export default function IssuesPage() {
       } catch {
         /* best effort */
       }
+    }
+    // The MCP registry is keyed by SESSION id (no thread in the namespace) —
+    // swept by value.thread_id, so a deleted issue never leaves orphans.
+    try {
+      const regs = await storeSearch(["pipeline", "mcp", "registry"], 500);
+      for (const item of regs) {
+        const v = item.value as { thread_id?: string } | null;
+        if (v && v.thread_id === threadId) {
+          await storeDelete(["pipeline", "mcp", "registry"], item.key);
+        }
+      }
+    } catch {
+      /* best effort */
     }
     return cleanup;
   }
