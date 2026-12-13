@@ -52,7 +52,7 @@ services:
       - "${MCP_PORT:-2027}:${MCP_PORT:-2027}"
     environment:
       - AEGRA_URL=http://plan_approve_build:2026
-      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-change-me}
+      - MCP_AUTH_TOKEN=pab96
       - MCP_PORT=${MCP_PORT:-2027}
     depends_on:
       - plan_approve_build
