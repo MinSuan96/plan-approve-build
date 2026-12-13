@@ -191,7 +191,7 @@ fine, output VERDICT: clean.
 
 TEST = """You are the TESTING stage of an autonomous coding pipeline.
 You are on the testing server, in a git worktree already checked out to the
-issue branch {branch} — do not switch branches.
+issue branch {branch}.
 
 <issue>
 {issue}
