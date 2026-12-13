@@ -2905,6 +2905,134 @@ def test_delete_marker_wins_over_a_concurrent_report():
         )
 
 
+# -- Shell stages: the halt watchdog (Stop/Delete on verify/deploy) --------------
+# The session shell route BLOCKS on one POST (no client-side poll loop), so
+# `run_stage_shell` watches the thread's halt marker with a daemon thread: on
+# a halt it kills the session's running shells (the POST unwinds) and the
+# stage re-raises after the command unwinds — Stop/Delete ends a shell stage
+# at once instead of spinning to the command timeout. A fresh start consumes
+# a stale marker (the agent stages' lifecycle); recovery keeps it.
+
+
+def test_shell_stage_halt_watchdog_bails_mid_command():
+    """Stop while a shell command runs: the watchdog sees the marker within
+    one interval, kills the running shells, and the stage raises
+    StageStopped (work_node maps it to the usual "stopped" escalation) — the
+    command's eventual result never masks the halt."""
+    import threading
+    import time
+
+    from plan_approve_build.nodes.agents import StageStopped, run_stage_shell
+
+    services, mock, gh = mock_services()
+
+    def handler(cmd, cwd):
+        time.sleep(0.8)  # the POST blocks — the watchdog's window
+        return (0, "done")
+
+    mock.shell_handler = handler
+
+    def halter():
+        time.sleep(0.2)  # the stop lands WHILE the command runs
+        services.store.put(
+            tuple(services.events_ns) + ("tid-shell-halt",),
+            "halt",
+            {"status": "stopped", "at": "2026-12-14T00:00:00+00:00"},
+        )
+
+    t = threading.Thread(target=halter)
+    t.start()
+    with pytest.raises(StageStopped):
+        run_stage_shell(
+            {"sessions": {}},
+            services,
+            stage_id="verify",
+            role="dev",
+            command="make test",
+            cwd="/repo/demo",
+            timeout=30,
+            thread_id="tid-shell-halt",
+        )
+    t.join()
+
+
+def test_shell_stage_delete_watchdog_ends_the_run():
+    """Delete while a shell command runs: the same watchdog and kill — but
+    the stage raises ThreadDeleted (the run ends; no escalation: the thread
+    is going away), not the command's result."""
+    import threading
+    import time
+
+    from plan_approve_build.nodes.agents import ThreadDeleted, run_stage_shell
+
+    services, mock, gh = mock_services()
+
+    def handler(cmd, cwd):
+        time.sleep(0.8)
+        return (0, "done")
+
+    mock.shell_handler = handler
+
+    def deleter():
+        time.sleep(0.2)
+        services.store.put(
+            tuple(services.events_ns) + ("tid-shell-del",),
+            "halt",
+            {"status": "deleted", "at": "2026-12-14T00:00:00+00:00"},
+        )
+
+    t = threading.Thread(target=deleter)
+    t.start()
+    with pytest.raises(ThreadDeleted):
+        run_stage_shell(
+            {"sessions": {}},
+            services,
+            stage_id="deploy",
+            role="production",
+            command="make ship",
+            cwd="/repo/demo",
+            timeout=30,
+            thread_id="tid-shell-del",
+        )
+    t.join()
+
+
+def test_shell_stage_fresh_start_clears_a_stale_halt():
+    """The halt lifecycle on shell stages: a stale marker (a stop already
+    answered — "continue") is consumed by the fresh start, and the command
+    runs to completion instead of re-bailing. (Recovery KEEPS the marker: a
+    stop during the outage still applies — the agent stages' contract.)"""
+    from plan_approve_build.nodes.agents import run_stage_shell
+
+    services, mock, gh = mock_services()
+    services.store.put(
+        tuple(services.events_ns) + ("tid-shell-stale",),
+        "halt",
+        {"status": "stopped", "at": "2026-12-14T00:00:00+00:00"},
+    )
+
+    def handler(cmd, cwd):
+        return (0, "ok")
+
+    mock.shell_handler = handler
+    exit_code, _output, _updates = run_stage_shell(
+        {"sessions": {}},
+        services,
+        stage_id="verify",
+        role="dev",
+        command="make test",
+        cwd="/repo/demo",
+        timeout=30,
+        thread_id="tid-shell-stale",
+    )
+    assert exit_code == 0
+    # The marker was CONSUMED by the fresh start (deleted, not tombstoned).
+    assert any(
+        ns[-1] == "tid-shell-stale" and key == "halt"
+        for ns, key in services.store.deleted
+    )
+
+
 # --------------------------------------------------------------------------
 # Crash recovery: a run that died mid-stage is re-enqueued by Aegra's lease
 # reaper and the graph resumes at the last checkpoint — the node runs again

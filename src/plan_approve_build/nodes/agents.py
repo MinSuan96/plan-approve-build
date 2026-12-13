@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -380,6 +381,12 @@ class ThreadDeleted(RuntimeError):
 # path fell back to the client's own 6000s cap; the signal loop keeps the same
 # ceiling so an unconfigured stage is bounded, never endless).
 SIGNAL_WAIT_FALLBACK = 6000.0
+
+# The shell-stage halt watchdog's poll interval: the session shell route
+# BLOCKS on one POST (no client-side loop to check), so ``run_stage_shell``
+# watches the thread's halt marker from a daemon thread at this cadence —
+# a Stop/Delete on verify/deploy lands within ~half a second of the marker.
+_HALT_WATCH_INTERVAL = 0.5
 
 
 def _require_signal_bus(services: Any, thread_id: str | None) -> None:
@@ -2262,8 +2269,10 @@ def run_stage_shell(
     # result when the message exists (running -> poll; exited/killed -> read
     # back) and only POSTs when it does not (the POST never landed).
     message_id: str | None = None
+    recovered = False
     if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
         message_id = str(tracked["message_id"])
+        recovered = True
     elif run_id:
         message_id = f"msg_shell_{uuid4().hex}"
         # The intent is written BEFORE the POST: a crash in between leaves
@@ -2283,9 +2292,50 @@ def run_stage_shell(
         # link shows while CI/deploy is in flight, and a cancelled run's
         # session stays interruptible.
         _track_session(services, thread_id, stage_id, session_id, role)
-    exit_code, output = client.run_session_shell_command(
-        session_id, command, cwd=cwd, timeout=timeout, message_id=message_id
+    if not recovered:
+        # A FRESH command start consumes the thread's stale halt marker — the
+        # same lifecycle the agent stages get from their fresh-send clear
+        # ("continue" after a stop must not immediately re-bail; the stop
+        # already landed as its escalation). Recovery KEEPS the marker: a
+        # stop/delete that landed during the outage still applies.
+        _clear_signal(services, thread_id, stage_id)
+    # The halt watchdog: the session shell route BLOCKS on one POST (no
+    # client-side poll loop), so the wait loops' halt check cannot run
+    # mid-command — this daemon thread polls the thread's marker instead. On
+    # a halt it kills the session's running shells (the POST unwinds with a
+    # killed result) and the stage re-raises AFTER the command unwinds, so
+    # Stop/Delete ends a verify/deploy stage at once (the same "stopped"
+    # escalation / quiet end the agent waits produce) regardless of how the
+    # runtime schedules the follow-up run. The command's own result never
+    # masks the halt; a client-side failure still propagates unchanged.
+    halt_error: list[Exception] = []
+    stop_watch = threading.Event()
+
+    def _watch_halt() -> None:
+        while not stop_watch.wait(_HALT_WATCH_INTERVAL):
+            try:
+                _check_halt(services, thread_id)
+            except Exception as exc:  # noqa: BLE001 — recorded; raised below
+                halt_error.append(exc)
+                try:
+                    client.kill_running_session_shells(session_id)
+                except Exception:  # noqa: BLE001 — best effort; the POST unwinds
+                    pass
+                return
+
+    watchdog = threading.Thread(
+        target=_watch_halt, daemon=True, name=f"halt-watch-{stage_id}"
     )
+    watchdog.start()
+    try:
+        exit_code, output = client.run_session_shell_command(
+            session_id, command, cwd=cwd, timeout=timeout, message_id=message_id
+        )
+    finally:
+        stop_watch.set()
+        watchdog.join(timeout=2.0)  # best effort — the thread is a daemon
+    if halt_error:
+        raise halt_error[0]
     if run_id:
         # The result is in hand: clear the intent marker — a later round of
         # the SAME run must run its own command, not recover this one.
