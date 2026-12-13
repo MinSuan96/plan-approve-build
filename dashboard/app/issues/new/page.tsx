@@ -7,6 +7,7 @@ import { IconAlertTriangle } from "@/components/icons";
 import { CuratedModelSelect } from "@/components/model-select";
 import { storePut, storeSearch } from "@/lib/store";
 import { syncBaseConfig } from "@/lib/base-sync";
+import { createThreadWithNumericId } from "@/lib/thread-id";
 
 type EditorMode = "write" | "preview";
 
@@ -331,21 +332,15 @@ export default function NewIssuePage() {
         return;
       }
 
-      // 1. create the thread — WITH the graph association: Aegra writes
-      //    `graph_id` into the thread's metadata only when a RUN is
+      // 1. create the thread — with a NUMERIC id (1, 2, 3, ...) from the
+      //    persisted counter (lib/thread-id.ts allocates via /api/thread-id
+      //    and retries on 409) — and WITH the graph association: Aegra
+      //    writes `graph_id` into the thread's metadata only when a RUN is
       //    created, and a direct state write on a never-run thread then
       //    fails 400 ("has no associated graph") — the draft write below
       //    needs the graph associated at CREATION time. (`graph` stays the
       //    dashboard's own search key for the issues list.)
-      const tRes = await fetch("/api/aegra/threads", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          metadata: { graph: "pipeline", graph_id: "pipeline" },
-        }),
-      });
-      if (!tRes.ok) throw new Error(`thread create failed: ${tRes.status}`);
-      const thread = await tRes.json();
+      const thread = await createThreadWithNumericId();
 
       // 2-3. Pin the config + draft the issue — NO run is created: the
       //    thread stays a draft until the user starts it on the thread page

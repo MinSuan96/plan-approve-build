@@ -246,6 +246,46 @@ def test_fifo_by_enqueue_time_and_slot_holding():
 
 
 # --------------------------------------------------------------------------
+# 3b. tie-break: numeric ids sort numerically (the TS mirror does the same)
+# --------------------------------------------------------------------------
+
+
+def test_identical_enqueue_time_tie_breaks_numerically_for_numeric_ids():
+    """Same enqueued_at: numeric thread ids ("1".."10"..) sort NUMERICALLY —
+    "9" before "10", not lexicographically ("10" < "9" as strings). The
+    dashboard's compareQueueOrder (dashboard/lib/queue.ts) mirrors this."""
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    fake.add_thread("9", pipeline_status="queued")
+    fake.add_thread("10", pipeline_status="queued")
+    fake.add_thread("2", pipeline_status="queued")
+    same = "2026-01-01T00:00:00Z"
+    for tid in ("9", "10", "2"):
+        fake.enqueue(tid, same)
+    tick(fake)
+    # The numerically smallest ("2") holds the only slot; the rest wait.
+    assert started_ids(fake) == ["2"]
+    tick(fake)
+    tick(fake)
+    # Then "9", then "10" — numeric order, not lexicographic.
+    assert started_ids(fake) == ["2", "9", "10"]
+
+
+def test_identical_enqueue_time_falls_back_to_lexicographic_for_ids():
+    """Non-numeric ids keep the original lexicographic tie-break ("alpha"
+    before "beta") — the numeric rule only applies when BOTH ids are digits."""
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    fake.add_thread("beta", pipeline_status="queued")
+    fake.add_thread("alpha", pipeline_status="queued")
+    same = "2026-01-01T00:00:00Z"
+    fake.enqueue("beta", same)
+    fake.enqueue("alpha", same)
+    tick(fake)
+    assert started_ids(fake) == ["alpha"]
+
+
+# --------------------------------------------------------------------------
 # 4. concurrency 2 starts the next issues in order
 # --------------------------------------------------------------------------
 

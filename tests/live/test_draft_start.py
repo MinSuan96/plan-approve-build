@@ -22,10 +22,11 @@ new-issue page's call sequence verbatim. It originally FAILED against a
 real Aegra server: a thread is only associated with a graph once a RUN has
 been created (Aegra writes ``graph_id`` into the thread metadata in run
 preparation), so a state write on a never-run thread was a 400 "has no
-associated graph". The draft flow now creates the thread with ``graph_id``
-in its metadata (the other tests here use that shape and pass), and the
-anchor replays the FIXED sequence — it stays the regression anchor: drop
-``graph_id`` from the creation metadata and it turns red again.
+associated graph". The draft flow now creates the thread with an explicit
+NUMERIC ``threadId`` (allocated from the persisted ``pipeline/meta``
+counter, skipping existing numbers) AND ``graph_id`` in its metadata, and
+the anchor replays the FIXED sequence — it stays the regression anchor:
+drop ``graph_id`` from the creation metadata and it turns red again.
 """
 
 from __future__ import annotations
@@ -33,6 +34,9 @@ from __future__ import annotations
 import time
 
 from tests.live.conftest import STACK_URL as STACK
+
+META_NS = ["pipeline", "meta"]
+SEQ_KEY = "thread_seq"
 
 ISSUE = "Add draft-then-start to the dashboard"
 BRANCH = "issue/add-draft-then-start-to-the-dashboard"
@@ -61,6 +65,22 @@ def _draft_values() -> dict:
         "round": 0,
         "status": "draft",
     }
+
+
+def _allocate_number(stack) -> str:
+    """What the dashboard's ``/api/thread-id`` route does server-side: the
+    persisted counter's (``pipeline/meta`` -> ``thread_seq``) next number,
+    incremented past any number whose thread already exists — then the new
+    value is persisted (at allocation time). Returns the id as a string."""
+    items = stack.store_search(META_NS)
+    seq = next((i for i in items if i["key"] == SEQ_KEY), None)
+    value = (seq or {}).get("value")
+    n = value.get("next") if isinstance(value, dict) else None
+    n = n if isinstance(n, int) and n >= 1 else 1
+    while stack.client.get(f"{STACK}/threads/{n}").status_code == 200:
+        n += 1
+    stack.store_put(META_NS, SEQ_KEY, {"next": n + 1})
+    return str(n)
 
 
 def _create_thread(stack, *, with_graph_id: bool) -> str:
@@ -103,9 +123,10 @@ def _wait_paused(stack, tid: str, timeout: float = 90.0) -> dict:
 
 def test_new_issue_submit_sequence_drafts_the_thread(stack):
     """REGRESSION ANCHOR for the new-issue flow: the page's EXACT call
-    sequence — create the thread WITH the graph association (``graph`` +
-    ``graph_id`` metadata), then write the draft state with NO run in
-    between — must produce a draft thread.
+    sequence — allocate a numeric id from the persisted counter, create the
+    thread WITH that explicit ``threadId`` AND the graph association
+    (``graph`` + ``graph_id`` metadata), then write the draft state with NO
+    run in between — must produce a draft thread.
 
     The ``graph_id`` key is load-bearing: Aegra only writes it into the
     thread metadata when a run is created, and a state write on a
@@ -113,13 +134,19 @@ def test_new_issue_submit_sequence_drafts_the_thread(stack):
     graph" — the original bug this anchor caught. Dropping it from the
     creation metadata turns this test red again."""
     config = stack.put_config("it-draft-submit", _minimal("it-draft-submit"))
-    # EXACTLY the dashboard's sequence (new/page.tsx submit()):
+    # EXACTLY the dashboard's sequence (new/page.tsx submit() +
+    # lib/thread-id.ts createThreadWithNumericId):
+    tid = _allocate_number(stack)
     t = stack.client.post(
         f"{STACK}/threads",
-        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+        json={
+            "threadId": tid,
+            "metadata": {"graph": "pipeline", "graph_id": "pipeline"},
+            "ifExists": "raise",
+        },
     )
     assert t.status_code < 300, t.text
-    tid = t.json()["thread_id"]
+    assert t.json()["thread_id"] == tid
     stack.store_put(["pipeline", "pins"], tid, {"name": "it-draft-submit", "config": config})
     s = stack.client.post(f"{STACK}/threads/{tid}/state", json={"values": _draft_values()})
     assert s.status_code < 300, (

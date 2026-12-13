@@ -67,14 +67,21 @@ export interface QueueSnapshot {
 }
 
 /** The worker's comparator, verbatim: FIFO by enqueued_at (the moment Start
- * was pressed), tie-break thread id. */
+ * was pressed); on a tie, numeric thread ids sort numerically ("9" before
+ * "10") and anything else falls back to the lexicographic id compare. */
 export function compareQueueOrder(
   aEnqueuedAt: string,
   aId: string,
   bEnqueuedAt: string,
   bId: string,
 ): number {
-  return aEnqueuedAt.localeCompare(bEnqueuedAt) || aId.localeCompare(bId);
+  const byTime = aEnqueuedAt.localeCompare(bEnqueuedAt);
+  if (byTime !== 0) return byTime;
+  if (/^\d+$/.test(aId) && /^\d+$/.test(bId)) {
+    const diff = Number(aId) - Number(bId);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  return aId.localeCompare(bId);
 }
 
 /** Display label: title, else the issue's first line, else an em dash
