@@ -191,7 +191,7 @@ export default function QueuePage() {
 
   // --- actions -------------------------------------------------------------
 
-  /** Stop all queue / Start queue: write the dispatcher's pause flag
+  /** Stop queue / Start queue: write the dispatcher's pause flag
    * (pipeline/meta -> queue_paused — the worker re-reads it every tick).
    * One write; the change takes effect on the dispatcher's next tick
    * (within QUEUE_POLL_INTERVAL). Running issues are unaffected either way. */
@@ -491,7 +491,7 @@ export default function QueuePage() {
             title={
               paused
                 ? "Resume dispatching — the worker starts queued issues again from its next tick"
-                : "Stop all queue — the worker starts nothing new until you resume (running issues are unaffected)"
+                : "Stop queue — the worker starts nothing new until you resume (running issues are unaffected)"
             }
             className={
               paused
@@ -500,7 +500,7 @@ export default function QueuePage() {
             }
           >
             <IconPause size={14} />
-            {paused ? "Start queue" : "Stop all queue"}
+            {paused ? "Start queue" : "Stop queue"}
           </button>
           <button
             type="button"

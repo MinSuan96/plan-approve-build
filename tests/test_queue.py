@@ -469,7 +469,7 @@ def test_worker_writes_only_queue_items_and_demotions():
 
 
 # --------------------------------------------------------------------------
-# 12. the pause flag ("Stop all queue" / "Start queue")
+# 12. the pause flag ("Stop queue" / "Start queue")
 # --------------------------------------------------------------------------
 
 

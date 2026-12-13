@@ -8,7 +8,7 @@ running from the checkout under test:
 
 - the waiting section lists queued issues in FIFO order (rank labels and
   row order follow ``enqueued_at``, not creation);
-- **Stop all queue / Start queue** flips ``pipeline/meta`` ->
+- **Stop queue / Start queue** flips ``pipeline/meta`` ->
   ``queue_paused`` through the REAL store (the worker's read shape), shows
   the paused banner, and flips back;
 - the repo filter narrows the waiting list to the matching issues;
@@ -242,12 +242,12 @@ def test_waiting_list_renders_in_fifo_order(page, seeded):
 
 
 def test_stop_all_and_start_queue_write_the_pause_flag(page, seeded, stack):
-    """Stop all queue / Start queue flip ``pipeline/meta`` ->
+    """Stop queue / Start queue flip ``pipeline/meta`` ->
     ``queue_paused`` through the REAL store (the worker's read shape) and
     the banner/button follow."""
     _goto_queue(page)
     # Pause.
-    page.get_by_role("button", name="Stop all queue").click()
+    page.get_by_role("button", name="Stop queue").click()
     page.wait_for_selector("text=Dispatching is paused", timeout=10_000)
     meta = {i["key"]: i["value"] for i in stack.store_search(META_NS)}
     assert meta.get("queue_paused") == {"paused": True}, meta.get("queue_paused")

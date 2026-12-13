@@ -331,7 +331,7 @@ def test_concurrency_setting_allows_two(stack):
 
 
 # --------------------------------------------------------------------------
-# 3b. The pause flag ("Stop all queue" / "Start queue") is re-read from the
+# 3b. The pause flag ("Stop queue" / "Start queue") is re-read from the
 #     REAL store — the dashboard's write shape
 # --------------------------------------------------------------------------
 
@@ -465,7 +465,7 @@ def test_poll_loop_subprocess_dispatches(stack):
 
 
 def test_poll_loop_respects_pause_flag(stack):
-    """The compose service's loop under the pause flag ("Stop all queue"):
+    """The compose service's loop under the pause flag ("Stop queue"):
     with ``queue_paused`` set BEFORE the worker starts, every tick it makes
     dispatches NOTHING (items stay put, no prunes); clearing the flag lets
     the running loop pick the queue back up — oldest first, ordering

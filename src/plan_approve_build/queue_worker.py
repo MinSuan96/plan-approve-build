@@ -25,7 +25,7 @@ Queue contract:
   ``queue_paused`` -> ``{"paused": true}``; missing/malformed -> not
   paused): while paused the worker dispatches NOTHING — queued items stay
   put (no prunes either) and running issues are unaffected. The queue
-  page's "Stop all queue" / "Start queue" writes the flag.
+  page's "Stop queue" / "Start queue" writes the flag.
 - **Stateless**: everything is re-derived from the store + Aegra each
   tick — a restart mid-queue drains in start order, and an issue is never
   started twice (the pre-start state check + Aegra's per-thread run mutex
@@ -102,7 +102,7 @@ class QueueWorker:
     # -- the dispatch pass ----------------------------------------------------
 
     async def tick(self) -> None:
-        # "Stop all queue": while paused the tick does nothing at all —
+        # "Stop queue": while paused the tick does nothing at all —
         # items stay put (not even prunes), running issues unaffected.
         if await self._paused():
             return
@@ -239,7 +239,7 @@ class QueueWorker:
         return max(1, int(n))
 
     async def _paused(self) -> bool:
-        """The dispatcher's pause flag (the queue page's "Stop all queue"),
+        """The dispatcher's pause flag (the queue page's "Stop queue"),
         re-read every tick: missing/malformed -> not paused (only a literal
         ``{"paused": true}`` pauses). A store blip logs and resumes
         dispatching — same tolerance as ``_concurrency``: a blip must never
