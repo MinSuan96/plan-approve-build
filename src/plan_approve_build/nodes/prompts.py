@@ -378,8 +378,7 @@ def summary_contract(path: str, commit: str) -> str:
         "completes when it appears.\n"
         "\n"
         "Everything the approver and the next stages need from you goes in "
-        "this file — it is read verbatim as your output. Your final chat "
-        "message is NOT consumed."
+        "this file — it is read verbatim as your output."
     )
 
 
