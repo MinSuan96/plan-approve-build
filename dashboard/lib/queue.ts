@@ -89,3 +89,20 @@ export function compareQueueOrder(
 export function queueLabel(title?: string): string {
   return title?.trim() || "untitled issue";
 }
+
+/** The meta key holding the queue's pause flag (value
+ * {"paused": boolean}) — written by /queue's Stop/Start queue button, read
+ * every tick by the worker (queue_worker.py::_paused). */
+export const PAUSED_KEY = "queue_paused";
+
+/** The queue's paused state from pipeline/meta items: ONLY a literal
+ * {"paused": true} pauses — missing or malformed means not paused (mirrors
+ * queue_worker.py::_paused's tolerance). The one place the semantics live:
+ * /api/queue and the thread page's queued banner both read it. */
+export function isPausedMeta(items: { key: string; value: unknown }[]): boolean {
+  return (
+    ((items.find((i) => i.key === PAUSED_KEY)?.value ?? {}) as {
+      paused?: unknown;
+    }).paused === true
+  );
+}

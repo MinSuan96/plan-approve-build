@@ -20,6 +20,8 @@ code driving the real Aegra API — the unit suite cannot see any of it):
   RECOLOURED "Start now" (success palette — visually distinct from the
   draft banner's accent Start); Stop returns the issue to draft and removes
   the queue item; "Start now" still starts the run after the recolour; the
+  queued banner says the issue won't start while the queue is STOPPED
+  (``queue_paused``) and reverts on resume; the
   edit guard refuses an issue that left draft while the form was open; and
   the queued banner stays mobile-friendly at 360 px (AGENTS.md).
 
@@ -594,6 +596,74 @@ def test_queued_banner_stop_and_recoloured_start_now(page, seed_thread):
     page.wait_for_selector("text=Not started", timeout=20_000)
     start_bg = _bg(page, "button.bg-accent")
     assert start_bg != now_bg, "queued Start now and draft Start look identical — recolour missing"
+
+
+def test_queued_banner_says_queue_stopped_when_paused(page, seed_thread, _client):
+    """THE issue: with the queue STOPPED (pipeline/meta -> queue_paused — the
+    real shape /queue's Stop button writes), the queued banner says the issue
+    won't start until the queue is resumed: the old "the pipeline starts when
+    a slot frees" promise is gone, the actions stay (Stop unqueues; Start now
+    is the explicit override that bypasses the pause), and resuming the queue
+    flips the banner back live (the poller re-fetches)."""
+    tid = seed_thread("banner-paused", queued=True)
+
+    def _set_paused(paused: bool) -> None:
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={"namespace": META_NS, "key": "queue_paused", "value": {"paused": paused}},
+        )
+        assert r.status_code < 300, r.text
+
+    try:
+        _set_paused(True)
+        _goto_thread(page, tid)
+        page.wait_for_selector("text=/queue is stopped/i", timeout=20_000)
+        assert page.get_by_text("the pipeline starts when a slot frees").count() == 0, (
+            "the paused banner still promises the pipeline will start"
+        )
+        # The actions are unchanged, and the banner links back to where the
+        # user stopped the queue.
+        stop = page.get_by_role("button", name="Stop", exact=True)
+        now = page.get_by_role("button", name="Start now")
+        stop.wait_for(state="visible")
+        assert now.is_visible()
+        assert page.get_by_role("link", name="Open the queue").is_visible()
+
+        # Resume: the poller re-fetches and the original promise returns.
+        _set_paused(False)
+        page.wait_for_selector(
+            "text=the pipeline starts when a slot frees", timeout=20_000
+        )
+
+        # AGENTS.md mobile rule at 360 px with the (re-paused) banner.
+        _set_paused(True)
+        page.set_viewport_size({"width": 360, "height": 844})
+        try:
+            page.wait_for_selector("text=/queue is stopped/i", timeout=20_000)
+            scroll = page.evaluate(
+                "() => ({w: document.documentElement.scrollWidth, "
+                "c: document.documentElement.clientWidth})"
+            )
+            assert scroll["w"] <= scroll["c"] + 1, (
+                f"horizontal page scroll at 360px: {scroll}"
+            )
+            for name in ("Stop", "Start now"):
+                btn = page.get_by_role("button", name=name)
+                box = btn.bounding_box()
+                assert box, f"{name} not laid out at 360px"
+                assert box["height"] >= 40, (
+                    f"{name} touch target too small: {box['height']}px"
+                )
+        finally:
+            page.set_viewport_size({"width": 1280, "height": 800})
+    finally:
+        # The module's seed_thread teardown removes threads/pins/queue items
+        # but NOT the pause flag — this test owns it.
+        _client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": META_NS, "key": "queue_paused"},
+        )
 
 
 def test_stop_button_unqueues_back_to_draft(page, seed_thread, _client):
