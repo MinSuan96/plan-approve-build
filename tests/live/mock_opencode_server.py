@@ -6,9 +6,10 @@ running inside a REAL Aegra server talks to it over the network — the
 client code (URL building, auth, envelopes, timeouts) runs for real; only
 the OpenCode server itself is faked.
 
-Run it (from the repo root)::
+Run it (from the repo root; ``--stack-url`` wires the signal bus — see the
+docstring's THE SIGNAL BUS section and tests/live/conftest.py)::
 
-    uv run python tests/live/mock_opencode_server.py --port 4100
+    uv run python tests/live/mock_opencode_server.py --port 4100 --stack-url http://127.0.0.1:2097
 
 OpenCode API routes are delegated to ``MockOpenCode.handle`` verbatim.
 Three CONTROL endpoints (underscore-prefixed so they never collide with
@@ -48,14 +49,28 @@ the OpenCode API) drive the tests:
   per-test fixture calls it so tests never see each other's sessions).
 
 ``GET /health`` answers 200 for the boot scripts' readiness check.
+
+THE SIGNAL BUS — agent stages report through pipeline MCP store items, so a
+mock that only answered prompts would strand every stage in its signal wait
+(the ~100-minute fallback cap). ``--stack-url`` (or ``$PAB_LIVE_STACK_URL``)
+points the server at the Aegra stack carrying the bus: the mock's
+``on_prompt`` hook then runs the unit suite's :class:`~mock_opencode.SignalBus`
+(the MCP-server simulation) over the store HTTP API, so every mocked agent
+reply becomes its stage's signal where the node polls it. The namespaces are
+RELATIVE — the API user-scopes them exactly like the graph's ``user_scoped``,
+landing the items where the nodes register (``pipeline/mcp/registry``) and
+wait (``pipeline/mcp/signals/<thread_id>``). No Redis poke without a bus
+client — the node degrades to its store-poll floor, as designed.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import uvicorn
@@ -67,7 +82,59 @@ _TESTS_DIR = Path(__file__).resolve().parent.parent
 if str(_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_TESTS_DIR))
 
-from mock_opencode import MockOpenCode  # noqa: E402
+from mock_opencode import MockOpenCode, SignalBus  # noqa: E402
+from plan_approve_build.mcp_signals import REGISTRY_NS, SIGNALS_NS  # noqa: E402
+
+
+class HttpStore:
+    """The ``SignalBus``'s store double over the Aegra store HTTP API.
+
+    The sync ``get``/``put`` surface the bus uses, with the RELATIVE
+    namespaces the graph writes under — the API user-scopes them to the
+    authenticated identity (``anonymous`` under noop auth), landing the items
+    exactly where the stage nodes register and wait. Store errors PROPAGATE
+    (the bus's contract: a swallowed failure would strand the stage in its
+    signal wait — the worst kind of test failure to diagnose)."""
+
+    def __init__(self, stack_url: str, timeout: float = 10.0):
+        self._base = stack_url.rstrip("/")
+        self._client = httpx.Client(timeout=timeout)
+
+    @staticmethod
+    def _path(namespace) -> str:
+        return ".".join(str(part) for part in namespace)
+
+    def get(self, namespace, key: str):
+        r = self._client.get(
+            f"{self._base}/store/items",
+            params={"key": key, "namespace": self._path(namespace)},
+        )
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        # The bus reads ``item.value`` — a SimpleNamespace carries it.
+        return SimpleNamespace(**r.json())
+
+    def put(self, namespace, key: str, value: dict) -> None:
+        r = self._client.put(
+            f"{self._base}/store/items",
+            json={"namespace": list(namespace), "key": key, "value": value},
+        )
+        r.raise_for_status()
+
+
+def build_signal_bus(stack_url: str) -> SignalBus:
+    """The MCP-server simulation wired to the live stack's store (see the
+    module docstring): ``mock.on_prompt = build_signal_bus(url).report``."""
+    services = SimpleNamespace(
+        store=HttpStore(stack_url),
+        mcp_registry_ns=REGISTRY_NS,
+        signals_ns=SIGNALS_NS,
+        # No Redis client -> the bus skips the poke; the node's store-poll
+        # floor (~2s) picks the signal up. The marker IS the truth.
+        redis=None,
+    )
+    return SignalBus(services)
 
 
 def build_respond(mock: MockOpenCode, rules: list[dict]):
@@ -331,8 +398,24 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=4100)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--project-dir", default="/repo/demo")
+    parser.add_argument(
+        "--stack-url",
+        default=os.environ.get("PAB_LIVE_STACK_URL", ""),
+        help="Aegra stack URL whose store carries the MCP signal bus "
+        "(default: $PAB_LIVE_STACK_URL). Without it the bus stays OFF and "
+        "every agent stage waits for a report that never arrives.",
+    )
     args = parser.parse_args()
-    app = MockServerApp(MockOpenCode(project_dir=args.project_dir))
+    mock = MockOpenCode(project_dir=args.project_dir)
+    if args.stack_url:
+        mock.on_prompt = build_signal_bus(args.stack_url).report
+    else:
+        print(
+            "WARNING: no --stack-url — the signal bus is OFF; agent stages "
+            "will wait for MCP reports that never arrive.",
+            file=sys.stderr,
+        )
+    app = MockServerApp(mock)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

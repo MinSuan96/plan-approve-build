@@ -14,7 +14,7 @@ Boot the stack per :mod:`tests.live.conftest`, THEN the dashboard from the
 checkout under test pointed at the SAME stack::
 
     cd dashboard
-    $env:AEGRA_URL="http://127.0.0.1:2027"; $env:DASHBOARD_PASSWORD="<pw>"
+    $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
     npm run dev -- --port 3123
 
 Run with the live gate open::
@@ -23,10 +23,10 @@ Run with the live gate open::
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
     uv run pytest tests/live/test_queue_numeric_tiebreak.py -q
 
-Skips without ``PAB_DASHBOARD_PASSWORD`` or a reachable dashboard — the
-same gate as the other dashboard live modules. No browser needed: the
-comparator runs in the route handler, so plain HTTP through the login proxy
-covers it.
+FAILS loudly (never skips) without ``PAB_DASHBOARD_PASSWORD`` or a
+reachable dashboard — the same gate as the other dashboard live modules.
+No browser needed: the comparator runs in the route handler, so plain HTTP
+through the login proxy covers it.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ import os
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import STACK_URL as STACK, dashboard_gate
 
 QUEUE_NS = ["pipeline", "queue"]
 # One FIXED, old timestamp for every seeded item: the ranking then depends
@@ -53,18 +53,10 @@ SESSION_COOKIE = "pab_session"
 @pytest.fixture(scope="module")
 def api(_client: httpx.Client) -> httpx.Client:
     """The session client, logged into the dashboard (the proxy gates every
-    route except the login surface). Skips when the dashboard is not
-    reachable or no password is configured — same gate as the sibling
+    route except the login surface). FAILS (never skips) when the dashboard
+    is not reachable or no password is configured — same gate as the sibling
     dashboard modules."""
-    try:
-        probe = httpx.get(f"{DASHBOARD_URL}/login", timeout=5)
-        reachable = probe.status_code == 200
-    except Exception:  # noqa: BLE001
-        reachable = False
-    if not reachable:
-        pytest.skip(f"dashboard not reachable at {DASHBOARD_URL} — see module docstring")
-    if not DASHBOARD_PASSWORD:
-        pytest.skip("PAB_DASHBOARD_PASSWORD not set — see module docstring")
+    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
     r = _client.post(f"{DASHBOARD_URL}/api/login", json={"password": DASHBOARD_PASSWORD})
     assert r.status_code == 200, f"dashboard login failed: {r.status_code} {r.text[:200]}"
     return _client

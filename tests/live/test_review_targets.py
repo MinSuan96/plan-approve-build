@@ -96,8 +96,9 @@ def test_plan_review_injects_plan_and_bounces(stack):
     first = reviewer["prompts"][0]
     assert "PLAN-V1: add the limiter" in first
     assert "<plan>" in first and "</plan>" in first
-    assert "VERDICT: clean" in first and "VERDICT: findings" in first
-    assert "# Feedback" in first  # the machine-read section contract
+    assert "pipeline_review_submit" in first  # the reporting contract
+    assert '"clean"' in first and '"findings"' in first
+    assert "# Feedback" not in first  # the text-section contract is gone (findings ride the tool call)
     assert "git diff" not in first
 
     # The findings reached the plan session as feedback (CONTINUE retry) —
@@ -160,7 +161,7 @@ def test_test_evidence_rides_into_the_diff_review(stack):
     assert "<test_report>" in first and "</test_report>" in first
     assert report.strip() in first
     assert "git diff" in first  # the subject is the diff
-    assert "VERDICT: clean" in first  # the contract, unchanged
+    assert "pipeline_review_submit" in first  # the reporting contract (verdict rides the tool call)
 
     events = _review_events(values)
     assert events and events[-1]["delta"]["target"] == "diff"

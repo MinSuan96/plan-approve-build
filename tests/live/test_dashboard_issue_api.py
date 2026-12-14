@@ -17,7 +17,7 @@ test can only see indirectly:
   only ever affect those).
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
-4100, Aegra 2027), THEN the dashboard from the checkout under test, pointed
+4100, Aegra 2097), THEN the dashboard from the checkout under test, pointed
 at the SAME stack (see the sibling modules' docstrings for the exact
 commands). No browser needed — pure HTTP through the dashboard's login
 proxy::
@@ -27,7 +27,7 @@ proxy::
     uv run pytest tests/live/test_dashboard_issue_api.py -q
 
 Without ``PAB_DASHBOARD_PASSWORD`` or a reachable dashboard every test here
-SKIPS — same gate as the rest of the dashboard live modules.
+FAILS loudly — same gate as the rest of the dashboard live modules.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ import os
 import httpx
 import pytest
 
-from tests.live.conftest import STACK_URL as STACK  # noqa: E402
+from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -54,17 +54,10 @@ GATE1 = {"id": "gate1", "kind": "gate"}
 @pytest.fixture(scope="module")
 def api(_client: httpx.Client) -> httpx.Client:
     """The session client, logged into the dashboard (its proxy gates every
-    route except the login surface). Skips when the dashboard is not
-    reachable or no password is configured — same gate as the UI modules."""
-    try:
-        probe = httpx.get(f"{DASHBOARD_URL}/login", timeout=5)
-        reachable = probe.status_code == 200
-    except Exception:  # noqa: BLE001
-        reachable = False
-    if not reachable:
-        pytest.skip(f"dashboard not reachable at {DASHBOARD_URL} — see module docstring")
-    if not DASHBOARD_PASSWORD:
-        pytest.skip("PAB_DASHBOARD_PASSWORD not set — see module docstring")
+    route except the login surface). FAILS (never skips) when the dashboard
+    is not reachable or no password is configured — same gate as the UI
+    modules."""
+    dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
     r = _client.post(f"{DASHBOARD_URL}/api/login", json={"password": DASHBOARD_PASSWORD})
     assert r.status_code == 200, f"dashboard login failed: {r.status_code} {r.text[:200]}"
     return _client

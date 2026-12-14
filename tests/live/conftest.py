@@ -8,7 +8,13 @@ issue's requirements. Only the OpenCode server itself is faked — by
 :mod:`tests.live.mock_opencode_server`, the unit suite's own
 ``MockOpenCode`` handler wrapped in real HTTP.
 
-Boot the stack (from the repo root; see each command's note):
+The dashboard modules are NOT skippable when the live gate is open: they
+FAIL loudly unless the dashboard dev server is booted (step 4) — a missing
+dashboard is a setup error, never a silent skip.
+
+Boot the stack (from the repo root; see each command's note). The live
+ports are deliberately NOT the deployment ports — 2026/2027/3000/5432/6379
+belong to the dev stack; never point these tests at it:
 
 1. PostgreSQL (isolated — never the dev stack's database)::
 
@@ -16,28 +22,53 @@ Boot the stack (from the repo root; see each command's note):
          -e POSTGRES_PASSWORD=pab_it -e POSTGRES_DB=pab_it \
          -p 5433:5432 pgvector/pgvector:pg18
 
-2. The mock OpenCode server::
+2. The mock OpenCode server — ``--stack-url`` points it at the stack's store,
+   where the MCP signal bus lives (agent stages report through it; WITHOUT
+   it every agent stage waits for a report that never arrives — the fallback
+   cap is ~100 minutes and the test just looks hung). The flag also reads
+   ``$PAB_LIVE_STACK_URL``; keep both on the SAME stack::
 
-       uv run python tests/live/mock_opencode_server.py --port 4100
+       uv run python tests/live/mock_opencode_server.py --port 4100 --stack-url http://127.0.0.1:2097
 
 3. The Aegra server from THIS checkout (fresh database)::
 
        $env:POSTGRES_USER="pab_it"; $env:POSTGRES_PASSWORD="pab_it";
        $env:POSTGRES_HOST="localhost"; $env:POSTGRES_PORT="5433";
-       $env:POSTGRES_DB="pab_it"; $env:AUTH_TYPE="noop"; $env:PORT="2027";
+       $env:POSTGRES_DB="pab_it"; $env:AUTH_TYPE="noop"; $env:PORT="2097";
        $env:REDIS_BROKER_ENABLED="false"
        uv run aegra db upgrade
-       uv run aegra serve --port 2027
+       uv run aegra serve --port 2097
+
+4. The dashboard from THIS checkout, pointed at the step-3 stack (the
+   browser/API modules need it — they FAIL, not skip, without it). First
+   ``npm install`` in ``dashboard/`` if node_modules is missing::
+
+       cd dashboard
+       $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
+       npm run dev -- --port 3123
+
+   Wait for ``http://localhost:3123/login`` to answer 200 before running
+   pytest — Next dev compiles a page on its FIRST hit.
 
 Then run the suite with the gate open::
 
-    $env:PAB_LIVE="1"; uv run pytest tests/live -q
+    $env:PAB_LIVE="1";
+    $env:PAB_DASHBOARD_URL="http://localhost:3123";
+    $env:PAB_DASHBOARD_PASSWORD="<pw>";
+    uv run pytest tests/live -q
 
 Without ``PAB_LIVE=1`` (and both endpoints healthy) every test here
 SKIPS — the unit suite stays server-free by design, exactly like
-``tests/test_resume.py``'s server gate. The endpoints are configurable:
-``PAB_LIVE_STACK_URL`` (default http://127.0.0.1:2027),
-``PAB_LIVE_MOCK_URL`` (default http://127.0.0.1:4100).
+``tests/test_resume.py``'s server gate. With the gate open every test must
+complete within 5 minutes or the run fails (pytest-timeout): on POSIX the
+test fails and the run continues; Windows has no SIGALRM, so the thread
+method dumps every thread stack and TERMINATES THE PROCESS — a hang aborts
+the run loudly instead of freezing it. The endpoints are configurable:
+``PAB_LIVE_STACK_URL`` (default http://127.0.0.1:2097),
+``PAB_LIVE_MOCK_URL`` (default http://127.0.0.1:4100),
+``PAB_DASHBOARD_URL`` (default http://localhost:3123),
+``PAB_DASHBOARD_PASSWORD`` (no default — the dashboard modules fail
+without it).
 """
 
 from __future__ import annotations
@@ -47,7 +78,7 @@ import os
 import httpx
 import pytest
 
-STACK_URL = os.environ.get("PAB_LIVE_STACK_URL", "http://127.0.0.1:2027")
+STACK_URL = os.environ.get("PAB_LIVE_STACK_URL", "http://127.0.0.1:2097")
 MOCK_URL = os.environ.get("PAB_LIVE_MOCK_URL", "http://127.0.0.1:4100")
 
 LIVE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -68,26 +99,83 @@ def _gate_open() -> bool:
     return os.environ.get("PAB_LIVE") == "1" and _up(STACK_URL) and _up(MOCK_URL)
 
 
+# Every live test must complete within 5 minutes or the run fails
+# (pytest-timeout — see the module docstring for the Windows
+# process-termination behavior).
+LIVE_TEST_TIMEOUT_SECS = 300
+
+
 def pytest_collection_modifyitems(config, items):
-    """The unit-suite exclusion gate.
+    """The unit-suite exclusion gate + the 5-minute cap.
 
     A ``pytestmark`` in THIS file would do nothing (pytest only honours it in
-    test modules), so the gate is a collection hook: unless the gate is open
+    test modules), so both are collection hooks: unless the gate is open
     (PAB_LIVE=1 + both endpoints healthy), every test under tests/live/ is
     marked skip — ``uv run pytest`` stays server-free and green by design,
-    exactly like tests/test_resume.py's server gate."""
-    if _gate_open():
-        return
+    exactly like tests/test_resume.py's server gate. Every live item ALSO
+    carries the pytest-timeout marker, so a hung test fails the run within
+    5 minutes instead of freezing it."""
+    gate_open = _gate_open()
+    timeout = pytest.mark.timeout(LIVE_TEST_TIMEOUT_SECS)
     skip = pytest.mark.skip(reason=SKIP_REASON)
     for item in items:
-        if str(item.path.parent) == LIVE_DIR:
+        if str(item.path.parent) != LIVE_DIR:
+            continue
+        item.add_marker(timeout)
+        if not gate_open:
             item.add_marker(skip)
+
+
+def dashboard_gate(url: str, password: str):
+    """The dashboard modules' setup gate — FAILS loudly, never skips.
+
+    Policy (module docstring): with the live gate open the dashboard tests
+    MUST run, so a missing dashboard dev server, a missing password, or a
+    missing playwright package is a SETUP ERROR — ``pytest.fail``, never
+    ``pytest.skip``. Returns the ``playwright.sync_api`` module for the
+    browser fixtures; the API-only modules ignore the return value.
+    """
+    try:
+        import playwright.sync_api as pw
+    except ImportError:
+        pytest.fail(
+            "playwright is required for the dashboard live tests — install "
+            "it and the browser (`uv run playwright install chromium`); see "
+            "tests/live/conftest.py",
+            pytrace=False,
+        )
+    try:
+        reachable = httpx.get(f"{url}/login", timeout=5).status_code == 200
+    except Exception:  # noqa: BLE001 — any failure == not up
+        reachable = False
+    if not reachable:
+        pytest.fail(
+            f"dashboard not reachable at {url} — boot it per step 4 of "
+            "tests/live/conftest.py (AEGRA_URL at the live stack, port 3123) "
+            "and wait for /login to answer before re-running",
+            pytrace=False,
+        )
+    if not password:
+        pytest.fail(
+            "PAB_DASHBOARD_PASSWORD not set — export it (matching the "
+            "dashboard's DASHBOARD_PASSWORD) per step 4 of "
+            "tests/live/conftest.py",
+            pytrace=False,
+        )
+    return pw
 
 
 # The mock workspace: the same fake paths the unit suite uses, so the
 # client's repo/worktree path building runs against familiar shapes.
 WORKSPACE = "/repo"
 REPO = "demo"
+
+# The agent-stage signal-wait cap seeded into ``pipeline/meta`` (the stack
+# fixture): with the bus wired (the mock server's --stack-url) a signal lands
+# within the poll cadence, so a minute is pure headroom — and any future
+# bus-wiring gap escalates in ~60s instead of hanging to the ~100-minute
+# fallback cap (SIGNAL_WAIT_FALLBACK) with a busy thread nobody can explain.
+LIVE_DEFAULT_TIMEOUT_SECS = 60
 
 
 class Stack:
@@ -235,7 +323,8 @@ def _client():
 def stack(_client):
     """A clean slate per test: mock reset + the server registry seeded to
     point every role at the mock server (the unit suite's mock_services
-    shape, over real HTTP)."""
+    shape, over real HTTP) + the agent-stage wait cap lowered so a missing
+    signal escalates instead of hanging."""
     _client.post(f"{MOCK_URL}/_mock/reset")
     s = Stack(_client)
     for role in ("dev", "test", "production"):
@@ -244,4 +333,7 @@ def stack(_client):
             role,
             {"url": MOCK_URL, "workspace": WORKSPACE, "password": None},
         )
+    s.store_put(
+        ["pipeline", "meta"], "default_timeout", {"seconds": LIVE_DEFAULT_TIMEOUT_SECS}
+    )
     yield s

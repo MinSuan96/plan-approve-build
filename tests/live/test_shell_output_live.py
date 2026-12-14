@@ -25,7 +25,7 @@ The scripted long outputs need the mock server's ``/_mock/shell`` control
 endpoint (see ``tests/live/mock_opencode_server.py``).
 
 Booting: see ``tests/live/conftest.py`` (isolated postgres on 5433, mock
-OpenCode on 4100, ``aegra serve`` on 2027, then ``PAB_LIVE=1``).
+OpenCode on 4100, ``aegra serve`` on 2097, then ``PAB_LIVE=1``).
 """
 
 from __future__ import annotations

@@ -16,16 +16,15 @@ REAL ``time.sleep`` backoff — which is where the change could still bite:
 - the implement stage's push failure escalates with the ``resume`` payload
   on the interrupt the dashboard consumes; "continue" re-pushes WITHOUT
   re-prompting the agent (mock prompt counter), recovers the summary from
-  the session over HTTP (store-side tracking item -> ``get_final_text``),
-  consumes ``git_resume``, and the timeline records the pipeline-only
-  retry;
+  the agent's SIGNAL (the store-side item its MCP report wrote), consumes
+  ``git_resume``, and the timeline records the pipeline-only retry;
 - the marker is human-gated: a second failed re-push escalates AGAIN (no
   automatic continue);
 - the test stage's resume parses the verdict from the RECOVERED report;
 - a restart clears the stale marker.
 
 Booting: see ``tests/live/conftest.py`` (isolated postgres on 5433, mock
-OpenCode on 4100, ``aegra serve`` on 2027, then ``PAB_LIVE=1``).
+OpenCode on 4100, ``aegra serve`` on 2097, then ``PAB_LIVE=1``).
 """
 
 from __future__ import annotations
@@ -330,11 +329,14 @@ def test_test_stage_push_resume_recovers_the_verdict(stack):
     assert values["attempts"]["test"] == 1
 
 
-def test_resume_falls_back_to_a_full_run_when_the_session_is_gone(stack):
-    """The fallback contract, live: the tracked session is gone server-side
-    (the mock's registry lost it) — the resume path recovers nothing, falls
-    back to the FULL node run (a NEW session is created and prompted, the run
-    never crashes), and the timeline records the fallback loudly."""
+def test_resume_falls_back_to_a_full_run_when_the_report_is_lost(stack):
+    """The fallback contract, live: recovery is keyed on the agent's SIGNAL —
+    when the report itself is gone (never made / cleared), the resume path
+    recovers nothing and falls back to the FULL node run (a NEW session is
+    created and prompted, the run never crashes), and the timeline records
+    the fallback loudly. The session's liveness no longer matters: the report
+    lives in the store, readable even when the session is gone — the mock
+    reset below loses the session too, but the SIGNAL deletion is the trigger."""
     stack.mock_shell_script([PUSH_FAILURE])
     config = stack.put_config(
         "it-resume-fallback", [PLAN_STAGE, GATE1, IMPLEMENT_STAGE]
@@ -347,10 +349,16 @@ def test_resume_falls_back_to_a_full_run_when_the_session_is_gone(stack):
     assert intr.get("resume") == {"stage": "implement", "op": "push", "role": "dev"}
     implement_session = _session_with_first_prompt(stack, "IMPLEMENTATION stage")
 
-    # The session is GONE server-side (the mock's registry lost it — the
-    # store tracking is now stale) AND the push network is healed (the reset
-    # clears the shell scripting too).
+    # The agent's REPORT is gone — the signal item is the recovery source, so
+    # deleting it is what triggers the fallback (the session's liveness no
+    # longer matters; the reset below loses it too) — AND the push network is
+    # healed (the reset clears the shell scripting too).
     stack.mock_reset()
+    stack.client.request(
+        "DELETE",
+        f"{STACK}/store/items",
+        json={"namespace": ["pipeline", "mcp", "signals", tid], "key": "implement"},
+    )
 
     stack.resume(tid, {"action": "continue"})
     values = stack.values(tid)

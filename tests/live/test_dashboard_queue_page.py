@@ -27,11 +27,11 @@ running from the checkout under test:
   ranks (the shared ``lib/queue.ts`` comparator).
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
-4100, Aegra 2027), THEN the dashboard from THIS checkout (it serves the new
+4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the new
 /queue page), pointed at the SAME stack::
 
     cd dashboard
-    $env:AEGRA_URL="http://127.0.0.1:2027"; $env:DASHBOARD_PASSWORD="<pw>"
+    $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
     npm run dev -- --port 3123
 
 One-time browser install (the test needs the ``playwright`` package, which is
@@ -49,8 +49,8 @@ Use ``localhost`` (not 127.0.0.1) for the dashboard URL against ``next dev``:
 Next 16 blocks cross-origin dev resources, so 127.0.0.1 breaks the page's
 client runtime. Without playwright installed, without
 ``PAB_DASHBOARD_PASSWORD``, or without a reachable dashboard every test here
-SKIPS — the unit suite stays server-free and browser-free by design (same
-gate as the rest of tests/live).
+FAILS loudly — a missing dashboard setup is a setup ERROR, never a
+silent skip (shared gate: ``dashboard_gate`` in tests/live/conftest.py).
 """
 
 from __future__ import annotations
@@ -63,12 +63,7 @@ import uuid
 import httpx
 import pytest
 
-_pw_module = pytest.importorskip(
-    "playwright.sync_api",
-    reason="playwright package required (uv run --with playwright pytest ...)",
-)
-
-from tests.live.conftest import STACK_URL as STACK  # noqa: E402
+from tests.live.conftest import STACK_URL as STACK, dashboard_gate  # noqa: E402
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -153,20 +148,12 @@ def seeded(_client: httpx.Client) -> dict:
 
 @pytest.fixture(scope="module")
 def page(seeded):
-    """One logged-in browser page for the module. Skips (not fails) when the
-    dashboard is not reachable or the password does not fit it."""
-    # Dashboard reachable?
-    try:
-        probe = httpx.get(f"{DASHBOARD_URL}/login", timeout=5)
-        reachable = probe.status_code == 200
-    except Exception:  # noqa: BLE001
-        reachable = False
-    if not reachable:
-        pytest.skip(f"dashboard not reachable at {DASHBOARD_URL} — see module docstring")
-    if not DASHBOARD_PASSWORD:
-        pytest.skip("PAB_DASHBOARD_PASSWORD not set — see module docstring")
+    """One logged-in browser page for the module. The shared gate FAILS
+    (never skips) when the dashboard setup is missing — see the conftest
+    docstring, boot step 4."""
+    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
 
-    driver = _pw_module.sync_playwright().start()
+    driver = pw.sync_playwright().start()
     browser = driver.chromium.launch(headless=True)
     ctx = browser.new_context(viewport={"width": 1280, "height": 800})
     page = ctx.new_page()

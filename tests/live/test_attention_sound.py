@@ -59,7 +59,7 @@ OpenCode, ``aegra serve``), THEN the dashboard from the checkout under test
 pointed at the SAME stack::
 
     cd dashboard
-    $env:AEGRA_URL="http://127.0.0.1:2027"; $env:DASHBOARD_PASSWORD="<pw>"
+    $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
     npm run dev -- --port 3123
 
 Run with the live gate open (env knobs per conftest/module docstring)::
@@ -68,9 +68,9 @@ Run with the live gate open (env knobs per conftest/module docstring)::
     $env:PAB_DASHBOARD_PASSWORD="<pw>";
     uv run --with playwright pytest tests/live/test_attention_sound.py -q
 
-The browser tests SKIP without playwright, ``PAB_DASHBOARD_PASSWORD``, or a
-reachable dashboard — the unit suite stays server-free and browser-free by
-design.
+The browser tests FAIL loudly (never skip) without playwright,
+``PAB_DASHBOARD_PASSWORD``, or a reachable dashboard — a missing dashboard
+setup is a setup error, not a silent skip.
 """
 
 from __future__ import annotations
@@ -83,6 +83,7 @@ import pytest
 
 from tests.live.conftest import MOCK_URL as MOCK
 from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import dashboard_gate
 
 PINS_NS = ["pipeline", "pins"]
 CONFIGS_NS = ["pipeline", "configs"]
@@ -232,22 +233,10 @@ def seeded_store(_client: httpx.Client):
 def page(seeded_store):
     """One logged-in browser page for the module, with the SOUND STUB
     installed as an init script (it must replace ``window.AudioContext``
-    before ANY page script runs). Skips (not fails) without playwright, a
+    before ANY page script runs). FAILS (never skips) without playwright, a
     password, or a reachable dashboard — same gate as the other dashboard
     live modules."""
-    pw = pytest.importorskip(
-        "playwright.sync_api",
-        reason="playwright package required (uv run --with playwright pytest ...)",
-    )
-    try:
-        probe = httpx.get(f"{DASHBOARD_URL}/login", timeout=5)
-        reachable = probe.status_code == 200
-    except Exception:  # noqa: BLE001
-        reachable = False
-    if not reachable:
-        pytest.skip(f"dashboard not reachable at {DASHBOARD_URL} — see module docstring")
-    if not DASHBOARD_PASSWORD:
-        pytest.skip("PAB_DASHBOARD_PASSWORD not set — see module docstring")
+    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
 
     driver = pw.sync_playwright().start()
     browser = driver.chromium.launch(headless=True)
