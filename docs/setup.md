@@ -157,6 +157,17 @@ uv run pytest tests/test_resume.py
 
 The boot steps (isolated Postgres on :5433, the mock OpenCode server, an Aegra server from this checkout on :2097, the dashboard on :3123 — deliberately NOT the deployment ports) and the env knobs (`PAB_LIVE_STACK_URL`, `PAB_LIVE_MOCK_URL`, `PAB_DASHBOARD_URL`, `PAB_DASHBOARD_PASSWORD`) are documented in the module docstring of `tests/live/conftest.py`. With the gate open the dashboard modules FAIL loudly (never skip) when the dashboard is missing, and every live test carries a 5-minute timeout cap.
 
+### Docs-integrity suite (gated)
+
+`tests/docs/` pins the docs-consolidation invariants as pure-file consistency checks (no server or stack needed): no stale references to the pre-consolidation root-level docs anywhere in the tracked tree, every local markdown link/anchor resolves, the architecture Overview/Details split survives, the §12 test table stays in sync, the docs indexes are complete, and setup.md keeps its mandated topic headings. Gated by `PAB_DOCS=1` — without the gate every test there skips, like the live suite:
+
+```sh
+# POSIX
+PAB_DOCS=1 uv run pytest tests/docs -q
+# PowerShell
+$env:PAB_DOCS="1"; uv run pytest tests/docs -q
+```
+
 ### Fixture drift guard
 
 `tests/test_default_fixture.py` fails when `dashboard/lib/default-pipeline.json` drifts from the Python `DEFAULT_PIPELINE_CONFIG`. Regenerate with:
@@ -326,7 +337,8 @@ Configs are edited on the dashboard's `/pipeline` page — a topology view (the 
 ```sh
 uv run python -c "import aegra_api, langgraph, langgraph_sdk; print('python deps OK')"
 uv run aegra version         # aegra-cli + aegra-api versions
-uv run pytest                # green server-free (unit + self-skipping integration)
+uv run pytest                # green server-free (unit + self-skipping integration/live)
+PAB_DOCS=1 uv run pytest tests/docs -q   # docs-integrity profile (gated)
 opencode mcp list            # aegra-docs, docs-langchain, playwright, pipeline, codegraph — connected
 npx skills list              # aegra + langchain-build-agent, project scope
 docker compose ps            # full stack: all services healthy
