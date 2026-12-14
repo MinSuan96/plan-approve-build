@@ -7,7 +7,8 @@ later change cannot silently re-break them:
    ``SETUP.md`` were moved into ``docs/``; every reference in the tree
    (README, compose comments, ``.env.example``, ``mcp_server.py``
    docstrings) was updated. A regression here means a doc link rot the
-   next reader hits.
+   next reader hits. (This module's own directory is exempt from that
+   scan — the needles necessarily live in it; see the test.)
 2. **Every local link/anchor resolves** — markdown links and heading
    anchors across every tracked ``.md`` file, using GitHub's slug rules
    (lowercase, punctuation stripped, EACH whitespace char -> one hyphen,
@@ -35,6 +36,13 @@ REPO = Path(__file__).resolve().parents[2]
 DOCS = REPO / "docs"
 ARCH = DOCS / "architecture.md"
 SETUP = DOCS / "setup.md"
+
+# This module's own directory. The stale-reference scan EXEMPTS it: the
+# scan's needles necessarily live in it (the STALE_REFS constant below, this
+# module's and conftest.py's docstrings), so scanning it would fail on
+# itself — always, with the gate open. The invariant is about the tree, not
+# the test that pins it.
+SELF_DIR = Path(__file__).resolve().parent
 
 # Tool-managed / generated directories — never scanned.
 EXCLUDE_DIRS = {".agents", "node_modules", ".venv", ".git", "__pycache__", ".next"}
@@ -107,9 +115,16 @@ def local_links(doc: Path) -> list[tuple[str, str]]:
 def test_no_stale_root_doc_references():
     """The old root-level ARCHITECTURE.md / SETUP.md must not be referenced
     anywhere in the tracked tree (they live at docs/architecture.md and
-    docs/setup.md now)."""
+    docs/setup.md now).
+
+    This module's own directory is exempt — the scan's needles live in it
+    (the ``STALE_REFS`` constant, this module's and conftest.py's docstrings),
+    so including it would fail on itself. Everything else is scanned, and a
+    stale reference injected into ANY other tracked file fails this test."""
     hits: list[str] = []
     for p in tracked_files():
+        if p.is_relative_to(SELF_DIR):
+            continue
         try:
             text = p.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):

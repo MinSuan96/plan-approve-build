@@ -12,7 +12,8 @@ They pin the invariants the docs-consolidation issue established, so a
 later issue cannot silently re-break them:
 
 1. no stale references to the pre-consolidation root-level ``ARCHITECTURE.md``
-   / ``SETUP.md`` anywhere in the tracked tree;
+   / ``SETUP.md`` anywhere in the tracked tree (the tests/docs/ directory
+   itself is exempt — the scan's needles necessarily live in it);
 2. every local markdown link and anchor across every tracked ``.md`` file
    resolves (GitHub slug rules);
 3. every numbered section of ``docs/architecture.md`` keeps the issue's
