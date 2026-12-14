@@ -45,7 +45,7 @@ You describe a change as an issue. The agent proposes a plan. You approve it, or
 
 ## How it works
 
-Technical details — graph, state, routing, OpenCode integration: see [ARCHITECTURE.md](ARCHITECTURE.md).
+Technical details — graph, state, routing, OpenCode integration: see [docs/architecture.md](docs/architecture.md).
 
 - **Orchestration — Aegra**: one thread per issue. Aegra is an open-source (Apache 2.0), self-hosted Agent Protocol server that runs LangGraph graphs with the same SDK and APIs as LangSmith Deployments — no license key, no vendor lock-in. Gates pause with `interrupt()` and checkpoint to PostgreSQL (Redis-backed job queue with lease-based crash recovery) — days-long waits and restarts resume exactly where the issue stopped. All loops are capped at three rounds, then escalate to you.
 - **Pipeline is data**: the graph is compiled per run from a named JSON `PipelineConfig` (stage kinds, gate settings) stored in Aegra's store, with one config marked as the default. Each issue picks a config (or follows the default) **and a repo** — repos live in each server's *workspace*; the picker offers the repos curated on the settings page, and a not-yet-cloned one is cloned into the workspace on first use, so which repo an issue works on is an issue property, not a server property. Each thread pins its resolved config, so edits never disturb in-flight issues. The pipeline is constrained on purpose — a fixed stage-kind enum and near-linear topology, not a general workflow DSL.
@@ -61,7 +61,7 @@ Technical details — graph, state, routing, OpenCode integration: see [ARCHITEC
 
 ## Development setup
 
-Python project managed with [uv](https://docs.astral.sh/uv/), developed with OpenCode. Environment setup — dependencies, the Aegra documentation MCP server, and the Aegra agent skill — is documented in [SETUP.md](SETUP.md).
+Python project managed with [uv](https://docs.astral.sh/uv/), developed with OpenCode. Environment setup — dependencies, every server (dev, test, production), the test suites, OpenCode configuration, and the MCP servers — is documented in [docs/setup.md](docs/setup.md).
 
 # Reference
 

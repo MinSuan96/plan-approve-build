@@ -11,7 +11,7 @@ Architecture (``mcp_signals.py`` carries the shared contract):
   served by uvicorn — the ``pipeline_mcp`` compose service (one ``docker
   compose up -d`` with the rest of the stack). OpenCode connects to it as a
   remote MCP server (``opencode mcp add pipeline --url ... --header
-  'Authorization=Bearer {env:PAB_MCP_TOKEN}'`` — see SETUP.md).
+  'Authorization=Bearer {env:PAB_MCP_TOKEN}'`` — see docs/setup.md).
 - Identity: OpenCode sends the CALLING session's id on every tool call
   (``_meta["ai.opencode/sessionID"]``). The node registers each stage session
   in the store registry BEFORE the prompt is sent; every tool call resolves
@@ -73,7 +73,7 @@ log = logging.getLogger("plan_approve_build.mcp_server")
 
 # The server name OpenCode must register it under: the agent sees the tools
 # normalized as ``pipeline_plan_submit`` etc. (``<server>_<tool>``) — the
-# prompt templates reference those names, and SETUP.md mandates this name.
+# prompt templates reference those names, and docs/setup.md mandates this name.
 SERVER_NAME = "pipeline"
 
 INSTRUCTIONS = """The plan-approve-build pipeline's stage-reporting server.
@@ -434,7 +434,7 @@ def main() -> None:  # pragma: no cover — the process entrypoint
     if not token:
         raise SystemExit(
             "MCP_AUTH_TOKEN is required — the OpenCode servers authenticate "
-            "with it (see .env.example / SETUP.md)"
+            "with it (see .env.example / docs/setup.md)"
         )
     url = os.environ.get("AEGRA_URL", "http://localhost:2026")
     port = int(os.environ.get("MCP_PORT", "2027"))

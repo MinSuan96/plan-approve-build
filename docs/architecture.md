@@ -4,10 +4,16 @@ Technical reference for **plan-approve-build**: how the system actually works �
 the graph factory, the compiled pipeline, state, routing, stage executors, the
 OpenCode integration layer, the store, the dashboard, and the tests.
 
-- Product-level description: [README.md](README.md)
-- Environment setup: [SETUP.md](SETUP.md)
+- Product-level description: [../README.md](../README.md)
+- Environment setup: [setup.md](setup.md)
 
 ## 1. System overview
+
+### Overview
+
+plan-approve-build turns a written issue into shipped code through a staged pipeline: an agent writes a plan, you approve it at a gate, an agent implements it in a disposable sandbox, CI and live tests verify the work, read-only reviewers check the diff, and you approve again before anything merges and deploys. The system is five pieces — the orchestration server (Aegra), the agent engine (OpenCode servers), the web dashboard, a queue dispatcher, and GitHub for the release flow — plus one rule that shapes everything: one thread per issue, with gates that pause for days and resume exactly where they stopped.
+
+### Details
 
 Five components:
 
@@ -43,7 +49,7 @@ stopped. All automatic loops are capped (`MAX_ROUNDS = 3` by default, overridabl
 per config with `max_rounds`); beyond the cap the issue escalates to a human
 decision point instead of looping forever.
 
-### Issue queue
+#### Issue queue
 
 Issues keep the submit → draft → **Start** lifecycle, but Start no longer
 launches a run directly — it **enqueues**:
@@ -99,7 +105,7 @@ submit issue  →  draft  (no run, no branch/worktree)
   restart mid-queue drains in start order, and Aegra's per-thread run mutex
   plus the pre-start state check mean an issue is never started twice.
 
-### Source map
+#### Source map
 
 | Path | Role |
 | --- | --- |
@@ -113,9 +119,15 @@ submit issue  →  draft  (no run, no branch/worktree)
 | `cli.py` | Minimal CLI over the Agent Protocol REST API (the same surface the dashboard uses) |
 | `aegra.json` | Server config: binds the `pipeline` graph |
 | `dashboard/` | Next.js web UI |
-| `tests/` | Unit tests (mock transport) + integration tests (live server) |
+| `tests/` | Unit tests (mock transport) + integration tests (live server) — `tests/live/` holds the gated live suite over the real stack (see [§12](#12-testing-strategy)) |
 
 ## 2. Entry point & config resolution
+
+### Overview
+
+Before a run can execute, the system must decide WHICH pipeline to run — and that decision is data, not code: every issue pins the pipeline configuration (a JSON description of its stages) the first time it runs, so later edits to the configuration can never disturb an in-flight issue. This section explains where the graph entry point lives, how the configuration is resolved (a thread's pin, then the store default, then the built-in baseline), and the rule that keeps configuration reads from accidentally recreating pins.
+
+### Details
 
 `aegra.json` binds the graph:
 
@@ -131,7 +143,7 @@ resolves the thread's `PipelineConfig`, builds the `PipelineServices`
 (OpenCode clients + GitHub config, [§8](#8-opencode-integration-layer)), and
 returns `compile_pipeline(cfg, services=services)`.
 
-### User scoping
+#### User scoping
 
 Store namespaces in a factory graph are **relative** — the store injected into
 a factory is not auto-scoped the way the HTTP API scopes it under
@@ -141,7 +153,7 @@ so factory reads/writes land in exactly the items the dashboard writes through
 the API. The user id resolves as: `configurable.langgraph_auth_user_id` →
 `runtime.user` (str / dict / attributes) → `"anonymous"` (`_user_id`).
 
-### Resolution order (`_resolve_config`)
+#### Resolution order (`_resolve_config`)
 
 For a thread, the config is resolved in this order:
 
@@ -162,7 +174,7 @@ For a thread, the config is resolved in this order:
 Invalid stored configs **propagate**: a bad save fails loudly on the next run
 instead of silently swapping in the built-in pipeline.
 
-### The `pin_writes` rule
+#### The `pin_writes` rule
 
 Only **real runs** write pins. `_load_config` reads
 `runtime.access_context` (defaulting to `"threads.create_run"`) and passes
@@ -172,13 +184,19 @@ the dashboard polls every few seconds); a pin write there would resurrect pins
 that were just deleted (force-delete, issue delete). So a read resolves the
 config for topology but never (re-)creates a pin.
 
-### Local/test entrypoint
+#### Local/test entrypoint
 
 `build_graph(checkpointer=None, config=None, services=None)` compiles a config
 directly (default: the built-in pipeline) — used by the tests and local runs;
 the Aegra server uses the `graph` factory above.
 
 ## 3. Pipeline config schema
+
+### Overview
+
+A pipeline configuration is a small, deliberately constrained JSON document: an ordered list of stages (plan, implement, verify, review, test, pr, deploy, gate, escalated) plus caps and per-stage settings like model, prompt, timeout, and commands. The constraint — a fixed stage-kind enum and a near-linear shape — is what makes configurations editable from the dashboard without a graph editor. This section is the schema reference: every field, every validation rule, and the built-in baseline configuration every empty store falls back to.
+
+### Details
 
 `pipeline_schema.py` is deliberately constrained: fixed stage kinds,
 near-linear topology, exactly two branch mechanisms (reject-loop, escalation).
@@ -192,7 +210,7 @@ WORK_KINDS = ("plan", "implement", "verify", "review", "test", "pr", "deploy")
 RESERVED_IDS = frozenset({"done", "escalated", "merge"})  # compiler-owned node names
 ```
 
-### `PipelineConfig`
+#### `PipelineConfig`
 
 | Field | Rule |
 | --- | --- |
@@ -200,7 +218,7 @@ RESERVED_IDS = frozenset({"done", "escalated", "merge"})  # compiler-owned node 
 | `stages` | non-empty list of `StageConfig`, executed in order |
 | `max_rounds` | optional int ≥ 1 — config-level cap on **automatic** retry rounds (verify red / review findings / test failures / merge conflicts); unset → `MAX_ROUNDS` (3) |
 
-### `StageConfig`
+#### `StageConfig`
 
 | Field | Rule |
 | --- | --- |
@@ -213,7 +231,7 @@ RESERVED_IDS = frozenset({"done", "escalated", "merge"})  # compiler-owned node 
 `StageConfig._settings_consistency` enforces: gates carry no `work`, escalated
 carries no settings, and a work stage may only set the fields its kind allows.
 
-### `GateSettings`
+#### `GateSettings`
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -227,7 +245,7 @@ gate that directly follows a `pr` stage (the **pr gate**) merges the PR on
 approve — the compiler wires its internal `merge` node after it. At most one
 gate may directly follow a `pr` stage (validation).
 
-### `WorkSettings` and the per-kind allow-list
+#### `WorkSettings` and the per-kind allow-list
 
 `_WORK_FIELDS_BY_KIND` — a misconfigured stage fails loudly at config
 validation, not at run time:
@@ -257,7 +275,7 @@ merge target for issues that don't pick one on the new-issue page — the
 issue's `target_branch` wins when set; auto-detect main/master when neither
 is set).
 
-### Pipeline-level validation (`PipelineConfig._validate`)
+#### Pipeline-level validation (`PipelineConfig._validate`)
 
 - Duplicate stage ids → error; ids in `RESERVED_IDS` → error.
 - A `gate` may not be the **first** stage (nothing to loop back to).
@@ -272,7 +290,7 @@ is set).
   (its approve merges the PR via the compiler's `merge` node; a second one
   would have nowhere to merge).
 
-### The built-in baseline
+#### The built-in baseline
 
 `DEFAULT_PIPELINE_CONFIG` (named `base`) is the full README pipeline — the
 stage table is in [§4](#4-the-compiler--routing). With an empty store, every
@@ -299,11 +317,17 @@ deploy and the first dashboard open still resolves the stale `base`.
 
 ## 4. The compiler & routing
 
+### Overview
+
+The compiler turns a configuration into an executable graph: one node per stage, plus internal nodes for completion, escalation, and the PR merge. Routing is the heart of the pipeline — automatic loops (red CI, review findings, test failures, merge conflicts) bounce back to implementation up to a round cap, human gates route decisions forward or back, and an escalation decision point catches everything the caps cannot handle. This section documents the nodes, the routers, the targeting rules, the round caps, and the default `base` pipeline.
+
+### Details
+
 `compile_pipeline(config, checkpointer=None, services=None)`
 (`compiler.py`) turns a config into a LangGraph `StateGraph(PipelineState)`
 and compiles it. `max_rounds = config.max_rounds or MAX_ROUNDS`.
 
-### Node registration
+#### Node registration
 
 - Every stage becomes a node under its `id`, built by `_executor_for` (the
   per-kind executor factories in `nodes/`).
@@ -325,7 +349,7 @@ is a terminal marker (→ `END`, sets `status: "escalated"`, built by
 like `done`), while the compiler-internal **`escalated` node** is the human
 decision point. They never collide because `escalated` is a reserved stage id.
 
-### Edges and routers
+#### Edges and routers
 
 `START → stages[0]`. Every work stage gets a conditional edge
 (`_work_router`): normally the next stage — the bounce target for verify/review
@@ -343,7 +367,7 @@ auto-merged — the gate re-approves it). The routers:
 | `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target; test: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target. |
 | `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
 
-### Targeting helpers
+#### Targeting helpers
 
 - **`_bounce_target(stages, index)`** — where a failure or a gate reject
   bounces: the nearest preceding **implement** stage; else the previous stage;
@@ -359,7 +383,7 @@ auto-merged — the gate re-approves it). The routers:
   stages are always skippable), so the scan stops at the next non-gate stage;
   nothing but gates after it → `done`.
 
-### Round caps
+#### Round caps
 
 Automatic loops are bounded by `state.attempts` (per-stage execution counts):
 verify/review/test record `fail_capped` / `findings_capped` / `fail_capped`
@@ -371,7 +395,7 @@ cap that triggered the escalation gets a **fresh budget** and never re-fires
 on the retry's first bounce. Manual gate rejects are unlimited human
 decisions; `gate_attempts` is an informational per-gate tally only.
 
-### The escalation decision point
+#### The escalation decision point
 
 `nodes/escalation.py:make_escalation_node` interrupts with the escalation
 context (`{gate, previous}` for manual gate escalations; `{node, reason}` for
@@ -411,7 +435,7 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
   status (the pipeline counts it COMPLETE); the worktrees are deleted, the
   branch is RETAINED.
 
-### The `base` pipeline
+#### The `base` pipeline
 
 `DEFAULT_PIPELINE_CONFIG` (also the store's read-only `base` config):
 
@@ -433,12 +457,18 @@ follows the `pr` stage), `done`, `escalated`.
 
 ## 5. State
 
+### Overview
+
+State is a run's shared memory: the issue text, each stage's output (the evidence the dashboard renders), routing markers the graph reads to decide where to go next, bookkeeping counters, and an append-only timeline of run activity. It is kept deliberately stage-oriented — node names map 1:1 to pipeline stages — so the dashboard can render progress without schema changes, and it is checkpointed so runs survive restarts and days-long gate waits.
+
+### Details
+
 `state.py` defines `PipelineState` (a `TypedDict`, `total=False`) — kept
 stage-oriented so the dashboard can render stage progress without schema
 changes: node names map 1:1 to pipeline stages, and every gate interrupt
 carries its own payload.
 
-### Field reference
+#### Field reference
 
 **Issue context**
 
@@ -511,7 +541,7 @@ carries its own payload.
 | --- | --- | --- |
 | `timeline` | `Annotated[list[TimelineEvent], add]` | append-only run-activity history — the `add` reducer merges node writes; checkpointed, so the dashboard renders the full history (first run included) without replaying SSE streams |
 
-### `GateDecision` and the two note channels
+#### `GateDecision` and the two note channels
 
 ```python
 class GateDecision(TypedDict):
@@ -544,7 +574,13 @@ past the optional stage and its gate.
 
 ## 6. Stage execution
 
-### The `work_node` wrapper contract
+### Overview
+
+Every stage is an executor sharing one contract: handle a user stop before any work, archive the previous output the moment a rerun starts, and turn a hard failure into an escalation instead of a crash. Agent stages talk to OpenCode sessions and wait for a structured report through the pipeline MCP server — the agent's last chat message is never the result, so an agent that delegated its work away is not mistaken for a finished stage. Shell stages (CI verify, deploy) run their commands inside tracked sessions so the user can watch them live. This section covers the wrapper contract, the per-kind executors, the reporting bus, and the session and crash-recovery model.
+
+### Details
+
+#### The `work_node` wrapper contract
 
 Every work-stage executor is wrapped by `nodes/agents.py:work_node(stage_id,
 fn, services, kind=...)`, which turns a plain state→updates function into a
@@ -575,7 +611,7 @@ fn, services, kind=...)`, which turns a plain state→updates function into a
    clears any stale `stage_error` / `stop_request` and merges the archived
    updates with the body's result.
 
-### Pipeline-only git retry (`git_resume`)
+#### Pipeline-only git retry (`git_resume`)
 
 A work node's git work splits in two: the AGENT's work (sessions, prompts,
 commits) and PAB's git ops (fetch/push). When a pipeline-owned git op fails
@@ -617,7 +653,7 @@ failure instead:
   flaky failures automatically before any of this ([§7](#7-git--workspace-lifecycle))
   — the resume markers are for the failures the retries could not absorb.
 
-### Per-kind executors
+#### Per-kind executors
 
 All live in `src/plan_approve_build/nodes/`; each `make_*_node(...)` returns a
 `work_node`-wrapped executor. Every work node that runs against a worktree
@@ -783,7 +819,7 @@ worktree fails loudly (stage escalation) — never a silent merge.
   (`nodes/escalation.py`, see [§4](#4-the-compiler--routing)), whose `cancel`
   branch cleans up the same way.
 
-### The reporting contract (the MCP signal bus)
+#### The reporting contract (the MCP signal bus)
 
 Agent stages do NOT report through chat messages — the **pipeline MCP server**
 (`mcp_server.py`, run with the stack as the `pipeline_mcp` container) is their
@@ -853,7 +889,7 @@ goes idle:
   falls back to a report snippet. The prompt templates' report prose around
   the tool call is free-form markdown.
 
-### The session model (`run_stage_agent`)
+#### The session model (`run_stage_agent`)
 
 `agents.py:run_stage_agent` is how every agent stage talks to OpenCode:
 
@@ -925,7 +961,7 @@ goes idle:
   ends nothing: the report is the only completion signal, and the timeout is
   the only safety net.
 
-### The shell-stage session (`run_stage_shell`)
+#### The shell-stage session (`run_stage_shell`)
 
 The non-agentic stages (verify/deploy) run their command through a real
 OpenCode session too, so the user can watch the command and its progress in
@@ -964,11 +1000,17 @@ the web UI like any agent stage:
 
 ## 7. Git & workspace lifecycle
 
+### Overview
+
+The pipeline owns every network git operation; agent sessions never hold a credential. A repo is resolved per issue, cloned on first use with the token immediately neutralized, and work happens in disposable worktrees cut from a freshly fetched base. Worktrees and the issue branch are deleted when an issue ends — the merged PR is the record — and a restart cuts them fresh. This section covers repo resolution, checkouts, network-git retries, worktree lifecycle and cleanup, the per-session permission rulesets, and the security trade-offs that follow from this design.
+
+### Details
+
 Servers carry a **workspace** (a folder of repos); which repo an issue works
 on is an issue property (`state.repo`, picked on the new-issue page), resolved
 as `workspace + repo`.
 
-### Repo resolution (`repo_dir` / `repo_name`)
+#### Repo resolution (`repo_dir` / `repo_name`)
 
 - A repo value containing a slash is a legacy relative path — joined to the
   workspace as-is.
@@ -981,7 +1023,7 @@ as `workspace + repo`.
 - `repo_name` = the basename of the picked path — the GitHub identity the
   merge/PR calls target.
 
-### Checkout (`ensure_checkout`)
+#### Checkout (`ensure_checkout`)
 
 The first stage that needs a repo clones it if it isn't there:
 `git clone https://x-access-token:<token>@github.com/<owner>/<name>.git`
@@ -993,7 +1035,7 @@ instead (`_fetch_origin` / `push_branch`). An existing non-git folder is an
 error ("pick a repo, not a plain folder"); no GitHub config + no checkout is
 an error.
 
-### Network git retry (`_run_network_git`)
+#### Network git retry (`_run_network_git`)
 
 The two network ops that run **mid-node** — `_fetch_origin` (both the
 authenticated and the neutral-origin branches) and `push_branch` — go through
@@ -1018,7 +1060,7 @@ there is a human decision. When a retried push STILL fails after the agent's
 work is done, the escalation carries a resume point so "continue" retries
 only the git step ([§6](#pipeline-only-git-retry-git_resume)).
 
-### Deploy checkout sync (`sync_deploy_checkout`)
+#### Deploy checkout sync (`sync_deploy_checkout`)
 
 The deploy runs its command on the target server's checkout — which may
 trail the just-merged PR. Before the command, the deploy node syncs it:
@@ -1035,7 +1077,7 @@ trail the just-merged PR. Before the command, the deploy node syncs it:
   reset). A target branch that is not on origin deploys the checkout as-is
   (the fetch happened; there is simply nothing to pull).
 
-### Worktrees (`ensure_worktree`)
+#### Worktrees (`ensure_worktree`)
 
 Idempotent; returns state updates (`branch` + `worktree` / `test_worktree`).
 
@@ -1110,7 +1152,7 @@ then cuts the branch/worktree on its first execution.
   the dashboard's `/api/worktrees/cleanup` route (a TS mirror of the
   helpers).
 
-### Per-session permissions (`permissions_for`)
+#### Per-session permissions (`permissions_for`)
 
 Applied on top of the agent's own rules at session creation:
 
@@ -1131,7 +1173,7 @@ text) and creates the PR itself from the pr agent's drafted body. The pr
 session's shell/edit access serves the merge-conflict resolution path (round
 2+); its drafting round uses neither.
 
-### Security posture & trade-offs
+#### Security posture & trade-offs
 
 The credential boundary is structural: **no agent session holds a git
 credential** — the token lives only inside PAB's one-shot command texts
@@ -1171,7 +1213,13 @@ trade-offs, in order of weight:
 
 ## 8. OpenCode integration layer
 
-### `OpenCodeClient` (`opencode/client.py`)
+### Overview
+
+This is how the pipeline drives coding agents: a thin synchronous HTTP client over each OpenCode server's API (sessions, shell, worktrees, permissions), a registry of the three server roles (dev, test, production), the services object injected into every node at compile time, a minimal GitHub client for the release flow, the hardcoded prompt templates, and the pipeline MCP server that carries agents' reports back to the system. This section is the reference for each piece — routes, resolution rules, and the invariants each layer keeps.
+
+### Details
+
+#### `OpenCodeClient` (`opencode/client.py`)
 
 A thin **synchronous** httpx wrapper over one OpenCode server (verified
 against opencode v2.5.0). Auth is HTTP Basic with the server password
@@ -1202,7 +1250,7 @@ working directory. `get_final_text` returns the latest run's assistant text +
 the idle outcome. `parse_model_ref` accepts `"provider/model-id"` (split on
 the FIRST slash) or `{providerID, id}`.
 
-### `ServerRegistry` / `ServerInfo` (`opencode/servers.py`)
+#### `ServerRegistry` / `ServerInfo` (`opencode/servers.py`)
 
 Three fixed roles — `dev`, `test`, `production` — one store item each in
 `pipeline/servers`: `{"url", "password", "workspace"}` (the legacy
@@ -1210,7 +1258,7 @@ Three fixed roles — `dev`, `test`, `production` — one store item each in
 the base is auto-detected per repo). `ServerRegistry.get` raises a `LookupError`
 naming the configured roles when one is missing.
 
-### `PipelineServices` (`opencode/services.py`)
+#### `PipelineServices` (`opencode/services.py`)
 
 The one object the factory injects at compile time; every node gets its
 clients through it:
@@ -1256,7 +1304,7 @@ clients through it:
 - `from_store(store, user_id)` — classmethod the factory uses; raises on
   malformed entries.
 
-### `GitHubClient` (`opencode/github.py`)
+#### `GitHubClient` (`opencode/github.py`)
 
 Minimal REST client for the release flow — Bearer-token auth, **repo passed
 per call** (each issue picks its own repo). Routes: `POST
@@ -1267,7 +1315,7 @@ conflict message → `MergeConflictError`), `GET /repos/{o}/{r}/pulls` (find by
 head branch). `mergeable_state` polls until GitHub's async mergeability
 computation settles (≤ 60s; `"unknown"` past that).
 
-### Prompts (`nodes/prompts.py`)
+#### Prompts (`nodes/prompts.py`)
 
 Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `PLAN_REVIEW`,
 `TEST`, `PR`, `CONFLICT`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part
@@ -1305,7 +1353,7 @@ kind-agnostic; the pr stage's
 `work.prompt` overrides the PR-BODY-DRAFTING prompt only — conflict resolution
 keeps the built-in `CONFLICT` template.
 
-### The pipeline MCP server (`mcp_server.py` / `mcp_signals.py`)
+#### The pipeline MCP server (`mcp_server.py` / `mcp_signals.py`)
 
 The agent→system signaling bus as a service (the contract itself:
 [§6](#6-stage-execution)):
@@ -1334,10 +1382,16 @@ The agent→system signaling bus as a service (the contract itself:
   latency, so a publish failure is logged, never raised (and no
   `REDIS_URL` → the stack runs store-polling only). Runs with the stack
   (`pipeline_mcp` in `docker-compose.override.yml`); OpenCode connects to it
-  as a remote MCP server named `pipeline` (SETUP.md → "Pipeline MCP
+  as a remote MCP server named `pipeline` ([setup.md](setup.md) → "Pipeline MCP
   server").
 
 ## 9. Store layout
+
+### Overview
+
+Everything the system persists outside the graph's own checkpoints lives in the Aegra store under a fixed set of namespaces: pipeline configurations and their pins, infrastructure settings (servers, GitHub, defaults), the issue queue, per-thread session tracking, the MCP signal-bus items, and full-output side items for shell stages. The table below is the single reference for where everything lives — every writer and reader of a store item is documented here.
+
+### Details
 
 All namespaces are relative — the Aegra HTTP API auto-scopes them under
 `users/<user_id>`; the factory graph prefixes the same root explicitly via
@@ -1374,6 +1428,12 @@ dashboard offers a one-shot migration (copy each `v{n}` to a named config,
 repoint pins, set `default`).
 
 ## 10. Dashboard
+
+### Overview
+
+The dashboard is the human surface of the system: a Next.js web app where you write issues in markdown, watch runs live over SSE, approve or reject at gates, decide at escalations, manage the FIFO queue, and configure the infrastructure (servers, repos, commands, models). The browser talks only to the dashboard, which proxies the orchestration server behind a single-password login — Aegra itself never sees the browser. This section maps every page and API route to what it does and which store namespaces it touches.
+
+### Details
 
 A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
 **only** to the dashboard; it proxies Aegra behind a single-password login.
@@ -1460,7 +1520,13 @@ graph — issue/thread deletion, config-deletion cancellation).
 
 ## 11. Interfaces & deployment
 
-### CLI (`cli.py`)
+### Overview
+
+Beyond the dashboard, the system exposes a small CLI over the same REST surface the dashboard uses, is configured through `aegra.json` and environment variables, and deploys as containers: the API server with PostgreSQL and Redis, plus the dashboard, the queue worker, and the pipeline MCP server as compose services. This section lists the CLI commands, the container topology, and every environment variable the stack reads.
+
+### Details
+
+#### CLI (`cli.py`)
 
 A small CLI over the Agent Protocol REST API via `langgraph-sdk` — exactly
 the surface the dashboard uses; no direct graph imports. Graph/assistant id:
@@ -1475,12 +1541,12 @@ the surface the dashboard uses; no direct graph imports. Graph/assistant id:
 | `cli.py reject <thread_id> --note "..."` | resumes with the note (refuses an empty note — "no 'no' without a note") |
 | `cli.py list` | lists pipeline threads |
 
-### Server config (`aegra.json`)
+#### Server config (`aegra.json`)
 
 Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
 `checkpointer.durability: "sync"`. See [§2](#2-entry-point--config-resolution).
 
-### Containers
+#### Containers
 
 - `Dockerfile` — `python:3.12-slim-bookworm`, uv builder stage, non-root
   runtime user, `CMD ["aegra", "serve"]`, port 2026.
@@ -1502,7 +1568,7 @@ Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
   by plain `docker compose up`; `aegra up` passes `-f` explicitly and does
   **not** merge overrides.
 
-### Environment variables
+#### Environment variables
 
 | Variable | Used by | Meaning |
 | --- | --- | --- |
@@ -1520,14 +1586,28 @@ Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
 | `MCP_PORT` | MCP server / compose | the service's host port (default 2027) |
 | `LANGGRAPH_URL` | CLI / tests | server URL for integration tests (default `http://localhost:2026`) |
 | `PAB_OPENCODE_URL` | tests | an OpenCode server the store's `pipeline/servers` must point at (pipeline-dependent integration tests) |
+| `PAB_LIVE` | live suite | `1` opens the `tests/live/` gate (with both endpoints healthy; see `tests/live/conftest.py`) |
+| `PAB_LIVE_STACK_URL` / `PAB_LIVE_MOCK_URL` | live suite | the live Aegra stack (default `http://127.0.0.1:2097`) and the mock OpenCode server (default `http://127.0.0.1:4100`) |
+| `PAB_DASHBOARD_URL` / `PAB_DASHBOARD_PASSWORD` | live suite | the booted dashboard the dashboard modules test against (no default — those modules FAIL without it) |
 
 `.env.example` documents the server-side set; the dashboard reads its own
 `dashboard/.env.local` in development.
 
 ## 12. Testing strategy
 
-`uv run pytest` runs everything; the integration file skips itself when no
-server is up, so the suite is green server-free.
+### Overview
+
+The test suite is designed to run green with no servers up: unit tests drive the REAL client code against mocked HTTP transports, and integration tests skip themselves when no server is reachable. A separate live suite (`tests/live/`) exercises the real stack — a real Aegra server, real Postgres, a real dashboard — over real HTTP behind an explicit gate (`PAB_LIVE=1`), so it never runs by accident. This section inventories what each test file pins and why each behavior is worth a named test.
+
+### Details
+
+`uv run pytest` runs everything; the integration files skip themselves when no
+server is up, so the suite is green server-free. The live suite
+(`tests/live/`) additionally requires the explicit gate `PAB_LIVE=1` plus its
+own booted stack (see the module docstring of `tests/live/conftest.py` for the
+four boot steps and the port map — deliberately NOT the deployment ports);
+without the gate every live test skips, with it the dashboard modules FAIL
+loudly rather than skip when the dashboard is missing.
 
 | File | What it pins |
 | --- | --- |
@@ -1537,6 +1617,10 @@ server is up, so the suite is green server-free.
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; FIFO by `enqueued_at` (not creation time); slot holding (`busy`+`planning`, `interrupted`+`awaiting_gate`/`escalated` hold; `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); and the write surface — the worker writes nothing but queue-item prunes/updates and the demote |
 | `tests/test_mcp_server.py` | Unit tests of the **pipeline MCP server** (the Aegra store API faked at the transport level, user-scoping emulated): registry resolution, kind validation (the wrong tool for a stage is rejected; `report_error` is allowed everywhere), the signal writes, the actionable error strings (unregistered session, missing session id, store blip → retry), the event-bus publisher (the poke rides AFTER the store write with the marker's status + stage key; a publish failure never fails the submit; no Redis → publishing is a no-op), the tool SCHEMAS (the SDK `Context` never leaks into a tool's schema), and the bearer auth middleware (everything but `/health` gated) |
 | `tests/mock_opencode.py` | The mock transport approach: `httpx.MockTransport` intercepts at the **transport level**, so the real client code (URL building, auth headers, `{data}` envelopes, cursor pagination) runs with no server or agent. `MockOpenCode` scripts sessions/shell/worktrees/projects with a git-aware default shell simulator and hooks (`respond`, `shell_handler`, `fail_prompts_remaining`, `commit_count`, `interrupts` for assertions); `MockGitHub` scripts PR creation (`POST /pulls`) and mergeability (`merge_state_script`, `repo_calls`); `FakeStore` is the in-memory LangGraph store; `FakeRedis`/`FakePubSub` are the event bus's wake-up double (publish queues a poke; the wait loop drains it — no sockets, no timing); `SignalBus` simulates the pipeline MCP server — on every mocked agent reply it converts the free-form verdict texts the tests script into the structured tool payloads, writes them where the node waits, AND pokes the thread's channel (the production parsers are gone — the tools' schemas ARE the contract); `mock_services()` wires `PipelineServices` through the `client_factory` / `github_factory` seams |
+| `tests/test_default_fixture.py` | The **fixture drift guard**: `dashboard/lib/default-pipeline.json` is a GENERATED mirror of the Python `DEFAULT_PIPELINE_CONFIG` (`uv run python -m plan_approve_build.export_default`); this test fails when the fixture drifts from the code default, so changing the baseline without regenerating the TS mirror cannot pass silently |
+| `tests/test_dashboard_notification_sound.py` | Source-level pins for the **notification-sound feature** (chime on a new gate/escalation interrupt on the thread page; chime when items newly enter "needs your attention" on the issues page): `lib/notification-sound.ts` exists with the chime + mute helpers, feature-detects the WebKit-prefixed AudioContext, never throws into callers, and both pages call `playAttentionChime()` from the toast-producing diff logic. The live suite (`tests/live/test_attention_sound.py`) proves the rendered behavior; these pins keep the contract from drifting while the live gate is closed |
+| `tests/test_dashboard_issue_pipeline_label.py` | Source-level pin for the issues page's **desktop/mobile pipeline column labels**: the config cell carries the `col-pipeline` hook (never the queue page's `col-config`), and `globals.css` injects "Pipeline: " for it — the stacked mobile card must read like the desktop header. The live suite proves the rendered behavior; this pin keeps the hook/label pairing from drifting |
+| `tests/live/` | The **live integration suite** (23 modules + `conftest.py` + `mock_opencode_server.py`): the pipeline graph inside a REAL Aegra server (real Postgres checkpointer, real interrupt/resume, real store-backed config resolution, real OpenCode client code over the network — only the OpenCode server itself is faked, by `mock_opencode_server.py` wrapping the unit suite's `MockOpenCode` handler in real HTTP, with a `--stack-url` so agent-stage signals ride the real MCP bus). Modules: draft-start flow, numeric thread ids (+ collision tie-breaks), queue live behavior, the pr gate/release flow, git-resume markers, restart-fresh, retry-adopts-old-session, review targets, shell-output collection, branch self-heal (incl. a real-git module), issue stop/edit, and a Playwright-driven dashboard set (issue API/rows/filters, queue page, thread-id API, node output labels, markdown table wrap, plan table mobile, new-issue numeric id, attention sound). Gated by `PAB_LIVE=1` + both endpoints healthy (`PAB_LIVE_STACK_URL` / `PAB_LIVE_MOCK_URL`); every live test carries a 5-minute pytest-timeout cap; the dashboard modules fail loudly (never skip) without a booted dashboard (`PAB_DASHBOARD_URL` + `PAB_DASHBOARD_PASSWORD`) |
 
 Behavior worth knowing before changing code: the loop caps, the two note
 channels, the pin rules, the store-side session tracking, and the queue's
