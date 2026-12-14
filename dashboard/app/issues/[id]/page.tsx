@@ -12,7 +12,7 @@ import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
-import { storeDelete, storePut, storeSearch } from "@/lib/store";
+import { storeDelete, storePut, storeSearch, type StoreItem } from "@/lib/store";
 import { compareQueueOrder, isPausedMeta } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
@@ -288,16 +288,20 @@ export default function ThreadDetailPage() {
     };
   }, [refresh]);
 
-  // Queue position + pause state while the issue waits: fetch the queue and
-  // the meta settings, sort the queue with the SHARED comparator
+  // Queue position + pause state: fetch pipeline/meta for BOTH the queued and
+  // the draft banner (the queue_paused flag warns on either — a draft's Start
+  // queues into the same queue), and the queue items ONLY while queued (the
+  // position banner). The queue is sorted with the SHARED comparator
   // (lib/queue.ts — the queue worker's dispatch order, so the banner's
-  // "position N of M" always matches the /queue page's ranks), find this
-  // thread's spot, and read the queue_paused flag (shared isPausedMeta) so
-  // the banner says the queue is stopped when it is. Skipped while the state
-  // is stale (a thread switch) or the issue isn't queued.
+  // "position N of M" always matches the /queue page's ranks) and this
+  // thread's spot found. Anything else (stale state from a thread switch, or
+  // a status without a queue/draft banner) shows the defaults.
   useEffect(() => {
     const st = state?.values?.status ?? "";
-    if (st !== "queued" || stateThreadRef.current !== threadId) {
+    if (
+      stateThreadRef.current !== threadId ||
+      (st !== "queued" && st !== "draft")
+    ) {
       setQueuePosition(null);
       setQueuePaused(false);
       return;
@@ -305,12 +309,20 @@ export default function ThreadDetailPage() {
     let cancelled = false;
     (async () => {
       try {
+        // Meta for both banner statuses; queue items only while queued (a
+        // draft has no position to show).
         const [items, metaItems] = await Promise.all([
-          storeSearch(QUEUE_NS, 500),
+          st === "queued"
+            ? storeSearch(QUEUE_NS, 500)
+            : Promise.resolve([] as StoreItem[]),
           storeSearch(META_NS, 100),
         ]);
         if (cancelled) return;
         setQueuePaused(isPausedMeta(metaItems));
+        if (st !== "queued") {
+          setQueuePosition(null);
+          return;
+        }
         const ordered = [...items].sort((a, b) =>
           compareQueueOrder(
             String(
