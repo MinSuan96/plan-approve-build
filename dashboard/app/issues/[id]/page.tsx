@@ -1,6 +1,7 @@
 "use client";
 
 import { useParams, useRouter } from "next/navigation";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { EscalationCard } from "@/components/escalation-card";
 import { GateCard } from "@/components/gate-card";
@@ -11,8 +12,8 @@ import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
-import { storeDelete, storePut, storeSearch } from "@/lib/store";
-import { compareQueueOrder } from "@/lib/queue";
+import { storeDelete, storePut, storeSearch, type StoreItem } from "@/lib/store";
+import { compareQueueOrder, isPausedMeta } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
@@ -88,6 +89,11 @@ const CONFIGS_NS = ["pipeline", "configs"];
 // value {"enqueued_at": ISO-8601} — the moment Start was pressed. The
 // queue worker (src/plan_approve_build/queue_worker.py) dispatches them.
 const QUEUE_NS = ["pipeline", "queue"];
+// The pipeline meta settings (pipeline/meta): holds the queue's pause flag
+// (key "queue_paused" — written by /queue's Stop queue button) plus the
+// concurrency limit and defaults. The queued banner reads the pause flag so
+// it can say the issue won't start until the queue is resumed.
+const META_NS = ["pipeline", "meta"];
 // Per-thread side items cleaned up when the issue is deleted.
 const SESSIONS_NS = ["pipeline", "sessions"];
 const OUTPUTS_NS = ["pipeline", "outputs"];
@@ -207,6 +213,11 @@ export default function ThreadDetailPage() {
     position: number;
     total: number;
   } | null>(null);
+  // Whether the QUEUE is stopped (pipeline/meta -> queue_paused — the same
+  // flag the worker reads and /queue's Stop button writes): the queued banner
+  // must say the issue won't start until the queue is resumed, not promise a
+  // start. Same fetch cycle as the position — it flips live too.
+  const [queuePaused, setQueuePaused] = useState(false);
   // The thread the CURRENT `state` was fetched for — on a switch, `state` still
   // holds the previous thread's data for a moment while `threadId` is already
   // the new one; the auto-maximize effect only acts when these match, so it
@@ -277,22 +288,41 @@ export default function ThreadDetailPage() {
     };
   }, [refresh]);
 
-  // Queue position while the issue waits: fetch the queue, sort with the
-  // SHARED comparator (lib/queue.ts — the queue worker's dispatch order, so
-  // the banner's "position N of M" always matches the /queue page's ranks)
-  // and find this thread's spot. Skipped while the state is stale (a thread
-  // switch) or the issue isn't queued.
+  // Queue position + pause state: fetch pipeline/meta for BOTH the queued and
+  // the draft banner (the queue_paused flag warns on either — a draft's Start
+  // queues into the same queue), and the queue items ONLY while queued (the
+  // position banner). The queue is sorted with the SHARED comparator
+  // (lib/queue.ts — the queue worker's dispatch order, so the banner's
+  // "position N of M" always matches the /queue page's ranks) and this
+  // thread's spot found. Anything else (stale state from a thread switch, or
+  // a status without a queue/draft banner) shows the defaults.
   useEffect(() => {
     const st = state?.values?.status ?? "";
-    if (st !== "queued" || stateThreadRef.current !== threadId) {
+    if (
+      stateThreadRef.current !== threadId ||
+      (st !== "queued" && st !== "draft")
+    ) {
       setQueuePosition(null);
+      setQueuePaused(false);
       return;
     }
     let cancelled = false;
     (async () => {
       try {
-        const items = await storeSearch(QUEUE_NS, 500);
+        // Meta for both banner statuses; queue items only while queued (a
+        // draft has no position to show).
+        const [items, metaItems] = await Promise.all([
+          st === "queued"
+            ? storeSearch(QUEUE_NS, 500)
+            : Promise.resolve([] as StoreItem[]),
+          storeSearch(META_NS, 100),
+        ]);
         if (cancelled) return;
+        setQueuePaused(isPausedMeta(metaItems));
+        if (st !== "queued") {
+          setQueuePosition(null);
+          return;
+        }
         const ordered = [...items].sort((a, b) =>
           compareQueueOrder(
             String(
@@ -308,7 +338,12 @@ export default function ThreadDetailPage() {
         const idx = ordered.findIndex((i) => i.key === threadId);
         setQueuePosition(idx >= 0 ? { position: idx + 1, total: ordered.length } : null);
       } catch {
-        if (!cancelled) setQueuePosition(null);
+        // A store blip defaults to not paused — the worker's own tolerance
+        // (missing/malformed flag = dispatch normally).
+        if (!cancelled) {
+          setQueuePosition(null);
+          setQueuePaused(false);
+        }
       }
     })();
     return () => {
@@ -1348,6 +1383,7 @@ export default function ThreadDetailPage() {
         onStart={() => void enqueueThread()}
         queued={status === "queued"}
         queuePosition={queuePosition}
+        queuePaused={queuePaused}
         onStopQueue={() => void dequeueThread()}
         onStartNow={() => void startThreadNow()}
       />
@@ -2120,7 +2156,9 @@ function ShellOutputToggle({
  * so the description and pipeline config are still editable. A QUEUED issue
  * carries its queue position, a Stop button that unqueues it back to draft,
  * and a "Start now" override that begins the run immediately, bypassing the
- * concurrency limit.
+ * concurrency limit. When the QUEUE is stopped (queue_paused), both banners
+ * say the issue won't start until the queue is resumed — the queued one
+ * switches to the warning palette and links to /queue.
  */
 function StageIndicator({
   values,
@@ -2134,6 +2172,7 @@ function StageIndicator({
   onStart,
   queued,
   queuePosition,
+  queuePaused,
   onStopQueue,
   onStartNow,
 }: {
@@ -2148,6 +2187,9 @@ function StageIndicator({
   onStart: () => void;
   queued: boolean;
   queuePosition: { position: number; total: number } | null;
+  /** The QUEUE is stopped (pipeline/meta -> queue_paused): the banners must
+   * say nothing starts until the queue is resumed. */
+  queuePaused: boolean;
   onStopQueue: () => void;
   onStartNow: () => void;
 }) {
@@ -2178,7 +2220,11 @@ function StageIndicator({
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
         <IconClock size={14} className="shrink-0" />
-        <span className="min-w-0">Not started — Start queues it; the pipeline runs when a slot frees.</span>
+        <span className="min-w-0">
+          Not started — Start queues it{queuePaused
+            ? ", but the queue is stopped, so nothing will start until you resume the queue."
+            : "; the pipeline runs when a slot frees."}
+        </span>
         <button
           type="button"
           onClick={onEdit}
@@ -2200,12 +2246,38 @@ function StageIndicator({
   }
 
   if (queued) {
+    const positionSuffix = queuePosition
+      ? ` — position ${queuePosition.position} of ${queuePosition.total}`
+      : "";
     return (
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
-        <IconClock size={14} className="shrink-0" />
+      <div
+        className={
+          queuePaused
+            ? "flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-sm text-warning"
+            : "flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground"
+        }
+      >
+        {queuePaused ? (
+          <IconPause size={14} className="shrink-0" />
+        ) : (
+          <IconClock size={14} className="shrink-0" />
+        )}
         <span className="min-w-0">
-          In queue{queuePosition ? ` — position ${queuePosition.position} of ${queuePosition.total}` : ""} —
-          the pipeline starts when a slot frees.
+          In queue{positionSuffix} —
+          {queuePaused ? (
+            <>
+              {" "}the queue is stopped, so this issue won&apos;t start until the
+              queue is resumed.{" "}
+              <Link
+                href="/queue"
+                className="font-medium underline underline-offset-2 hover:opacity-80"
+              >
+                Open the queue
+              </Link>
+            </>
+          ) : (
+            " the pipeline starts when a slot frees."
+          )}
         </span>
         <button
           type="button"

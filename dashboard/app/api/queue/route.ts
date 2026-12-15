@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import {
   ACTIVE_STATUSES,
   compareQueueOrder,
+  isPausedMeta,
   type ActiveRow,
   type QueueRow,
 } from "@/lib/queue";
@@ -138,8 +139,8 @@ export async function GET() {
       ]);
 
     // 2. Meta: the concurrency limit (worker's tolerance: missing/malformed
-    //    -> 1, clamped >= 1) and the pause flag (only a literal
-    //    {"paused": true} pauses).
+    //    -> 1, clamped >= 1) and the pause flag (shared isPausedMeta — only
+    //    a literal {"paused": true} pauses).
     const concVal = (
       metaItems.find((i) => i.key === "queue_concurrency")?.value ?? {}
     ) as { concurrency?: unknown };
@@ -148,10 +149,7 @@ export async function GET() {
       typeof rawConc === "number" && Number.isFinite(rawConc)
         ? Math.max(1, Math.floor(rawConc))
         : 1;
-    const paused =
-      ((metaItems.find((i) => i.key === "queue_paused")?.value ?? {}) as {
-        paused?: unknown;
-      }).paused === true;
+    const paused = isPausedMeta(metaItems);
     const defaultName = defaultConfigName(metaItems);
 
     // 3. Queue rows: fetch every queued thread's state (chunked, tolerant),
