@@ -8,6 +8,8 @@ import { GateCard } from "@/components/gate-card";
 import { StatusBadge } from "@/components/status-badge";
 import { Timeline } from "@/components/timeline";
 import { Markdown } from "@/components/markdown";
+import { MarkdownOutput } from "@/components/markdown-output";
+import { CopyButton } from "@/components/copy-button";
 import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
@@ -1571,7 +1573,7 @@ export default function ThreadDetailPage() {
                 <>
                   {stage.kind === "plan" &&
                     (values.plan ? (
-                      <Markdown content={values.plan} />
+                      <MarkdownOutput content={values.plan} />
                     ) : (
                       <StageEmpty message="(no plan yet)" hasPrev={hasPrevRuns} />
                     ))}
@@ -1616,7 +1618,7 @@ export default function ThreadDetailPage() {
                           </div>
                         )}
                         {values.implement_summary ? (
-                          <Markdown content={values.implement_summary} />
+                          <MarkdownOutput content={values.implement_summary} />
                         ) : (
                           <StageEmpty message="(no summary yet)" hasPrev={hasPrevRuns} />
                         )}
@@ -1650,7 +1652,7 @@ export default function ThreadDetailPage() {
                     ) : (
                       <div className="space-y-2">
                         {values.review_summary && (
-                          <Markdown content={values.review_summary} />
+                          <MarkdownOutput content={values.review_summary} />
                         )}
                         {values.review_findings.length === 0 ? (
                           <p className="text-sm text-success">Clean review — no findings.</p>
@@ -1673,7 +1675,7 @@ export default function ThreadDetailPage() {
                   {stage.kind === "test" &&
                     (values.test_output ? (
                       <div className="space-y-2">
-                        <Markdown content={values.test_output} />
+                        <MarkdownOutput content={values.test_output} />
                         {values.test_findings && values.test_findings.length > 0 && (
                           <div className="space-y-1">
                             <p className="text-xs font-semibold text-muted-foreground">
@@ -1725,7 +1727,7 @@ export default function ThreadDetailPage() {
                         </p>
                         {values.pr_description && (
                           <div className="border-t border-border pt-2">
-                            <Markdown content={values.pr_description} />
+                            <MarkdownOutput content={values.pr_description} />
                           </div>
                         )}
                       </div>
@@ -1985,13 +1987,15 @@ interface FullOutputItem {
  * (``pipeline/outputs/<thread_id>`` -> ``storeKey``). Shared by the live
  * panel's output toggle and the "Previous runs" per-run disclosures: the
  * FIRST expand triggers the load, the loaded item sticks (no refetch when
- * it collapses and expands again). */
+ * it collapses and expands again). ``load()`` RESOLVES to the loaded item
+ * (or ``null`` on missing/error) so callers — e.g. the copy-full-output
+ * button — can copy the fresh text without waiting for the state update. */
 function useFullOutput(threadId: string, storeKey: string) {
   const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
   const [item, setItem] = useState<FullOutputItem | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<FullOutputItem | null> => {
     setStatus("loading");
     setError(null);
     try {
@@ -2004,13 +2008,15 @@ function useFullOutput(threadId: string, storeKey: string) {
         | undefined;
       if (!found || typeof found.output !== "string") {
         setStatus("missing");
-        return;
+        return null;
       }
       setItem(found);
       setStatus("loaded");
+      return found;
     } catch (e) {
       setError(String(e));
       setStatus("error");
+      return null;
     }
   }, [threadId, storeKey]);
 
@@ -2085,6 +2091,12 @@ function FullOutputSection({
  * refetches). The whole block is clickable — the header button (real
  * ``<button>``, ``aria-expanded``, ≥40px) is the keyboard/tap affordance; a
  * drag-select inside the output is never hijacked into a toggle.
+ *
+ * The header row also carries a "Copy full output" button (both collapsed
+ * and expanded): it copies the FULL store side item — never the truncated
+ * preview — lazy-loading it first when it isn't loaded yet, and its click
+ * stops at the button so copying never toggles the block. No raw-markdown
+ * view here: the output is plain text already.
  */
 function ShellOutputToggle({
   threadId,
@@ -2112,31 +2124,51 @@ function ShellOutputToggle({
     toggle();
   }
 
+  // The FULL output — never the truncated preview: the loaded item's text,
+  // lazy-loading the store side item first when it isn't loaded yet.
+  async function getFullOutput(): Promise<string | null> {
+    if (status === "loaded" && item) return item.output;
+    const it = await load();
+    return it?.output ?? null;
+  }
+
+  const loading = status === "loading";
+
   return (
     <div
       onClick={onBlockClick}
       className="cursor-pointer overflow-hidden rounded border border-border bg-muted"
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        className="flex min-h-10 w-full flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-start text-xs text-muted-foreground hover:text-foreground"
-      >
-        <IconArrowRight
-          size={14}
-          className={`shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`}
-        />
-        <span className="font-medium">
-          {expanded ? "Show less" : "Show full output"}
-        </span>
-        {item && (
-          <span className="min-w-0 truncate">
-            {item.chars.toLocaleString()} chars
-            {typeof item.exit === "number" ? `, exit ${item.exit}` : ""}
-            {item.truncated ? " (capped at 2MB)" : ""}
+      <div className="flex flex-wrap items-center gap-x-1 gap-y-1 pe-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          className="flex min-h-10 min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-start text-xs text-muted-foreground hover:text-foreground"
+        >
+          <IconArrowRight
+            size={14}
+            className={`shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`}
+          />
+          <span className="font-medium">
+            {expanded ? "Show less" : "Show full output"}
           </span>
-        )}
-      </button>
+          {item && (
+            <span className="min-w-0 truncate">
+              {item.chars.toLocaleString()} chars
+              {typeof item.exit === "number" ? `, exit ${item.exit}` : ""}
+              {item.truncated ? " (capped at 2MB)" : ""}
+            </span>
+          )}
+        </button>
+        <CopyButton
+          getText={getFullOutput}
+          label={loading ? "Loading…" : "Copy full output"}
+          successMessage="Copied full output"
+          failureMessage="Full output not available for this run"
+          stopPropagation
+          disabled={loading}
+        />
+      </div>
       {expanded ? (
         <div className="border-t border-border px-3 py-2">
           {status === "loading" && (
