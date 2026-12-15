@@ -20,6 +20,13 @@ on a real issue page with real seeded outputs —
 - a shell node whose run has NO store side item (an old thread) reports the
   "Full output not available for this run" failure instead of copying the
   preview;
+- the agentic raw view FALLS BACK to the rendered view when the content
+  changes (a new run's text lands mid-view — the poller-driven path,
+  measured on a QUEUED thread whose 2s poller stays alive without marking
+  any node running) and the Copy button then copies the NEW text;
+- the shell copy's FAILURE and DELAYED paths: a failing store fetch copies
+  nothing, and while the lazy fetch is in flight the button shows "Loading…"
+  and stays disabled until the delayed full text lands;
 - the mobile layout (AGENTS.md: ~360 px) keeps no horizontal page scroll and
   the new buttons stay >=40px touch targets.
 
@@ -52,6 +59,7 @@ silent skip (shared gate: ``dashboard_gate`` in tests/live/conftest.py).
 
 from __future__ import annotations
 
+import json
 import os
 
 import httpx
@@ -99,6 +107,31 @@ VERIFY_PREVIEW = "…\n244 passed, 71 skipped in 6.19s (VERIFY-PREVIEW-MARKER)"
 DEPLOY_PREVIEW = "…\nContainer pab-api  Started (DEPLOY-PREVIEW-MARKER)"
 VERIFY_FULL = "test session starts\n244 passed, 71 skipped in 6.19s\nFULLVERIFY-COPY-MARKER\n"
 DEPLOY_FULL = "Container pab-redis  Healthy\nContainer pab-api  Started\nFULLDEPLOY-COPY-MARKER\n"
+
+# The raw-view-fallback test lands a NEW plan text on a thread whose state
+# reads as QUEUED with NO pin: the page's config resolution finds no config
+# (no pin, no default pointer) so the node panels fall back to the single
+# plan stage, and ``queued`` is the ONE non-terminal status the page excludes
+# from "running" (runningId stays null) while KEEPING the 2s poller alive —
+# so a state change written behind the browser's back lands in the open panel
+# (any other non-terminal status marks the plan node running, and a RUNNING
+# plan node hides its output behind the stale-output branch). Distinct markers.
+PLAN_FALLBACK_MD = (
+    "## Plan heading\n"
+    "\n"
+    "First version of the plan.\n"
+    "PLAN-FALLBACK-MD-MARKER\n"
+)
+PLAN_FALLBACK_MD_V2 = (
+    "## Plan heading v2\n"
+    "\n"
+    "Revised after feedback — a different plan.\n"
+    "PLAN-FALLBACK-V2-MARKER\n"
+)
+
+# The delayed-copy test releases a held store fetch with THIS full output —
+# distinct from every other fixture's markers.
+DELAYED_FULL = "delayed load in flight\nFULLDELAYED-COPY-MARKER\nsecond line\n"
 
 # The five agentic stages and their state field / expected clipboard text.
 AGENTIC = [
@@ -235,6 +268,51 @@ def seeded(_client: httpx.Client) -> dict:
             _client.delete(f"{STACK}/threads/{tid}")
         except Exception:  # noqa: BLE001
             pass
+
+
+@pytest.fixture(scope="module")
+def seeded_queued(_client: httpx.Client) -> dict:
+    """A thread whose state reads as QUEUED with NO pin — the raw-view-
+    fallback vehicle:
+
+    - the page's config resolution finds no config (no pin, no default
+      pointer on this stack), so the node panels fall back to the single
+      ``plan`` stage (``FALLBACK_STAGES``);
+    - ``queued`` is excluded from the page's "running" node (``runningId``
+      stays null — every other non-terminal status would name the plan node
+      running and the stale-output branch would HIDE its output), while the
+      2s state poller STAYS ALIVE (queued is not in the poller's stop list);
+    - so a state change written behind the browser's back lands in the open
+      plan panel within ~2s — the content-change fallback the test watches.
+
+    (A pinned config can't serve here: a directly-written state against a
+    pinned graph resolves ``next`` to [] — LangGraph schedules nothing after
+    a raw update_state — and the poller would never run.)"""
+    r = _client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    values = {
+        "title": f"{TITLE} (queued)",
+        "issue": f"{TITLE} — queued-thread seed for the raw-view fallback.",
+        "repo": "demo",
+        "round": 1,
+        "status": "queued",
+        "gate": None,
+        "feedback": None,
+        "branch": "issue/node-output-copy-it-queued",
+        "plan": PLAN_FALLBACK_MD,
+        "timeline": [],
+    }
+    s = _client.post(f"{STACK}/threads/{tid}/state", json={"values": values})
+    assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
+    yield {"thread_id": tid, "values": values}
+    try:
+        _client.delete(f"{STACK}/threads/{tid}")
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
 
 
 @pytest.fixture(scope="module")
@@ -470,3 +548,161 @@ def test_mobile_no_hscroll_touch_targets(page, seeded):
             )
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
+
+
+def _ensure_panel_open(page, stage: str) -> None:
+    """Open a panel WITHOUT assuming its initial state: the page auto-opens
+    the RUNNING node's panel exactly once per run (auto-maximize effect), so
+    the target panel may already be open — clicking summary then would CLOSE
+    it. Accept either state, then make sure it is open."""
+    try:
+        page.wait_for_selector(f"#panel-{stage}[open]", timeout=4_000)
+        return
+    except Exception:  # noqa: BLE001 - not open yet: open it
+        pass
+    page.click(f"#panel-{stage} > summary")
+    page.wait_for_selector(f"#panel-{stage}[open]", timeout=5_000)
+
+
+def test_agentic_raw_view_falls_back_when_content_changes(
+    page, seeded_queued, _client
+):
+    """A new run's text landing while the user reads the RAW view falls back
+    to the RENDERED view of the NEW text (raw mode remembers WHICH content it
+    was toggled on — no reset effect), and the Copy button then copies the
+    NEW full text. Proven against the live poller: the queued thread keeps the
+    2s state poller alive without marking any node running, so the state
+    update written behind the browser's back lands in the open plan panel."""
+    tid = seeded_queued["thread_id"]
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("#panel-plan summary", timeout=30_000)
+    _ensure_panel_open(page, "plan")
+    panel = page.locator("#panel-plan")
+    raw_btn = panel.get_by_role("button", name="Show raw", exact=True)
+    raw_btn.wait_for(state="visible", timeout=10_000)
+    raw_btn.click()
+    panel.locator("pre").wait_for(state="visible", timeout=5_000)
+    assert panel.locator("pre").text_content() == PLAN_FALLBACK_MD, (
+        panel.locator("pre").text_content()
+    )
+
+    # Land a NEW plan text behind the browser's back; the poller picks it up.
+    r = _client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={"values": dict(seeded_queued["values"], plan=PLAN_FALLBACK_MD_V2)},
+    )
+    assert r.status_code < 300, f"state update failed: {r.status_code} {r.text}"
+
+    # Fallback: the toggle flips back to "Show raw" (aria-pressed false) and
+    # the panel renders the NEW markdown — the OLD raw source is gone.
+    back = panel.get_by_role("button", name="Show raw", exact=True)
+    back.wait_for(state="visible", timeout=20_000)
+    assert back.get_attribute("aria-pressed") == "false"
+    heading = panel.locator("h2")
+    heading.wait_for(state="visible", timeout=10_000)
+    assert heading.inner_text().strip() == "Plan heading v2", heading.inner_text()
+    assert not page.evaluate(
+        """() => [...document.querySelectorAll("#panel-plan pre")]
+                   .some(p => p.textContent.includes("PLAN-FALLBACK-MD-MARKER"))"""
+    ), "the OLD raw source survived the content change"
+    # The NEW source shows on demand, and Copy now copies the NEW full text.
+    back.click()
+    panel.locator("pre").wait_for(state="visible", timeout=5_000)
+    assert panel.locator("pre").text_content() == PLAN_FALLBACK_MD_V2
+    _clear_clipboard(page)
+    panel.get_by_role("button", name="Copy", exact=True).click()
+    _wait_copy_feedback(page, "plan", "Copied")
+    assert _clipboard(page) == PLAN_FALLBACK_MD_V2, _clipboard(page)
+
+
+def test_shell_copy_store_failure_reports_failure(page, seeded):
+    """A FAILING store fetch (network error — not the missing-item path):
+    "Copy full output" announces the failure and copies NOTHING — never the
+    preview, and the click still never toggles the block."""
+    _open_thread(page, seeded)
+    _open_panel(page, "verify")
+
+    def _abort_outputs(route):
+        body = route.request.post_data or ""
+        if "outputs" in body:
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route("**/api/aegra/store/items/search", _abort_outputs)
+    try:
+        btn = page.locator("#panel-verify").get_by_role(
+            "button", name="Copy full output", exact=True
+        )
+        btn.wait_for(state="visible", timeout=10_000)
+        _clear_clipboard(page)
+        btn.click()
+        _wait_copy_feedback(page, "verify", "Full output not available for this run")
+        assert _clipboard(page) == "__CLEARED__", (
+            "a failed store fetch must not copy anything — especially not the preview"
+        )
+        assert _toggle_button(page, "verify").get_attribute("aria-expanded") == "false"
+    finally:
+        page.unroute("**/api/aegra/store/items/search")
+
+
+def test_shell_copy_disabled_while_loading_then_copies_delayed_text(page, seeded):
+    """While the lazy store fetch is in flight the copy button shows
+    "Loading…" and is DISABLED (no second-click race); when a SLOW fetch
+    lands, the copy completes with the FULL text and the block never toggled
+    — the delayed lazy-load path the fast tests cannot hit."""
+    _open_thread(page, seeded)
+    _open_panel(page, "verify")
+    held: list = []
+
+    def _hold_outputs(route):
+        body = route.request.post_data or ""
+        if "outputs" in body:
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route("**/api/aegra/store/items/search", _hold_outputs)
+    try:
+        btn = page.locator("#panel-verify").get_by_role(
+            "button", name="Copy full output", exact=True
+        )
+        btn.wait_for(state="visible", timeout=10_000)
+        _clear_clipboard(page)
+        btn.click()
+        # The fetch is held: the button swaps to "Loading…" and disables.
+        loading_btn = page.locator("#panel-verify button", has_text="Loading")
+        loading_btn.wait_for(state="visible", timeout=10_000)
+        assert loading_btn.is_disabled(), "the copy button must be disabled while loading"
+        assert _clipboard(page) == "__CLEARED__", "nothing may copy before the fetch lands"
+        # Release the held fetch with a DISTINCT full output.
+        assert len(held) == 1, f"expected exactly one held store fetch, got {len(held)}"
+        held[0].fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "items": [
+                        {
+                            "key": "verify",
+                            "namespace": ["pipeline", "outputs", seeded["thread_id"]],
+                            "value": {
+                                "stage": "verify",
+                                "command": VERIFY_CMD,
+                                "exit": 0,
+                                "output": DELAYED_FULL,
+                                "truncated": False,
+                                "chars": len(DELAYED_FULL),
+                            },
+                        }
+                    ]
+                }
+            ),
+        )
+        _wait_copy_feedback(page, "verify", "Copied full output")
+        assert _clipboard(page) == DELAYED_FULL, _clipboard(page)
+        assert _toggle_button(page, "verify").get_attribute("aria-expanded") == "false", (
+            "the delayed copy toggled the block"
+        )
+    finally:
+        page.unroute("**/api/aegra/store/items/search")
