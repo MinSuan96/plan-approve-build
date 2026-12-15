@@ -64,6 +64,10 @@ class PipelineState(TypedDict, total=False):
     # it as its gap-audit reference — its own unit-suite run only proves its
     # committed tests stayed excluded, never to re-judge CI)
     implement_summary: str | None  # implement stage's final agent message (what changed)
+    # GitHub URL of the HEAD commit the implement stage pushed (the panel's
+    # commit link — the pr stage's pr_url analogue). Display-only metadata:
+    # None when GitHub is unconfigured or the sha is unavailable — never fatal.
+    implement_commit_url: str | None
     review_summary: str | None  # reviewers' summary prose (verdict contract + summary)
     review_findings: list[str]  # aggregated reviewer findings (empty = clean)
     pr_number: int | None  # GitHub PR number (pr stage)

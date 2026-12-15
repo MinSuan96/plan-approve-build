@@ -831,6 +831,26 @@ def _github_url(services: Any, state: PipelineState, *, auth: bool) -> str | Non
     return f"https://github.com/{gh.owner}/{name}.git"
 
 
+def head_commit_url(services: Any, state: PipelineState, client: Any, directory: str) -> str | None:
+    """GitHub URL of the worktree's HEAD commit — the implement stage's commit
+    link (the pr stage's pr_url analogue). Display-only: None (never raises)
+    when GitHub is unconfigured, the repo is missing, or rev-parse fails."""
+    gh = getattr(services, "github", None) if services is not None else None
+    if gh is None:
+        return None
+    try:
+        name = repo_name(state)
+    except RuntimeError:
+        return None
+    code, out = client.run_shell_command("git rev-parse HEAD", cwd=directory)
+    if code != 0:
+        return None
+    sha = (out or "").strip().split()[0] if (out or "").strip() else ""
+    if not sha:
+        return None
+    return f"https://github.com/{gh.owner}/{name}/commit/{sha}"
+
+
 def _scrub(text: str | None, services: Any) -> str:
     """Strip the token from command output before it reaches state/logs (git
     error messages echo the URL they were given)."""

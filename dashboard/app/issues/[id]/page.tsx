@@ -31,6 +31,9 @@ interface ThreadState {
     verify_output?: string;
     verify_command?: string;
     implement_summary?: string;
+    /** GitHub URL of the HEAD commit the implement stage pushed (the panel's
+     * commit link); absent when GitHub is unconfigured. */
+    implement_commit_url?: string;
     review_summary?: string;
     review_findings?: string[];
     pr_number?: number;
@@ -1590,6 +1593,23 @@ export default function ThreadDetailPage() {
                                   className="text-accent underline"
                                 >
                                   View commits on GitHub ↗
+                                </a>
+                              </p>
+                            )}
+                            {/* The exact commit implement pushed (state-driven,
+                                like the pr panel's PR link) — distinct from the
+                                branch history link above. */}
+                            {values.implement_commit_url && (
+                              <p className="text-xs">
+                                <a
+                                  href={values.implement_commit_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-accent underline"
+                                  title={values.implement_commit_url}
+                                >
+                                  View commit {values.implement_commit_url.split("/").pop()?.slice(0, 7)} on
+                                  GitHub ↗
                                 </a>
                               </p>
                             )}
