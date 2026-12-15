@@ -100,13 +100,14 @@ class PipelineState(TypedDict, total=False):
     # runs it. A shell failure leaves it set so a later retry without a new
     # command re-runs the same command.
     retry_command: str | None
-    # Consumed-on-use resume marker for pipeline-only git retries: set by the
-    # escalation's ``continue`` when the escalated failure was a PIPELINE git
-    # op (a push) AFTER the node's agent work was already done — the
-    # ``{stage, op, role}`` payload of a PipelineGitError. The named stage's
-    # resume path retries ONLY the git step (no agent rerun, no artifact
-    # guard) and clears it on success; it is honored ONLY by the stage it
-    # names (cleared by an escalation restart — a fresh start — so a stale
+    # Consumed-on-use resume marker for pipeline-only op retries: set by the
+    # escalation's ``continue`` when the escalated failure was a PIPELINE op
+    # (a git push, or the PR creation) AFTER the node's agent work was already
+    # done — the ``{stage, op, role}`` payload of a PipelineGitError /
+    # PrCreateError (``op``: "push" | "create_pull"). The named stage's
+    # resume path retries ONLY that op (no agent rerun, no artifact guard)
+    # and clears it on success; it is honored ONLY by the stage it names
+    # (cleared by an escalation restart — a fresh start — so a stale
     # marker can never fire on an unrelated later run).
     git_resume: dict | None
     round: int  # plan-stage pass counter (informational; manual loops are uncapped)
@@ -117,7 +118,7 @@ class PipelineState(TypedDict, total=False):
     # Per-stage execution count — the automatic-loop cap reads this: a stage
     # runs at most MAX_ROUNDS times before its failure escalates.
     attempts: dict[str, int]
-    branch: str | None  # the issue's branch (issue/<slug>) on the dev server
+    branch: str | None  # the issue's branch (<slug>-<number>) on the dev server
     # Branch selections from the new-issue page (empty = auto-detect the
     # repo's main/master): base_branch is where the issue branch is CUT from;
     # target_branch is what the PR MERGES into — and what review diffs
@@ -127,7 +128,7 @@ class PipelineState(TypedDict, total=False):
     target_branch: str | None
     worktree: str | None  # the issue's worktree directory on the dev server
     test_worktree: str | None  # the issue's worktree directory on the TESTING server
-    conflict: str | None  # merge-conflict context for pr retries (the merge node found a dirty PR)
+    conflict: str | None  # divergence context for pr retries (the merge node found a dirty PR or a behind target — the pr stage rebases)
     pr_outcome: str | None  # "created" (-> gate) | "resolved" (-> gate — re-approved before the merge retries)
     verify_status: str | None  # "pass" | "fail" | "fail_capped" (verify stage)
     review_status: str | None  # "clean" | "findings" | "findings_capped" (review stage)
@@ -162,18 +163,22 @@ class PipelineState(TypedDict, total=False):
     # Escalation decision point context: {gate, previous} for manual gate
     # escalations, {node, reason} for automatic ones (reason: verify_failed /
     # review_findings / test_failed / merge_conflict / stage_error / stopped).
-    # ``node`` is
-    # the stage "continue" retries; ``escalation_choice`` is the resume
-    # decision.
+    # ``node`` is the stage "continue" retries (or the compiler-internal
+    # "merge" node for a failed merge op); ``error_class`` (opencode / github
+    # / git / other) tags a hard failure — an OPENCODE-class failure retries
+    # in a NEW agent session, the others keep the old one; ``resume`` (when
+    # present) carries the pipeline-op retry point; ``escalation_choice`` is
+    # the resume decision.
     escalation: dict | None
     escalation_choice: str | None
     # Stop request: the stage id a "stop" button targeted. The dashboard
     # cancels the running run, then starts a follow-up run carrying this flag
-    # as input; the resumed work node bails immediately (interrupting its
-    # OpenCode session) and escalates with reason "stopped" — the same
-    # decision point every escalation uses. Consumed by the node it names
-    # (or cleared by the next work node that runs, so a raced stop never
-    # fires on an unrelated later retry).
+    # as input; the resumed work node bails immediately (interrupting EVERY
+    # OpenCode session the issue owns — force stop any opencode agent) and
+    # escalates with reason "stopped" — the same decision point every
+    # escalation uses. Consumed by the node it names (or cleared by the next
+    # work node that runs, so a raced stop never fires on an unrelated later
+    # retry).
     stop_request: str | None
     # Append-only run-activity history (the reducer merges node writes).
     timeline: Annotated[list[TimelineEvent], add]

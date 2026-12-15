@@ -3,11 +3,15 @@
 Session semantics (README): each stage creates a FRESH OpenCode session on
 its first run and RESUMES that same session on every retry — the agent
 remembers what it already did, with feedback/errors/findings appended as new
-prompts. Retries ALWAYS use the old session: a node that fails hard never
-RETURNS, so its session id never reaches ``state.sessions`` — the store-side
-tracking (``pipeline/sessions/<thread_id>``, written before the wait) is what
-the retry adopts it from. Session ids live in ``state.sessions`` keyed by
-stage id (review uses ``<stage>:<reviewer>`` keys for its parallel sessions).
+prompts. Retries use the OLD session: a node that fails hard never RETURNS,
+so its session id never reaches ``state.sessions`` — the store-side tracking
+(``pipeline/sessions/<thread_id>``, written before the wait) is what the
+retry adopts it from. Session ids live in ``state.sessions`` keyed by stage id
+(review uses ``<stage>:<reviewer>`` keys for its parallel sessions). The one
+exception: an ESCALATED retry of an OPENCODE-class failure (server/session/
+agent-runtime error — ``escalation.error_class == "opencode"``) drops the
+stage's session and retries in a NEW one (the old session is the broken
+component); every other retry keeps the old session.
 
 The SIGNAL contract (the pipeline MCP server, ``mcp_server.py``): an agent
 stage's result is NOT its last chat message — it is the signal the agent
@@ -19,16 +23,22 @@ signal for the stage key is cleared; the node then waits for the signal:
 nothing by the deadline -> :class:`AgentSignalTimeout` (the stage timeout —
 an idle session is NOT done: the agent may have delegated the work away).
 
-Worktrees: every dev-server stage runs in the issue's own worktree on branch
-``issue/<slug>``, created once (by the first dev stage to run) and reused.
+Worktrees: every dev-server stage runs in the issue's own worktree on the
+issue's branch — ``<slug>-<number>`` (the title's slug + the issue number,
+:func:`issue_branch_name`), cut from the issue's start ref
+(:func:`issue_start_ref`: base → target → auto main/master), created once (by
+the first dev stage to run) and reused.
 
 Hard failures are caught by :func:`work_node` and converted into escalation
-state (``stage_error`` + escalation context) so a crashed agent surfaces at
-the escalation decision point instead of killing the run. When the failure is
-a pipeline-owned git op AFTER the agent's work was done
+state (``stage_error`` + escalation context, tagged with an ``error_class``:
+opencode / github / git / other) so a crashed agent surfaces at the
+escalation decision point instead of killing the run. When the failure is a
+pipeline-owned git op AFTER the agent's work was done
 (:class:`PipelineGitError`), the escalation carries a ``resume`` payload and
 "continue" retries ONLY the git step (``state.git_resume``) — the agent is
-never re-prompted for work it already completed.
+never re-prompted for work it already completed. A stop ("stopped by user")
+interrupts EVERY session the issue owns (:func:`interrupt_all_sessions`), not
+just the stopped stage's.
 """
 
 from __future__ import annotations
@@ -57,7 +67,12 @@ from plan_approve_build.mcp_signals import (
     poke_message,
 )
 from plan_approve_build.nodes.events import timeline_event
-from plan_approve_build.opencode.client import OpenCodeError, parse_model_ref
+from plan_approve_build.opencode.client import (
+    OpenCodeError,
+    OpenCodeTimeout,
+    parse_model_ref,
+)
+from plan_approve_build.opencode.github import GitHubApiError
 from plan_approve_build.state import PipelineState
 
 log = logging.getLogger("plan_approve_build.nodes.agents")
@@ -124,6 +139,13 @@ FULL_OUTPUT_STORE_CAP = 2_000_000
 # command output + exit code — richer than the state field's truncated tail):
 # the ``work_node`` wrapper must not overwrite those with the tail text.
 _SHELL_OUTPUT_KINDS = frozenset({"verify", "deploy"})
+
+# The SHELL stage kinds: their session is a HOST for a command (not an agent —
+# ``run_stage_shell``, nothing is ever prompted). The escalation's new-session
+# policy (opencode-class failures retry agent stages in a NEW session) keeps
+# shell stages on session reuse: a shell session is infrastructure, not a
+# broken component.
+SHELL_STAGE_KINDS = frozenset({"verify", "deploy"})
 
 
 def store_full_output(
@@ -1057,25 +1079,38 @@ def push_branch(
     directory: str,
     *,
     resume: dict | None = None,
+    force: bool = False,
+    source: str = "HEAD",
 ) -> None:
-    """Push HEAD to ``origin/<branch>`` — PAB-only credential use (one-shot
-    authenticated URL; the neutral origin when GitHub is unconfigured, which
-    fails loudly for private repos).
+    """Push ``<source>`` to ``origin/<branch>`` — PAB-only credential use
+    (one-shot authenticated URL; the neutral origin when GitHub is
+    unconfigured, which fails loudly for private repos).
 
     Transient network/GitHub failures retry within the bounded schedule
     (:func:`_run_network_git`) before escalating.
 
-    ``resume`` (set by the three post-agent push sites — implement, test,
-    pr-conflict): when the push fails, the error is a
+    ``force`` (the rebase/reset paths only): ``--force-with-lease`` — the
+    rewritten history replaces ``origin/<branch>``, but a human's concurrent
+    push still fails loudly (the lease check) instead of being clobbered.
+    ``source``: what to push (default HEAD — the worktree's own head; the
+    branch-only reset path passes the branch name, where HEAD would be the
+    repo's default branch instead).
+
+    ``resume`` (set by the post-agent push sites — implement, test,
+    pr-divergence): when the push fails, the error is a
     :class:`PipelineGitError` carrying this payload, so the escalation's
     "continue" retries ONLY the push (the agent's completed work is kept).
     Every other caller keeps the plain ``RuntimeError`` — a full-node retry
     is the correct pipeline-only retry there (the agent hasn't run)."""
     client = services.client_for(role)
     url = _github_url(services, state, auth=True) or "origin"
-    code, out, attempts = _run_network_git(
-        client, f'git push "{url}" HEAD:refs/heads/{branch}', directory, services
+    refspec = f"{source}:refs/heads/{branch}"
+    command = (
+        f'git push --force-with-lease "{url}" {refspec}'
+        if force
+        else f'git push "{url}" {refspec}'
     )
+    code, out, attempts = _run_network_git(client, command, directory, services)
     if code != 0:
         message = (
             f"push of {branch} failed (exit {code}): {tail(_scrub(out, services), 400)}"
@@ -1283,18 +1318,75 @@ def _shell_worktree(client: Any, repo_dir: str, branch: str, workspace: str) -> 
     return target
 
 
+def issue_branch_name(title: str, issue: str, thread_id: str) -> str:
+    """The issue's deterministic branch name: ``<slug>-<number>``.
+
+    ``slug``: the title (or the issue's first line when untitled), slugified
+    to ≤60 chars. ``number``: the issue number — the thread's numeric id
+    ("1", "2", …, allocated by the dashboard's thread-id counter), unique per
+    issue, so names never collide; legacy UUID threads (predating the counter)
+    use the first 8 hex chars of the thread id instead. The same name names
+    the worktree (``create_worktree(name=...)`` / the shell fallback's
+    directory)."""
+    slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
+    tid = str(thread_id or "").strip()
+    if tid.isdigit():
+        number = tid
+    else:
+        number = tid.replace("-", "").replace("_", "")[:8] or "0"
+    return f"{slug}-{number}"
+
+
 def issue_branch_candidates(title: str, issue: str, thread_id: str) -> list[str]:
-    """The issue's branch-name candidates, primary first: ``issue/<slug>``
-    (slug from the title, or the issue's first line) and — when the thread id
-    is known — the thread-suffixed variant ``issue/<slug>-<8 chars>`` used on
-    a same-title collision. The restart/cancel cleanup reuses them to sweep
-    the issue's branch FAMILY (the suffixed variant is derived from the
-    thread's id, so only that thread's cleanup may delete it)."""
+    """The LEGACY ``issue/<slug>`` branch-name candidates, primary first —
+    used ONLY by the cleanup sweep (:func:`plan_approve_build.nodes
+    .escalation._family_branches`): threads checkpointed before the
+    ``<slug>-<number>`` naming still carry those names, and a cancel's family
+    sweep deletes them (the suffixed variant's hash derives from the thread's
+    id, so only that thread's cleanup may delete it). New issues never create
+    these names — :func:`issue_branch_name` is deterministic and collision-free
+    by construction (the issue number is in the name)."""
     slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
     candidates = [f"issue/{slug}"]
     if thread_id:
         candidates.append(f"issue/{slug}-{str(thread_id).replace('-', '')[:8]}")
     return candidates
+
+
+def family_branches(state: PipelineState, thread_id: str | None) -> list[str]:
+    """The issue's LEGACY branch family for cleanup BEYOND ``state.branch``
+    (the cancel/restart cleanup sweeps them): this thread's suffixed
+    ``issue/<slug>`` candidates (the suffix hash derives from THIS thread's
+    id, so only this thread's cleanup may delete them — a leftover from
+    earlier runs must be swept, not left to collide). The canonical primary is
+    deliberately NOT here: it may belong to another issue with the same title,
+    so cleanup deletes it only as ``state.branch``. The ``<slug>-<number>``
+    names are deterministic and unique per issue — never swept as family."""
+    current = (state.get("branch") or "").strip()
+    candidates = issue_branch_candidates(
+        state.get("title") or "", state.get("issue") or "", thread_id or ""
+    )
+    return [candidate for candidate in candidates[1:] if candidate != current]
+
+
+def _branch_held_by_worktree(client: Any, repo_dir: str, branch: str) -> bool:
+    """Whether ``git worktree list`` shows the branch checked out somewhere
+    (the porcelain ``branch refs/heads/<branch>`` lines). An unreadable
+    listing counts as "not held" — the reset path's own failure handling
+    decides then, loudly."""
+    try:
+        code, out = client.run_shell_command(
+            "git worktree list --porcelain", cwd=repo_dir
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    if code != 0:
+        return False
+    target = f"refs/heads/{branch}"
+    for line in (out or "").splitlines():
+        if line.startswith("branch ") and line[len("branch ") :].strip() == target:
+            return True
+    return False
 
 
 def _issue_branch(
@@ -1308,85 +1400,59 @@ def _issue_branch(
 ) -> tuple[str, bool]:
     """Pick the issue's branch — ``(branch, reset)``, never raises.
 
-    The first candidate that does not exist locally wins: a fresh issue gets
-    the primary ``issue/<slug>``; a same-title collision (the primary belongs
-    to another issue) falls back to the thread-suffixed variant.
+    The name is deterministic (:func:`issue_branch_name` — the issue number
+    makes it unique per issue), so there is no collision machinery: a fresh
+    issue gets ``<slug>-<number>``. When the name already exists locally it is
+    an earlier attempt of THIS issue whose state never committed (the node
+    failed before returning) or a cleanup leftover:
 
-    When ALL candidates exist, this is the issue's OWN leftover from earlier
-    runs — a restart whose cleanup missed one (best-effort: an unreachable
-    GitHub, a locked worktree) must not wedge the next run. Self-heal:
-    delete every candidate but the primary (the suffixed variant's hash
-    derives from THIS thread's id, so only this thread could have created
-    it) and return ``(primary, True)`` — ``ensure_worktree`` then RESETS the
-    primary to the base, so a restarted pipeline converges to the single
-    branch ``issue/<slug>`` pointing at the base. Caveat: when the primary
-    genuinely belongs to a DIFFERENT issue with the same title, the
-    both-exist state is still treated as this issue's leftover per the
-    restart contract (the collision fallback covers the common case where
-    only the primary exists).
-    """
-    candidates = issue_branch_candidates(title, issue, thread_id)
-    for candidate in candidates:
-        if not _branch_exists(client, repo_dir, candidate):
-            return candidate, False
-    # All candidates exist — self-heal down to the primary.
-    primary = candidates[0]
-    for leftover in candidates[1:]:
-        try:
-            _delete_local_branch(client, services, repo_dir, leftover)
-        except RuntimeError as exc:
-            # A lingering worktree holds the branch — a genuinely stuck
-            # state: fail loudly with the worktree listing (the same idiom
-            # as _ensure_checkout_branch) so the escalation shows who holds it.
-            _code, listing = client.run_shell_command(
-                "git worktree list --porcelain", cwd=repo_dir
-            )
-            raise RuntimeError(
-                f"{exc} — the branch is likely held by another worktree:\n"
-                f"{tail(listing, 800)}"
-            ) from exc
-        # Best-effort: sweep the leftover on origin too (an earlier run may
-        # have pushed it); failures ride along — the local branch is the blocker.
-        try:
-            url = _github_url(services, state, auth=True) or "origin"
-            code, out = client.run_shell_command(
-                f'git ls-remote --heads "{url}" refs/heads/{leftover}', cwd=repo_dir
-            )
-            if code == 0 and (out or "").strip():
-                client.run_shell_command(
-                    f'git push "{url}" --delete refs/heads/{leftover}', cwd=repo_dir
-                )
-        except Exception:  # noqa: BLE001 - best-effort
-            pass
-    return primary, True
+    - checked out in a worktree: REUSE the branch + worktree (``reset=False``)
+      — it is this issue's own in-flight setup (the resume model); git also
+      REFUSES a force-update of a checked-out branch, so a reset could never
+      succeed anyway;
+    - no worktree holds it: a leftover ref — ``ensure_worktree`` RESETS it to
+      the start ref (``git branch -f``) instead of crashing, so the run
+      converges on the one branch at the base."""
+    branch = issue_branch_name(title, issue, thread_id)
+    if not _branch_exists(client, repo_dir, branch):
+        return branch, False
+    if _branch_held_by_worktree(client, repo_dir, branch):
+        return branch, False
+    return branch, True
 
 
-def _issue_branch_start_ref(
+def issue_start_ref(
     client: Any, services: Any, state: PipelineState, directory: str
 ) -> str:
-    """The ref a fresh issue branch is cut from — shared by the create and
-    the reset paths so both agree.
+    """The ref the issue branch is cut from — SHARED by every consumer of the
+    branch point so they all agree: ``ensure_worktree`` (create + reset), the
+    escalation restart's in-place reset (:func:`reset_issue_workspace`), the
+    implement artifact guard, and the test stage's diff base.
 
-    Explicit ``base_branch``: STRICT — the fresh remote ref must exist (a
-    typo fails loudly, never a silent fallback). Otherwise auto-detect
-    (``main``, then ``master``) → ``origin/<base>`` when the remote ref is
-    there, else the LOCAL base ref (fetch failed / detached — the create
-    path's branch cut falls back the same way). Callers fetch origin first
-    (``_fetch_origin``): a stale local base would diverge and conflict on
-    merge (the README-rewrite bug)."""
-    explicit_base = (state.get("base_branch") or "").strip()
-    if explicit_base:
-        # Explicit issue selection: STRICT — the ref must exist on origin.
+    Priority (the single resolution order):
+    1. the issue's explicit ``base_branch`` — STRICT: the fresh remote ref
+       must exist (a typo fails loudly, never a silent fallback);
+    2. the ``target_branch`` selection — STRICT vs origin the same way;
+    3. auto-detect ``main``/``master``: ``origin/<base>`` when the remote ref
+       is there, else the LOCAL base ref (fetch failed / detached — the branch
+       cut's fallback degrades the same way).
+
+    Callers fetch origin first (:func:`_fetch_origin`): a stale local base
+    would diverge and conflict on merge (the README-rewrite bug)."""
+    for field, label in (("base_branch", "base branch"), ("target_branch", "target branch")):
+        explicit = (state.get(field) or "").strip()
+        if not explicit:
+            continue
         code, _ = client.run_shell_command(
-            f"git rev-parse --verify --quiet origin/{explicit_base}",
+            f"git rev-parse --verify --quiet origin/{explicit}",
             cwd=directory,
         )
         if code != 0:
             raise RuntimeError(
-                f"base branch '{explicit_base}' not found on origin — "
-                "check the issue's base branch selection"
+                f"{label} '{explicit}' not found on origin — "
+                f"check the issue's {field.replace('_', ' ')} selection"
             )
-        return f"origin/{explicit_base}"
+        return f"origin/{explicit}"
     base = detect_base_branch(client, directory)
     if _ref_exists(client, directory, f"remotes/origin/{base}"):
         return f"origin/{base}"
@@ -1447,11 +1513,13 @@ def ensure_worktree(
 ) -> dict:
     """The issue's branch + worktree on a server role (idempotent).
 
-    - ``dev``: branch created from the repo's base branch and pushed
-      best-effort (so the testing server can fetch it); a leftover that
-      collides with ALL of the issue's branch candidates is self-healed —
-      the leftovers go and the primary is RESET to the base (``git branch
-      -f``) instead of crashing the run; returns ``{branch, worktree}``.
+    - ``dev``: branch ``<slug>-<number>`` (``issue_branch_name`` — the issue
+      number makes it unique, so start never collides) created from the start
+      ref (``issue_start_ref``: base → target → auto main/master) and pushed
+      best-effort (so the testing server can fetch it); a leftover of the same
+      name from earlier runs is self-healed — it is RESET to the start ref
+      (``git branch -f``) instead of crashing the run; returns
+      ``{branch, worktree}``.
     - ``test``: the branch must exist on origin (the dev stage pushed it);
       fetched, materialized locally, and checked out in its own worktree;
       returns ``{branch, test_worktree}``.
@@ -1482,11 +1550,11 @@ def ensure_worktree(
             # base would diverge and conflict on merge); the start ref resolves
             # the same way on the reset path below.
             _fetch_origin(client, services, state, directory)
-            start = _issue_branch_start_ref(client, services, state, directory)
+            start = issue_start_ref(client, services, state, directory)
             code, _ = client.run_shell_command(
                 f"git branch {branch} {start}", cwd=directory
             )
-            if code != 0 and not (state.get("base_branch") or "").strip():
+            if code != 0 and not start.startswith("origin/"):
                 # No remote-tracking ref (fetch failed / detached): fall
                 # back to the local base rather than failing the stage.
                 base = detect_base_branch(client, directory)
@@ -1496,12 +1564,12 @@ def ensure_worktree(
             except RuntimeError:
                 pass  # best-effort (the pr stage fails loudly if it's needed)
         elif reset:
-            # Self-heal (the both-candidates-exist leftover the selection
-            # just swept): RESET the primary to the base — a restarted
-            # pipeline cuts a FRESH branch, never carries the previous run's
-            # commits. Same start-ref resolution as the create path.
+            # Self-heal (the leftover of an earlier run the selection found):
+            # RESET the branch to the start ref — a re-run cuts a FRESH
+            # branch position, never carries the previous run's commits. Same
+            # start-ref resolution as the create path.
             _fetch_origin(client, services, state, directory)
-            start = _issue_branch_start_ref(client, services, state, directory)
+            start = issue_start_ref(client, services, state, directory)
             code, out = client.run_shell_command(
                 f"git branch -f {branch} {start}", cwd=directory
             )
@@ -1552,7 +1620,9 @@ def ensure_worktree(
     if project is not None:
         worktree = _find_worktree(client, project["id"], directory, branch)
         if worktree is None:
-            worktree = client.create_worktree(project["id"], branch=branch)
+            # The worktree is named after the branch (the issue's identity on
+            # the server — `<slug>-<number>`).
+            worktree = client.create_worktree(project["id"], branch=branch, name=branch)
     else:
         # Fresh clone: no OpenCode project registration — plain git worktree.
         worktree = _shell_worktree(client, directory, branch, _workspace_of(services, role))
@@ -1808,6 +1878,138 @@ def cleanup_branches(
     return {}, "; ".join(parts)
 
 
+def reset_issue_workspace(
+    services: Any, state: PipelineState, thread_id: str | None
+) -> tuple[dict, str]:
+    """The escalation ``restart``'s IN-PLACE workspace reset.
+
+    A restart discards every change and brings the CURRENT branch + worktree
+    up to date (not behind) against the issue's start ref
+    (:func:`issue_start_ref` — base → target → auto main/master), keeping both
+    (the pipeline re-runs from the first stage on a clean checkout instead of
+    re-cutting):
+
+    - dev server: fetch origin, then ``git reset --hard <start-ref>`` in the
+      worktree — uncommitted edits AND the old run's commits go, the branch
+      lands exactly on the fetched ref (clean, not behind) — and force-push
+      the reset branch (``--force-with-lease``) so ``origin/<branch>`` matches
+      (otherwise the next ``sync_worktree`` ff-only would diverge — and the
+      testing server needs a fetchable branch). When the fetch fails or the
+      ref is missing, the reset is SKIPPED with a timeline note (the run
+      degrades to ``ensure_worktree``'s self-heal). Branch set but worktree
+      missing: the branch is reset with ``git branch -f`` instead (the
+      worktree is re-created on the next run).
+    - test server: the test worktree is removed (forced) and the test-local
+      branch deleted — the rebase/reset rewrote the history, and the test
+      stage recreates both from the force-pushed ``origin/<branch>``.
+    - No branch/worktree (never ran / an earlier cleanup already went): the
+      delete-family + clear-branch fallback — the restarted pipeline cuts a
+      fresh branch via ``ensure_worktree``.
+
+    Best-effort by contract — never raises; failures ride the outcome string
+    (the escalation node puts it on the timeline), so a cleanup problem can
+    never break the restart. Returns ``(updates, outcome)``."""
+    if services is None:
+        return {}, "none (no OpenCode services configured)"
+    branch = (state.get("branch") or "").strip()
+    worktree = (state.get("worktree") or "").strip()
+    updates: dict = {}
+    parts: list[str] = []
+    if branch:
+        # The branch exists: reset it (and the worktree, when there is one)
+        # to the freshly fetched start ref — discard every change.
+        try:
+            directory = repo_dir(services, "dev", state)
+            client = services.client_for("dev")
+            fetched = True
+            try:
+                _fetch_origin(client, services, state, directory)
+            except RuntimeError as exc:
+                fetched = False
+                parts.append(f"fetch failed ({tail(str(exc), 160)}) — reset skipped")
+            start = None
+            if fetched:
+                try:
+                    start = issue_start_ref(client, services, state, directory)
+                except RuntimeError as exc:
+                    parts.append(
+                        f"start ref unresolved ({tail(str(exc), 160)}) — reset skipped"
+                    )
+            if start is not None:
+                if worktree:
+                    code, out = client.run_shell_command(
+                        f"git reset --hard {start}", cwd=worktree
+                    )
+                    if code != 0:
+                        raise RuntimeError(
+                            f"git reset --hard {start} failed (exit {code}): "
+                            f"{tail(_scrub(out, services), 200)}"
+                        )
+                else:
+                    # Branch set, worktree gone: reset the branch itself
+                    # (ensure_worktree re-creates the worktree on it).
+                    code, out = client.run_shell_command(
+                        f"git branch -f {branch} {start}", cwd=directory
+                    )
+                    if code != 0:
+                        raise RuntimeError(
+                            f"git branch -f {branch} {start} failed (exit {code}): "
+                            f"{tail(_scrub(out, services), 200)}"
+                        )
+                # Force-push the reset branch so origin matches (best-effort:
+                # a failed push rides the outcome — the run degrades to
+                # ensure_worktree's self-heal, never blocks the restart).
+                try:
+                    push_branch(
+                        services,
+                        "dev",
+                        state,
+                        branch,
+                        worktree or directory,
+                        force=True,
+                        source="HEAD" if worktree else branch,
+                    )
+                    parts.append(f"dev reset to {start} + force-pushed")
+                except RuntimeError as exc:
+                    parts.append(f"force-push failed ({tail(str(exc), 160)})")
+        except Exception as exc:  # noqa: BLE001 - missing repo/workspace/server: report
+            parts.append(f"dev: {exc}")
+    else:
+        # Never ran (or an earlier cleanup already went): nothing to reset —
+        # the delete-family + clear-branch fallback below (fresh cut).
+        pass
+    # Test server: the rewritten history makes the old test checkout stale —
+    # remove it (forced) + delete the test-local branch; the test stage
+    # recreates both from the force-pushed origin/<branch>.
+    if state.get("test_worktree"):
+        ok, error = _remove_worktree(services, "test", state, "test_worktree")
+        if ok:
+            updates["test_worktree"] = None
+            parts.append("test worktree removed")
+        else:
+            parts.append(f"test: {error or 'unknown error'}")
+        try:
+            repo = repo_dir(services, "test", state)
+            client = services.client_for("test")
+            _delete_local_branch(client, services, repo, branch)
+        except Exception:  # noqa: BLE001 - best-effort (the test stage re-materializes)
+            pass
+    if not branch:
+        # Fallback path (never ran): sweep the worktrees + the branch family
+        # so the restarted run cuts fresh (the terminals' cleanup shape).
+        wt_updates, wt_outcome = cleanup_worktrees(services, state)
+        br_updates, br_outcome = cleanup_branches(
+            services, state, extra_branches=family_branches(state, thread_id)
+        )
+        updates.update(wt_updates)
+        updates.update(br_updates)
+        updates["branch"] = None
+        parts.append(f"worktrees {wt_outcome}; branches {br_outcome}")
+    if not parts:
+        return updates, "none"
+    return updates, "; ".join(parts)
+
+
 # -- agent runs ---------------------------------------------------------------------
 
 
@@ -1875,23 +2077,50 @@ def _tracked_session(
     return None
 
 
-def clear_tracked_sessions(services: Any, thread_id: str | None) -> None:
-    """Wipe the thread's store-side session tracking (``pipeline/sessions/
-    <thread_id>``) — the escalation ``restart``'s half of the fresh-start
-    contract.
+def tracked_stage_keys(services: Any, thread_id: str | None, stage_id: str) -> list[str]:
+    """The store-tracked stage keys for a stage: its own key plus every
+    ``<stage>:<reviewer>`` parallel key present under the thread's tracking
+    namespace — the opencode-error retry's tombstone set (a cancelled run's
+    parallel reviewer sessions never reached ``state.sessions``, so the
+    tracking scan is what finds them). Falls back to ``[stage_id]`` when the
+    store is unavailable."""
+    keys = {stage_id}
+    store = getattr(services, "store", None)
+    ns = getattr(services, "sessions_ns", None)
+    if store is not None and ns is not None and thread_id:
+        try:
+            for item in store.search(tuple(ns) + (str(thread_id),), limit=50):
+                key = item.key or ""
+                if key == stage_id or key.startswith(f"{stage_id}:"):
+                    keys.add(key)
+        except Exception:  # noqa: BLE001 — best effort; the state keys still go
+            pass
+    return sorted(keys)
 
-    Retries always ADOPT the old session from the tracking (see
+
+def clear_tracked_sessions(
+    services: Any, thread_id: str | None, keys: list[str] | None = None
+) -> None:
+    """Wipe the thread's store-side session tracking (``pipeline/sessions/
+    <thread_id>``) — the escalation ``restart``'s and the opencode-error
+    retry's half of the fresh-session contracts.
+
+    Retries ADOPT the old session from the tracking (see
     :func:`run_stage_agent`), so clearing ``state.sessions`` alone would
     still resurrect the previous run's sessions: the trail goes too, and the
-    restarted pipeline's stages create genuinely fresh sessions.
+    retried pipeline's stages create genuinely fresh sessions.
 
-    Every item under the thread's namespace is deleted when the store exposes
-    a ``delete``; otherwise each item is tombstoned (``{"session": None,
-    "role": ""}`` — the established sync-write pattern the nodes use; every
-    reader treats a falsy session as "no session"). Best-effort by contract —
-    never raises, mirroring :func:`cleanup_worktrees`: a tracking-cleanup
-    failure must never block the restart (a stale item degrades to resuming
-    the old session on the next retry, never to a crash).
+    ``keys``: wipe ONLY these stage keys (the opencode-error retry's
+    per-stage tombstone — the other stages' tracking survives); ``None`` (the
+    restart) wipes every item under the thread's namespace.
+
+    Every targeted item is deleted when the store exposes a ``delete``;
+    otherwise each is tombstoned (``{"session": None, "role": ""}`` — the
+    established sync-write pattern the nodes use; every reader treats a falsy
+    session as "no session"). Best-effort by contract — never raises,
+    mirroring :func:`cleanup_worktrees`: a tracking-cleanup failure must
+    never block the retry/restart (a stale item degrades to resuming the old
+    session on the next retry, never to a crash).
     """
     if services is None or not thread_id:
         return
@@ -1904,6 +2133,8 @@ def clear_tracked_sessions(services: Any, thread_id: str | None) -> None:
     try:
         for item in store.search(namespace, limit=50):
             key = item.key or ""
+            if keys is not None and key not in keys:
+                continue
             if callable(delete):
                 try:
                     delete(namespace, key)
@@ -2427,40 +2658,80 @@ def run_parallel(
 # -- error wrapping -------------------------------------------------------------------
 
 
-def _interrupt_stage_sessions(
-    services: Any,
-    state: PipelineState,
-    stage_id: str,
-    thread_id: str | None = None,
+# The OPENCODE-class failures: the OpenCode server/session/agent runtime is
+# the broken component — an escalated retry of one creates a NEW agent
+# session (the old one may be wedged). Everything else retries in the old
+# session (or, with a ``resume`` marker, skips the agent entirely).
+_OPENCODE_ERRORS = (OpenCodeError, OpenCodeTimeout, AgentSignalTimeout, AgentReportedError)
+
+
+def _error_class(exc: BaseException) -> str:
+    """The escalation context's ``error_class`` — what kind of failure a hard
+    failure was (the retry policy reads it):
+
+    - ``"opencode"``: an OpenCode server/session/agent-runtime failure —
+      the retry creates a NEW agent session;
+    - ``"github"``: a GitHub API failure (the PR create/merge ops — the
+      retry retries the op, via the resume marker or the merge node's own
+      idempotency);
+    - ``"git"``: a pipeline git op failure (:class:`PipelineGitError` — the
+      resume marker retries ONLY the op);
+    - ``"other"``: everything else (business logic, e.g. the artifact guard —
+      the old session retries with the error as feedback).
+
+    An exception may tag itself (a class attribute ``error_class`` — e.g. the
+    pr stage's PR-create wrapper, which is a GitHub op failure but not a
+    :class:`GitHubApiError` instance); the tag wins."""
+    explicit = getattr(exc, "error_class", None)
+    if explicit in ("opencode", "github", "git", "other"):
+        return str(explicit)
+    if isinstance(exc, _OPENCODE_ERRORS):
+        return "opencode"
+    if isinstance(exc, GitHubApiError):
+        return "github"
+    if isinstance(exc, PipelineGitError):
+        return "git"
+    return "other"
+
+
+def interrupt_all_sessions(
+    services: Any, state: PipelineState, thread_id: str | None = None
 ) -> None:
-    """Best-effort interrupt of a stopped stage's OpenCode session(s).
+    """Best-effort interrupt of EVERY OpenCode session this issue owns.
 
     Cancelling the Aegra run kills the waiting coroutine, not the agent: the
-    session keeps generating (and may keep editing files). Stopping should
-    stop the work, so the stage's sessions — ``stage_id`` itself plus any
-    ``stage_id:<reviewer>`` parallel keys — get an interrupt. Shell stages
-    (verify/deploy) run their command in a session too: the interrupt pass
-    also KILLS the session's running shell commands (``kill_running_session_
-    shells``) — OpenCode's interrupt stops agent runs but not a session
-    shell's process (verified against v2.5.0), so without the kill a stopped
-    deploy's command would run to completion.
+    sessions keep generating (and may keep editing files). A stop must stop
+    the work, so EVERY session the issue has — every stage's, across every
+    round — gets an interrupt. Shell stages (verify/deploy) run their command
+    in a session too: the interrupt pass also KILLS the session's running
+    shell commands (``kill_running_session_shells``) — OpenCode's interrupt
+    stops agent runs but not a session shell's process (verified against
+    v2.5.0), so without the kill a stopped deploy's command would run to
+    completion.
+
+    Called by the stop bails (``work_node``: "force stop any opencode agent")
+    and the escalation's cancel/restart branches (the agents must stop before
+    the worktree goes / is reset). Idempotent: interrupting an idle or
+    already-stopped session is a no-op.
 
     Candidates come from BOTH ``state.sessions`` and the store-side tracking
     (``pipeline/sessions/<thread_id>``): a run cancelled mid-stage never
     committed its session id to state, so the store copy is what makes that
     orphan interruptible (the orphan-stop bug).
-    """
+
+    Known limitation: in-flight pipeline network git ops (fetch/push — bare
+    shells, seconds long) are not session shells; they complete server-side
+    when the run is cancelled (the halt marker + run cancel end the pipeline
+    side). The verify/deploy CI shells ARE killable (the session-shell
+    watchdog + the kill pass below)."""
     if services is None:
         return
     registry = getattr(services, "registry", None)
     roles = list(getattr(registry, "keys", lambda: [])() or ["dev"])
 
-    def _belongs(key: str) -> bool:
-        return key == stage_id or str(key).startswith(f"{stage_id}:")
-
     candidates: list[str] = []
     for key, session_id in (state.get("sessions") or {}).items():
-        if session_id and _belongs(key) and session_id not in candidates:
+        if session_id and session_id not in candidates:
             candidates.append(session_id)
 
     store = getattr(services, "store", None)
@@ -2468,8 +2739,6 @@ def _interrupt_stage_sessions(
     if store is not None and ns is not None and thread_id:
         try:
             for item in store.search(tuple(ns) + (str(thread_id),), limit=50):
-                if not _belongs(item.key or ""):
-                    continue
                 value = item.value or {}
                 session_id = value.get("session") if isinstance(value, dict) else None
                 if session_id and session_id not in candidates:
@@ -2524,11 +2793,12 @@ def work_node(
 
     A STOP request (``state.stop_request == stage_id``, set by the dashboard's
     stop button on the follow-up run it starts after cancelling the running
-    one) bails before any work: the stage's sessions are interrupted and the
-    node escalates with reason "stopped" — the same decision point, so the
-    human gets continue (fresh budget) / restart / cancel as always. A flag
-    naming a DIFFERENT stage (a stop that raced past its node) is cleared so
-    it can never fire on an unrelated later run.
+    one) bails before any work: EVERY session the issue owns is interrupted
+    (force stop any opencode agent) and the node escalates with reason
+    "stopped" — the same decision point, so the human gets continue (fresh
+    budget) / restart / cancel as always. A flag naming a DIFFERENT stage (a
+    stop that raced past its node) is cleared so it can never fire on an
+    unrelated later run.
 
     The dashboard's stop button ALSO writes the thread's halt marker
     (``events_ns/<thread> -> halt``), which the agent stages' wait loops read
@@ -2542,7 +2812,10 @@ def work_node(
     def node(state: PipelineState, config: dict) -> dict:
         if state.get("stop_request") == stage_id:
             thread_id = (config or {}).get("configurable", {}).get("thread_id")
-            _interrupt_stage_sessions(services, state, stage_id, thread_id)
+            # A stop stops the WORK: every session the issue owns is
+            # interrupted (force stop any opencode agent — not just this
+            # stage's), their running shells killed.
+            interrupt_all_sessions(services, state, thread_id)
             # Variant E: wake any node blocked on this thread's halt marker
             # (the follow-up run's entry is where a stop lands when the
             # original node hasn't seen the marker yet).
@@ -2575,12 +2848,12 @@ def work_node(
                 raise
             if isinstance(exc, StageStopped):
                 # The user stopped the thread WHILE this node waited for the
-                # report (the halt marker landed mid-wait): interrupt the
-                # stage's sessions (the agent may still be generating) and
-                # bail with the SAME "stopped" dict the entry check returns —
-                # both paths converge on one decision point.
+                # report (the halt marker landed mid-wait): interrupt EVERY
+                # session the issue owns (the agents may still be generating)
+                # and bail with the SAME "stopped" dict the entry check
+                # returns — both paths converge on one decision point.
                 thread_id = (config or {}).get("configurable", {}).get("thread_id")
-                _interrupt_stage_sessions(services, state, stage_id, thread_id)
+                interrupt_all_sessions(services, state, thread_id)
                 error = "stopped by user"
                 return {
                     "stage_error": {"node": stage_id, "error": error},
@@ -2605,12 +2878,18 @@ def work_node(
             escalation: dict = {"node": stage_id, "reason": "stage_error", "error": error}
             if isinstance(exc, AgentReportedError):
                 escalation["error_kind"] = exc.kind
+            # The failure's class (opencode / github / git / other) — the
+            # escalation's "continue" policy reads it: an OPENCODE-class
+            # failure retries in a NEW agent session; the others keep the
+            # old one (a ``resume`` marker, when present, retries ONLY the
+            # failed pipeline op regardless of class).
+            escalation["error_class"] = _error_class(exc)
             resume = getattr(exc, "resume", None)
             if resume:
-                # PipelineGitError: a pipeline-owned git op failed AFTER the
-                # agent's work was done — carry the resume point into the
-                # escalation so "continue" retries ONLY the git step (the
-                # agent's completed work is kept).
+                # A pipeline-owned op failed AFTER the agent's work was done
+                # (a git push — PipelineGitError — or the PR creation): carry
+                # the resume point into the escalation so "continue" retries
+                # ONLY that op (the agent's completed work is kept).
                 escalation["resume"] = resume
             return {
                 "stage_error": {"node": stage_id, "error": error},

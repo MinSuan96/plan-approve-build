@@ -20,6 +20,9 @@ interface IssueValues {
   branch?: string;
   worktree?: string;
   test_worktree?: string;
+  /** Per-stage OpenCode session ids (stage id -> session id) — the cancel
+   * path force-stops them before the worktrees go. */
+  sessions?: Record<string, string>;
 }
 
 interface GithubConfig {
@@ -43,12 +46,17 @@ export interface CleanupResult {
  * ``keepBranch`` cleans the worktrees but RETAINS the branch — mirroring the
  * graph's terminal ``done`` branch (the work may be wanted); the default
  * deletes the branch too, like the graph's ``cancel``/delete cleanup.
+ *
+ * ``stopSessions`` force-stops the issue's OpenCode sessions FIRST (the
+ * agents must stop editing before the worktrees go) — mirroring the graph's
+ * cancel branch (``interrupt_all_sessions``). The session ids ride the thread
+ * state (``values.sessions``); the route tries each server until one answers.
  */
 export async function cleanupIssueWorktrees(
   threadId: string,
-  opts?: { keepBranch?: boolean },
+  opts?: { keepBranch?: boolean; stopSessions?: boolean },
 ): Promise<CleanupResult | null> {
-  // 1. The thread's state: repo + branch + worktree dirs.
+  // 1. The thread's state: repo + branch + worktree dirs + session ids.
   let values: IssueValues = {};
   try {
     const res = await fetch(`/api/aegra/threads/${threadId}/state`, {
@@ -62,7 +70,19 @@ export async function cleanupIssueWorktrees(
   }
   const branch = values.branch?.trim() || "";
   const keepBranch = opts?.keepBranch === true;
-  if (!values.worktree && !values.test_worktree && (!branch || keepBranch))
+  const stopSessions = opts?.stopSessions === true;
+  // The issue's OpenCode session ids (state.sessions is a stage -> id map).
+  const sessions = stopSessions
+    ? Object.values(values.sessions ?? {}).filter(
+        (sid): sid is string => typeof sid === "string" && sid.length > 0,
+      )
+    : [];
+  if (
+    !values.worktree &&
+    !values.test_worktree &&
+    (!branch || keepBranch) &&
+    sessions.length === 0
+  )
     return null; // never worked (or nothing to clean once the branch is retained)
 
   // 2. The server registry (pipeline/servers — Aegra scopes it per user).
@@ -106,6 +126,8 @@ export async function cleanupIssueWorktrees(
       testWorktree: values.test_worktree ?? null,
       dev: servers.dev ?? null,
       test: servers.test ?? null,
+      // Force-stop these sessions BEFORE the worktrees go (cancel path).
+      sessions: sessions.length > 0 ? sessions : null,
     }),
   });
   if (!res.ok) {

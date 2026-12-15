@@ -1,11 +1,11 @@
-"""LIVE integration tests — Issue 4: "restart pipeline" starts from FRESH.
+"""LIVE integration tests — Issue 4: "restart pipeline" resets IN PLACE.
 
 The unit suite (``tests/test_graph.py``) proves the restart branch resets
-sessions + worktrees + branch over a MemorySaver in-process. These tests
-prove the same contract through the REAL stack: a real Aegra server with a
-real Postgres checkpointer (interrupt/resume replay), the real factory
-graph (store-pinned config), the real OpenCode client over HTTP — only the
-OpenCode server itself is faked (``tests/live/mock_opencode_server.py``).
+sessions + the workspace (in-place hard reset) over a MemorySaver in-process.
+These tests prove the same contract through the REAL stack: a real Aegra
+server with a real Postgres checkpointer (interrupt/resume replay), the real
+factory graph (store-pinned config), the real OpenCode client over HTTP — only
+the OpenCode server itself is faked (``tests/live/mock_opencode_server.py``).
 
 The restart flows driven here are exactly the two the dashboard funnels
 through (escalation-card "Restart pipeline"; edit-issue "Edit issue &
@@ -14,8 +14,9 @@ restart" — same node, restart decision with optional issue/title).
 
 from __future__ import annotations
 
+from plan_approve_build.nodes.agents import issue_branch_name
+
 ISSUE = "Add rate limiting to /api/build"
-BRANCH = "issue/add-rate-limiting-to-api-build"
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
@@ -31,14 +32,16 @@ def _escalated_events(values: dict) -> list[dict]:
     ]
 
 
-def test_restart_replaces_sessions_and_checkout(stack):
+def test_restart_resets_the_workspace_in_place(stack):
     """The core contract, end to end: after a restart decision the pipeline
-    (a) deletes the issue's worktree AND branch, (b) re-cuts a fresh branch
-    from the base, (c) runs the plan stage in a BRAND-NEW session with the
+    (a) KEEPS the issue's branch + dev worktree (reset in place — every change
+    discarded, the checkout hard-reset to the fetched start ref and
+    force-pushed), (b) runs the plan stage in a BRAND-NEW session with the
     FULL template — the old session receives nothing more."""
     name = "it-restart-fresh"
     config = stack.put_config(name, _minimal(name))
     tid = stack.create_thread()
+    branch = issue_branch_name("", ISSUE, tid)
     stack.start(tid, ISSUE, config_name=name, config=config)
     assert stack.interrupt_kind(tid) == "gate1"
 
@@ -47,8 +50,8 @@ def test_restart_replaces_sessions_and_checkout(stack):
     old_wt = before["worktree"]
     assert s1 and old_wt
     mock0 = stack.mock_state()
-    assert BRANCH in mock0["branches"]
-    assert BRANCH in mock0["remote_branches"]
+    assert branch in mock0["branches"]
+    assert branch in mock0["remote_branches"]
 
     # The dashboard's two restart paths both funnel here: the gate's
     # "escalate" decision pauses at the escalation card, then the restart.
@@ -58,7 +61,7 @@ def test_restart_replaces_sessions_and_checkout(stack):
     assert stack.interrupt_kind(tid) == "gate1"  # the restarted run re-paused
 
     after = stack.values(tid)
-    # (c) fresh session: a NEW id, and its FIRST prompt is the full PLANNING
+    # (b) fresh session: a NEW id, and its FIRST prompt is the full PLANNING
     # template — never a CONTINUE continuation of the old run.
     s2 = after["sessions"]["plan"]
     assert s2 != s1
@@ -69,31 +72,27 @@ def test_restart_replaces_sessions_and_checkout(stack):
     assert "PLANNING stage" in fresh[0]
     assert "You are being re-run" not in fresh[0]
 
-    # (a) fresh checkout: the old worktree + branch were removed ...
+    # (a) in-place reset: the branch + dev worktree SURVIVE (never deleted,
+    # never re-cut) — the checkout was hard-reset to the start ref and
+    # force-pushed back.
     ms = stack.mock_state()
-    assert old_wt in ms["removed_worktrees"]
-    assert BRANCH in ms["removed_branches"]
-    # ... and the restarted plan stage re-materialized them: a worktree
-    # checked out on the branch again, the branch re-cut from the freshly
-    # fetched origin/<base> (same slug — the title is unchanged — and
-    # re-pushed). (The mock re-issues the same /wt/N path once the old
-    # entry is gone, so identity is via the branch mapping, not the path.)
-    assert after["worktree"]
-    assert ms["worktree_branches"].get(after["worktree"]) == BRANCH
-    assert after["branch"] == BRANCH
-    assert BRANCH in ms["branches"]
-    assert BRANCH in ms["remote_branches"]
+    assert old_wt not in ms["removed_worktrees"]
+    assert branch not in ms["removed_branches"]
+    assert after["worktree"] == old_wt
+    assert after["branch"] == branch
+    assert branch in ms["branches"]
+    assert branch in ms["remote_branches"]
 
-    # The cleanup outcomes ride the escalation's timeline event (what the
-    # thread page surfaces) — worktrees AND branches for the restart.
+    # The workspace outcome rides the escalation's timeline event (what the
+    # thread page surfaces).
     esc = _escalated_events(after)
     assert esc, "the restart must record an 'escalated' timeline event"
-    assert esc[-1]["delta"]["worktrees"] == "removed dev"
-    assert esc[-1]["delta"]["branches"] == "removed dev + origin"
+    assert "dev reset" in esc[-1]["delta"]["workspace"]
+    assert esc[-1]["delta"]["sessions"] == "cleared"
 
 
 def test_restart_after_gate_reject_starts_fresh(stack):
-    """A gate reject RESUMES the plan session with the note; a restart after
+    """A gate reject RESUMED the plan session with the note; a restart after
     it still starts fresh — a brand-new session with the full template, and
     the reject's feedback cleared."""
     name = "it-restart-reject"
@@ -155,15 +154,16 @@ def test_escalation_continue_keeps_the_checkout(stack):
     assert len(ms["sessions"][s1]["prompts"]) == 1
 
 
-def test_restart_with_rewritten_title_cuts_a_new_branch(stack):
-    """The edit-issue restart carries a rewritten title: the fresh branch's
-    slug derives from the NEW title (the old branch was deleted first, so
-    the new slug is free) — and the restarted issue text is the new one."""
+def test_restart_with_rewritten_title_keeps_the_branch(stack):
+    """The edit-issue restart carries a rewritten title: renaming is OUT of
+    scope — the branch keeps its original name (the in-place reset does not
+    re-cut), and the restarted issue text is the new one."""
     name = "it-restart-title"
     config = stack.put_config(name, _minimal(name))
     tid = stack.create_thread()
     stack.start(tid, ISSUE, config_name=name, config=config)
     assert stack.interrupt_kind(tid) == "gate1"
+    branch = stack.values(tid)["branch"]
 
     stack.resume(tid, {"action": "escalate", "note": None})
     # The edit-issue page's restart decision: issue + title rewritten.
@@ -175,16 +175,17 @@ def test_restart_with_rewritten_title_cuts_a_new_branch(stack):
 
     after = stack.values(tid)
     ms = stack.mock_state()
-    assert BRANCH in ms["removed_branches"]  # the old branch went
-    assert after["branch"] == "issue/ship-the-widget"
-    assert "issue/ship-the-widget" in ms["branches"]
+    assert branch not in ms["removed_branches"]  # the branch SURVIVES
+    assert after["branch"] == branch
+    assert branch in ms["branches"]
     assert after["issue"] == "Ship the widget"
 
 
 def test_restart_removes_the_test_worktree_too(stack):
-    """Restart deletes BOTH checkouts (dev + test) and the branch — the
-    testing server's local copy included — with the terminals' cleanup,
-    then re-runs from the first stage."""
+    """Restart resets the DEV checkout IN PLACE (kept + hard-reset) but removes
+    the TEST worktree + its local branch — the rewritten history makes the
+    testing server's checkout stale, and the test stage recreates both from
+    the force-pushed origin/<branch> — then re-runs from the first stage."""
     name = "it-restart-both"
     config = stack.put_config(
         name,
@@ -203,22 +204,24 @@ def test_restart_removes_the_test_worktree_too(stack):
 
     before = stack.values(tid)
     dev_wt, test_wt = before["worktree"], before["test_worktree"]
-    # (One mock server hosts every role, so the test stage's worktree
-    # lookup can legitimately reuse the dev checkout — the unit test makes
-    # the same trade; what matters is that BOTH fields are set and that
-    # restart removes every checkout the state records.)
+    branch = before["branch"]
+    # (One mock server hosts every role, so the test stage's worktree lookup
+    # can legitimately reuse the dev checkout — the unit test makes the same
+    # trade; what matters is that BOTH fields are set and that restart clears
+    # the test field while keeping the dev checkout + branch.)
     assert dev_wt and test_wt
 
     stack.resume(tid, {"action": "escalate", "note": None})
     stack.resume(tid, {"action": "restart"})
     assert stack.interrupt_kind(tid) == "gate1"
 
-    ms = stack.mock_state()
-    assert dev_wt in ms["removed_worktrees"]
-    assert test_wt in ms["removed_worktrees"]
-    assert BRANCH in ms["removed_branches"]
     after = stack.values(tid)
-    assert after["worktree"]  # the dev checkout is re-materialized
+    # The DEV branch + worktree SURVIVE (reset in place) ...
+    assert after["branch"] == branch
+    assert after["worktree"] == dev_wt
+    # ... the TEST worktree field clears (the testing server's checkout is
+    # removed — stale after the rewrite — and the test stage re-creates it).
+    assert after["test_worktree"] is None
     esc = _escalated_events(after)
-    assert esc[-1]["delta"]["worktrees"] == "removed dev + test"
-    assert esc[-1]["delta"]["branches"] == "removed dev + origin + test"
+    assert "dev reset" in esc[-1]["delta"]["workspace"]
+    assert "test worktree removed" in esc[-1]["delta"]["workspace"]

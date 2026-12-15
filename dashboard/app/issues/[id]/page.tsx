@@ -800,10 +800,12 @@ export default function ThreadDetailPage() {
         // best effort — the state write below is what matters
       }
       // 2. Clean the workspaces while the state still names them: cancel
-      //    takes the worktrees AND the branch (the merged PR is the record);
-      //    done keeps the branch (the work may be wanted).
+      //    force-stops the issue's OpenCode sessions FIRST (the agents must
+      //    stop editing), then takes the worktrees AND the branch (the merged
+      //    PR is the record); done keeps the branch (the work may be wanted).
       const cleanup = await cleanupIssueWorktrees(threadId, {
         keepBranch: action === "done",
+        stopSessions: action === "cancel",
       });
       // 3. Write the terminal state — the timeline channel's `add` reducer
       //    appends the event to the checkpointed history.

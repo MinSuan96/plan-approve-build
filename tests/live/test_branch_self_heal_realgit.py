@@ -1,4 +1,5 @@
-"""Integration tests — the branch-collision self-heal against REAL git.
+"""Integration tests — the deterministic branch-name self-heal against REAL
+git.
 
 The unit suite's ``MockOpenCode`` simulates git's shell surface; it can only
 fake the behaviors its author anticipated. These tests run the SAME pipeline
@@ -7,19 +8,18 @@ git repositories in a temp workspace (a bare "origin" + a clone, the shape
 ``ensure_checkout`` produces), with a client shim that executes the pipeline's
 shell commands through a real shell. What that proves the mocks cannot:
 
-- **real git's refusal semantics are what the code assumes**: ``git branch
-  -f`` is refused while a branch is checked out in ANY worktree (the
-  lingering-worktree escalation fires for real, with a real porcelain
-  listing); ``git branch -D`` is refused for a worktree-held branch (the
-  leftover-delete escalation fires for real);
+- **real git's refusal semantics are what the code assumes**: a branch checked
+  out in ANY worktree is REUSED (not reset) — the held-branch reuse path fires
+  for real, with a real porcelain listing; ``git branch -D`` is refused for a
+  worktree-held branch (the cleanup best-effort path escalates for real);
 - **the reset converges to the base on real refs**: after the self-heal the
-  primary points exactly at ``origin/main`` (the issue's expected outcome —
-  "a single branch, no change from main branch"), the leftover is gone
-  locally AND on origin, and the re-push lands the reset commit;
+  issue's branch points exactly at ``origin/main`` (the issue's expected
+  outcome — "a single branch, no change from main branch"), and the re-push
+  lands the reset commit;
 - **the cleanup family sweep + its best-effort independence hold on real
-  git**: a worktree-held leftover fails loudly in the outcome string while
-  the rest of the family is still swept (local delete refused ≠ remote
-  delete skipped).
+  git**: a worktree-held branch fails loudly in the outcome string while the
+  rest of the family is still swept (local delete refused ≠ remote delete
+  skipped).
 
 No stack needed — these run wherever git does. They live under ``tests/
 live`` so the unit suite stays server-free/tool-free by design (the same
@@ -40,6 +40,7 @@ from plan_approve_build.nodes.agents import (
     cleanup_branches,
     ensure_worktree,
     issue_branch_candidates,
+    issue_branch_name,
 )
 from plan_approve_build.opencode.servers import ServerInfo, ServerRegistry
 from plan_approve_build.opencode.services import PipelineServices
@@ -48,10 +49,14 @@ GIT = shutil.which("git")
 
 pytestmark = pytest.mark.skipif(GIT is None, reason="git binary not available")
 
-# The reported issue, verbatim in shape: the title's slug and a thread id
-# whose first 8 chars are the leftover's suffix.
+# The reported issue, verbatim in shape: the title's slug + a thread id whose
+# first 8 chars are the issue number in the branch name.
 TITLE = "Merge-and-deploy vs optional deploy"
 THREAD = "21a7e41e-abcd-4321-8765-0123456789ab"
+# The issue's deterministic branch (<slug>-<number>).
+BRANCH = issue_branch_name(TITLE, TITLE, THREAD)
+# The LEGACY family candidates (the cancel sweep's targets) + a branch used as
+# ``state.branch`` in the cleanup tests.
 PRIMARY, LEFTOVER = issue_branch_candidates(TITLE, TITLE, THREAD)
 
 
@@ -159,11 +164,26 @@ def harness(repo: SimpleNamespace) -> Harness:
     return Harness(repo=repo, services=services, client=client)
 
 
+def _seed_issue_branch(repo: SimpleNamespace) -> str:
+    """The leftover world: the issue's deterministic branch exists locally, one
+    commit ahead of the base, pushed to origin — what an earlier run of the
+    SAME issue leaves behind when a cleanup is missed. The main checkout ends
+    on ``main`` (the issue branch is never checked out there — a worktree holds
+    it in the held tests)."""
+    demo = repo.demo
+    _run(["checkout", "-b", BRANCH], demo)
+    (demo / "prior.txt").write_text("earlier run work\n", encoding="utf-8")
+    _run(["add", "prior.txt"], demo)
+    _run(["commit", "-m", "prior run work"], demo)
+    _run(["push", "origin", BRANCH], demo)
+    _run(["checkout", "main"], demo)
+    return _sha(demo, "main")
+
+
 def _seed_prior_runs(repo: SimpleNamespace) -> str:
-    """The leftover world: BOTH candidates exist locally, one commit ahead of
-    the base, both pushed to origin — what earlier runs leave behind when a
-    cleanup is missed. The main checkout ends on ``main`` (the issue branch is
-    never checked out there — a worktree holds it in the blocked tests)."""
+    """The LEGACY family world (the cleanup tests' refs): PRIMARY + LEFTOVER
+    exist locally, one commit ahead of the base, both pushed to origin. The
+    main checkout ends on ``main``."""
     demo = repo.demo
     _run(["checkout", "-b", PRIMARY], demo)
     (demo / "prior.txt").write_text("earlier run work\n", encoding="utf-8")
@@ -179,17 +199,17 @@ def _seed_prior_runs(repo: SimpleNamespace) -> str:
     return _sha(demo, "main")
 
 
-def test_self_heal_resets_primary_to_base_on_real_git(harness: Harness):
-    """THE issue's expected outcome on real refs: both candidates exist →
-    the run converges to the SINGLE branch ``issue/<slug>`` pointing exactly
-    at the base (no change from the main branch), the leftover is gone
-    locally AND on origin, the worktree sits on the primary, and the reset
-    re-push landed the base commit on origin."""
+def test_self_heal_resets_branch_to_base_on_real_git(harness: Harness):
+    """The issue's expected outcome on real refs: the issue's branch already
+    exists (an earlier run's leftover, not held by any worktree) → the run
+    RESETS it to the base (``git branch -f``), converging exactly at
+    ``origin/main`` (no change from the main branch), and the re-push lands
+    the base commit on origin."""
     repo = harness.repo
-    base_sha = _seed_prior_runs(repo)
-    # Sanity: the leftover world is staged.
-    assert _branch_exists(repo.demo, PRIMARY) and _branch_exists(repo.demo, LEFTOVER)
-    assert _sha(repo.demo, PRIMARY) != base_sha
+    base_sha = _seed_issue_branch(repo)
+    # Sanity: the leftover branch is staged, ahead of the base.
+    assert _branch_exists(repo.demo, BRANCH)
+    assert _sha(repo.demo, BRANCH) != base_sha
 
     result = ensure_worktree(
         {"repo": "demo"},
@@ -200,83 +220,60 @@ def test_self_heal_resets_primary_to_base_on_real_git(harness: Harness):
         issue=TITLE,
     )
 
-    # Single branch: the primary, reset to the base — the literal contract.
-    assert result["branch"] == PRIMARY
-    assert not _branch_exists(repo.demo, LEFTOVER)
-    assert _sha(repo.demo, PRIMARY) == base_sha
-    assert _sha(repo.demo, PRIMARY) == _sha(repo.demo, "origin/main")
-    # The worktree materialized ON the primary branch.
+    # The branch is reset to the base — the literal contract.
+    assert result["branch"] == BRANCH
+    assert _sha(repo.demo, BRANCH) == base_sha
+    assert _sha(repo.demo, BRANCH) == _sha(repo.demo, "origin/main")
+    # The worktree materialized ON the branch.
     assert result["worktree"]
-    assert _run(["branch", "--show-current"], Path(result["worktree"])) == PRIMARY
-    # Origin converged: only main + the reset primary; the leftover's remote
-    # ref went with the leftover, and the primary's remote ref is the base.
+    assert _run(["branch", "--show-current"], Path(result["worktree"])) == BRANCH
+    # Origin converged: the branch's remote ref is the base.
     refs = _remote_refs(repo.demo)
-    assert refs == {"main", PRIMARY}
+    assert refs == {"main", BRANCH}
     out = _run(["ls-remote", "--heads", "origin"], repo.demo)
-    primary_line = [ln for ln in out.splitlines() if ln.endswith(f"refs/heads/{PRIMARY}")][0]
-    assert primary_line.split()[0] == base_sha
+    branch_line = [ln for ln in out.splitlines() if ln.endswith(f"refs/heads/{BRANCH}")][0]
+    assert branch_line.split()[0] == base_sha
     # The reset went through force-update, not a silent reuse.
-    assert any(c.startswith(f"git branch -f {PRIMARY} ") for c in harness.client.commands)
+    assert any(c.startswith(f"git branch -f {BRANCH} ") for c in harness.client.commands)
 
 
-def test_reset_blocked_by_lingering_worktree_fails_loudly_real_git(harness: Harness):
-    """Real git REFUSES ``git branch -f`` while the branch is checked out in
-    a worktree — the reset must fail loudly with the worktree listing (the
-    stuck-state contract), never carry the previous run's commits silently."""
+def test_held_branch_is_reused_not_reset_on_real_git(harness: Harness):
+    """A branch checked out in a worktree is REUSED (the resume model), never
+    reset: real git REFUSES ``git branch -f`` for a checked-out branch, and the
+    pipeline does not even try — the existing worktree is reused and the
+    branch keeps the earlier run's work (no wedge, no loud reset failure)."""
     repo = harness.repo
-    _seed_prior_runs(repo)
-    holder = repo.demo.parent / "wt-p"
-    _run(["worktree", "add", str(holder), PRIMARY], repo.demo)
+    base_sha = _seed_issue_branch(repo)
+    holder = repo.demo.parent / "wt-h"
+    _run(["worktree", "add", str(holder), BRANCH], repo.demo)
 
-    with pytest.raises(RuntimeError) as excinfo:
-        ensure_worktree(
-            {"repo": "demo"},
-            harness.services,
-            role="dev",
-            thread_id=THREAD,
-            title=TITLE,
-            issue=TITLE,
-        )
-    msg = str(excinfo.value)
-    assert f"git branch -f {PRIMARY}" in msg
-    assert "held by another worktree" in msg
-    # The porcelain listing names who holds it.
-    assert "wt-p" in msg
-    # Nothing was reset: the primary still carries the prior run's work.
-    assert _sha(repo.demo, PRIMARY) != _sha(repo.demo, "main")
+    result = ensure_worktree(
+        {"repo": "demo"},
+        harness.services,
+        role="dev",
+        thread_id=THREAD,
+        title=TITLE,
+        issue=TITLE,
+    )
 
-
-def test_leftover_delete_blocked_by_worktree_fails_loudly_real_git(harness: Harness):
-    """The selection's leftover delete hits a worktree-held branch: real git
-    refuses ``git branch -D`` for a branch checked out in ANY worktree —
-    the error escalates loudly with the worktree listing, and the primary is
-    untouched (no partial self-heal)."""
-    repo = harness.repo
-    _seed_prior_runs(repo)
-    holder = repo.demo.parent / "wt-s"
-    _run(["worktree", "add", str(holder), LEFTOVER], repo.demo)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        ensure_worktree(
-            {"repo": "demo"},
-            harness.services,
-            role="dev",
-            thread_id=THREAD,
-            title=TITLE,
-            issue=TITLE,
-        )
-    msg = str(excinfo.value)
-    assert "held by another worktree" in msg
-    assert "wt-s" in msg
-    # The primary stands exactly as the earlier run left it.
-    assert _branch_exists(repo.demo, PRIMARY)
-    assert _sha(repo.demo, PRIMARY) != _sha(repo.demo, "main")
+    # The branch stands (reused, NOT reset — the earlier run's work remains).
+    assert result["branch"] == BRANCH
+    assert _sha(repo.demo, BRANCH) != base_sha
+    # The returned worktree is on the branch (the holding one was reused — no
+    # second worktree cut, no reset issued).
+    assert result["worktree"]
+    assert _run(["branch", "--show-current"], Path(result["worktree"])) == BRANCH
+    assert not any(c.startswith(f"git branch -f {BRANCH}") for c in harness.client.commands)
+    assert not any(
+        c.startswith("git worktree add") and c.endswith(BRANCH)
+        for c in harness.client.commands
+    )
 
 
 def test_cleanup_branches_sweeps_the_whole_family_real_git(harness: Harness):
-    """The restart/cancel sweep on real refs: the primary (``state.branch``)
-    AND the extra family member go locally AND on origin; the outcome keeps
-    its documented shape (labels reported once)."""
+    """The cancel sweep on real refs: the branch (``state.branch``) AND the
+    extra family member go locally AND on origin; the outcome keeps its
+    documented shape (labels reported once)."""
     repo = harness.repo
     _seed_prior_runs(repo)
 
@@ -294,10 +291,10 @@ def test_cleanup_branches_sweeps_the_whole_family_real_git(harness: Harness):
 
 
 def test_cleanup_partial_failure_is_independent_on_real_git(harness: Harness):
-    """Best-effort independence on real git: the leftover is held by a
+    """Best-effort independence on real git: the extra branch is held by a
     worktree — its LOCAL delete is refused (rides the outcome's ``failed:``)
-    while the primary is still swept everywhere and the leftover's ORIGIN ref
-    is still deleted (a local worktree lock never spares the remote)."""
+    while the primary is still swept everywhere and the extra's ORIGIN ref is
+    still deleted (a local worktree lock never spares the remote)."""
     repo = harness.repo
     _seed_prior_runs(repo)
     holder = repo.demo.parent / "wt-s"
@@ -314,7 +311,7 @@ def test_cleanup_partial_failure_is_independent_on_real_git(harness: Harness):
     assert "removed" in outcome
     # The primary: swept everywhere.
     assert not _branch_exists(repo.demo, PRIMARY)
-    # The leftover: origin swept, local held by the worktree (still there).
+    # The extra: origin swept, local held by the worktree (still there).
     refs = _remote_refs(repo.demo)
     assert LEFTOVER not in refs
     assert "main" in refs

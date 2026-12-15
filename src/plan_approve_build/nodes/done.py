@@ -1,12 +1,17 @@
 """Terminal nodes: ``done`` (gate approved) and the terminal ``escalated``
-stage — both clean up the issue's worktrees AND branch first (the checkout is
-disposable and the branch's record is the merged PR). EXCEPTION: an OPEN
-(unmerged) PR's branch is RETAINED — deleting its head branch on origin would
-close the PR (the worktrees are still removed; only the branch goes).
+stage. Both remove the issue's worktrees first (the checkout is disposable).
+
+``done`` NEVER deletes the branch — merged or not: the issue is over, the
+merged PR is the record, and an unmerged branch may still be wanted (the
+dashboard's PR panel renders it afterwards). The terminal ``escalated`` stage
+(the config-stage failure exit) keeps the guarded branch cleanup instead: its
+open-PR guard RETAINS an open (unmerged) PR's head branch — deleting it on
+origin would close the PR — and deletes the branch otherwise.
 
 The built-in ``escalated`` DECISION point (nodes/escalation.py) is a separate
 node and not terminal — it interrupts for continue/restart/cancel; its cancel
-branch runs the same cleanup.
+branch deletes the worktrees AND the branch family (the issue is cancelled —
+everything goes).
 """
 
 from __future__ import annotations
@@ -29,20 +34,20 @@ def _cleanup_branches_guarded(services, state: PipelineState) -> tuple[dict, str
 
 def make_done_node(services) -> RunnableLambda:
     """Build the ``done`` executor. ``services`` (OpenCode clients) lets the
-    terminal delete the issue's worktrees and branch; ``None`` = no cleanup
-    (no servers configured — and no worktrees were created either)."""
+    terminal delete the issue's worktrees; the BRANCH always survives (the
+    merged PR is the record, an unmerged branch may still be wanted).
+    ``None`` = no cleanup (no servers configured — and no worktrees were
+    created either)."""
 
     def done(state: PipelineState) -> dict:
         updates, outcome = cleanup_worktrees(services, state)
-        branch_updates, branch_outcome = _cleanup_branches_guarded(services, state)
         return {
             "status": "done",
             **updates,
-            **branch_updates,
             "timeline": [
                 timeline_event(
                     "done",
-                    {"status": "done", "worktrees": outcome, "branches": branch_outcome},
+                    {"status": "done", "worktrees": outcome},
                 )
             ],
         }
@@ -53,8 +58,8 @@ def make_done_node(services) -> RunnableLambda:
 def make_escalated_node(services) -> RunnableLambda:
     """Build the terminal ``escalated``-stage executor (a config stage that
     ends the run in failure — the built-in ``escalated`` node is the separate
-    decision point). Same worktree + branch cleanup as ``done``: the issue is
-    over."""
+    decision point). Worktree cleanup plus the GUARDED branch cleanup (an open
+    PR's head branch is retained — deleting it would close the PR)."""
 
     def escalated(state: PipelineState) -> dict:
         # README: loops are capped at three rounds, then escalate to you.

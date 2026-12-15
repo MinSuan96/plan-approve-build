@@ -18,12 +18,11 @@ from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     _recover_signal,
     bump_attempts,
-    detect_base_branch,
     ensure_worktree,
     head_commit_url,
+    issue_start_ref,
     permissions_for,
     push_branch,
-    repo_dir,
     run_stage_agent,
     sync_worktree,
     work_node,
@@ -155,15 +154,11 @@ def make_implement_node(
         # through CI and burns review rounds on an empty diff. Fail loudly
         # instead (stage_error escalation: switch model + continue, or cancel).
         client = services.client_for("dev")
-        # The guard counts the agent's commits on top of the branch point:
-        # the issue's explicit base (origin ref, validated at branch creation)
-        # when set, else the auto-detected base.
-        explicit_base = (state.get("base_branch") or "").strip()
-        base = (
-            f"origin/{explicit_base}"
-            if explicit_base
-            else detect_base_branch(client, repo_dir(services, "dev", state))
-        )
+        # The guard counts the agent's commits on top of the BRANCH POINT —
+        # the shared start-ref resolution (base → target → auto main/master),
+        # the same ref the branch was cut from, so guard / cut / test-base all
+        # agree on the branch point.
+        base = issue_start_ref(client, services, state, worktree)
         code, count_out = client.run_shell_command(
             f"git rev-list --count {base}..HEAD", cwd=worktree
         )

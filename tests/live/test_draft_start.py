@@ -33,13 +33,13 @@ from __future__ import annotations
 
 import time
 
+from plan_approve_build.nodes.agents import issue_branch_name
 from tests.live.conftest import STACK_URL as STACK
 
 META_NS = ["pipeline", "meta"]
 SEQ_KEY = "thread_seq"
 
 ISSUE = "Add draft-then-start to the dashboard"
-BRANCH = "issue/add-draft-then-start-to-the-dashboard"
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
@@ -163,6 +163,7 @@ def test_draft_write_creates_no_run_and_no_side_effects(stack):
     worktree. (The branch/worktree are cut only inside work nodes; with no
     run there is no work node.)"""
     tid = _seed_draft(stack)
+    branch = issue_branch_name(ISSUE, ISSUE, tid)
 
     # The draft values landed verbatim.
     values = stack.values(tid)
@@ -180,8 +181,8 @@ def test_draft_write_creates_no_run_and_no_side_effects(stack):
     mock = stack.mock_state()
     assert mock["sessions"] == {}, f"draft ran an agent session: {mock['sessions']}"
     assert mock["worktrees"] == []
-    assert BRANCH not in mock["branches"]
-    assert BRANCH not in mock["remote_branches"]
+    assert branch not in mock["branches"]
+    assert branch not in mock["remote_branches"]
 
     # A draft is NOT a needs-attention item: no interrupt holds it (the
     # dashboard's attention list keys on interrupts / gate+escalation
@@ -198,10 +199,11 @@ def test_start_button_run_executes_pipeline_and_cuts_branch(stack):
     pauses at the first gate, and the timeline carries the node-finished
     events the thread page toasts on."""
     tid = _seed_draft(stack)
+    branch = issue_branch_name(ISSUE, ISSUE, tid)
 
     # Pre-condition: still nothing on the mock after the draft write.
     assert stack.mock_state()["sessions"] == {}
-    assert BRANCH not in stack.mock_state()["branches"]
+    assert branch not in stack.mock_state()["branches"]
 
     # EXACTLY what startThread() posts (dashboard/app/issues/[id]/page.tsx).
     r = stack.client.post(
@@ -221,8 +223,8 @@ def test_start_button_run_executes_pipeline_and_cuts_branch(stack):
     # ...and only NOW do the branch/worktree exist (ensure_worktree runs
     # inside the work nodes — the draft never reached them).
     mock = stack.mock_state()
-    assert BRANCH in mock["branches"]
-    assert BRANCH in mock["remote_branches"]
+    assert branch in mock["branches"]
+    assert branch in mock["remote_branches"]
     assert mock["worktrees"], "no worktree was cut on start"
 
     # The thread page's "node finished" toasts fire on NEW timeline events:

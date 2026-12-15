@@ -290,20 +290,25 @@ Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with
 the body as `body` — the TOOL CALL is the stage's output (your final chat
 message is NOT read). End your turn after the tool confirms."""
 
-CONFLICT = """The pull request for branch {branch} cannot merge: the base
-branch ({base}) has diverged and GitHub reports merge conflicts. The base has
-already been fetched into this worktree.
+REBASE = """The pull request for branch {branch} cannot merge: the target
+branch ({base}) has new commits, and the pipeline's rebase of this branch
+onto it hit MERGE CONFLICTS — the worktree is MID-REBASE right now
+(``git status`` shows the conflict list).
 
 <issue>
 {issue}
 </issue>
 
 ## Your task
-1. Merge the base branch into this branch.
-2. Resolve EVERY conflict — keep the intent of both sides, then re-run the
-   test suite (make test) and fix anything it catches.
-3. Commit the merge resolution. Do NOT push — the pipeline pushes.
-4. Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`)
+1. Resolve EVERY conflict git reports, keeping the intent of both sides.
+2. Stage the resolved files and continue the rebase:
+   ``git -c core.editor=true rebase --continue`` — repeat (resolve, stage,
+   continue) until the rebase completes.
+3. Re-run the test suite (make test) and fix anything it catches (commit the
+   fixes).
+4. Do NOT push — the pipeline force-pushes the rebased branch (``--force-with-
+   lease``; the rebase rewrote the history).
+5. Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`)
    with a short summary of what you resolved as `body` — the pipeline
    consumes the TOOL CALL (chat messages are not read) and pushes the
    resolution."""

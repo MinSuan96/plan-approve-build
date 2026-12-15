@@ -186,13 +186,18 @@ def _work_router(kind: str, next_id: str, bounce_target: str | None = None):
     return route
 
 
-def _escalation_router(stages: list[StageConfig]):
+def _escalation_router(stages: list[StageConfig], merge_available: bool = False):
     """Routing after the escalation decision point: cancel / done -> END
     (terminal — done completes the pipeline, cancel soft-closes it),
     continue -> the TRIGGERING node (escalation.node) or the gate it came
-    from, restart -> the first stage."""
+    from, restart -> the first stage. ``merge_available``: when a pr gate
+    exists, the compiler-internal ``merge`` node is a legal continue target —
+    a failed MERGE op retries the merge itself (idempotent: the
+    already-merged check leads), never the first stage."""
     first = stages[0].id
     ids = {s.id for s in stages}
+    if merge_available:
+        ids.add("merge")
 
     def route(state: PipelineState) -> str:
         choice = state.get("escalation_choice")
@@ -342,7 +347,13 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     # The built-in "escalated" node is the escalation DECISION point (not
     # terminal): it interrupts, and the router below picks the target from
     # the applied choice. Its cancel branch cleans up the issue's worktrees.
-    builder.add_node("escalated", make_escalation_node(stages[0].id, services))
+    # ``stage_kinds`` powers the opencode-error new-session policy: SHELL
+    # stages (verify/deploy) stay on session reuse (their session is a command
+    # host, not an agent), agent stages retry fresh.
+    stage_kinds = {s.id: s.kind for s in stages}
+    builder.add_node(
+        "escalated", make_escalation_node(stages[0].id, services, stage_kinds)
+    )
 
     builder.add_edge(START, stages[0].id)
 
@@ -441,6 +452,14 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     builder.add_edge("done", END)
     escalation_targets = {s.id: s.id for s in stages}
     escalation_targets[END] = END
-    builder.add_conditional_edges("escalated", _escalation_router(stages), escalation_targets)
+    if merge_index is not None:
+        # A failed merge op retries the merge node itself (idempotent — the
+        # already-merged check leads), not the first stage.
+        escalation_targets["merge"] = "merge"
+    builder.add_conditional_edges(
+        "escalated",
+        _escalation_router(stages, merge_index is not None),
+        escalation_targets,
+    )
 
     return builder.compile(checkpointer=checkpointer)

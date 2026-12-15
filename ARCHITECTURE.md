@@ -311,11 +311,13 @@ and compiles it. `max_rounds = config.max_rounds or MAX_ROUNDS`.
   per-kind executor factories in `nodes/`).
 - Reserved nodes the compiler always adds:
   - **`done`** (`nodes/done.py:make_done_node`) — terminal: sets
-    `status: "done"` → `END`, and deletes the issue's worktrees (see
-    [§7](#7-git--workspace-lifecycle)).
+    `status: "done"` → `END`, and deletes the issue's worktrees but RETAINS
+    the branch (see [§7](#7-git--workspace-lifecycle)).
   - **`escalated`** (`nodes/escalation.py:make_escalation_node`) — the
-    escalation **decision point** (an interrupt, not terminal; see below).
-    Its terminal `cancel` branch runs the same worktree cleanup.
+    escalation **decision point** (an interrupt, not terminal; see below). Its
+    terminal `cancel` branch force-stops every session, then deletes the
+    worktrees AND the branch family; its `done` branch deletes the worktrees
+    but keeps the branch; its `restart` branch resets the workspace in place.
 - **`merge`** (`nodes/merge.py:make_merge_node`) — added when a gate DIRECTLY
   FOLLOWS a `pr` stage (the pr gate — topology-derived, no config flag; the
   schema allows at most one): the pr gate's approve routes into it, and it is
@@ -343,7 +345,7 @@ auto-merged — the gate re-approves it). The routers:
 | `_gate_router` | every gate | `approve` → the next stage (or `approve_id` — the pr gate routes approve into the `merge` node); `skip` → the skip target (offered when the next stage is optional OR a deploy stage — deploy is always optional) — or `skip_id` when set (the pr gate routes skip into the `merge` node too: the PR merges, the merge router skips the deploy); `escalate` → `escalated`; otherwise (reject) → the reject target. **Unlimited** — manual rejects never auto-escalate. |
 | `_merge_router` | the merge node (the pr gate's merge step) | `stage_error` → `escalated`; `merge_outcome == "merged"` → the pr gate's NEXT stage (`done` when the gate was last) — unless the gate's decision was a skip (`gate.skip` recorded), then the gate's SKIP target (the deploy is skipped: merge, don't ship); `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage (resolve, then the gate re-approves). |
 | `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target; test: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target. |
-| `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
+| `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); when a pr gate exists the compiler-internal `merge` node is ALSO a legal target (a failed merge op retries the merge itself — idempotent, never the first stage); `restart` (or anything else) → the first stage. |
 
 ### Targeting helpers
 
@@ -377,42 +379,70 @@ decisions; `gate_attempts` is an informational per-gate tally only.
 ### The escalation decision point
 
 `nodes/escalation.py:make_escalation_node` interrupts with the escalation
-context (`{gate, previous}` for manual gate escalations; `{node, reason}` for
-automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
-`merge_conflict`, `stage_error`, `stopped`) and accepts:
+context (`{gate, previous}` for manual gate escalations; `{node, reason,
+error, error_class, resume}` for automatic ones — reasons `verify_failed`,
+`review_findings`, `test_failed`, `merge_conflict`, `stage_error`, `stopped`)
+and accepts:
 
 - **`continue`** — retry the triggering node/gate with a fresh bounce budget;
   the escalation's `error` (when it carries one — a hard failure or a stop)
   is injected into `state.feedback` FIRST, then any user `feedback`, so the
   retried node sees why it is retried (both ride the `gate_note` channel for
-  the reviewers too). The retried agent node **resumes the triggering node's
-  old session** — including after a hard failure or a stop, whose session id
-  never reached `state.sessions` (the failed node never returned): the
-  store-side tracking is the recovery source ([§6](#6-stage-execution)) —
-  and it gets the feedback-only `CONTINUE` continuation, never the full
-  template. A shell-stage escalation (verify/deploy) may also
-  carry a `command`: it rides as `state.retry_command` and the retried shell stage
-  runs it (consumed on its success). When the escalation carries a `resume`
-  point (the failure was a **pipeline git op after the node's agent work was
-  done** — a `PipelineGitError`), it rides as `state.git_resume` and the
-  named stage retries ONLY that git step — the agent is never re-prompted
-  ([§6](#6-stage-execution)). An unrelated `continue` clears any stale
+  the reviewers too). Which SESSION the retry runs in follows the failure's
+  `error_class` (the work wrapper tags it — `_error_class`):
+  - a **`resume`** marker (a pipeline git/GitHub op failed AFTER the node's
+    agent work was done — a `PipelineGitError` push or the pr stage's PR
+    create) rides as `state.git_resume` and the named stage retries ONLY that
+    op — the agent is never re-prompted ([§6](#6-stage-execution));
+  - **`"opencode"`** (the OpenCode server/session/agent runtime is the broken
+    component — `OpenCodeError`/`OpenCodeTimeout`/`AgentSignalTimeout`/
+    `AgentReportedError`) retries an **agent** stage in a **NEW session**: the
+    stage's session key(s) drop from `state.sessions` and their store tracking
+    is tombstoned (`clear_tracked_sessions(keys=...)`), so the retried node
+    creates a fresh session with the FULL template — never a CONTINUE
+    continuation of the broken one;
+  - everything else (`"github"`, `"git"`, `"other"`, a loop cap, a stop) and
+    every **shell** stage (verify/deploy — their session is a command host,
+    not an agent): the retried node **resumes the triggering node's OLD
+    session** — including after a hard failure or a stop, whose session id
+    never reached `state.sessions` (the failed node never returned): the
+    store-side tracking is the recovery source ([§6](#6-stage-execution)) —
+    and it gets the feedback-only `CONTINUE` continuation, never the full
+    template.
+
+  A shell-stage escalation (verify/deploy) may also carry a `command`: it
+  rides as `state.retry_command` and the retried shell stage runs it (consumed
+  on its success). An unrelated `continue` clears any stale `git_resume`
   marker.
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
   attempts, **sessions** — every stage starts a fresh session with the full
   template, and the **store-side session tracking is wiped too**
   (`clear_tracked_sessions` — it is what a retry adopts the old session
   from, so the trail must go for a genuinely fresh start) — plus
-  **`git_resume`** (a stale push marker must not fire in the
-  fresh start) and the **worktrees and the issue branch**, deleted with the
-  terminals' best-effort helpers so the restarted run cuts a fresh branch
-  from the freshly fetched base); may carry a rewritten `issue` and/or
-  `title`, the `repo`, and the `base_branch`/`target_branch` selections (an
-  empty value clears back to auto-detect).
-- **`cancel`** — terminal `cancelled` status; history kept.
+  **`git_resume`** (a stale push marker must not fire in the fresh start) and
+  **`retry_command`**). The **workspace resets IN PLACE**
+  (`reset_issue_workspace`): EVERY OpenCode session is force-stopped first
+  (`interrupt_all_sessions` — the old agents are about to be orphaned), then
+  origin is fetched and the CURRENT branch + worktree are hard-reset to the
+  issue's start ref (`issue_start_ref` — base → target → auto main/master —
+  discarding every change: uncommitted edits AND the old run's commits) and
+  the reset branch is force-pushed; the stale test checkout is removed. The
+  branch and dev worktree SURVIVE (a restart is a reset, not a re-cut —
+  renaming is out of scope, so a rewritten title keeps the old branch name);
+  with no branch (never ran) it degrades to the delete-family + clear-branch
+  fallback and the restarted run cuts fresh. May carry a rewritten `issue`
+  and/or `title`, the `repo`, and the `base_branch`/`target_branch` selections
+  (an empty value clears back to auto-detect) — the NEW selections drive the
+  reset's ref resolution.
+- **`cancel`** — terminal `cancelled` status; history kept, excluded from
+  needs-attention. EVERY OpenCode session the issue owns is force-stopped
+  FIRST (`interrupt_all_sessions` — the agents must stop editing before the
+  checkout goes), then the worktrees AND the branch family are deleted
+  (disposable — the merged PR is the record): the issue's branch plus its
+  LEGACY thread-suffixed `issue/<slug>` candidates (`family_branches`).
 - **`done`** — mark the issue done from the escalation: terminal `done`
   status (the pipeline counts it COMPLETE); the worktrees are deleted, the
-  branch is RETAINED.
+  branch is RETAINED (the work may be wanted).
 
 ### The `base` pipeline
 
@@ -484,7 +514,7 @@ carries its own payload.
 | `test_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
 | `pr_outcome` | `str \| None` | `"created"` (→ gate) / `"resolved"` (→ gate — re-approved before the merge retries) |
 | `merge_outcome` | `str \| None` | `"merged"` / `"conflict"` / `"conflict_capped"` (the pr gate's merge node) |
-| `conflict` | `str \| None` | merge-conflict context for pr retries (the merge node found a dirty PR) |
+| `conflict` | `str \| None` | divergence context for pr retries (the merge node found a dirty PR OR the target is ahead — `git rev-list --count HEAD..origin/<target>` > 0) |
 | `stage_error` | `dict \| None` | `{node, error}` — a work node failed hard |
 | `status` | `Literal` | `draft` (submitted but NOT started — no run exists; the thread page's Start button queues it) / `queued` (Start pressed — awaits a dispatcher slot in the FIFO queue; no run exists yet) / `planning` / `running` / `awaiting_gate` / `done` / `escalated` / `cancelled` |
 
@@ -503,10 +533,10 @@ carries its own payload.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, ...}` (automatic — a pipeline-git failure also carries `resume`) |
+| `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, error, error_class, resume}` (automatic — `error_class` (opencode/github/git/other) drives the continue session policy; a pipeline git/GitHub failure also carries `resume`) |
 | `escalation_choice` | `str \| None` | the resume decision (`continue` / `restart` / `cancel` / `done`) |
 | `retry_command` | `str \| None` | command override for the next verify/deploy run (the escalation card's "command for the retry"); consumed on the shell stage's success |
-| `git_resume` | `dict \| None` | consumed-on-use **pipeline-only git retry** marker: `{stage, op, role}` — set by an escalation's `continue` when the escalated failure was a pipeline git op AFTER the node's agent work was done; the named stage retries ONLY that git step ([§6](#6-stage-execution)) and clears it on success (a restart clears it too — it never fires on an unrelated later run) |
+| `git_resume` | `dict \| None` | consumed-on-use **pipeline-only op retry** marker: `{stage, op, role}` (`op` = `push` or `create_pull`) — set by an escalation's `continue` when the escalated failure was a pipeline git/GitHub op AFTER the node's agent work was done; the named stage retries ONLY that op ([§6](#6-stage-execution)) and clears it on success (a restart clears it too — it never fires on an unrelated later run) |
 | `stop_request` | `str \| None` | the stage id the dashboard's Stop button targeted |
 
 **History**
@@ -558,11 +588,16 @@ fn, services, kind=...)`, which turns a plain state→updates function into a
 
 1. **Stop handling** — if `state.stop_request == stage_id` (the dashboard
    cancels the running run, then starts a follow-up `Command(update=...)` run
-   carrying the flag), the node bails **before any work**: it interrupts the
-   stage's OpenCode session(s) (`_interrupt_stage_sessions`) and escalates
+   carrying the flag), the node bails **before any work**: it interrupts
+   EVERY OpenCode session the issue owns (`interrupt_all_sessions` — a stop
+   stops the WORK, not just this stage's agent; the pass also kills each
+   session's running shell commands, and the store-side tracking is the
+   recovery source for a run cancelled mid-stage) and escalates
    with reason `stopped` — the same decision point as every escalation. A flag
    naming a *different* stage (a stop that raced past its node) is cleared, so
-   it never fires on an unrelated later run.
+   it never fires on an unrelated later run. A stop that lands MID-WAIT
+   (`StageStopped` — the halt marker the dashboard's stop button writes)
+   bails through the SAME path (the same interrupt-everything pass).
 2. **Archive-on-rerun** — the stage's CURRENT output is pushed into
    `stage_history` and the live fields cleared the moment a rerun starts
    (`_archive_stage_output`, per-kind field mapping `_STAGE_OUTPUT_FIELDS`;
@@ -584,36 +619,41 @@ fn, services, kind=...)`, which turns a plain state→updates function into a
 ### Pipeline-only git retry (`git_resume`)
 
 A work node's git work splits in two: the AGENT's work (sessions, prompts,
-commits) and PAB's git ops (fetch/push). When a pipeline-owned git op fails
-AFTER the agent's work is done, re-running the whole node burns the agent's
-completed work to retry a single `git push` — so those three sites mark the
-failure instead:
+commits) and PAB's pipeline ops (fetch/push, the PR create). When a
+pipeline-owned op fails AFTER the agent's work is done, re-running the whole
+node burns the agent's completed work to retry a single step — so those sites
+mark the failure instead:
 
 - **The marker.** `push_branch` takes an optional `resume` payload
   ({stage, op, role}); with it, a failed push raises `PipelineGitError`
-  (carrying the payload) instead of a plain `RuntimeError`. `work_node`
-  lifts `resume` into the escalation context; the escalation decision point's
-  `continue` writes it to `state.git_resume` (and its `restart` clears it —
-  a fresh start). The marker is honored ONLY by the stage it names and is
-  cleared by that stage's successful return — it can never fire on an
-  unrelated later run.
-- **The resume path.** The three post-agent push sites — **implement** (after
-  the artifact guard), **test** (after the ahead-count), and **pr** (the
-  merge-conflict resolution) — check `git_resume` at the top of their body
-  (after the idempotent `ensure_worktree`). When it names them with
-  `op == "push"`, they skip the agent-facing work entirely (sync, agent run,
-  implement's artifact guard — the push publishes exactly the HEAD that
-  passed) and re-run ONLY the git step. The agent's REPORT — the resume
-  path's only missing input — is recovered by `_recover_signal`: the failed
-  run's updates never committed, but its signal item is on file in the store
-  (the report may even have landed during the outage), so the result comes
-  back without re-prompting. implement returns the recovered output as
-  `implement_summary`; test routes the recovered verdict (the pass/fail/cap
-  routing is unchanged); pr returns `pr_outcome: "resolved"`. The round-1
-  pr push and every other git op (`ensure_worktree`'s best-effort pushes,
-  branch-cut fetches, `sync_deploy_checkout`, start-of-node `sync_worktree`)
-  carry NO marker — there the agent hasn't run, so a full-node retry IS the
-  correct pipeline-only retry.
+  (carrying the payload) instead of a plain `RuntimeError`. The pr stage's PR
+  create wraps a `GitHubApiError` in `PrCreateError` (tagged
+  `error_class = "github"`) carrying the same {stage, op: "create_pull", role}
+  payload. `work_node` lifts `resume` into the escalation context; the
+  escalation decision point's `continue` writes it to `state.git_resume` (and
+  its `restart` clears it — a fresh start). The marker is honored ONLY by the
+  stage it names and is cleared by that stage's successful return — it can
+  never fire on an unrelated later run.
+- **The resume path.** The post-agent push sites — **implement** (after the
+  artifact guard), **test** (after the ahead-count), and **pr** (the
+  merge-conflict resolution / rebase force-push) — check `git_resume` at the
+  top of their body (after the idempotent `ensure_worktree`). When it names
+  them with `op == "push"`, they skip the agent-facing work entirely (sync,
+  agent run, implement's artifact guard — the push publishes exactly the HEAD
+  that passed) and re-run ONLY the git step. The pr stage additionally checks
+  `op == "create_pull"`: it skips the agent AND the defensive push, recovers
+  the drafted body from the agent's signal, and retries ONLY the create. The
+  agent's REPORT — the resume path's only missing input — is recovered by
+  `_recover_signal`: the failed run's updates never committed, but its signal
+  item is on file in the store (the report may even have landed during the
+  outage), so the result comes back without re-prompting. implement returns
+  the recovered output as `implement_summary`; test routes the recovered
+  verdict (the pass/fail/cap routing is unchanged); pr returns
+  `pr_outcome: "resolved"` (or re-opens the PR with the recovered body). The
+  round-1 pr push and every other git op (`ensure_worktree`'s best-effort
+  pushes, branch-cut fetches, `sync_deploy_checkout`, start-of-node
+  `sync_worktree`) carry NO marker — there the agent hasn't run, so a
+  full-node retry IS the correct pipeline-only retry.
 - **The fallback contract.** When the agent's REPORT is gone (never made —
   e.g. cleared), `_recover_signal` returns `None` and the node falls back
   to today's full run (the agent session is recreated with the full template,
@@ -738,17 +778,27 @@ worktree fails loudly (stage escalation) — never a silent merge.
   the number/url come straight from the response; the token never reaches
   the session). Output: `pr_number`, `pr_url`, `pr_description`,
   `pr_outcome: "created"`. A retry of the drafting round RESUMES the session
-   with the short CONTINUE continuation carrying the feedback — the full PR
-   template is never re-injected (§6's session model applies here too,
-   including an escalation `continue` adopting the failed run's session).
-   Round 2+ (merge conflict): the SAME session is
-  resumed with the built-in `CONFLICT` prompt (not overridable — it's an
-  internal recovery prompt, a new task by design — sent in full): sync
-   fetched the base, the agent merges/
-  resolves/re-tests LOCALLY, and the node pushes → `pr_outcome: "resolved"`,
-  `conflict` cleared. The resolution push carries the resume marker: a failed
-  push escalates with a resume point and "continue" re-runs ONLY the push —
-  the resolution agent is never re-run (the round-1 defensive push carries no
+  with the short CONTINUE continuation carrying the feedback — the full PR
+  template is never re-injected (§6's session model applies here too). The
+  PR create is a pipeline op AFTER the agent's work: a `GitHubApiError` is
+  wrapped in `PrCreateError` (tagged `error_class = "github"`) carrying the
+  `create_pull` resume point — "continue" retries ONLY the create (the
+  drafted body is recovered from the agent's signal, the agent never
+  re-prompted). **An OPENCODE-class escalation of this stage still retries in
+  a NEW session** (§4's policy). Round 2+ (divergence — the merge node
+  bounced here on a dirty PR or a behind target): the pipeline runs the
+  **rebase** itself (deterministic — fetch origin, `git rebase
+  origin/<base>`). A CLEAN rebase needs NO agent: force-push
+  (`--force-with-lease`) + repair the test checkout → `pr_outcome:
+  "resolved"`. A CONFLICTED rebase resumes the SAME session with the
+  built-in `REBASE` prompt (not overridable — an internal recovery prompt, a
+  new task by design): the agent resolves the conflicts in the worktree
+  (mid-rebase) and reports through the signal bus, then the node force-pushes
+  + repairs. Any OTHER rebase failure aborts (`git rebase --abort`, clean
+  worktree) and fails loudly — the agent hasn't run, so a full re-run is the
+  correct retry. The force-push carries the resume marker: a failed push
+  escalates with a resume point and "continue" re-runs ONLY the push — the
+  resolution agent is never re-run (the round-1 defensive push carries no
   marker; there a full re-run is the correct retry).
 - **deploy** (`deploy.py:make_deploy_node`) — shell command on the target
   server (`work.server`: testing/production, default production), run **in a
@@ -777,23 +827,37 @@ worktree fails loudly (stage escalation) — never a silent merge.
   `status: "escalated"`.
 - **merge** (`merge.py:make_merge_node`) — compiler-internal PR-merge step
   (exists when a gate directly follows a `pr` stage — the pr gate; approve
-  AND skip both route here): checks `mergeable_state` (dirty → conflict
-  path), merges via `GitHubClient.merge_pull` (a `MergeConflictError` between
-  check and merge takes the same path). Conflict path: `merge_outcome:
-  "conflict"` → the pr stage resolves in its session, then the gate
-  RE-APPROVES before the merge retries; when
-  `attempts[pr_stage] >= max_rounds` → `"conflict_capped"` + escalation
-  (reason `merge_conflict`) — and the conflict context is set on BOTH paths,
-  so "continue" retries conflict *resolution*, not PR creation.
-- **done / escalated terminals** (`done.py`) — set `status`, append a
-  timeline event, and delete the issue's worktrees (`cleanup_worktrees` —
-  best-effort + forced; the outcome rides the timeline event) and the issue's
-  branch — EXCEPT when the PR is open and unmerged (the head branch must
-  survive: deleting it on origin would close the PR). The
-  `escalated`-kind config stage is terminal; the compiler-internal `escalated`
-  **node** is the interrupt-driven decision point
-  (`nodes/escalation.py`, see [§4](#4-the-compiler--routing)), whose `cancel`
-  branch cleans up the same way.
+  AND skip both route here): checks `mergeable_state` (an already-merged PR
+  IS the merged outcome — crash recovery; dirty → conflict path), then a
+  **behind-check** (`_target_behind_count`: `git rev-list --count
+  HEAD..origin/<target>` > 0 — the target has new commits the issue branch
+  hasn't seen) takes the conflict path EVEN when GitHub would still merge
+  cleanly (the issue's contract: "if target branch has new commits, rebase" —
+  the branch stays linear with the target), then merges via
+  `GitHubClient.merge_pull` (a `MergeConflictError` between check and merge
+  takes the same path). The conflict path sets `merge_outcome: "conflict"` →
+  the pr stage's REBASE flow resolves the divergence (a clean rebase needs no
+  agent; a conflicted one resumes the pr session), then the gate RE-APPROVES
+  before the merge retries; when `attempts[pr_stage] >= max_rounds` →
+  `"conflict_capped"` + escalation (reason `merge_conflict`) — and the
+  conflict context is set on BOTH paths, so "continue" retries conflict
+  *resolution*, not PR creation. The merge node's OWN hard failures (a GitHub
+  5xx, not a conflict) escalate with `node="merge"` — the escalation router
+  retries the MERGE op itself (idempotent: the already-merged check leads),
+  never a whole stage.
+- **done / escalated terminals** (`done.py`) — set `status` and append a
+  timeline event. `done` deletes the issue's worktrees (`cleanup_worktrees` —
+  best-effort + forced; the outcome rides the timeline event) but NEVER the
+  branch — merged or not (the merged PR is the record; an unmerged branch may
+  still be wanted — the dashboard's PR panel renders it afterwards). The
+  terminal `escalated` config stage (the failure exit) keeps the GUARDED
+  branch cleanup (`_cleanup_branches_guarded`): its open-PR guard RETAINS an
+  open (unmerged) PR's head branch — deleting it on origin would close the PR
+  — and deletes the branch otherwise. The `escalated`-kind config stage is
+  terminal; the compiler-internal `escalated` **node** is the interrupt-driven
+  decision point (`nodes/escalation.py`, see
+  [§4](#4-the-compiler--routing)), whose `cancel` branch deletes the worktrees
+  AND the branch family (after force-stopping every session).
 
 ### The reporting contract (the MCP signal bus)
 
@@ -1057,24 +1121,33 @@ created) has neither. The thread page's Start button creates the thread's
 first run (plain input, restarting from the first stage); the plan stage
 then cuts the branch/worktree on its first execution.
 
-- **dev role**: the issue's branch `issue/<slug>` — slug from the title (or
-  the issue's first line), lowercased, ≤ 60 chars; on collision a
-  thread-suffixed candidate `issue/<slug>-<8 chars>` is tried. **Self-heal**:
-  when ALL candidates exist, that is this issue's own leftover from earlier
-  runs (the suffixed variant's hash derives from THIS thread's id) — the
-  leftovers are deleted (local, origin best-effort) and the primary is RESET
-  to the base (`git branch -f <branch> origin/<base>`, then re-pushed), so a
-  restarted pipeline converges to the single branch `issue/<slug>` pointing
-  at the base instead of crashing ("branch candidates … all exist" is gone).
-  A reset git refuses (the branch held by a lingering worktree) fails loudly
-  with the `git worktree list` output. The branch is
-  created from the **freshly fetched** `origin/<base>` ref (`_fetch_origin`
-  first — a stale local base would diverge and conflict on merge; fallback:
-  the local base ref). The base resolves as the issue's explicit
-  `base_branch` — STRICT: `origin/<base_branch>` must exist (a typo fails
-  loudly, never a silent fallback) — else auto-detect (`main`, then
-  `master`); pushed best-effort (`push_branch` — PAB's one-shot
-  authenticated URL) so the testing server can fetch it.
+- **dev role**: the issue's deterministic branch `<slug>-<number>`
+  (`issue_branch_name`): `slug` is the title (or the issue's first line),
+  slugified, lowercased, ≤ 60 chars; `number` is the ISSUE NUMBER — the
+  thread's numeric id ("1", "2", …, allocated by the dashboard's thread-id
+  counter), unique per issue, so the name never collides (legacy UUID threads
+  use the first 8 hex chars of the thread id instead). The same name names the
+  worktree. The LEGACY `issue/<slug>` candidates (`issue_branch_candidates`)
+  survive ONLY for the cancel sweep (`family_branches`) — new issues never
+  create them. **Self-heal** (`_issue_branch`): the deterministic name means
+  there is no collision machinery — when the name already exists locally it is
+  an earlier attempt of THIS issue whose state never committed (the node
+  failed before returning) or a cleanup leftover: if a worktree HOLDS it, the
+  branch + worktree are REUSED (the resume model — git also refuses a
+  force-update of a checked-out branch); if NOTHING holds it, it is a leftover
+  ref — RESET to the start ref (`git branch -f <branch> <start>`) and re-pushed
+  clean, so the run converges on the single branch at the base instead of
+  crashing. A reset git refuses fails loudly with the `git worktree list`
+  output. The branch is cut from the **freshly fetched** start ref
+  (`_fetch_origin` first — a stale local base would diverge and conflict on
+  merge). **Ref priority** (`issue_start_ref` — shared by the restart reset,
+  the implement artifact guard, and the test diff base): the issue's explicit
+  `base_branch` — STRICT vs origin: `origin/<base_branch>` must exist (a typo
+  fails loudly, never a silent fallback) — then `target_branch` (STRICT vs
+  origin the same way), then auto-detect (`main`, then `master`: `origin/<base>`
+  when the remote ref is there, else the local base ref). Pushed best-effort
+  (`push_branch` — PAB's one-shot authenticated URL) so the testing server can
+  fetch it.
 - **Checkout postcondition** (`_ensure_checkout_branch`): after materializing
   or reusing a worktree, it must actually be checked out ON the branch —
   OpenCode's worktree API can land a DETACHED HEAD when the branch can't be
@@ -1094,33 +1167,46 @@ then cuts the branch/worktree on its first execution.
   `<workspace>/.worktrees/<repo>--<branch-slug>` (`_shell_worktree`) —
   sessions don't need registration, only the worktree API does.
 - **Cleanup at the terminals** (`cleanup_worktrees` + `cleanup_branches`):
-  the checkouts are disposable — **the merged PR is the record**. When an
-  issue reaches a true terminal state (`done`, the escalation `cancel`, a
-  terminal `escalated` stage) both checkouts (dev + test) are removed: forced
-  via the worktree API (`DELETE /api/worktree`, `force`) when the repo has a
-  project registration, else `git worktree remove --force` through the shell.
-  The issue's **branch is deleted next** (same best-effort contract): the
-  local branch on the dev server (plus its origin branch via
-  `git push --delete` when the remote still lists it — never pushed / already
-  auto-deleted counts as gone) and on the testing server (local only).
-  `state.branch` stays (the dashboard's PR panel renders it after done).
-  Best-effort — a failure rides the timeline event (`worktrees` / `branches`
-  keys) and never breaks the terminal transition; the state fields of removed
-  worktrees clear (a later re-run recreates instead of syncing to a dead
-  directory), and an already-gone worktree/branch counts as removed
+  the checkouts are disposable — **the merged PR is the record**. Both
+  checkouts (dev + test) are removed when an issue reaches a true terminal
+  state (`done`, the escalation `cancel`, a terminal `escalated` stage):
+  forced via the worktree API (`DELETE /api/worktree`, `force`) when the repo
+  has a project registration, else `git worktree remove --force` through the
+  shell. **Branch handling differs by exit**: `done` NEVER deletes the branch
+  (merged or not — the merged PR is the record, an unmerged branch may still
+  be wanted; the dashboard's PR panel renders it afterwards). The terminal
+  `escalated` config stage keeps the GUARDED cleanup
+  (`_cleanup_branches_guarded`): its open-PR guard RETAINS an open (unmerged)
+  PR's head branch (deleting it on origin would close the PR) and deletes the
+  branch otherwise. The escalation `cancel` deletes the branch FAMILY — the
+  issue's branch plus the LEGACY thread-suffixed `issue/<slug>` candidates
+  (`family_branches`; the suffixed variant is deleted only by the owning
+  thread's cleanup, and the canonical primary goes only as `state.branch`,
+  since it may belong to another issue with the same title) — AFTER
+  force-stopping EVERY issue session (`interrupt_all_sessions`: the agents
+  must stop editing before the checkout goes). The deletes themselves are the
+  same best-effort contract: the local branch on the dev server (plus its
+  origin branch via `git push --delete` when the remote still lists it — never
+  pushed / already auto-deleted counts as gone) and on the testing server
+  (local only). `state.branch` stays (the dashboard's PR panel renders it
+  after done). Best-effort — a failure rides the timeline event (`worktrees` /
+  `branches` keys) and never breaks the terminal transition; the state fields
+  of removed worktrees clear (a later re-run recreates instead of syncing to a
+  dead directory), and an already-gone worktree/branch counts as removed
   (idempotent re-runs). Removal is FORCED: uncommitted edits are lost by
   design. The `escalated` PAUSE splits the two decisions: **continue** keeps
-  the worktrees and branch (the retry needs the checkout), **restart**
-  deletes them with these same helpers — sweeping the issue's whole branch
-  FAMILY (`cleanup_branches` `extra_branches`: the title's thread-suffixed
-  candidates, which only the owning thread's cleanup may delete; the
-  canonical primary goes only as `state.branch`, since it may belong to
-  another issue with the same title) — plus clears `state.branch` on
-  restart, so the restarted run cuts a fresh branch from the base: a restart
-  is a fresh start, not a retry. The exits that bypass the graph — issue /
-  thread deletion and config-deletion cancellation — delete them through
-  the dashboard's `/api/worktrees/cleanup` route (a TS mirror of the
-  helpers).
+  the worktrees and branch (the retry needs the checkout), **restart** resets
+  the workspace IN PLACE (`reset_issue_workspace` — keep the branch + dev
+  worktree, fetch origin, hard-reset to the start ref, force-push; remove the
+  test worktree + local branch), so the restarted pipeline re-runs from the
+  first stage on a clean, not-behind checkout (only when there was NEVER a
+  branch — e.g. the first stage failed before any cut — does it fall back to
+  the delete-family + clear-`state.branch` path and the restarted run cuts a
+  fresh branch). The exits that bypass the graph — issue / thread deletion and
+  config-deletion cancellation — delete them through the dashboard's
+  `/api/worktrees/cleanup` route (a TS mirror of the helpers; its cancel path
+  force-stops the issue's OpenCode sessions first — `stopSessions` — mirroring
+  `interrupt_all_sessions`).
 
 ### Per-session permissions (`permissions_for`)
 
@@ -1282,7 +1368,7 @@ computation settles (≤ 60s; `"unknown"` past that).
 ### Prompts (`nodes/prompts.py`)
 
 Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `PLAN_REVIEW`,
-`TEST`, `PR`, `CONFLICT`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part
+`TEST`, `PR`, `REBASE`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part
 of the engine, not the topology. `work.prompt` overrides a stage's template via
 `render(override, default, **variables)`: variables interpolate when the
 template contains them (unused variables are fine); an override with stray
@@ -1314,8 +1400,8 @@ precedes it (injected tagged as ``<test_report>``). The `REVIEW`,
 `PLAN_REVIEW`, and `TEST` templates state their contracts — the two review
 templates compose the SAME contract constant, so the review node is
 kind-agnostic; the pr stage's
-`work.prompt` overrides the PR-BODY-DRAFTING prompt only — conflict resolution
-keeps the built-in `CONFLICT` template.
+`work.prompt` overrides the PR-BODY-DRAFTING prompt only — divergence
+(rebase) resolution keeps the built-in `REBASE` template.
 
 ### The pipeline MCP server (`mcp_server.py` / `mcp_signals.py`)
 
@@ -1431,16 +1517,22 @@ A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
   worktrees AND branch at its own terminal states — but issue/thread deletion,
   config-deletion cancellation, and the issue page's stranded-thread direct
   close bypass the graph, so the dashboard does it there. The helper reads the
-  thread state (which names the worktree dirs and
-  the branch) + `pipeline/servers` + the GitHub config, and posts to the
-  route, a TS mirror of the Python `cleanup_worktrees` +
+  thread state (which names the worktree dirs, the branch, AND the per-stage
+  OpenCode session ids) + `pipeline/servers` + the GitHub config, and posts to
+  the route, a TS mirror of the Python `cleanup_worktrees` +
   `cleanup_branches`: worktree-API delete when the repo has a project
   registration, else `git worktree remove --force` through the shell API; then
   `git branch -D` (dev + origin, testing-server local only) for the branch.
   `keepBranch` cleans the worktrees only — mirroring the graph's `done`
-  branch, which retains it. Best-effort (failures toast, never block a
-  deletion); removal is forced — uncommitted work is lost by design, the
-  merged PR is the record.
+  branch, which retains it. `stopSessions` (the issue page's CANCEL close)
+  force-stops the issue's OpenCode sessions FIRST — the route's `stopSession`
+  helper interrupts each session and kills its running shell commands (mirrors
+  the Python client's `interrupt_session` + `kill_running_session_shells`; the
+  session ids ride the thread state's `sessions` map, and the route tries each
+  server until one answers) — the agents must stop editing before the checkout
+  goes (mirrors the graph cancel branch's `interrupt_all_sessions`).
+  Best-effort (failures toast, never block a deletion); removal is forced —
+  uncommitted work is lost by design, the merged PR is the record.
 - **Session links** (`lib/session-links.ts`,
   `components/stage-sessions.tsx`): every agent-stage panel carries a deep
   link that opens its OpenCode session in the server's web UI
@@ -1543,7 +1635,7 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip merges but skips the deploy — merge, don't ship, including the conflict re-skip / re-approve paths, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel; shell stages: the halt watchdog kills the running command mid-flight and bails/ends on Stop/Delete, the fresh start consumes a stale marker), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree, the open-PR branch guard: an unmerged PR's branch is retained at `done`), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip merges but skips the deploy — merge, don't ship, including the conflict re-skip / re-approve paths, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart resets the workspace IN PLACE: the branch + dev worktree SURVIVE (hard-reset to the fetched start ref + force-pushed), the test worktree is removed, brand-new sessions with the full template, the store-side tracking wiped), the retry classification (`error_class`: an OPENCODE-class failure retries an agent stage in a NEW session, a `resume` marker retries ONLY the op, github/git/other + shell stages keep the OLD session), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel; shell stages: the halt watchdog kills the running command mid-flight and bails/ends on Stop/Delete, the fresh start consumes a stale marker), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming (deterministic `<slug>-<number>`) / self-heal (a worktree-held branch is REUSED, an unheld leftover is RESET to the base) / ref priority (`issue_start_ref`: base → target → auto), worktree cleanup at terminal states (`done` deletes the worktrees but NEVER the branch; the escalation `cancel` deletes the worktrees + the branch family after force-stopping every session; the terminal `escalated` config stage keeps the open-PR branch guard — an unmerged PR's branch is retained; API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree, restart resets in place), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy `release`-flag tolerance (ignored — topology decides), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; FIFO by `enqueued_at` (not creation time); slot holding (`busy`+`planning`, `interrupted`+`awaiting_gate`/`escalated` hold; `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); and the write surface — the worker writes nothing but queue-item prunes/updates and the demote |

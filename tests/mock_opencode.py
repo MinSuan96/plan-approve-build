@@ -92,6 +92,18 @@ class MockOpenCode:
         # artifact guard): default 1 (the agent committed); tests set 0 to
         # simulate a stalled agent that made no changes.
         self.commit_count = 1
+        # What `git rev-list --count HEAD..origin/<target>` reports (the merge
+        # node's behind-check: how many commits the TARGET has that the issue
+        # branch hasn't seen): default 0 (not behind — the happy path merges
+        # directly); tests set > 0 to drive the rebase-on-divergence flow.
+        self.behind_count = 0
+        # `git rebase` scripting: default None (the rebase applies cleanly,
+        # exit 0); set True to make the rebase exit 1 with a CONFLICT
+        # signature (the pr stage's agent-resolution path).
+        self.rebase_conflict = False
+        # Force-pushes the pipeline ran (`git push --force-with-lease ...`) —
+        # the rebase/reset paths record here for assertions.
+        self.force_pushes: list[str] = []
         # What `git rev-parse HEAD` reports (the implement stage's commit
         # link): a deterministic fake HEAD; tests can override per-case.
         self.head_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
@@ -113,7 +125,7 @@ class MockOpenCode:
         # resolution. Round 2+ prompts elsewhere are CONTINUE continuations
         # (no template markers) — resolve the stage from the session's FIRST
         # prompt instead.
-        if "merge conflicts" in text:
+        if "merge conflicts" in (text or "").lower():
             return "Resolved the conflicts, tests pass, pushed."
         prompts_seen = self.sessions.get(session_id, {}).get("prompts") or []
         marker = prompts_seen[0] if prompts_seen else text
@@ -230,6 +242,10 @@ class MockOpenCode:
             # record what landed on origin (the test stage fetches it back):
             # one-shot URL pushes carry HEAD:refs/heads/<branch>; the legacy
             # `git push -u origin <branch>` form is handled too.
+            if "--force-with-lease" in cmd:
+                # The rebase/reset paths' history-rewriting push — recorded
+                # for assertions (the refspec scan below still lands it).
+                self.force_pushes.append(cmd)
             if "--delete" in cmd:
                 # ``git push <url> --delete refs/heads/<name>`` — delete the
                 # remote branch (a missing one exits 1, like real git).
@@ -302,7 +318,29 @@ class MockOpenCode:
         if cmd.startswith("git diff"):
             return (0, "diff --git a/src/demoapp/app.py b/src/demoapp/app.py\n+rate limiting")
         if cmd.startswith("git rev-list --count"):
+            # Two shapes: the implement artifact guard (`<base>..HEAD` ->
+            # commit_count) and the merge node's behind-check (`HEAD..origin/
+            # <target>` -> behind_count).
+            arg = cmd.split()[-1]
+            if arg.startswith("HEAD.."):
+                return (0, str(self.behind_count))
             return (0, str(self.commit_count))
+        if cmd.startswith("git rebase"):
+            # `git rebase origin/<ref>` (the pr stage's divergence flow):
+            # clean by default; scripted CONFLICT when rebase_conflict is set.
+            # `git rebase --abort` always succeeds (the worktree returns to
+            # its pre-rebase state).
+            if cmd.endswith("--abort"):
+                return (0, "")
+            if self.rebase_conflict:
+                return (
+                    1,
+                    "CONFLICT (content): Merge conflict in src/demoapp/app.py\n"
+                    "error: could not apply 1a2b3c4... some change\n"
+                    "Resolve all conflicts manually, mark them with git add/rm "
+                    "git -c core.editor=true rebase --continue",
+                )
+            return (0, "Successfully rebased and updated refs/heads/issue-branch.")
         return (0, "ok")
 
     # -- HTTP handling ---------------------------------------------------------
@@ -597,6 +635,12 @@ class MockGitHub:
         self.merge_check_counts: dict[int, int] = {}
         self.repo_calls: list[str] = []  # repos hit by requests (per-call repo)
         self.create_calls: list[dict] = []  # bodies of POST /pulls (create assertions)
+        # Next N POST /pulls calls fail (5xx — the pr stage's create_pull
+        # resume tests): the pipeline wraps the failure with the resume point.
+        self.create_fail_remaining = 0
+        # Next N PUT /pulls/{n}/merge calls fail (5xx — NOT a conflict: the
+        # merge node's hard-failure escalation + router regression test).
+        self.merge_fail_remaining = 0
 
     def add_pull(self, number: int, head: str, *, state: str = "clean") -> dict:
         pull = {
@@ -629,6 +673,12 @@ class MockGitHub:
         m = re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls/(\d+)/merge", path)
         if m and method == "PUT":
             number = int(m.group(3))
+            if self.merge_fail_remaining > 0:
+                # Scripted hard failure (NOT a conflict): the merge node's
+                # escalation carries node="merge" + error_class="github" —
+                # the router regression test retries the merge node itself.
+                self.merge_fail_remaining -= 1
+                return self._json({"message": "Internal Server Error"}, 500)
             state = self._state(number, check=False)
             if state == "dirty":
                 return self._json({"message": "Merge conflict: the base branch has diverged"}, 405)
@@ -645,6 +695,12 @@ class MockGitHub:
             owner, repo = m.groups()
             req_body = json.loads(request.content) if request.content else {}
             self.create_calls.append(req_body)
+            if self.create_fail_remaining > 0:
+                # Scripted failure AFTER the agent drafted (the pr stage's
+                # create_pull resume test): the pipeline wraps it with the
+                # resume point; "continue" retries ONLY the create.
+                self.create_fail_remaining -= 1
+                return self._json({"message": "Internal Server Error"}, 500)
             number = max(self.pulls, default=0) + 1
             pull = {
                 "number": number,

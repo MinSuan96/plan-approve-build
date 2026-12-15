@@ -242,6 +242,13 @@ class MockServerApp:
         m.fail_prompts_remaining = 0
         m.fail_shells_remaining = 0
         m.commit_count = 1
+        # The merge/pr rebase + force-push scripting knobs (the issue
+        # lifecycle's additions): reset to the happy-path defaults so a
+        # previous test's divergence scripting (or a recorded force-push)
+        # never leaks into the next.
+        m.behind_count = 0
+        m.rebase_conflict = False
+        m.force_pushes = []
         m.respond = None
         m.shell_handler = None
         self.rules = []

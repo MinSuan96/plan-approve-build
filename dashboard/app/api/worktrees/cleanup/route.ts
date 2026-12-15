@@ -43,6 +43,9 @@ interface CleanupBody {
   testWorktree?: unknown; // the testing-server worktree (state.test_worktree)
   dev?: ServerEntry;
   test?: ServerEntry;
+  // OpenCode session ids to force-stop BEFORE the worktrees go (the cancel
+  // path: the agents must stop editing before the checkout is deleted).
+  sessions?: unknown;
 }
 
 interface FailedEntry {
@@ -368,6 +371,53 @@ async function deleteOriginBranch(
   }
 }
 
+/** Force-stop one OpenCode session: interrupt it (stops agent runs) and kill
+ * its RUNNING shell commands (the interrupt alone cannot stop a session
+ * shell's process — verified against v2.5.0). Mirrors the Python client's
+ * ``interrupt_session`` + ``kill_running_session_shells``. Returns true when
+ * the session answered on THIS server (so the caller can stop trying the
+ * other roles); false when it is gone / unreachable here. Best-effort: a
+ * per-shell kill failure never masks the rest. */
+async function stopSession(server: Server, sessionId: string): Promise<boolean> {
+  let interrupted = false;
+  try {
+    const res = await ocFetch(server, "POST", `/api/session/${sessionId}/interrupt`, {});
+    interrupted = res.ok;
+  } catch {
+    interrupted = false;
+  }
+  if (!interrupted) return false; // session not on this server: try the next
+  // Kill the session's RUNNING shell commands (location-scoped to its working
+  // directory, like the Python client).
+  try {
+    const sessRes = await ocFetch(server, "GET", `/api/session/${sessionId}`);
+    if (!sessRes.ok) return true; // interrupted; the directory is unreadable
+    const sess = unwrap(await sessRes.json()) as
+      | { location?: { directory?: string } }
+      | null;
+    const directory = String(sess?.location?.directory ?? "");
+    const location = directory
+      ? `?location[directory]=${encodeURIComponent(directory)}`
+      : "";
+    const msgRes = await ocFetch(server, "GET", `/api/session/${sessionId}/message`);
+    if (!msgRes.ok) return true;
+    const messages = unwrap(await msgRes.json());
+    if (!Array.isArray(messages)) return true;
+    for (const message of messages) {
+      const m = message as { type?: string; status?: string; shellID?: string };
+      if (m?.type !== "shell" || m?.status !== "running" || !m.shellID) continue;
+      try {
+        await ocFetch(server, "DELETE", `/api/shell/${m.shellID}${location}`);
+      } catch {
+        // best effort per shell — keep killing the rest
+      }
+    }
+  } catch {
+    // best effort — the interrupt landed
+  }
+  return true;
+}
+
 export async function POST(req: NextRequest) {
   let body: CleanupBody;
   try {
@@ -384,6 +434,27 @@ export async function POST(req: NextRequest) {
     typeof body.github?.token === "string" ? body.github.token.trim() : "";
   const testWorktree =
     typeof body.testWorktree === "string" ? body.testWorktree.trim() : "";
+
+  // 0. Force-stop the issue's OpenCode sessions FIRST (the cancel path: the
+  // agents must stop editing before the worktrees go). Best-effort — a
+  // session on no server (deleted / unreachable) is skipped; a session id
+  // lives on exactly one server, so try dev then test until one answers.
+  const sessions = Array.isArray(body.sessions)
+    ? body.sessions.filter(
+        (s): s is string => typeof s === "string" && s.trim().length > 0,
+      )
+    : [];
+  if (sessions.length > 0) {
+    const stopServers = [toServer(body.dev), toServer(body.test)].filter(
+      (s): s is Server => s !== null,
+    );
+    for (const sessionId of sessions) {
+      for (const server of stopServers) {
+        const stopped = await stopSession(server, sessionId);
+        if (stopped) break; // the session lives on THIS server
+      }
+    }
+  }
 
   const targets: { role: string; directory: string; server: Server | null }[] =
     [];

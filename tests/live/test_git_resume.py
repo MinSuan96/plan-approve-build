@@ -384,7 +384,8 @@ def test_resume_falls_back_to_a_full_run_when_the_report_is_lost(stack):
 
 def test_restart_clears_the_resume_marker(stack):
     """A restart is a fresh start: the stale push marker must not fire —
-    ``git_resume`` clears and the restarted pipeline re-cuts the branch and
+    ``git_resume`` clears and the restarted pipeline resets the workspace IN
+    PLACE (the branch + worktree survive, hard-reset to the start ref) and
     runs the plan stage normally."""
     stack.mock_shell_script([PUSH_FAILURE])
     config = stack.put_config(
@@ -403,7 +404,8 @@ def test_restart_clears_the_resume_marker(stack):
     after = stack.values(tid)
     assert after.get("git_resume") is None, "a stale push marker must not survive a restart"
     assert after["attempts"] == {"plan": 1}, after.get("attempts")
-    # Fresh session, fresh branch cut — the marker never fired anywhere.
+    # Fresh session (the workspace reset IN PLACE — the branch survives) —
+    # the marker never fired anywhere.
     assert after["sessions"]["plan"] != old_plan
     implement_session = _session_with_first_prompt(stack, "IMPLEMENTATION stage")
     assert len(stack.mock_state()["sessions"][implement_session]["prompts"]) == 1

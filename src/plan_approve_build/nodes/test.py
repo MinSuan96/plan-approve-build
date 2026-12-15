@@ -43,13 +43,12 @@ from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     _recover_signal,
     bump_attempts,
-    detect_base_branch,
     ensure_worktree,
+    issue_start_ref,
     load_full_output,
     permissions_for,
     push_branch,
     repo_command,
-    repo_dir,
     run_stage_agent,
     sync_worktree,
     tail,
@@ -132,21 +131,10 @@ def make_test_node(
             )
 
             # The diff base: where the issue branch was CUT from (what the change
-            # touches) — the issue's explicit base (validated against origin, like
-            # review's target), else auto-detected (main/master).
-            base = (state.get("base_branch") or "").strip()
-            if base:
-                code, _ = test_client.run_shell_command(
-                    f"git rev-parse --verify --quiet origin/{base}", cwd=directory
-                )
-                if code != 0:
-                    raise RuntimeError(
-                        f"base branch '{base}' not found on origin — check the "
-                        "issue's base branch selection"
-                    )
-                base_ref = f"origin/{base}"
-            else:
-                base_ref = detect_base_branch(test_client, repo_dir(services, "test", state))
+            # touches) — the shared start-ref resolution (base → target → auto
+            # main/master), the same ref the branch was cut from, so the guard /
+            # cut / diff-base all agree on the branch point.
+            base_ref = issue_start_ref(test_client, services, state, directory)
 
             # Boot command resolution: repo override (Settings) -> work.command
             # -> unset (the agent works it out from the repo).

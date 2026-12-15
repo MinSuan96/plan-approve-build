@@ -17,11 +17,17 @@ from langgraph.types import Command
 from mock_opencode import FakeStore as _FakeStore
 from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
-from plan_approve_build.nodes.agents import issue_branch_candidates
+from plan_approve_build.nodes.agents import issue_branch_candidates, issue_branch_name
 from plan_approve_build.pipeline_schema import PipelineConfig
 
 ISSUE = "Add rate limiting to /api/build"
-BRANCH = "issue/add-rate-limiting-to-api-build"
+
+
+def _branch(thread_id: str, title: str = "") -> str:
+    """The branch a thread's issues cut under the ``<slug>-<number>`` naming
+    (the same helper the nodes use — the tests that PIN the naming assert the
+    shape explicitly; the rest just need the thread's branch identity)."""
+    return issue_branch_name(title, ISSUE, thread_id)
 
 
 def _initial(issue: str = ISSUE) -> dict:
@@ -158,6 +164,7 @@ def test_draft_thread_runs_nothing_until_started():
     first stage) runs the pipeline as usual: the plan stage executes, cuts
     the branch/worktree, and pauses at the first gate."""
     graph, cfg, mock, gh = _new_graph("draft-start")
+    branch = _branch("draft-start", ISSUE)  # the title seeds the slug here
 
     # Seed the draft state exactly like the dashboard's state write.
     graph.update_state(
@@ -177,8 +184,8 @@ def test_draft_thread_runs_nothing_until_started():
     # Nothing ran: no sessions, no worktrees, no branch anywhere.
     assert not mock.sessions
     assert not mock.worktrees
-    assert BRANCH not in mock.branches
-    assert BRANCH not in mock.remote_branches
+    assert branch not in mock.branches
+    assert branch not in mock.remote_branches
 
     # Start: a plain input run (the Start button's POST) restarts from the
     # first stage — the issue's fields already live in the checkpoint.
@@ -192,8 +199,8 @@ def test_draft_thread_runs_nothing_until_started():
     # inside the work nodes — a draft never reaches them).
     assert result["sessions"]["plan"] in mock.sessions
     assert result["worktree"]
-    assert result["branch"] == BRANCH
-    assert BRANCH in mock.branches
+    assert result["branch"] == branch
+    assert branch in mock.branches
 
 
 # --------------------------------------------------------------------------
@@ -517,13 +524,14 @@ def test_escalation_restart_with_rewritten_issue():
     assert "__interrupt__" in result
 
 
-def test_escalation_restart_starts_fresh_sessions_and_branch():
-    """Restart is a FRESH start, not a retry: the worktree and the branch are
-    deleted (the same best-effort helpers the terminals use), and the
-    restarted plan stage gets a BRAND-NEW session with the FULL template —
-    nothing is ever sent to the old run's sessions. The store-side session
-    tracking is wiped too: it is what a retry ADOPTS the old session from, so
-    without the wipe the restarted stage would resurrect S1."""
+def test_escalation_restart_resets_the_workspace_in_place():
+    """Restart is a fresh start, but NOT a re-cut: the branch and dev worktree
+    SURVIVE (same identity) and are reset IN PLACE — every change discarded,
+    the checkout hard-reset to the freshly fetched start ref and force-pushed
+    — while the restarted plan stage gets a BRAND-NEW session with the FULL
+    template. The store-side session tracking is wiped too: it is what a retry
+    ADOPTS the old session from, so without the wipe the restarted stage would
+    resurrect S1."""
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
@@ -532,25 +540,33 @@ def test_escalation_restart_starts_fresh_sessions_and_branch():
         checkpointer=MemorySaver(), config=_minimal_config(), services=services
     )
     cfg = {"configurable": {"thread_id": "esc-restart-fresh"}}
+    # Seed origin/main so the start-ref resolution takes the realistic
+    # origin path (a fresh clone always has the remote default branch).
+    mock.remote_branches.add("main")
     result = graph.invoke(_initial(), cfg)  # plan runs in session S1 -> gate1
     s1 = result["sessions"]["plan"]
     old_wt = result["worktree"]
+    branch = result["branch"]
     assert old_wt == "/wt/0"
-    assert BRANCH in mock.branches and BRANCH in mock.remote_branches
+    assert branch in mock.branches and branch in mock.remote_branches
 
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(Command(resume={"action": "restart"}), cfg)
     # The restarted pipeline re-ran the plan stage and paused at gate1 again.
     assert result["__interrupt__"][0].value["kind"] == "gate1"
 
-    # Fresh checkout: the old worktree + branch were removed ...
-    assert old_wt in mock.removed_worktrees
-    assert BRANCH in mock.removed_branches
-    # ... and the restarted plan stage re-materialized them (fresh branch cut
-    # from origin/main — same slug when the title is unchanged, re-pushed).
-    assert result["worktree"]
-    assert result["branch"] == BRANCH
-    assert BRANCH in mock.branches and BRANCH in mock.remote_branches
+    # In-place reset: the branch + worktree SURVIVE (never deleted, never
+    # re-cut) — the reset hard-reset the checkout to origin/main and
+    # force-pushed it back.
+    assert old_wt not in mock.removed_worktrees
+    assert branch not in mock.removed_branches
+    assert result["branch"] == branch
+    assert result["worktree"] == old_wt
+    assert branch in mock.branches and branch in mock.remote_branches
+    assert any(
+        c.startswith("git reset --hard origin/main") for c in _commands(mock)
+    )
+    assert any("--force-with-lease" in c for c in mock.force_pushes)
 
     # Fresh sessions: the old session got NOTHING more; the new one starts
     # with the full PLANNING template (not a CONTINUE continuation) — the
@@ -566,11 +582,15 @@ def test_escalation_restart_starts_fresh_sessions_and_branch():
     # re-written by the restarted stage, not the old one).
     item = store.items.get((SESSIONS_NS + ("esc-restart-fresh",), "plan"))
     assert item == {"session": s2, "role": "dev"}
-    # The cleanup outcomes ride the escalation's timeline event.
+    # The workspace outcome rides the escalation's timeline event.
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
-    assert esc[-1]["delta"]["worktrees"] == "removed dev"
-    assert esc[-1]["delta"]["branches"] == "removed dev + origin"
+    assert "dev reset to origin/main" in esc[-1]["delta"]["workspace"]
     assert esc[-1]["delta"]["sessions"] == "cleared"
+
+
+def _commands(mock) -> list[str]:
+    """Every shell command the mock ran (assertion helper)."""
+    return [s["command"] for s in mock.shells.values()]
 
 
 def test_escalation_restart_after_reject_starts_fresh():
@@ -608,23 +628,30 @@ def test_escalation_restart_after_reject_starts_fresh():
     assert item == {"session": s2, "role": "dev"}
 
 
-def test_escalation_restart_with_new_title_cuts_a_new_branch():
-    """Restart carrying a new title: the branch slug derives from the NEW
-    title (the old branch was deleted first, so the new slug is free)."""
+def test_escalation_restart_with_new_title_keeps_the_branch():
+    """Restart carrying a new title: renaming is OUT of scope — the branch
+    keeps its original name (the in-place reset does not re-cut), and the
+    restarted issue text is the new one."""
     graph, cfg, mock, gh = _new_graph("esc-restart-title")
-    graph.invoke(_initial(), cfg)  # plan -> gate1 (branch issue/<old slug>)
+    graph.invoke(_initial(), cfg)  # plan -> gate1 (branch <slug>-<num>)
+    branch = graph.get_state(cfg).values["branch"]
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(
         Command(resume={"action": "restart", "title": "Ship the widget"}), cfg
     )
-    assert BRANCH in mock.removed_branches  # the old branch went
-    assert result["branch"] == "issue/ship-the-widget"
-    assert "issue/ship-the-widget" in mock.branches
+    # The old branch SURVIVES (never deleted, never re-cut) ...
+    assert branch not in mock.removed_branches
+    assert result["branch"] == branch
+    assert branch in mock.branches
+    # ... and the issue/title carry the rewrite.
+    assert result["title"] == "Ship the widget"
 
 
-def test_escalation_restart_removes_test_worktree_too():
-    """Restart deletes BOTH checkouts (dev + test) and the branch — including
-    the testing server's local copy — with the terminals' cleanup."""
+def test_escalation_restart_removes_the_test_worktree_too():
+    """Restart resets the DEV checkout IN PLACE (kept + hard-reset) but removes
+    the TEST worktree + its local branch — the rewritten history makes the
+    testing server's checkout stale, and the test stage recreates both from
+    the force-pushed origin/<branch>."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -645,17 +672,24 @@ def test_escalation_restart_removes_test_worktree_too():
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     dev_wt, test_wt = result["worktree"], result["test_worktree"]
     assert dev_wt and test_wt
+    branch = result["branch"]
 
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(Command(resume={"action": "restart"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
-    assert dev_wt in mock.removed_worktrees
-    assert test_wt in mock.removed_worktrees
-    assert BRANCH in mock.removed_branches
-    assert result["worktree"]  # the dev checkout is re-materialized
+    # The DEV branch + worktree SURVIVE (reset in place, never re-cut) ...
+    assert result["branch"] == branch
+    assert result["worktree"] == dev_wt
+    # ... the TEST worktree field clears (the testing server's checkout is
+    # removed — stale after the rewrite — and the test stage re-creates it
+    # from the force-pushed origin/<branch>). (One mock server hosts every
+    # role, so dev/test may share the path and the test-local branch delete
+    # rides the shared removal lists; the FIELD clearing + the reset outcome
+    # are the contract the unit test can pin.)
+    assert result["test_worktree"] is None
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
-    assert esc[-1]["delta"]["worktrees"] == "removed dev + test"
-    assert esc[-1]["delta"]["branches"] == "removed dev + origin + test"
+    assert "dev reset" in esc[-1]["delta"]["workspace"]
+    assert "test worktree removed" in esc[-1]["delta"]["workspace"]
 
 
 def test_escalation_cancel_terminates_as_cancelled():
@@ -944,12 +978,13 @@ def test_implement_node_pushes_and_work_nodes_sync():
     """The implement node pushes the branch server-side (the agent's prompt
     says don't push); work nodes fetch origin before running."""
     graph, cfg, mock, gh = _full_graph("push-sync")
+    branch = _branch("push-sync")
     graph.invoke(_initial(), cfg)  # plan
     result = graph.invoke(_approve(), cfg)  # implement -> verify -> test -> review -> gate2
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     commands = [s["command"] for s in mock.shells.values()]
     assert any(
-        c.startswith("git push") and f"HEAD:refs/heads/{BRANCH}" in c for c in commands
+        c.startswith("git push") and f"HEAD:refs/heads/{branch}" in c for c in commands
     )
     assert any(c.startswith("git fetch") for c in commands)
     implement_session = result["sessions"]["implement"]
@@ -1032,7 +1067,42 @@ def test_explicit_base_branch_cuts_the_issue_branch():
     result = graph.invoke({**_initial(), "base_branch": "develop"}, cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     commands = [s["command"] for s in mock.shells.values()]
-    assert any(f"git branch {BRANCH} origin/develop" in c for c in commands)
+    assert any(f"git branch {_branch('base-explicit')} origin/develop" in c for c in commands)
+
+
+def test_ref_priority_base_beats_target_for_the_cut():
+    """The cut-ref priority: base_branch + target_branch both selected -> the
+    branch is cut from the BASE (where the issue branch is cut from), not the
+    target (what the PR merges into)."""
+    services, mock, gh = mock_services()
+    mock.base_branches.update({"develop", "release/1.x"})
+    mock.remote_branches.update({"develop", "release/1.x"})
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "ref-prio"}}
+    result = graph.invoke(
+        {**_initial(), "base_branch": "develop", "target_branch": "release/1.x"}, cfg
+    )
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    commands = [s["command"] for s in mock.shells.values()]
+    assert any(f"git branch {_branch('ref-prio')} origin/develop" in c for c in commands)
+    assert not any("origin/release/1.x" in c and c.startswith("git branch ") for c in commands)
+
+
+def test_ref_priority_target_is_the_fallback_cut_source():
+    """Only target_branch selected -> the branch is cut from the TARGET."""
+    services, mock, gh = mock_services()
+    mock.base_branches.add("release/1.x")
+    mock.remote_branches.add("release/1.x")
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "ref-target-only"}}
+    result = graph.invoke({**_initial(), "target_branch": "release/1.x"}, cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    commands = [s["command"] for s in mock.shells.values()]
+    assert any(f"git branch {_branch('ref-target-only')} origin/release/1.x" in c for c in commands)
 
 
 def test_missing_explicit_base_escalates():
@@ -1718,16 +1788,19 @@ def test_test_stage_without_commits_does_not_push():
 
 def test_merge_conflict_loops_pr_session_then_caps():
     graph, cfg, mock, gh = _full_graph("conflict")
-    # Every merge check reports dirty (the PR the node creates starts clean).
+    # Every merge check reports dirty (the PR the node creates starts clean),
+    # and every pipeline rebase hits CONFLICTS — the agent-resolution path.
     gh.merge_state_script = lambda n, i: "dirty"
+    mock.rebase_conflict = True
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3 (the pr gate)
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
 
-    # approve -> the merge node finds it dirty -> pr resolves -> BACK TO gate3
-    # (re-approve, NOT auto-merged). Each resolution re-pauses at the gate.
+    # approve -> the merge node finds it dirty -> pr rebases (conflicted) and
+    # the session resolves -> BACK TO gate3 (re-approve, NOT auto-merged).
+    # Each resolution re-pauses at the gate.
     result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 2  # create + 1 resolution
@@ -1745,12 +1818,14 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert result["merge_outcome"] == "conflict_capped"
     assert result["attempts"]["pr"] == 3
 
-    # The pr session was resumed with the conflict prompt (not a fresh PR).
+    # The pr session was resumed with the REBASE prompt (not a fresh PR), and
+    # every resolution force-pushed the rebased branch.
     pr_session = result["sessions"]["pr"]
     prompts = mock.prompts_for(pr_session)
     assert len(prompts) == 3  # create + 2 resolutions
-    assert "merge conflicts" in prompts[1]
-    assert "merge conflicts" in prompts[2]
+    assert "MID-REBASE" in prompts[1]
+    assert "MID-REBASE" in prompts[2]
+    assert any("--force-with-lease" in c for c in mock.force_pushes)
 
     # Continue retries the conflict resolution with a FRESH bounce budget:
     # attempts reset, the pr node re-runs, and it lands back at the gate.
@@ -1758,7 +1833,35 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 1  # budget reset, one resolution so far
     prompts = mock.prompts_for(pr_session)
-    assert "merge conflicts" in prompts[3]
+    assert "MID-REBASE" in prompts[3]
+
+
+def test_clean_rebase_needs_no_agent():
+    """The target has new commits (the behind-check) but the rebase applies
+    cleanly: the PIPELINE rebases + force-pushes with NO agent run — the pr
+    session's prompt count is unchanged (draft only)."""
+    graph, cfg, mock, gh = _full_graph("clean-rebase")
+    mock.remote_branches.add("main")
+    mock.behind_count = 2  # the target has 2 commits the branch hasn't seen
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    pr_session = result["sessions"]["pr"]
+    assert len(mock.prompts_for(pr_session)) == 1  # draft only, no resolution
+
+    # approve -> the behind-check fires -> the pr node rebases cleanly ->
+    # force-push -> BACK TO gate3 (re-approve, NOT auto-merged).
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["pr_outcome"] == "resolved"
+    assert result["attempts"]["pr"] == 2  # create + 1 resolution run
+    assert len(mock.prompts_for(pr_session)) == 1  # the agent NEVER ran again
+    assert any(
+        c.startswith("git rebase origin/main") for c in _commands(mock)
+    )
+    assert any("--force-with-lease" in c for c in mock.force_pushes)
 
 
 def test_merge_conflict_recovery_after_resolution():
@@ -2243,10 +2346,11 @@ def test_implement_with_commits_proceeds():
 # --------------------------------------------------------------------------
 
 
-def test_interrupt_stage_sessions_hits_only_the_stages_sessions():
-    """The stop cleanup interrupts the stopped stage's session(s) — the stage
-    key itself plus ``<stage>:<reviewer>`` parallel keys — and nothing else."""
-    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+def test_interrupt_all_sessions_hits_every_session():
+    """The stop cleanup force-stops EVERY session the issue owns — every stage
+    key (including ``<stage>:<reviewer>`` parallel keys), not just the stopped
+    stage's (the issue's contract: "force stop any opencode agent")."""
+    from plan_approve_build.nodes.agents import interrupt_all_sessions
 
     services, mock, gh = mock_services()
     client = services.client_for("dev")
@@ -2255,12 +2359,10 @@ def test_interrupt_stage_sessions_hits_only_the_stages_sessions():
     other = client.create_session(title="other")
     state = {"sessions": {"impl": impl, "review:r1": reviewer, "other": other}}
 
-    _interrupt_stage_sessions(services, state, "impl")
-    assert mock.interrupts == [impl]
-
-    _interrupt_stage_sessions(services, state, "review")
-    assert reviewer in mock.interrupts
-    assert other not in mock.interrupts
+    interrupt_all_sessions(services, state)
+    # Every session got the interrupt — including the ones no single stage
+    # "owns" (the all-sessions contract).
+    assert set(mock.interrupts) == {impl, reviewer, other}
 
 
 def _stop_via_update_state(graph, cfg, stage_id: str):
@@ -2467,7 +2569,7 @@ def test_stop_interrupts_a_session_only_tracked_in_the_store():
     never committed its id to state.sessions — the store tracking written at
     creation is what lets Stop interrupt it (the agent no longer keeps
     working after the thread escalates)."""
-    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+    from plan_approve_build.nodes.agents import interrupt_all_sessions
 
     services, mock, gh = mock_services()
     store = _FakeStore()
@@ -2484,14 +2586,15 @@ def test_stop_interrupts_a_session_only_tracked_in_the_store():
     )
     state = {"sessions": {}}
 
-    _interrupt_stage_sessions(services, state, "pr", "tid-orphan")
+    interrupt_all_sessions(services, state, "tid-orphan")
     assert pr_session in mock.interrupts
 
 
-def test_store_tracking_does_not_interrupt_other_stages():
-    """The store fallback is stage-scoped: stopping "pr" must not interrupt a
-    different stage's session tracked under the same thread."""
-    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+def test_stop_interrupts_every_tracked_session_not_just_one_stage():
+    """The all-sessions stop contract: the store fallback interrupts EVERY
+    stage's tracked session under the thread (a stop force-stops any opencode
+    agent — no stage is spared)."""
+    from plan_approve_build.nodes.agents import interrupt_all_sessions
 
     services, mock, gh = mock_services()
     store = _FakeStore()
@@ -2501,11 +2604,13 @@ def test_store_tracking_does_not_interrupt_other_stages():
     pr_session = client.create_session(title="pr")
     impl_session = client.create_session(title="implement")
     store.put(SESSIONS_NS + ("tid-x",), "pr", {"session": pr_session, "role": "dev"})
-    store.put(SESSIONS_NS + ("tid-x",), "implement", {"session": impl_session, "role": "dev"})
+    store.put(
+        SESSIONS_NS + ("tid-x",), "implement", {"session": impl_session, "role": "dev"}
+    )
 
-    _interrupt_stage_sessions(services, {"sessions": {}}, "pr", "tid-x")
+    interrupt_all_sessions(services, {"sessions": {}}, "tid-x")
     assert pr_session in mock.interrupts
-    assert impl_session not in mock.interrupts
+    assert impl_session in mock.interrupts
 
 
 def test_clear_tracked_sessions_wipes_only_the_threads_items():
@@ -2719,7 +2824,7 @@ def test_stop_kills_a_running_shell_stage_command():
     shell. OpenCode's interrupt alone does NOT stop a session shell's process
     (verified against v2.5.0), so without the kill the command would run to
     completion."""
-    from plan_approve_build.nodes.agents import _interrupt_stage_sessions
+    from plan_approve_build.nodes.agents import interrupt_all_sessions
 
     services, mock, gh = mock_services()
     store = _FakeStore()
@@ -2740,7 +2845,7 @@ def test_stop_kills_a_running_shell_stage_command():
         SESSIONS_NS + ("tid-stop",), "deploy", {"session": session_id, "role": "production"}
     )
 
-    _interrupt_stage_sessions(services, {"sessions": {}}, "deploy", "tid-stop")
+    interrupt_all_sessions(services, {"sessions": {}}, "tid-stop")
     assert session_id in mock.interrupts
     assert mock.shells[shid]["status"] == "killed"
 
@@ -3886,7 +3991,8 @@ def test_pr_node_reuses_an_existing_open_pr():
     open PR for the branch and reuses it instead of failing on GitHub's
     duplicate-PR 422."""
     services, mock, gh = mock_services()
-    existing = gh.add_pull(7, f"octo:{BRANCH}")
+    branch = _branch("pr-reuse")
+    existing = gh.add_pull(7, f"octo:{branch}")
     existing["state"] = "open"
     config = PipelineConfig.model_validate(
         {
@@ -3896,64 +4002,67 @@ def test_pr_node_reuses_an_existing_open_pr():
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
     result = graph.invoke(
-        {**_initial(), "branch": BRANCH}, {"configurable": {"thread_id": "pr-reuse"}}
+        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "pr-reuse"}}
     )
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["pr_number"] == 7
     assert len(gh.create_calls) == 0  # no duplicate PR created
 
 
-def test_worktree_branch_naming_and_collision():
+def test_worktree_branch_naming_is_deterministic():
+    """The branch name is deterministic: ``<slug>-<number>`` — the title's
+    slug + the issue number (the thread's numeric id). Two issues with the
+    SAME title get DIFFERENT names (the numbers differ) — no collision
+    machinery is needed."""
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
 
     result = graph.invoke(
         {**_initial(), "title": "Add rate limiting"},
-        {"configurable": {"thread_id": "wt-1"}},
+        {"configurable": {"thread_id": "7"}},
     )
-    assert result["branch"] == "issue/add-rate-limiting"
+    assert result["branch"] == "add-rate-limiting-7"
     assert result["worktree"] == "/wt/0"
 
-    # Second issue, same title: collision -> thread-id suffix.
+    # Second issue, same title, different number: a DIFFERENT branch (no
+    # collision fallback — the issue number makes the name unique).
     result2 = graph.invoke(
         {**_initial(), "title": "Add rate limiting"},
-        {"configurable": {"thread_id": "wt-2"}},
+        {"configurable": {"thread_id": "8"}},
     )
-    assert result2["branch"].startswith("issue/add-rate-limiting-")
-    assert result2["branch"] != "issue/add-rate-limiting"
+    assert result2["branch"] == "add-rate-limiting-8"
+    assert result2["branch"] != result["branch"]
     assert result2["worktree"] == "/wt/1"
 
 
 # --------------------------------------------------------------------------
-# Branch-collision self-heal + restart branch-family sweep: a restarted
-# pipeline converges to the SINGLE branch issue/<slug> at the base — the
-# "branch candidates ... all exist" RuntimeError is gone.
+# Deterministic-name self-heal + cancel branch-family sweep: a re-run of the
+# same issue RESETS its own branch to the base (never collides); cancel sweeps
+# the issue's LEGACY branch family.
 # --------------------------------------------------------------------------
 
 
-def test_branch_candidates_all_exist_self_heals_to_the_primary():
-    """The reported crash: a restart whose cleanup missed the suffixed
-    leftover leaves BOTH candidates existing. The selection self-heals
-    instead of raising: the leftover is deleted, the primary is RESET to the
-    base (``git branch -f``) and re-pushed clean, and the run converges to
-    the single branch ``issue/<slug>`` (no change from the base)."""
+def test_existing_branch_name_self_heals_with_a_reset():
+    """The issue's deterministic branch name already exists locally (a leftover
+    of earlier runs of the SAME issue — a restart whose cleanup missed it):
+    the selection self-heals instead of raising — the branch is RESET to the
+    start ref (``git branch -f``) and re-pushed clean, so the run converges on
+    the one branch at the base."""
     services, mock, gh = mock_services()
     graph = build_graph(
         checkpointer=MemorySaver(), config=_minimal_config(), services=services
     )
-    # Seed BOTH candidates of "Add rate limiting" for thread crash-1 — the
-    # leftover of earlier runs (the suffix hashes the thread id). The primary
-    # is NOT in ``mock.branches``: a show-ref interceptor reports it as an
-    # existing ref (the leftover state), so the branch-presence assertion
-    # below can only pass if the ``git branch -f`` RESET handler adds it —
-    # the assertion exercises the handler, not the seeded state.
-    primary = "issue/add-rate-limiting"
-    leftover = issue_branch_candidates("Add rate limiting", ISSUE, "crash-1")[1]
-    mock.branches.add(leftover)
+    # Seed the issue's OWN deterministic branch as an existing leftover (an
+    # earlier run of thread crash-1). It is NOT in ``mock.branches``: a
+    # show-ref interceptor reports it as an existing ref, so the branch-
+    # presence assertion below can only pass if the ``git branch -f`` RESET
+    # handler adds it — the assertion exercises the handler, not the seed.
+    branch = issue_branch_name("Add rate limiting", ISSUE, "crash-1")
+    assert branch == "add-rate-limiting-crash1"
 
     def handler(cmd, cwd):
         c = (cmd or "").strip()
-        if c.startswith("git show-ref") and c.endswith(f"refs/heads/{primary}"):
+        if c.startswith("git show-ref") and c.endswith(f"refs/heads/{branch}"):
             return (0, "")  # the leftover ref: exists, not in mock.branches
         return mock.default_shell(c, cwd)
 
@@ -3963,89 +4072,95 @@ def test_branch_candidates_all_exist_self_heals_to_the_primary():
         {**_initial(), "title": "Add rate limiting"},
         {"configurable": {"thread_id": "crash-1"}},
     )
-    # No RuntimeError: the run pauses at gate1 on the PRIMARY branch.
+    # No RuntimeError: the run pauses at gate1 on the issue's branch.
     assert result["__interrupt__"][0].value["kind"] == "gate1"
-    assert result["branch"] == primary
-    # The leftover went (local), and the primary was reset to the base and
-    # re-pushed (the refspec push form the test stage fetches back).
-    assert leftover in mock.removed_branches
-    assert leftover not in mock.branches
+    assert result["branch"] == branch
+    # The branch was reset to the base and re-pushed (the refspec push form
+    # the test stage fetches back).
     assert any(
-        s["command"] == f"git branch -f {primary} main" for s in mock.shells.values()
+        s["command"] == f"git branch -f {branch} main" for s in mock.shells.values()
     )
-    # primary is in mock.branches ONLY because the reset handler added it.
-    assert primary in mock.branches and primary in mock.remote_branches
+    # branch is in mock.branches ONLY because the reset handler added it.
+    assert branch in mock.branches and branch in mock.remote_branches
 
 
-def test_restart_sweeps_the_leftover_branch_family():
-    """Restart while ``state.branch`` is the primary and a suffixed leftover
-    exists: the cleanup sweeps BOTH family members (the extra_branches
-    sweep), and the re-run cuts a fresh primary from the base."""
-    graph, cfg, mock, gh = _new_graph("restart-fam")
-    result = graph.invoke(_initial(), cfg)  # branch = BRANCH, worktree /wt/0
-    assert result["branch"] == BRANCH
-    # A leftover from earlier runs of THIS thread (the suffix hashes the id).
-    leftover = issue_branch_candidates("", ISSUE, "restart-fam")[1]
+def test_cancel_sweeps_the_leftover_branch_family():
+    """Cancel while ``state.branch`` is set and a LEGACY suffixed leftover
+    exists: the cleanup sweeps BOTH family members (the extra_branches sweep).
+    (Restart no longer sweeps — it resets the workspace in place — so the
+    family sweep lives on the cancel terminal only.)"""
+    graph, cfg, mock, gh = _new_graph("cancel-fam")
+    result = graph.invoke(_initial(), cfg)  # branch set, worktree /wt/0
+    branch = result["branch"]
+    # A LEGACY leftover from earlier runs of THIS thread (the suffix hashes
+    # the id) — the old ``issue/<slug>`` naming.
+    leftover = issue_branch_candidates("", ISSUE, "cancel-fam")[1]
     mock.branches.add(leftover)
 
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
-    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
+    assert result["status"] == "cancelled"
     # Both family members went ...
-    assert BRANCH in mock.removed_branches
+    assert branch in mock.removed_branches
     assert leftover in mock.removed_branches
-    # ... and the re-run cut a fresh primary (single branch again).
-    assert result["branch"] == BRANCH
-    assert BRANCH in mock.branches and leftover not in mock.branches
+    # ... and the issue's branch is gone from origin too.
+    assert branch not in mock.remote_branches
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
-    assert esc[-1]["delta"]["branches"] == "removed dev + origin"
+    assert "removed" in esc[-1]["delta"]["branches"]
 
 
-def test_branch_reset_blocked_by_lingering_worktree_fails_loudly():
-    """A reset git refuses (the branch checked out in a lingering worktree)
-    is never a silent success: the stage escalates with the worktree listing
-    so the escalation shows who holds the branch."""
+def test_held_branch_is_reused_not_reset():
+    """The issue's branch name already exists AND a worktree holds it (an
+    earlier attempt of the SAME issue whose state never committed — the node
+    failed before returning): the branch + worktree are REUSED (the resume
+    model), never reset — git refuses a force-update of a checked-out branch,
+    and the work is this issue's. The run proceeds (no wedge, no loud reset
+    failure)."""
     services, mock, gh = mock_services()
     graph = build_graph(
         checkpointer=MemorySaver(), config=_minimal_config(), services=services
     )
-    primary = "issue/add-rate-limiting"
-    mock.branches.update(
-        {primary, issue_branch_candidates("Add rate limiting", ISSUE, "stuck-1")[1]}
-    )
-    # A lingering worktree holds the primary: real git (and the mock's
-    # default handler) REFUSE ``git branch -f`` on a checked-out branch —
-    # the refusal rides the DEFAULT handler path, no custom scripting.
-    mock.worktree_branches["/wt/9"] = primary
+    branch = issue_branch_name("Add rate limiting", ISSUE, "stuck-1")
+    mock.branches.add(branch)
+    # A worktree holds the branch — registered in BOTH the API list and the
+    # shell listing so _find_worktree and _branch_held_by_worktree see it.
+    mock.worktrees.append("/wt/9")
+    mock.worktree_branches["/wt/9"] = branch
 
     result = graph.invoke(
         {**_initial(), "title": "Add rate limiting"},
         {"configurable": {"thread_id": "stuck-1"}},
     )
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "plan"
-    # The error names the stuck reset, the holding worktree, and carries
-    # the worktree listing.
-    assert f"git branch -f {primary}" in (intr.get("error") or "")
-    assert "held by another worktree" in (intr.get("error") or "")
-    assert "/wt/9" in (intr.get("error") or "")
-
-
-def test_restart_cleanup_failure_is_best_effort():
-    """Branch cleanup failures during a restart never block it: the restart
-    still proceeds and the failures ride the timeline's branches outcome."""
-    graph, cfg, mock, gh = _new_graph("restart-cleanup-fail")
-    graph.invoke(_initial(), cfg)
-    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
-    mock.fail_branch_removal = True
-    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
-    # The restart proceeds: back at gate1 (the plan stage re-cut a branch —
-    # the refused deletions left the primary behind, so the collision
-    # fallback's suffixed candidate won; no crash either way).
+    # The run PROCEEDS to gate1 on the reused branch (no reset, no failure).
     assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["branch"] == branch
+    assert result["worktree"] == "/wt/9"  # the holding worktree was reused
+    # No reset was attempted (the branch was held -> reuse, not self-heal).
+    assert not any(c.startswith(f"git branch -f {branch}") for c in _commands(mock))
+
+
+def test_restart_reset_failure_is_best_effort():
+    """A workspace reset failure during a restart never blocks it: the restart
+    still proceeds and the failure rides the timeline's workspace outcome."""
+    graph, cfg, mock, gh = _new_graph("restart-reset-fail")
+    graph.invoke(_initial(), cfg)
+    branch = graph.get_state(cfg).values["branch"]
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    # Make the hard reset fail (the worktree "diverged"): the restart still
+    # proceeds, the failure rides the workspace outcome.
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c.startswith("git reset --hard"):
+            return (1, "fatal: cannot reset (mock failure)")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    # The branch + worktree SURVIVE the failed reset (never deleted).
+    assert branch not in mock.removed_branches
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
-    assert "failed:" in esc[-1]["delta"]["branches"]
+    assert "git reset --hard" in esc[-1]["delta"]["workspace"]
 
 
 def test_worktree_is_created_once_and_reused():
@@ -4066,52 +4181,49 @@ def test_worktree_is_created_once_and_reused():
 # --------------------------------------------------------------------------
 
 
-def test_done_deletes_worktree():
+def test_done_deletes_worktree_but_keeps_the_branch():
     """Reaching `done` removes the issue's worktree (via the worktree API —
-    the project is registered), clears the state field, deletes the issue's
-    branch (local + origin), and records both on the timeline."""
+    the project is registered) and clears the state field, but NEVER deletes
+    the branch (merged or not — the merged PR is the record, an unmerged
+    branch may still be wanted). The worktree outcome rides the timeline."""
     graph, cfg, mock, gh = _new_graph("cleanup-done")
     graph.invoke(_initial(), cfg)
+    branch = graph.get_state(cfg).values["branch"]
     result = graph.invoke(_approve(), cfg)  # gate1 -> done
     assert result["status"] == "done"
     assert "/wt/0" in mock.removed_worktrees
     assert result["worktree"] is None
-    # The branch goes too (same best-effort logic): local + origin.
-    assert BRANCH in mock.removed_branches
-    assert BRANCH not in mock.remote_branches
+    # The branch SURVIVES: no local deletion, origin untouched.
+    assert branch not in mock.removed_branches
+    assert branch in mock.remote_branches
     # state.branch stays (the dashboard's PR panel renders it after done).
-    assert result["branch"] == BRANCH
+    assert result["branch"] == branch
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
-    assert done_events[-1]["delta"] == {
-        "status": "done",
-        "worktrees": "removed dev",
-        "branches": "removed dev + origin",
-    }
+    assert done_events[-1]["delta"] == {"status": "done", "worktrees": "removed dev"}
 
 
-def test_done_retains_the_branch_of_an_open_pr():
-    """The open-PR guard: `done` with an OPEN (unmerged) PR RETAINS the branch
-    — deleting its head branch on origin would close the PR on GitHub. The
-    worktrees still go (disposable); the timeline records the retention."""
-    graph, cfg, mock, gh = _new_graph("cleanup-open-pr")
-    # A PR exists for the issue but was never merged (merge_outcome unset).
-    graph.invoke({**_initial(), "pr_number": 7}, cfg)
+def test_done_keeps_the_branch_even_of_a_merged_pr():
+    """`done` NEVER deletes the branch — even when the PR was MERGED (the old
+    open-PR guard is gone: done keeps the branch unconditionally). The
+    worktrees still go (disposable)."""
+    graph, cfg, mock, gh = _new_graph("cleanup-merged-pr")
+    # A PR exists for the issue AND was merged.
+    graph.invoke({**_initial(), "pr_number": 7, "merge_outcome": "merged"}, cfg)
     result = graph.invoke(_approve(), cfg)  # gate1 -> done
     assert result["status"] == "done"
-    # The worktree is removed as usual ...
     assert "/wt/0" in mock.removed_worktrees
-    # ... but the branch survives — local AND origin.
-    assert BRANCH not in mock.removed_branches
-    assert BRANCH in mock.remote_branches
-    assert result["branch"] == BRANCH
-    done_events = [e for e in result["timeline"] if e["node"] == "done"]
-    assert done_events[-1]["delta"]["branches"] == "retained (open PR)"
+    branch = graph.get_state(cfg).values["branch"]
+    # The branch survives regardless of the merge.
+    assert branch not in mock.removed_branches
+    assert branch in mock.remote_branches
+    assert result["branch"] == branch
 
 
 def test_done_deletes_dev_and_test_worktrees():
     """Both checkouts go: the dev worktree on the dev server and the test
     worktree on the testing server (the mock serves both roles from one
-    server, so both fields clear and both removals are recorded)."""
+    server, so both fields clear and both removals are recorded). The branch
+    is retained (done never deletes it)."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -4132,19 +4244,18 @@ def test_done_deletes_dev_and_test_worktrees():
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     dev_wt, test_wt = result["worktree"], result["test_worktree"]
     assert dev_wt and test_wt
+    branch = result["branch"]
     result = graph.invoke(_approve(), cfg)  # gate2 -> done
     assert result["status"] == "done"
     assert dev_wt in mock.removed_worktrees
     assert test_wt in mock.removed_worktrees
     assert result["worktree"] is None
     assert result["test_worktree"] is None
-    assert BRANCH in mock.removed_branches
-    assert BRANCH not in mock.remote_branches
+    # The branch is RETAINED (done never deletes it).
+    assert branch not in mock.removed_branches
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
     assert done_events[-1]["delta"]["worktrees"] == "removed dev + test"
-    # The branch goes with them: dev local + origin, and the testing
-    # server's local copy (already gone there — idempotent success).
-    assert done_events[-1]["delta"]["branches"] == "removed dev + origin + test"
+    assert "branches" not in done_events[-1]["delta"]
 
 
 def test_done_deletes_shell_worktree():
@@ -4173,7 +4284,8 @@ def test_done_deletes_shell_worktree():
     cfg = {"configurable": {"thread_id": "cleanup-shell"}}
     result = graph.invoke({**_initial(), "repo": "fresh"}, cfg)
     wt = result["worktree"]
-    assert wt.startswith("/repo/.worktrees/fresh--issue-")
+    # The shell worktree is named after the branch (<repo>--<branch>).
+    assert wt.startswith("/repo/.worktrees/fresh--add-rate-limiting-to-api-build-")
     result = graph.invoke(_approve(), cfg)  # gate1 -> done
     assert result["status"] == "done"
     assert wt in mock.removed_worktrees
@@ -4183,17 +4295,30 @@ def test_done_deletes_shell_worktree():
     )
 
 
-def test_escalation_cancel_deletes_worktree():
-    """Cancel is terminal: the worktree AND the branch go with the issue."""
-    graph, cfg, mock, gh = _new_graph("cleanup-cancel")
-    graph.invoke(_initial(), cfg)
+def test_escalation_cancel_deletes_worktree_and_stops_sessions():
+    """Cancel is terminal: every OpenCode session is force-stopped FIRST, then
+    the worktree AND the branch go with the issue."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "cleanup-cancel"}}
+    result = graph.invoke(_initial(), cfg)
+    plan_session = result["sessions"]["plan"]
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
     assert result["status"] == "cancelled"
+    # The issue's sessions were force-stopped (the agents stop before the
+    # worktree goes).
+    assert plan_session in mock.interrupts
     assert "/wt/0" in mock.removed_worktrees
     assert result["worktree"] is None
-    assert BRANCH in mock.removed_branches
-    assert BRANCH not in mock.remote_branches
+    branch = result["branch"]
+    assert branch in mock.removed_branches
+    assert branch not in mock.remote_branches
     esc = [e for e in result["timeline"] if e["node"] == "escalated"]
     assert esc[-1]["delta"] == {
         "status": "cancelled",
@@ -4207,6 +4332,7 @@ def test_escalation_mark_done_keeps_branch_and_deletes_worktree():
     BRANCH is retained (unlike cancel — the work may be wanted)."""
     graph, cfg, mock, gh = _new_graph("cleanup-done")
     graph.invoke(_initial(), cfg)
+    branch = graph.get_state(cfg).values["branch"]
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(Command(resume={"action": "done"}), cfg)
     assert "__interrupt__" not in result
@@ -4215,8 +4341,8 @@ def test_escalation_mark_done_keeps_branch_and_deletes_worktree():
     assert "/wt/0" in mock.removed_worktrees
     assert result["worktree"] is None
     # The branch SURVIVES: no local deletion, origin untouched.
-    assert BRANCH not in mock.removed_branches
-    assert BRANCH in mock.remote_branches
+    assert branch not in mock.removed_branches
+    assert branch in mock.remote_branches
     done_events = [e for e in result["timeline"] if e["node"] == "done"]
     assert done_events[-1]["delta"] == {"status": "done", "worktrees": "removed dev"}
 
@@ -4321,13 +4447,14 @@ def test_escalation_continue_keeps_worktree():
     so the worktree AND the branch must survive the decision point."""
     graph, cfg, mock, gh = _new_graph("cleanup-continue")
     graph.invoke(_initial(), cfg)
+    branch = graph.get_state(cfg).values["branch"]
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["worktree"] == "/wt/0"
     assert mock.removed_worktrees == []
     assert mock.removed_branches == []
-    assert BRANCH in mock.remote_branches  # origin untouched too
+    assert branch in mock.remote_branches  # origin untouched too
 
 
 def test_cancel_without_worktree_is_a_noop():
@@ -4360,17 +4487,29 @@ def test_cleanup_failure_is_best_effort():
 
 def test_branch_cleanup_failure_is_best_effort():
     """A refused branch removal (locked branch, push rejected) never breaks
-    the terminal transition either: the run still ends `done`, the worktree
-    cleanup is unaffected, and the timeline records the branch failures."""
-    graph, cfg, mock, gh = _new_graph("branch-cleanup-fail")
+    the terminal transition either: the TERMINAL escalated stage (which still
+    deletes the branch, open-PR guarded) ends the run, the worktree cleanup is
+    unaffected, and the timeline records the branch failures."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "branch-cleanup-fail",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "give_up", "kind": "escalated"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "branch-cleanup-fail"}}
     mock.fail_branch_removal = True
-    graph.invoke(_initial(), cfg)
-    result = graph.invoke(_approve(), cfg)  # gate1 -> done
-    assert result["status"] == "done"
+    graph_result = g.invoke(_initial(), cfg)  # plan -> terminal escalated stage
+    assert graph_result["status"] == "escalated"
     assert "/wt/0" in mock.removed_worktrees  # worktree cleanup unaffected
     assert mock.removed_branches == []  # branch removals refused
-    assert BRANCH in mock.remote_branches  # origin branch survives
-    done_events = [e for e in result["timeline"] if e["node"] == "done"]
+    branch = graph_result["branch"]
+    assert branch in mock.remote_branches  # origin branch survives
+    done_events = [e for e in graph_result["timeline"] if e["node"] == "escalated"]
     branches = done_events[-1]["delta"]["branches"]
     assert branches.startswith("failed: dev: git branch -D")
     assert "origin: origin branch deletion failed" in branches
@@ -5270,20 +5409,22 @@ def test_git_resume_marker_naming_another_stage_is_ignored():
 
 
 def test_pr_conflict_push_failure_continue_retries_only_the_push():
-    """The conflict-resolution push is the third resume site: the agent
-    resolved + committed locally, the push fails -> "continue" re-pushes
-    WITHOUT re-running the resolution agent."""
+    """The divergence-resolution push is the third resume site: the rebase hit
+    conflicts, the agent resolved + committed locally, the (force) push fails
+    -> "continue" re-pushes WITHOUT re-running the resolution agent."""
     graph, cfg, mock, gh = _full_graph("conflict-push-resume")
     gh.merge_state_script = lambda n, i: "dirty"  # every merge check is dirty
-    # Only the CONFLICT-resolution push fails (arm on the conflict prompt).
-    pushes = _push_failure_script(mock, arm_markers=("merge conflicts",))
+    mock.rebase_conflict = True  # the pipeline's rebase hits conflicts
+    # Only the REBASE-resolution push fails (arm on the rebase prompt).
+    pushes = _push_failure_script(mock, arm_markers=("MID-REBASE",))
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
 
-    # approve -> merge dirty -> pr round 2 resolves -> its push FAILS.
+    # approve -> merge dirty -> pr round 2 rebases (conflicted) + the agent
+    # resolves -> its force-push FAILS.
     result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
@@ -5291,7 +5432,7 @@ def test_pr_conflict_push_failure_continue_retries_only_the_push():
     assert intr["reason"] == "stage_error"
     assert intr["resume"] == {"stage": "pr", "op": "push", "role": "dev"}
     pr_session = result["sessions"]["pr"]
-    assert len(mock.prompts_for(pr_session)) == 2  # draft + conflict prompt
+    assert len(mock.prompts_for(pr_session)) == 2  # draft + rebase prompt
 
     # Continue: the resume path re-pushes WITHOUT re-running the agent.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
@@ -5382,6 +5523,7 @@ def test_restart_clears_the_resume_marker():
     _push_failure_script(mock)
 
     result = g.invoke(_initial(), cfg)  # plan -> gate1
+    branch = result["branch"]
     result = g.invoke(_approve(), cfg)  # implement: push fails
     assert result["__interrupt__"][0].value["resume"] == {
         "stage": "implement",
@@ -5393,4 +5535,219 @@ def test_restart_clears_the_resume_marker():
     assert result["__interrupt__"][0].value["kind"] == "gate1"  # restarted at the top
     assert result["git_resume"] is None  # the stale marker is gone
     assert result["attempts"] == {"plan": 1}  # fresh budget, plan ran once
-    assert result["branch"] == BRANCH  # a fresh branch was cut
+    # The branch SURVIVES the restart (reset in place, never re-cut).
+    assert result["branch"] == branch
+
+
+# --------------------------------------------------------------------------
+# Retry classification (point 7): GitHub-op failures retry ONLY the op,
+# OPENCODE-class failures retry in a NEW session, everything else keeps the
+# OLD session.
+# --------------------------------------------------------------------------
+
+
+def _pr_sessions(mock) -> list[str]:
+    """The mock sessions whose FIRST prompt is the PR template (the pr stage's
+    drafting sessions)."""
+    return [
+        sid
+        for sid, s in mock.sessions.items()
+        if s.get("prompts") and "PULL REQUEST stage" in s["prompts"][0]
+    ]
+
+
+def test_pr_create_failure_continue_retries_only_the_create():
+    """The PR creation (the pipeline's GitHub call) fails AFTER the agent
+    drafted: the escalation carries the create_pull resume point -> "continue"
+    retries ONLY the create — the draft is recovered from the agent's signal,
+    the agent is never re-prompted."""
+    graph, cfg, mock, gh = _full_graph("pr-create-resume")
+    result = graph.invoke(_initial(), cfg)  # gate1
+    result = graph.invoke(_approve(), cfg)  # -> gate2
+    gh.create_fail_remaining = 1  # the PR creation dies (5xx)
+    result = graph.invoke(_approve(), cfg)  # pr stage: draft ok -> create FAILS
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert intr["reason"] == "stage_error"
+    assert intr["resume"] == {"stage": "pr", "op": "create_pull", "role": "dev"}
+    assert result["escalation"]["error_class"] == "github"
+    drafted = _pr_sessions(mock)
+    assert len(drafted) == 1
+    assert len(mock.prompts_for(drafted[0])) == 1  # the draft ran once
+
+    # Continue: the resume path retries ONLY the create (the draft is
+    # recovered from the signal — no new prompt anywhere).
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["pr_number"] == 1  # the PR was created
+    assert result["git_resume"] is None  # consumed on use
+    assert len(_pr_sessions(mock)) == 1  # no second drafting session
+    assert len(mock.prompts_for(drafted[0])) == 1  # agent NOT re-prompted
+
+
+def test_pr_create_resume_falls_back_when_the_draft_is_lost():
+    """Fallback contract (same as the push resume): the draft's signal is gone
+    (never made / cleared) -> the resume recovers nothing and falls back to a
+    FULL node run (the session is recreated with the full template), loud via
+    the timeline, never a crash."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "pr-create-fallback"}}
+    result = graph.invoke(_initial(), cfg)  # gate1
+    result = graph.invoke(_approve(), cfg)  # -> gate2
+    gh.create_fail_remaining = 1
+    result = graph.invoke(_approve(), cfg)  # pr: draft ok -> create FAILS
+    assert result["__interrupt__"][0].value["resume"]["op"] == "create_pull"
+    drafted = _pr_sessions(mock)
+    assert len(drafted) == 1
+    # The draft's REPORT is gone (the recovery source) AND the session is
+    # gone server-side — the fallback recreates everything.
+    store.items.pop(
+        (tuple(services.signals_ns) + ("pr-create-fallback",), "pr"), None
+    )
+    mock.sessions.pop(drafted[0])
+    # Continue: the fallback runs the FULL node — a NEW session with the FULL
+    # template, and the PR is created.
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["pr_number"] == 1
+    sessions = _pr_sessions(mock)
+    assert len(sessions) == 1  # the new one (the old was popped)
+    prompts = mock.prompts_for(sessions[0])
+    assert "PULL REQUEST stage" in prompts[0]  # the FULL template
+    # Loud via the timeline: the fallback is recorded, never silent.
+    events = [
+        e
+        for e in result["timeline"]
+        if e["node"] == "pr" and e["delta"].get("resumed_create") is False
+    ]
+    assert events and "full node run" in events[-1]["delta"]["note"]
+
+
+def test_merge_node_failure_continue_retries_the_merge_node():
+    """A hard merge failure (a GitHub 5xx, NOT a conflict) escalates with
+    node="merge" — "continue" retries the MERGE node itself (idempotent: the
+    already-merged check leads), never the first stage."""
+    graph, cfg, mock, gh = _full_graph("merge-fail")
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    gh.merge_fail_remaining = 1  # the merge API dies (5xx — not a conflict)
+    result = graph.invoke(_approve(), cfg)  # gate3 -> merge FAILS
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "merge"
+    assert result["escalation"]["error_class"] == "github"
+    # Continue: routes back to the MERGE node (the router's merge target) —
+    # the merge retries and lands (deploy -> done). Had it fallen through to
+    # the FIRST stage instead, the run would have re-paused at gate1.
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+
+
+def test_opencode_error_continue_creates_a_new_session():
+    """An OPENCODE-class failure (the agent reported one through the MCP
+    server — AgentReportedError) retries an AGENT stage in a NEW session: the
+    escalation's "continue" drops the stage's session (state + store tracking)
+    and the retried node creates a fresh session with the FULL template —
+    never a CONTINUE continuation of the broken one."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate(
+        {
+            "name": "oc-err",
+            "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "oc-err"}}
+    bus = mock.on_prompt  # the SignalBus mock_services wired
+    mock.on_prompt = _error_reporter(services, "the model is overloaded", "fatal")
+    result = g.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert result["escalation"]["error_class"] == "opencode"
+    failed_session = store.items[(SESSIONS_NS + ("oc-err",), "plan")]["session"]
+
+    # Continue: the new-session policy drops the plan session — the retried
+    # node creates a NEW session with the FULL template (the bus is restored:
+    # the retry's agent reports normally).
+    mock.on_prompt = bus
+    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "g"
+    new_session = result["sessions"]["plan"]
+    assert new_session != failed_session
+    prompts = mock.prompts_for(new_session)
+    assert len(prompts) == 1
+    assert "PLANNING stage" in prompts[0]  # the FULL template ...
+    assert "You are being re-run" not in prompts[0]  # ... never a CONTINUE
+    # The error still reached the retry (as feedback in the fresh prompt).
+    assert "the model is overloaded" in prompts[0]
+
+
+def test_non_opencode_error_continue_keeps_the_old_session():
+    """The contrast case: a NON-opencode hard failure (the mock's plain
+    RuntimeError — classified "other") keeps the OLD session on "continue"
+    (the feedback-only CONTINUE continuation — today's adoption behavior)."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    config = PipelineConfig.model_validate(
+        {
+            "name": "other-err",
+            "stages": [{"id": "plan", "kind": "plan"}, {"id": "g", "kind": "gate"}],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "other-err"}}
+    mock.fail_prompts_remaining = 1  # the prompt send itself dies (plain RuntimeError)
+    result = g.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert result["escalation"]["error_class"] == "other"
+    failed_session = store.items[(SESSIONS_NS + ("other-err",), "plan")]["session"]
+
+    result = g.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "g"
+    # The retried node ADOPTED the old session (no new-session policy here).
+    assert result["sessions"]["plan"] == failed_session
+    prompts = mock.prompts_for(failed_session)
+    assert prompts[0].startswith("You are being re-run")  # the CONTINUE continuation
+
+
+def test_restart_without_a_branch_falls_back_to_a_fresh_cut():
+    """A restart with no branch/worktree in state (the first stage failed
+    before any branch was cut): the workspace reset falls back to the
+    delete-family + clear-branch path, and the restarted pipeline cuts a
+    fresh branch."""
+    services, mock, gh = mock_services()
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "restart-nobranch"}}
+    # The plan stage fails before any branch is cut (no repo).
+    result = graph.invoke({**_initial(), "repo": ""}, cfg)
+    assert result["__interrupt__"][0].value["kind"] == "escalation"
+    assert not result.get("branch")
+    # Restart carrying a repo: the reset finds no branch (fallback — nothing
+    # to clean, branch cleared), and the restarted plan cuts a fresh one.
+    result = graph.invoke(Command(resume={"action": "restart", "repo": "demo"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["repo"] == "demo"
+    branch = result["branch"]
+    assert branch  # a fresh branch was cut
+    assert branch in mock.branches
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert "branches" in esc[-1]["delta"]["workspace"]
