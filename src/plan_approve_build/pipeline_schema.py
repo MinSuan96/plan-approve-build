@@ -16,9 +16,10 @@ run on the DEV server, test on the TESTING server, deploy on its configured
 target. Work stages take a ``work`` settings object (model, commands, ...);
 gates take ``gate`` settings. Two topology-derived rules (no config flag):
 EVERY ``deploy`` stage is OPTIONAL — the gate before it offers a "skip"
-action (don't ship; the PR stays open) — and a gate that directly follows a
-``pr`` stage ALWAYS merges the PR on approve (the compiler wires its internal
-``merge`` node after it), then continues to the gate's next stage.
+action (at the pr gate skip merges the PR and skips the deploy — merge, don't
+ship) — and a gate that directly follows a ``pr`` stage ALWAYS merges the PR
+on approve (the compiler wires its internal ``merge`` node after it), then
+continues to the gate's next stage.
 """
 
 from __future__ import annotations
@@ -136,7 +137,7 @@ class StageConfig(BaseModel):
     # (The base pipeline's stages are all required — test runs before review.)
     # DEPLOY stages are ALWAYS optional regardless of this flag: the compiler
     # derives it from the stage kind, so the gate before a deploy always offers
-    # "skip" (don't ship) — setting the flag on deploy is redundant.
+    # "skip" (merge, don't ship) — setting the flag on deploy is redundant.
     optional: bool = False
 
     @model_validator(mode="after")
@@ -243,7 +244,8 @@ class PipelineConfig(BaseModel):
 # MAX_ROUNDS, then escalate. gate3 is a PLAIN gate, but both topology rules
 # apply to it: it directly follows the pr stage (approve ALWAYS merges the PR
 # via the compiler's merge node, then deploys) and it precedes a deploy stage
-# (deploy is always optional — skip means don't ship; the PR stays open).
+# (deploy is always optional — skip merges the PR but skips the deploy:
+# merge, don't ship).
 DEFAULT_PIPELINE_CONFIG = PipelineConfig(
     name="base",
     stages=[

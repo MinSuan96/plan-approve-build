@@ -8,10 +8,11 @@ a reject without a note is rejected — "no 'no' without a note".
 Decisions: ``approve`` (continue), ``reject`` (loop back with the note —
 unlimited, never auto-escalating), ``escalate`` (hand the issue to the
 escalation decision point), plus ``skip`` when the gate's next stage is
-optional — or a deploy stage (always optional): skipping jumps past it (don't
-ship; the PR stays open). ``state["gate_attempts"]`` keeps a per-gate
-reject tally for display; nothing enforces a cap on manual rejects —
-``round_cap`` is reserved for future per-gate cap tuning.
+optional — or a deploy stage (always optional): skipping jumps past it. At the
+pr gate skip MERGES the PR and skips the deploy stage (merge, don't ship —
+the merge router reads the recorded skip decision). ``state["gate_attempts"]``
+keeps a per-gate reject tally for display; nothing enforces a cap on manual
+rejects — ``round_cap`` is reserved for future per-gate cap tuning.
 
 A gate that DIRECTLY FOLLOWS a pr stage (the pr gate) merges the PR on
 approve: the compiler routes approve into the merge node (GitHub API), then
@@ -127,7 +128,9 @@ def make_gate_node(
             # Record WHICH optional stage was skipped: a skip IS an approval
             # that jumps past the optional stage (and its gate), so the
             # dashboard renders it as "approve and skip <stage>" instead of a
-            # bare "skip".
+            # bare "skip". The compiler's merge router reads this too: at the
+            # pr gate the skip merges the PR, then lands past the skipped
+            # stage (the merge node's router checks this decision).
             decision_value["skip"] = skip_stage
         updates: dict = {
             "gate": decision_value,

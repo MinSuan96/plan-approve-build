@@ -187,7 +187,8 @@ For running the pipeline you only need three things:
   test → review → gate2 → pr → gate3 → deploy`; test runs BEFORE
   review, so its report rides into the review as evidence). Gate3 is the
   **pr gate**: approving it ALWAYS merges the PR (then deploys); skipping it
-  ships nothing (the deploy stage is always optional) and leaves the PR open.
+  MERGES the PR and skips the deploy stage (deploy is always optional) —
+  merge, don't deploy.
   The
   `base` config on the dashboard is a read-only baseline; **Duplicate** it to
   customize.
@@ -301,8 +302,9 @@ with the server password). The stage kind fixes the server role:
   approve — the compiler-internal merge node merges via the GitHub API (both
   against the issue's
   repo, `GitHubClient` takes the repo per call; the config stores owner +
-  token only), then the deploy stage runs; skip — nothing ships, the PR stays
-  open. A dirty PR (conflicts) routes back to the pr stage — its
+  token only), then the deploy stage runs; skip — the PR still merges, the
+  deploy stage never runs (merge, don't deploy). A dirty PR (conflicts) routes
+  back to the pr stage — its
   session resolves the conflicts LOCALLY (PAB fetched; PAB pushes) — round-
   capped, then escalating with reason `merge_conflict`. A resolved conflict is
   **not** auto-merged: it returns to the gate and is re-approved there before

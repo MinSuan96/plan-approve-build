@@ -1,6 +1,8 @@
 """Terminal nodes: ``done`` (gate approved) and the terminal ``escalated``
 stage — both clean up the issue's worktrees AND branch first (the checkout is
-disposable and the branch's record is the merged PR).
+disposable and the branch's record is the merged PR). EXCEPTION: an OPEN
+(unmerged) PR's branch is RETAINED — deleting its head branch on origin would
+close the PR (the worktrees are still removed; only the branch goes).
 
 The built-in ``escalated`` DECISION point (nodes/escalation.py) is a separate
 node and not terminal — it interrupts for continue/restart/cancel; its cancel
@@ -16,6 +18,15 @@ from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
 
+def _cleanup_branches_guarded(services, state: PipelineState) -> tuple[dict, str]:
+    """Branch cleanup with the open-PR guard: an OPEN (unmerged) PR's head
+    branch must survive — deleting it on origin closes the PR on GitHub.
+    Same ``(updates, outcome)`` shape as :func:`cleanup_branches`."""
+    if state.get("pr_number") and state.get("merge_outcome") != "merged":
+        return {}, "retained (open PR)"
+    return cleanup_branches(services, state)
+
+
 def make_done_node(services) -> RunnableLambda:
     """Build the ``done`` executor. ``services`` (OpenCode clients) lets the
     terminal delete the issue's worktrees and branch; ``None`` = no cleanup
@@ -23,7 +34,7 @@ def make_done_node(services) -> RunnableLambda:
 
     def done(state: PipelineState) -> dict:
         updates, outcome = cleanup_worktrees(services, state)
-        branch_updates, branch_outcome = cleanup_branches(services, state)
+        branch_updates, branch_outcome = _cleanup_branches_guarded(services, state)
         return {
             "status": "done",
             **updates,
@@ -48,7 +59,7 @@ def make_escalated_node(services) -> RunnableLambda:
     def escalated(state: PipelineState) -> dict:
         # README: loops are capped at three rounds, then escalate to you.
         updates, outcome = cleanup_worktrees(services, state)
-        branch_updates, branch_outcome = cleanup_branches(services, state)
+        branch_updates, branch_outcome = _cleanup_branches_guarded(services, state)
         return {
             "status": "escalated",
             **updates,

@@ -28,11 +28,12 @@ class GateDecision(TypedDict):
     required); manual rejects are unlimited and never auto-escalate.
 
     ``skip`` is offered when the gate's next stage is optional — or a deploy
-    stage (always optional): skipping jumps past it (don't ship; the PR stays
-    open). A gate that directly follows a pr stage merges the PR on approve
-    (the compiler's merge node); the old two-action ship-gate values
-    ``merge`` / ``merge_and_deploy`` are gone — stale checkpoints may still
-    hold them (they render as history and resume as approve aliases)."""
+    stage (always optional): skipping jumps past it. At the pr gate skip
+    MERGES the PR and skips the deploy stage (merge, don't ship). A gate that
+    directly follows a pr stage merges the PR on approve (the compiler's merge
+    node); the old two-action ship-gate values ``merge`` /
+    ``merge_and_deploy`` are gone — stale checkpoints may still hold them
+    (they render as history and resume as approve aliases)."""
 
     action: Literal["approve", "reject", "escalate", "skip"]
     note: str | None
