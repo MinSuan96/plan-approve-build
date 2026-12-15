@@ -460,6 +460,7 @@ carries its own payload.
 | `verify_command` | `str \| None` | the CI command that ran |
 | `verify_exit` | `int \| None` | the CI command's exit code — the test stage shows it as display-only `<ci_evidence>` (its gap-audit reference; its own unit-suite run only proves its committed tests stayed excluded, never to re-judge CI) |
 | `implement_summary` | `str \| None` | the implement agent's final message (what changed) |
+| `implement_commit_url` | `str \| None` | GitHub URL of the HEAD commit the implement stage pushed (the implement panel's commit link; the pr stage's `pr_url` analogue — None when GitHub is unconfigured or the sha is unavailable) |
 | `review_summary` | `str \| None` | reviewers' summary prose |
 | `review_findings` | `list[str]` | aggregated findings (empty = clean) |
 | `test_findings` | `list[str]` | failed test checks (empty = pass); each item carries its error code / exit code — broken behaviors and coverage gaps alike — they ride `feedback` into implement when a failure bounces |
@@ -640,7 +641,11 @@ worktree fails loudly (stage escalation) — never a silent merge.
   agent never pushes; it holds no credentials; the push carries the resume
   marker — a failed push escalates with a resume point and "continue"
   re-runs ONLY the push, see [the pipeline-only git retry](#pipeline-only-git-retry-git_resume)). Output:
-  `implement_summary` (the agent's final message), `feedback` cleared.
+  `implement_summary` (the agent's final message), `feedback` cleared. After
+  the push the node also records `implement_commit_url` (`git rev-parse HEAD` →
+  `https://github.com/<owner>/<repo>/commit/<sha>`, timeline delta key `commit`)
+  — display metadata for the panel's commit link: a missing GitHub config or a
+  failing rev-parse yields None, never a failed stage.
 - **verify** (`verify.py:make_verify_node`) — plain CI, **no agent**: a shell
   command in the worktree, resolved **repo override (Settings → Repo commands)
   → `work.command` → `make test`**, run **in a tracked OpenCode session**

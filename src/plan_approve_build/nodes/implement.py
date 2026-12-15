@@ -20,6 +20,7 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     detect_base_branch,
     ensure_worktree,
+    head_commit_url,
     permissions_for,
     push_branch,
     repo_dir,
@@ -78,16 +79,25 @@ def make_implement_node(
                     worktree,
                     resume={"stage": stage_id, "op": "push", "role": "dev"},
                 )
+                # Display-only commit link (the pr stage's pr_url analogue):
+                # the push published HEAD, so HEAD is the commit to show.
+                commit_url = head_commit_url(
+                    services, state, services.client_for("dev"), worktree
+                )
                 status = "awaiting_gate" if next_is_gate else "running"
                 return {
                     "feedback": None,
                     "status": status,
                     "implement_summary": text,
+                    "implement_commit_url": commit_url,
                     "attempts": bump_attempts(state, stage_id),
                     "git_resume": None,  # consumed on use
                     **wt_updates,
                     "timeline": [
-                        timeline_event(stage_id, {"status": status, "resumed_push": True})
+                        timeline_event(
+                            stage_id,
+                            {"status": status, "resumed_push": True, "commit": commit_url},
+                        )
                     ],
                 }
             # Fallback contract: the agent's report is missing (the signal was
@@ -182,6 +192,10 @@ def make_implement_node(
             resume={"stage": stage_id, "op": "push", "role": "dev"},
         )
 
+        # Display-only commit link (the pr stage's pr_url analogue): the push
+        # published HEAD, so HEAD is the commit to show.
+        commit_url = head_commit_url(services, state, client, worktree)
+
         status = "awaiting_gate" if next_is_gate else "running"
         return {
             "feedback": None,
@@ -189,6 +203,7 @@ def make_implement_node(
             # The agent's REPORTED summary (its MCP signal — the implement
             # prompt asks for it); the panel renders it verbatim.
             "implement_summary": text,
+            "implement_commit_url": commit_url,
             "attempts": bump_attempts(state, stage_id),
             # Consumed on use (the fallback path above ran with a marker set).
             "git_resume": None,
@@ -196,7 +211,7 @@ def make_implement_node(
             **sess,
             "timeline": [
                 *resume_events,
-                timeline_event(stage_id, {"status": status}),
+                timeline_event(stage_id, {"status": status, "commit": commit_url}),
             ],
         }
 

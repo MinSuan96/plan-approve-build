@@ -92,6 +92,9 @@ class MockOpenCode:
         # artifact guard): default 1 (the agent committed); tests set 0 to
         # simulate a stalled agent that made no changes.
         self.commit_count = 1
+        # What `git rev-parse HEAD` reports (the implement stage's commit
+        # link): a deterministic fake HEAD; tests can override per-case.
+        self.head_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
         # Session ids the pipeline interrupted (the stop button's cleanup):
         # tests assert the stopped stage's session(s) got the interrupt.
         self.interrupts: list[str] = []
@@ -167,6 +170,8 @@ class MockOpenCode:
             return (0, "true")
         if cmd.startswith("git rev-parse"):
             ref = cmd.split()[-1]
+            if ref == "HEAD":
+                return (0, self.head_sha)
             if ref.startswith("origin/"):
                 name = ref[len("origin/") :]
                 known = name in self.base_branches or name in self.remote_branches

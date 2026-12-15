@@ -699,6 +699,11 @@ def test_full_pipeline_happy_path_merge_and_deploy():
     # Stage outputs the panels render: implement's summary, the CI command,
     # the test report, and the reviewer's summary prose.
     assert result["implement_summary"] == "Implemented the change and committed."
+    # The implement stage's commit link (the pr stage's pr_url analogue):
+    # GitHub URL of the HEAD commit it pushed.
+    assert result["implement_commit_url"] == (
+        f"https://github.com/octo/demo/commit/{mock.head_sha}"
+    )
     assert result["verify_command"] == "make test"
     assert "localhost:8080" in result["test_output"]
     assert "small and follows the plan" in result["review_summary"]
@@ -4984,6 +4989,11 @@ def test_implement_push_failure_continue_retries_only_the_push():
     assert len(head_pushes) == 3
     assert head_pushes[-1]["exit"] == 0  # the resume push landed
     assert result["implement_summary"] == "Implemented the change and committed."
+    # The resume path records the commit link like the normal path (the push
+    # published HEAD; the timeline event carries it under ``commit``).
+    assert result["implement_commit_url"] == (
+        f"https://github.com/octo/demo/commit/{mock.head_sha}"
+    )
     assert result["git_resume"] is None  # consumed on use
     assert result["attempts"]["implement"] == 1  # fresh budget, one resume run
     assert result["stage_error"] is None
@@ -4992,6 +5002,32 @@ def test_implement_push_failure_continue_retries_only_the_push():
         e for e in result["timeline"] if e["node"] == "implement" and e["delta"].get("resumed_push")
     ]
     assert events and events[-1]["delta"]["resumed_push"] is True
+    assert events[-1]["delta"]["commit"] == result["implement_commit_url"]
+
+
+def test_implement_commit_url_none_when_github_unconfigured():
+    """The commit link is decorative: with GitHub unconfigured the stage
+    still completes (the push falls back to plain ``origin``) and the URL is
+    None — never a failure."""
+    services, mock, gh = mock_services(github=False)
+    config = PipelineConfig.model_validate(
+        {
+            "name": "no-github",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "impl-no-github"}}
+
+    g.invoke(_initial(), cfg)  # plan -> gate1
+    result = g.invoke(_approve(), cfg)  # implement pushes to plain origin
+    assert result["status"] == "done"
+    assert result["implement_summary"] == "Implemented the change and committed."
+    assert result["implement_commit_url"] is None
 
 
 def test_test_stage_push_failure_continue_retries_only_the_push():
