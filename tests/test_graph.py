@@ -4,8 +4,8 @@ The graph runs against ``tests/mock_opencode.py``: real client code over a
 mock transport, scripted agent replies and shell results. Covers the
 orchestration machinery: gates, reject loops, escalation decisions, the
 automatic retry loops (CI red / review findings / merge conflict) with the
-round cap, the pr gate (approve ALWAYS merges + deploys; skip ships nothing),
-hard-failure escalation, and session/worktree reuse.
+round cap, the pr gate (approve ALWAYS merges + deploys; skip merges but
+skips the deploy), hard-failure escalation, and session/worktree reuse.
 """
 
 from __future__ import annotations
@@ -736,10 +736,10 @@ def test_full_pipeline_happy_path_merge_and_deploy():
     assert "echo" in result["deploy_command"]
 
 
-def test_full_pipeline_skip_deploy_does_not_ship():
-    """Skip at the pr gate: the deploy stage never runs AND the merge never
-    runs — nothing ships. The PR stays open (pr_number still set, nothing
-    merged) for a manual merge; the issue is done."""
+def test_full_pipeline_skip_deploy_merges_but_does_not_deploy():
+    """Skip at the pr gate: the PR MERGES (approve and skip BOTH route through
+    the merge node) but the deploy stage never runs — merge, don't ship. The
+    merged PR is the record; the issue is done."""
     graph, cfg, mock, gh = _full_graph("full-skip")
     graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
@@ -751,13 +751,70 @@ def test_full_pipeline_skip_deploy_does_not_ship():
     assert result["status"] == "done"
     # The decision records WHICH stage was skipped ("approve and skip deploy").
     assert result["gate"] == {"action": "skip", "note": None, "skip": "deploy"}
-    # Nothing shipped: no merge call, no deploy command, no merge outcome —
-    # and the PR is still open.
-    assert gh.merged == []
-    assert result.get("merge_outcome") is None
+    # The PR merged — but nothing deployed: no deploy command, no deploy
+    # output.
+    assert gh.merged == [1]
+    assert result["merge_outcome"] == "merged"
     assert result.get("deploy_output") is None
     assert not any("echo" in shell["command"] for shell in mock.shells.values())
     assert result["pr_number"] == 1
+
+
+def test_skip_deploy_conflict_then_reskip_merges_without_deploy():
+    """Skip at the pr gate with a merge conflict: the conflict bounces to the
+    pr stage, the gate RE-PAUSES — and skipping AGAIN merges without
+    deploying (the fresh decision governs where the merge lands)."""
+    graph, cfg, mock, gh = _full_graph("skip-conflict")
+    # First merge check dirty (conflict), then clean.
+    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+
+    # Skip -> merge finds it dirty -> pr resolves -> BACK TO gate3 (re-decide,
+    # NOT auto-merged).
+    result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["attempts"]["pr"] == 2  # create + 1 resolution
+    assert result["merge_outcome"] == "conflict"
+
+    # Skip again: clean now -> merged -> lands PAST the deploy (done).
+    result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+    # Nothing deployed: no deploy command ran.
+    assert result.get("deploy_output") is None
+    assert not any("echo" in shell["command"] for shell in mock.shells.values())
+
+
+def test_skip_deploy_conflict_then_approve_deploys():
+    """The conflict re-pause offers a FRESH decision: skipping first, then
+    approving at the re-pause merges AND deploys (the earlier skip intent
+    does not carry over)."""
+    graph, cfg, mock, gh = _full_graph("skip-conflict-approve")
+    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+
+    # Skip -> dirty -> pr resolves -> BACK TO gate3.
+    result = graph.invoke(Command(resume={"action": "skip", "note": None}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["merge_outcome"] == "conflict"
+
+    # Approve at the re-pause: clean -> merged -> deploy -> done.
+    result = graph.invoke(_approve(), cfg)
+    assert "__interrupt__" not in result
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
+    assert result["deploy_output"] == "ok"
 
 
 def test_legacy_ship_gate_actions_resume_as_approve():
@@ -4030,6 +4087,25 @@ def test_done_deletes_worktree():
         "worktrees": "removed dev",
         "branches": "removed dev + origin",
     }
+
+
+def test_done_retains_the_branch_of_an_open_pr():
+    """The open-PR guard: `done` with an OPEN (unmerged) PR RETAINS the branch
+    — deleting its head branch on origin would close the PR on GitHub. The
+    worktrees still go (disposable); the timeline records the retention."""
+    graph, cfg, mock, gh = _new_graph("cleanup-open-pr")
+    # A PR exists for the issue but was never merged (merge_outcome unset).
+    graph.invoke({**_initial(), "pr_number": 7}, cfg)
+    result = graph.invoke(_approve(), cfg)  # gate1 -> done
+    assert result["status"] == "done"
+    # The worktree is removed as usual ...
+    assert "/wt/0" in mock.removed_worktrees
+    # ... but the branch survives — local AND origin.
+    assert BRANCH not in mock.removed_branches
+    assert BRANCH in mock.remote_branches
+    assert result["branch"] == BRANCH
+    done_events = [e for e in result["timeline"] if e["node"] == "done"]
+    assert done_events[-1]["delta"]["branches"] == "retained (open PR)"
 
 
 def test_done_deletes_dev_and_test_worktrees():

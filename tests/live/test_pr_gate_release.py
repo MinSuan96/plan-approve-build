@@ -1,13 +1,14 @@
 """LIVE integration tests — issue: "make deploy node always optional, remove
 release gate" (unify optional-deploy + release-gate into ONE mechanism).
 
-The unit suite (``tests/test_graph.py``: approve = merge + deploy, skip ships
-nothing, legacy ``merge``/``merge_and_deploy`` resumes, ``test_pipeline.py``:
-schema tolerance + merge-node wiring) proves the contracts in-process over a
-MemorySaver + mock GitHub. These tests prove the SAME contracts through the
-REAL stack — real Aegra server, real Postgres checkpointer + store, real graph
-factory (store-backed config resolution, user-scoped services), real OpenCode
-client code over the network — which is where the change could still bite:
+The unit suite (``tests/test_graph.py``: approve = merge + deploy, skip merges
+without deploying, legacy ``merge``/``merge_and_deploy`` resumes,
+``test_pipeline.py``: schema tolerance + merge-node wiring) proves the
+contracts in-process over a MemorySaver + mock GitHub. These tests prove the
+SAME contracts through the REAL stack — real Aegra server, real Postgres
+checkpointer + store, real graph factory (store-backed config resolution,
+user-scoped services), real OpenCode client code over the network — which is
+where the change could still bite:
 
 - the gate payload the dashboard consumes: a deploy stage's gate offers
   ``skip`` with NO config flag (deploy is ALWAYS optional), and the payload
@@ -97,9 +98,10 @@ def test_deploy_always_optional_payload_and_approve_deploys(stack):
 
 
 def test_skip_deploy_ships_nothing(stack):
-    """Skipping at the gate before a deploy ships NOTHING: no deploy command,
-    no deploy output — the run is done. (With a pr stage upstream the merge is
-    jumped too — the PR stays open — pinned unit-side; this stack has no
+    """Skipping at the gate before a deploy runs NOTHING past it: no deploy
+    command, no deploy output — the run is done. (This config has NO pr stage,
+    so there is no merge node — skip simply jumps past the deploy. At the PR
+    gate the skip MERGES the PR first — pinned unit-side; this stack has no
     GitHub, so the live half is: the stage past the gate never runs.)"""
     _script_deploy(stack)
     config = stack.put_config("it-prgate-skip", [PLAN_STAGE, {"id": "gate1", "kind": "gate"}, DEPLOY_STAGE])
