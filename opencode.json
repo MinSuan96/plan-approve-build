@@ -29,8 +29,10 @@
           "serve",
           "--mcp"
         ],
-        "enabled": true
+        "disabled": false,
+        "codemode": false
       }
     }
-  }
+  },
+  "$schema": "https://opencode.ai/config.json"
 }
