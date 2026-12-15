@@ -222,10 +222,12 @@ carries no settings, and a work stage may only set the fields its kind allows.
 | `reject_target` | `None` | the stage a reject loops back to; unset → the compiler's automatic target (nearest preceding **implement**, else the previous stage) |
 
 Two gate behaviors are **topology-derived**, not settings: a gate whose next
-stage is a `deploy` stage offers **skip** (deploy is always optional), and a
-gate that directly follows a `pr` stage (the **pr gate**) merges the PR on
-approve — the compiler wires its internal `merge` node after it. At most one
-gate may directly follow a `pr` stage (validation).
+stage is a `deploy` stage offers **skip** (deploy is always optional — at the
+pr gate skip merges the PR and then skips the deploy), and a gate that
+directly follows a `pr` stage (the **pr gate**) merges the PR on approve AND
+on skip — the compiler wires its internal `merge` node after it, and the
+merge router lands a skip past the deploy stage. At most one gate may
+directly follow a `pr` stage (validation).
 
 ### `WorkSettings` and the per-kind allow-list
 
@@ -338,8 +340,8 @@ auto-merged — the gate re-approves it). The routers:
 
 | Router | Used by | Routing |
 | --- | --- | --- |
-| `_gate_router` | every gate | `approve` → the next stage (or `approve_id` — the pr gate routes approve into the `merge` node); `skip` → the skip target (offered when the next stage is optional OR a deploy stage — deploy is always optional); `escalate` → `escalated`; otherwise (reject) → the reject target. **Unlimited** — manual rejects never auto-escalate. |
-| `_merge_router` | the merge node (the pr gate's merge step) | `stage_error` → `escalated`; `merge_outcome == "merged"` → the pr gate's NEXT stage (`done` when the gate was last); `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage (resolve, then the gate re-approves). |
+| `_gate_router` | every gate | `approve` → the next stage (or `approve_id` — the pr gate routes approve into the `merge` node); `skip` → the skip target (offered when the next stage is optional OR a deploy stage — deploy is always optional) — or `skip_id` when set (the pr gate routes skip into the `merge` node too: the PR merges, the merge router skips the deploy); `escalate` → `escalated`; otherwise (reject) → the reject target. **Unlimited** — manual rejects never auto-escalate. |
+| `_merge_router` | the merge node (the pr gate's merge step) | `stage_error` → `escalated`; `merge_outcome == "merged"` → the pr gate's NEXT stage (`done` when the gate was last) — unless the gate's decision was a skip (`gate.skip` recorded), then the gate's SKIP target (the deploy is skipped: merge, don't ship); `"conflict_capped"` → `escalated`; `"conflict"` → the pr stage (resolve, then the gate re-approves). |
 | `_work_router` | work stages | `stage_error` → `escalated`; verify: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target; review: `"clean"` → next, `"findings_capped"` → `escalated`, `"findings"` → the bounce target; test: `"pass"` → next, `"fail_capped"` → `escalated`, `"fail"` → the bounce target. |
 | `_escalation_router` | the `escalated` node | `cancel` / `done` → `END`; `continue` → the triggering target (`escalation.node`, then `gate`, then `previous` — first one that is a real stage id, else the first stage); `restart` (or anything else) → the first stage. |
 
@@ -354,10 +356,11 @@ auto-merged — the gate re-approves it). The routers:
 - **`_skip_target(stages, optional_index)`** — where a gate's "skip" lands:
   past the optional stage **and** the gates that review it (a gate corresponds
   to the node before it), on to the next work stage — e.g. gate2 → skip test →
-  past test + gate3 → pr; gate3 → skip deploy → `done` (the pr gate's merge
-  node is jumped too: don't ship). Only work stages can be skipped (deploy
-  stages are always skippable), so the scan stops at the next non-gate stage;
-  nothing but gates after it → `done`.
+  past test + gate3 → pr; gate3 → skip deploy → `done`. At the pr gate skip
+  FIRST enters the merge node (the PR merges), then lands on this target (the
+  merge router reads the recorded skip decision — merge, don't ship). Only work
+  stages can be skipped (deploy stages are always skippable), so the scan stops
+  at the next non-gate stage; nothing but gates after it → `done`.
 
 ### Round caps
 
@@ -425,7 +428,7 @@ automatic ones — reasons `verify_failed`, `review_findings`, `test_failed`,
 | 6 | `review` | review | dev agents (read-only) | reviews the implement diff — with the test report (stage 5) injected as **evidence**; findings → `implement`, ≤ `max_rounds` |
 | 7 | `gate2` | gate | — | reject → `implement` |
 | 8 | `pr` | pr | dev agent | creates the PR; conflict resolutions return here |
-| 9 | `gate3` | gate | — | the **pr gate** (plain gate): approve → merge → deploy; **skip** → `done` (don't ship — the PR stays open); reject → `implement`; escalate |
+| 9 | `gate3` | gate | — | the **pr gate** (plain gate): approve → merge → deploy; **skip** → merge → `done` (merge the PR, don't deploy); reject → `implement`; escalate |
 | 10 | `deploy` | deploy | production shell | ALWAYS optional (skippable from gate3); on approve: runs after the merge |
 
 Compiler-internal nodes alongside: `merge` (present because gate3 directly
@@ -538,7 +541,9 @@ A human gate reject travels on **two channels**:
 
 A `skip` decision records the skipped stage id (`skip`) so the dashboard can
 render it as "approve and skip \<stage\>" — a skip IS an approval that jumps
-past the optional stage and its gate.
+past the optional stage and its gate. The merge node's router reads the same
+record: at the pr gate a skip merges the PR, then lands past the skipped stage
+(the deploy — merge, don't ship).
 
 `TimelineEvent` is `{node, at (ISO-8601 UTC), delta}` — built by
 `nodes/events.py:timeline_event`; every executor appends one.
@@ -771,8 +776,8 @@ worktree fails loudly (stage escalation) — never a silent merge.
   `gate_note` clears; on escalate the node records `{gate, previous}` and sets
   `status: "escalated"`.
 - **merge** (`merge.py:make_merge_node`) — compiler-internal PR-merge step
-  (exists when a gate directly follows a `pr` stage — the pr gate; its approve
-  routes here): checks `mergeable_state` (dirty → conflict
+  (exists when a gate directly follows a `pr` stage — the pr gate; approve
+  AND skip both route here): checks `mergeable_state` (dirty → conflict
   path), merges via `GitHubClient.merge_pull` (a `MergeConflictError` between
   check and merge takes the same path). Conflict path: `merge_outcome:
   "conflict"` → the pr stage resolves in its session, then the gate
@@ -782,7 +787,9 @@ worktree fails loudly (stage escalation) — never a silent merge.
   so "continue" retries conflict *resolution*, not PR creation.
 - **done / escalated terminals** (`done.py`) — set `status`, append a
   timeline event, and delete the issue's worktrees (`cleanup_worktrees` —
-  best-effort + forced; the outcome rides the timeline event). The
+  best-effort + forced; the outcome rides the timeline event) and the issue's
+  branch — EXCEPT when the PR is open and unmerged (the head branch must
+  survive: deleting it on origin would close the PR). The
   `escalated`-kind config stage is terminal; the compiler-internal `escalated`
   **node** is the interrupt-driven decision point
   (`nodes/escalation.py`, see [§4](#4-the-compiler--routing)), whose `cancel`
@@ -1536,7 +1543,7 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip ships nothing — the PR stays open, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel; shell stages: the halt watchdog kills the running command mid-flight and bails/ends on Stop/Delete, the fresh start consumes a stale marker), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip merges but skips the deploy — merge, don't ship, including the conflict re-skip / re-approve paths, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart starts FRESH: worktree + branch deleted and re-cut, brand-new sessions with the full template, both checkouts removed), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel; shell stages: the halt watchdog kills the running command mid-flight and bails/ends on Stop/Delete, the fresh start consumes a stale marker), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming/collision/reuse, worktree cleanup at terminal states (`done` / escalation-cancel delete — API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree, the open-PR branch guard: an unmerged PR's branch is retained at `done`), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy `release`-flag tolerance (ignored — topology decides), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; FIFO by `enqueued_at` (not creation time); slot holding (`busy`+`planning`, `interrupted`+`awaiting_gate`/`escalated` hold; `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); and the write surface — the worker writes nothing but queue-item prunes/updates and the demote |

@@ -407,7 +407,8 @@ export function NodeDrawer({
           {kind === "deploy" ? (
             <p className="text-sm text-muted-foreground">
               Deploy is always optional — the gate before it offers
-              <strong> skip</strong> (don&apos;t ship; the PR stays open).
+              <strong> skip</strong> (the deploy command never runs; at the pr
+              gate the PR still merges — merge, don&apos;t ship).
             </p>
           ) : (
             kind !== "gate" &&

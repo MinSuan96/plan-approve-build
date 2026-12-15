@@ -11,7 +11,8 @@ interface InterruptPayload {
   round?: number;
   /** The gate's next stage is optional (deploy stages ALWAYS are): "skip"
    * jumps past it (and the gate that reviews it) to the next work stage —
-   * e.g. skip test -> pr, or skip deploy -> done (don't ship). */
+   * e.g. skip test -> pr. At the pr gate skip MERGES the PR and skips the
+   * deploy stage (merge, don't ship). */
   skip?: string;
 }
 
@@ -27,7 +28,7 @@ interface GateCardProps {
    * Derived from the pinned topology by the issues page. */
   mergeOnApprove?: boolean;
   /** The skippable next stage is a deploy stage — the labels say so
-   * (approve ships, skip does not). */
+   * (approve = merge + deploy; skip = merge only). */
   skipIsDeploy?: boolean;
   /** `model` (a curated provider/model-id) rewrites the issue's pinned config
    * before the decision resumes — the next agent stages run on it. */
@@ -45,9 +46,9 @@ interface GateCardProps {
  * decision point (no note required).
  *
  * The pr gate (mergeOnApprove) merges the PR on approve — when its skip
- * target is the deploy stage too, approve is the ONE ship-it button
- * ("Approve & deploy": merge + run the deploy command) and skipping the
- * deploy ships nothing (the PR stays open).
+ * target is the deploy stage too, approve is the ship-it button ("Approve &
+ * deploy": merge + run the deploy command) and skipping the deploy still
+ * MERGES the PR but skips the deploy (merge, don't ship).
  *
  * When the gate's next stage is optional (payload.skip — deploy stages
  * always are), a "Skip <stage>" action jumps past it — and the gate that
@@ -170,8 +171,8 @@ export function GateCard({
               onClick={() => decide("skip")}
               disabled={busy}
               title={
-                skipIsDeploy
-                  ? `Skip ${payload.skip} — don't ship: the merge never runs and the PR stays open`
+                mergeOnApprove && skipIsDeploy
+                  ? `Skip ${payload.skip} — merge the PR but don't deploy`
                   : `Skip ${payload.skip} — jump past it (and its gate) to the next stage`
               }
               className="rounded bg-success px-4 py-1.5 text-sm font-medium text-success-foreground disabled:opacity-60"

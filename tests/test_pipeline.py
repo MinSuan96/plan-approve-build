@@ -86,7 +86,8 @@ def test_default_config_is_the_full_pipeline():
     # gate3 is a PLAIN gate (the release flag is gone) — but both topology
     # rules apply to it: it directly follows the pr stage (approve ALWAYS
     # merges the PR via the compiler's merge node) and it precedes a deploy
-    # stage (deploy is always optional — the gate offers skip: don't ship).
+    # stage (deploy is always optional — the gate offers skip: merge the PR,
+    # don't deploy).
     assert DEFAULT_PIPELINE_CONFIG.stages[7].kind == "pr"
     assert DEFAULT_PIPELINE_CONFIG.stages[8].kind == "gate"
     assert DEFAULT_PIPELINE_CONFIG.stages[8].gate is not None
