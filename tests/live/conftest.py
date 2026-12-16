@@ -50,6 +50,33 @@ belong to the dev stack; never point these tests at it:
    Wait for ``http://localhost:3123/login`` to answer 200 before running
    pytest — Next dev compiles a page on its FIRST hit.
 
+5. OPTIONAL — the kill-capable stack for the platform-kill watchdog test
+   (``test_watchdog_platform_kill``): its OWN database (the store's seeds must
+   not collide with the main stack's), a LOW job-timeout cap, and a HANG-MODE
+   mock (the signal bus OFF — agent stages wait for reports that never arrive,
+   so runs hang mid-node until the platform kills them). Without it that module
+   SKIPS:
+
+   a. Its database (same Postgres container):
+        docker exec pab-it-postgres psql -U pab_it -c "CREATE DATABASE pab_it_kill"
+   b. The hang-mode mock (NO --stack-url):
+        uv run python tests/live/mock_opencode_server.py --port 4101
+   c. The kill-capable Aegra (step 3's recipe + the low cap + the new DB):
+        $env:POSTGRES_USER="pab_it"; $env:POSTGRES_PASSWORD="pab_it";
+        $env:POSTGRES_HOST="localhost"; $env:POSTGRES_PORT="5433";
+        $env:POSTGRES_DB="pab_it_kill"; $env:AUTH_TYPE="noop"; $env:PORT="2098";
+        $env:REDIS_BROKER_ENABLED="false"; $env:BG_JOB_TIMEOUT_SECS="20";
+        uv run aegra db upgrade
+        uv run aegra serve --port 2098
+
+   Then export the module gate:
+       $env:PAB_LIVE_KILL_STACK_URL="http://127.0.0.1:2098";
+       $env:PAB_LIVE_KILL_MOCK_URL="http://127.0.0.1:4101";
+
+   Keep the cap >= ~10s (the recipe's 20 is comfortable): the test measures
+   the kill's SHAPE, not the exact cap, and both kill cycles must fit the
+   5-minute-per-test budget.
+
 Then run the suite with the gate open::
 
     $env:PAB_LIVE="1";
@@ -179,23 +206,34 @@ LIVE_DEFAULT_TIMEOUT_SECS = 60
 
 
 class Stack:
-    """HTTP helpers over the Aegra API (Agent Protocol) + the mock server."""
+    """HTTP helpers over the Aegra API (Agent Protocol) + the mock server.
 
-    def __init__(self, client: httpx.Client):
+    ``stack_url`` / ``mock_url`` default to the module's main-stack endpoints;
+    the platform-kill watchdog test passes its kill-capable stack's OWN
+    endpoints (a separate database — the store's seeds must not collide)."""
+
+    def __init__(
+        self,
+        client: httpx.Client,
+        stack_url: str | None = None,
+        mock_url: str | None = None,
+    ):
         self.client = client
+        self.stack_url = stack_url or STACK_URL
+        self.mock_url = mock_url or MOCK_URL
 
     # -- store (configs, pins, servers) --------------------------------------
 
     def store_put(self, namespace: list[str], key: str, value) -> None:
         r = self.client.put(
-            f"{STACK_URL}/store/items",
+            f"{self.stack_url}/store/items",
             json={"namespace": namespace, "key": key, "value": value},
         )
         assert r.status_code < 300, f"store put failed: {r.status_code} {r.text}"
 
     def store_search(self, namespace: list[str]) -> list[dict]:
         r = self.client.post(
-            f"{STACK_URL}/store/items/search",
+            f"{self.stack_url}/store/items/search",
             json={"namespace_prefix": namespace, "limit": 200},
         )
         assert r.status_code < 300, f"store search failed: {r.status_code} {r.text}"
@@ -204,12 +242,12 @@ class Stack:
     # -- mock server controls --------------------------------------------------
 
     def mock_reset(self) -> dict:
-        r = self.client.post(f"{MOCK_URL}/_mock/reset")
+        r = self.client.post(f"{self.mock_url}/_mock/reset")
         assert r.status_code == 200, r.text
         return {}
 
     def mock_script(self, rules: list[dict]) -> None:
-        r = self.client.post(f"{MOCK_URL}/_mock/script", json={"rules": rules})
+        r = self.client.post(f"{self.mock_url}/_mock/script", json={"rules": rules})
         assert r.status_code == 200, r.text
 
     def mock_shell_script(self, rules: list[dict]) -> None:
@@ -217,11 +255,11 @@ class Stack:
         ``{"command_contains": str, "exit": int, "output": str}`` — first
         match wins, no match falls through to the mock's default git
         plumbing. Empty rules clear the scripting."""
-        r = self.client.post(f"{MOCK_URL}/_mock/shell", json={"rules": rules})
+        r = self.client.post(f"{self.mock_url}/_mock/shell", json={"rules": rules})
         assert r.status_code == 200, r.text
 
     def mock_state(self) -> dict:
-        r = self.client.get(f"{MOCK_URL}/_mock/state")
+        r = self.client.get(f"{self.mock_url}/_mock/state")
         assert r.status_code == 200, r.text
         return r.json()
 
@@ -231,7 +269,7 @@ class Stack:
         failed prompt/command is NOT recorded) — the stage_error escalation
         tests. ``/_mock/reset`` (the per-test fixture) zeroes both."""
         r = self.client.post(
-            f"{MOCK_URL}/_mock/fail", json={"prompts": prompts, "shells": shells}
+            f"{self.mock_url}/_mock/fail", json={"prompts": prompts, "shells": shells}
         )
         assert r.status_code == 200, r.text
 
@@ -243,7 +281,7 @@ class Stack:
         payload: dict = {"metadata": {"graph": "pipeline"}}
         if thread_id is not None:
             payload["thread_id"] = thread_id
-        r = self.client.post(f"{STACK_URL}/threads", json=payload)
+        r = self.client.post(f"{self.stack_url}/threads", json=payload)
         assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
         return r.json()["thread_id"]
 
@@ -292,14 +330,14 @@ class Stack:
 
     def _runs_wait(self, thread_id: str, payload: dict) -> None:
         r = self.client.post(
-            f"{STACK_URL}/threads/{thread_id}/runs/wait",
+            f"{self.stack_url}/threads/{thread_id}/runs/wait",
             json=payload,
             timeout=120,
         )
         assert r.status_code < 300, f"run failed: {r.status_code} {r.text[:500]}"
 
     def state(self, thread_id: str) -> dict:
-        r = self.client.get(f"{STACK_URL}/threads/{thread_id}/state")
+        r = self.client.get(f"{self.stack_url}/threads/{thread_id}/state")
         assert r.status_code < 300, f"state read failed: {r.status_code} {r.text[:300]}"
         return r.json()
 
@@ -325,7 +363,7 @@ def stack(_client):
     point every role at the mock server (the unit suite's mock_services
     shape, over real HTTP) + the agent-stage wait cap lowered so a missing
     signal escalates instead of hanging."""
-    _client.post(f"{MOCK_URL}/_mock/reset")
+    _client.post(f"{self.mock_url}/_mock/reset")
     s = Stack(_client)
     for role in ("dev", "test", "production"):
         s.store_put(

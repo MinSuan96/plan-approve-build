@@ -39,6 +39,12 @@ class FakeAegra:
         self.started: list[str] = []
         # thread_id -> status code the run-creation POST answers (default 200).
         self.run_status: dict[str, int] = {}
+        # thread_id -> the thread's runs (NEWEST first — Aegra orders them so;
+        # the watchdog reads the killed run's error text from the head).
+        self.run_history: dict[str, list[dict]] = {}
+        # thread_ids whose state GET answers 500 (fault injection: one bad
+        # thread must never block the watchdog's scan).
+        self.state_errors: set[str] = set()
         # Recorded thread state updates: (thread_id, values).
         self.state_updates: list[tuple[str, dict]] = []
         # Every MUTATION (store write / thread state write) as
@@ -54,8 +60,12 @@ class FakeAegra:
         thread_status: str = "idle",
         pipeline_status: str | None = "queued",
         updated_at: str = "2026-01-01T00:00:00Z",
+        extra_values: dict | None = None,
+        next_nodes: list[str] | None = None,
     ) -> None:
         values = {} if pipeline_status is None else {"status": pipeline_status}
+        if extra_values:
+            values.update(extra_values)
         self.threads[thread_id] = {
             "thread_id": thread_id,
             "status": thread_status,
@@ -63,6 +73,7 @@ class FakeAegra:
             "created_at": updated_at,
             "updated_at": updated_at,
             "values": values,
+            "next": list(next_nodes or []),
         }
 
     def enqueue(self, thread_id: str, enqueued_at: str, **extra) -> None:
@@ -127,10 +138,14 @@ class FakeAegra:
         if path.startswith("/threads/") and path.endswith("/state"):
             thread_id = path[len("/threads/") : -len("/state")]
             if method == "GET":
+                if thread_id in self.state_errors:
+                    return _json({"detail": "boom"}, 500)
                 t = self.threads.get(thread_id)
                 if t is None:
                     return _json({"detail": "not found"}, 404)
-                return _json({"values": t["values"], "next": [], "interrupts": []})
+                return _json(
+                    {"values": t["values"], "next": t.get("next") or [], "interrupts": []}
+                )
             if method == "POST":
                 self.mutations.append(("POST", path, body))
                 self.state_updates.append((thread_id, body.get("values") or {}))
@@ -139,6 +154,9 @@ class FakeAegra:
                     t["values"].update(body.get("values") or {})
                 return _json({"values": body.get("values") or {}})
 
+        if method == "GET" and path.endswith("/runs") and path.startswith("/threads/"):
+            thread_id = path[len("/threads/") : -len("/runs")]
+            return _json(self.run_history.get(thread_id) or [])
         if method == "POST" and path.endswith("/runs"):
             thread_id = path[len("/threads/") : -len("/runs")]
             self.runs.append((thread_id, body))
@@ -590,3 +608,171 @@ def test_pause_mid_queue_drains_in_fifo_order_on_resume():
     tick(fake)
     assert started_ids(fake) == ["a", "b"]
     assert fake.queue_keys() == ["c"]
+
+
+# --------------------------------------------------------------------------
+# 13. the platform-kill watchdog (BG_JOB_TIMEOUT_SECS zombies)
+# --------------------------------------------------------------------------
+
+
+def _zombie(
+    fake: FakeAegra,
+    thread_id: str = "z1",
+    *,
+    pipeline_status: str = "running",
+    next_nodes: tuple = ("implement",),
+    **extra_values,
+) -> None:
+    """One errored thread whose state still claims an in-flight stage — the
+    zombie shape a platform kill leaves behind (issue 13)."""
+    fake.add_thread(
+        thread_id,
+        thread_status="error",
+        pipeline_status=pipeline_status,
+        extra_values=dict(extra_values),
+        next_nodes=list(next_nodes),
+    )
+    fake.run_history[thread_id] = [
+        {
+            "run_id": f"run_{thread_id}",
+            "status": "error",
+            "error_message": "Job exceeded maximum execution time",
+        }
+    ]
+
+
+def test_watchdog_escalates_a_zombie_thread():
+    fake = FakeAegra()
+    _zombie(fake)
+    tick(fake)
+    # The breadcrumb + the consumable kill marker...
+    assert len(fake.state_updates) == 1
+    thread_id, values = fake.state_updates[0]
+    assert thread_id == "z1"
+    assert values["status"] == "escalated"
+    assert values["stage_error"] == {
+        "node": "implement",
+        "error": "Job exceeded maximum execution time",
+    }
+    assert values["escalation"] == {
+        "node": "implement",
+        "reason": "stage_error",
+        "error": "Job exceeded maximum execution time",
+    }
+    kill = values["platform_kill"]
+    assert kill["node"] == "implement"
+    assert kill["run_id"] == "run_z1"
+    assert kill["killed_at"]  # ISO timestamp
+    assert values["timeline"][0]["node"] == "implement"
+    assert values["timeline"][0]["delta"]["status"] == "escalated"
+    # ...and the command-form recovery run (re-executes the pending task).
+    assert fake.runs == [
+        ("z1", {"assistant_id": "pipeline", "command": {"goto": "implement"}})
+    ]
+
+
+def test_watchdog_generic_error_text_when_the_kill_text_is_unavailable():
+    fake = FakeAegra()
+    _zombie(fake)
+    fake.run_history["z1"] = []  # the runs fetch comes back empty
+    tick(fake)
+    values = fake.state_updates[0][1]
+    assert "BG_JOB_TIMEOUT_SECS" in values["escalation"]["error"]
+    assert values["platform_kill"]["run_id"] is None
+
+
+def test_watchdog_skips_non_zombie_error_threads():
+    # Error threads whose state does NOT claim an in-flight stage are not
+    # zombies: terminal/queued statuses, no pending task, and a manual
+    # recovery already in flight (git_resume — the issue-13 pattern).
+    fake = FakeAegra()
+    for status in ("done", "cancelled", "escalated", "draft", "queued"):
+        fake.add_thread(
+            f"e-{status}",
+            thread_status="error",
+            pipeline_status=status,
+            next_nodes=["implement"],
+        )
+    fake.add_thread(
+        "e-novalues", thread_status="error", pipeline_status=None, next_nodes=["implement"]
+    )
+    fake.add_thread("e-nopending", thread_status="error", pipeline_status="running")
+    _zombie(fake, "e-gitresume", git_resume={"stage": "implement", "op": "push"})
+    tick(fake)
+    assert fake.state_updates == []
+    assert fake.runs == []
+
+
+def test_watchdog_is_idempotent_across_ticks():
+    # The escalated status leaves the zombie set: later ticks skip the thread
+    # (no second write, no second recovery run).
+    fake = FakeAegra()
+    _zombie(fake)
+    tick(fake)
+    tick(fake)
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    assert len(fake.runs) == 1
+
+
+def test_watchdog_recovery_run_failure_keeps_the_state_write():
+    # Loud log, state stays written, no exception, no retry — and the next
+    # tick's zombie check skips the thread (escalated status).
+    fake = FakeAegra()
+    _zombie(fake)
+    fake.run_status["z1"] = 500
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    assert fake.started == []
+    tick(fake)
+    assert len(fake.runs) == 1  # exactly one attempt, no retry loop
+
+
+def test_watchdog_409_is_tolerated():
+    # Something else already started the thread: the marker stands, nothing
+    # is started, no exception.
+    fake = FakeAegra()
+    _zombie(fake)
+    fake.run_status["z1"] = 409
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    assert fake.started == []
+
+
+def test_watchdog_runs_while_paused():
+    # Recovery housekeeping is NOT dispatch: the pause flag holds the queue,
+    # never the watchdog.
+    fake = FakeAegra()
+    fake.set_paused(True)
+    _zombie(fake)
+    fake.add_thread("waiting", pipeline_status="queued")
+    fake.enqueue("waiting", "2026-01-01T00:00:01Z")
+    tick(fake)
+    assert [tid for tid, _ in fake.state_updates] == ["z1"]
+    assert started_ids(fake) == ["z1"]  # only the watchdog's recovery run
+    assert fake.queue_keys() == ["waiting"]  # the dispatch pass is still paused
+
+
+def test_watchdog_one_bad_thread_never_blocks_the_others():
+    # A state fetch that 500s is logged and skipped — the scan continues
+    # (the bad thread is FIRST: it must never block what follows).
+    fake = FakeAegra()
+    fake.state_errors.add("bad")
+    fake.add_thread("bad", thread_status="error", pipeline_status="running", next_nodes=["plan"])
+    _zombie(fake, "good1")
+    _zombie(fake, "good2")
+    tick(fake)
+    assert {tid for tid, _ in fake.state_updates} == {"good1", "good2"}
+
+
+def test_watchdog_scan_cap_backlog_does_not_starve():
+    # The cap counts ACTED-ON threads, not examinations: a 60-thread backlog
+    # escalates 50 on the first tick and the remaining 10 on the next — no
+    # thread is stranded by the slice.
+    fake = FakeAegra()
+    for i in range(60):
+        _zombie(fake, f"z{i:02d}")
+    tick(fake)
+    assert len(fake.state_updates) == 50
+    tick(fake)
+    assert len(fake.state_updates) == 60

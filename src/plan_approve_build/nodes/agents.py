@@ -2801,6 +2801,13 @@ def work_node(
     SAME "stopped" dict below (the event bus's poke wakes it in milliseconds;
     the fallback cadence covers a lost poke). The entry bail publishes a poke
     too (best effort) so a concurrently-blocked original node wakes at once.
+
+    A PLATFORM-KILL marker (``state.platform_kill``, written by the queue
+    worker's watchdog when Aegra's job-timeout cap killed the run mid-node)
+    naming THIS stage bails the same way — but WITHOUT re-prompting the agent
+    (the platform cut the work short; re-running it would just hit the cap
+    again): the node returns the escalation dict, and the decision point's
+    continue/restart branches clear the marker so the retry executes for real.
     """
     archive_fields, clear_fields = stage_output_fields(kind) if kind else ((), ())
 
@@ -2823,6 +2830,43 @@ def work_node(
                 "stop_request": None,
                 "timeline": [
                     timeline_event(stage_id, {"status": "escalated", "error": error})
+                ],
+            }
+        # Platform-kill recovery (the watchdog's marker): Aegra's job-timeout
+        # cap killed the run mid-node — an EXTERNAL teardown, so none of the
+        # handlers below ran and the pipeline's own error paths never saw it.
+        # The watchdog wrote the marker and started a recovery run; THIS
+        # re-execution of the pending task hands the thread straight to the
+        # escalation decision point instead of re-prompting an agent for work
+        # the platform already cut short (re-running it would just hit the cap
+        # again). The dict is deliberately the SAME shape the stop path
+        # returns: the router carries it to the decision node identically —
+        # one decision point for both stop paths. The decision's continue /
+        # restart branches clear the marker (the retry then runs for real);
+        # a marker naming a DIFFERENT stage never fires here (node-keyed).
+        kill = state.get("platform_kill") or {}
+        if kill.get("node") == stage_id:
+            thread_id = (config or {}).get("configurable", {}).get("thread_id")
+            # The killed run's agent may still be generating (the platform
+            # killed the RUN, not the session) — the stop-path treatment
+            # (the SAME all-sessions interrupt the stop bails use), best
+            # effort by contract.
+            interrupt_all_sessions(services, state, thread_id)
+            context = state.get("escalation") or {}
+            error = context.get("error") or (
+                "platform job timeout — the run exceeded the deployment's "
+                "job-timeout cap (BG_JOB_TIMEOUT_SECS)"
+            )
+            return {
+                "stage_error": {"node": stage_id, "error": error},
+                "escalation": {
+                    "node": stage_id,
+                    "reason": context.get("reason") or "stage_error",
+                    "error": error,
+                },
+                "status": "escalated",
+                "timeline": [
+                    timeline_event(stage_id, {"status": "escalated", "error": tail(error, 300)})
                 ],
             }
         # A rerun supersedes the current output: archive it NOW (the node card

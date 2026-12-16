@@ -4905,6 +4905,110 @@ def test_agent_that_never_reports_times_out_into_escalation():
     assert "did not report" in intr["error"]
 
 
+# --------------------------------------------------------------------------
+# Platform-kill recovery (the watchdog's marker — Variant C)
+# --------------------------------------------------------------------------
+
+
+def _kill_marker(node: str) -> dict:
+    return {
+        "node": node,
+        "run_id": "killed-run",
+        "killed_at": "2026-12-16T00:00:00+00:00",
+    }
+
+
+def _kill_state(thread_id_state: dict, node: str = "plan") -> dict:
+    """The state shape the watchdog leaves on a zombie thread: the kill
+    marker + the escalation breadcrumb it wrote."""
+    thread_id_state["platform_kill"] = _kill_marker(node)
+    thread_id_state["escalation"] = {
+        "node": node,
+        "reason": "stage_error",
+        "error": (
+            "platform job timeout — the run exceeded the deployment's "
+            "job-timeout cap (BG_JOB_TIMEOUT_SECS)"
+        ),
+    }
+    return thread_id_state
+
+
+def test_platform_kill_marker_short_circuits_to_the_decision_point():
+    """The marker names THIS stage: the node returns the escalation dict
+    WITHOUT re-prompting the agent — the mock's signal bus would have
+    finished the stage instantly had it run, so the escalation interrupt
+    below is the proof — and the decision node raises its REAL interrupt
+    (the existing card's payload, timeout reason and all)."""
+    graph, cfg, mock, gh = _new_graph("kill-short-circuit")
+    state = _kill_state(_initial())
+    result = graph.invoke(state, cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert intr["reason"] == "stage_error"
+    assert "platform job timeout" in intr["error"]
+    # The marker still stands while the decision waits (continue/restart
+    # clear it — the retry then runs for real).
+    assert result["platform_kill"]["node"] == "plan"
+    # No agent session was created: the short-circuit never prompted.
+    assert not result.get("sessions")
+
+
+def test_platform_kill_marker_for_another_stage_runs_normally():
+    """The marker names a DIFFERENT stage: this node runs for real (the
+    node-keyed gate — a stale marker can never short-circuit an unrelated
+    run). The mock's bus finishes plan; the gate pauses."""
+    graph, cfg, mock, gh = _new_graph("kill-other-node")
+    state = _kill_state(_initial(), node="verify")  # a stage this config lacks
+    result = graph.invoke(state, cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "gate1"
+    assert result.get("plan")
+
+
+def test_stop_request_takes_precedence_over_the_kill_marker():
+    """An explicit user stop wins over the watchdog's marker (entry-check
+    order): the decision point carries reason "stopped", not the kill
+    breadcrumb."""
+    graph, cfg, mock, gh = _new_graph("kill-stop-precedence")
+    state = _kill_state(_initial())
+    state["stop_request"] = "plan"
+    result = graph.invoke(state, cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["reason"] == "stopped"
+    assert intr["error"] == "stopped by user"
+
+
+def test_continue_clears_the_marker_and_the_node_runs_for_real():
+    """The decision's continue branch clears the marker: the retried node
+    executes FOR REAL (the mock's bus finishes it — the gate pause is the
+    proof; a stale marker would short-circuit it back to the decision
+    point — an endless decision loop)."""
+    graph, cfg, mock, gh = _new_graph("kill-continue")
+    graph.invoke(_kill_state(_initial()), cfg)  # pauses at the decision point
+    result = graph.invoke(
+        Command(resume={"action": "continue", "feedback": "try again"}), cfg
+    )
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "gate1"  # plan ran for real -> the gate paused
+    assert result.get("plan")
+    assert result.get("platform_kill") is None  # consumed by the decision
+
+
+def test_restart_clears_the_marker_and_starts_fresh():
+    """The decision's restart branch clears the marker too (it names a run
+    that no longer exists): the fresh start runs the first stage for real —
+    even when the killed stage WAS the first stage."""
+    graph, cfg, mock, gh = _new_graph("kill-restart")
+    graph.invoke(_kill_state(_initial()), cfg)
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "gate1"  # plan ran fresh (the bus reported) -> gate
+    assert result.get("plan")
+    assert result.get("platform_kill") is None
+
+
 def test_parallel_reviewers_report_independently():
     """Two reviewers, two sessions, two signals: each registers under its own
     ``<stage>:<i>`` key (the bus resolves each report through ITS registry

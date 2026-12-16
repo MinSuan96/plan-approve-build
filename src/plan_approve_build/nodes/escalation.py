@@ -195,6 +195,13 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
             "status": status,
             "escalation_choice": action,
             "attempts": {},
+            # A platform-kill marker is consumed by the decision: continue
+            # re-runs the killed node FOR REAL (a stale marker would
+            # short-circuit it back here — an endless decision loop), and
+            # restart is a fresh start (the marker names a run that no longer
+            # exists). Both branches flow through this dict; cancel/done are
+            # terminal above and never see it.
+            "platform_kill": None,
             "timeline": [timeline_event("escalated", {"status": status})],
         }
         if action == "continue":

@@ -51,11 +51,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 from plan_approve_build.graph import DEFAULT_USER, user_scoped
+from plan_approve_build.nodes.events import timeline_event
 
 ASSISTANT = "pipeline"
 
@@ -85,6 +87,13 @@ MAX_ACTIVE_FETCH = 100
 # Start button becomes the manual retry (pressing it re-enqueues).
 MAX_ATTEMPTS = 3
 
+# Watchdog cap: errored threads the platform-kill pass ACTS on per tick. The
+# scan examines every errored thread (a state fetch each — error threads are
+# rare, and the search is already capped), but a backlog escalates at most
+# this many per pass; the write is idempotent, so the rest follow on
+# consecutive ticks WITHOUT starving (acting threads leave the zombie set).
+KILL_SCAN_CAP = 50
+
 log = logging.getLogger("plan_approve_build.queue_worker")
 
 
@@ -113,7 +122,15 @@ class QueueWorker:
     # -- the dispatch pass ----------------------------------------------------
 
     async def tick(self) -> None:
-        # "Stop queue": while paused the tick does nothing at all —
+        # The platform-kill watchdog runs FIRST and REGARDLESS of the pause
+        # flag: recovering killed runs is housekeeping, not dispatch — a
+        # paused queue must not strand escalated threads. Best-effort: a
+        # watchdog fault is logged and the dispatch pass below still runs.
+        try:
+            await self._escalate_killed_runs()
+        except Exception:  # noqa: BLE001 — a watchdog fault can never wedge dispatch
+            log.exception("platform-kill watchdog pass failed — retrying next tick")
+        # "Stop queue": while paused the DISPATCH pass does nothing at all —
         # items stay put (not even prunes), running issues unaffected.
         if await self._paused():
             return
@@ -216,6 +233,134 @@ class QueueWorker:
             attempts,
             outcome,
         )
+
+    # -- the platform-kill watchdog --------------------------------------------
+
+    async def _escalate_killed_runs(self) -> None:
+        """Aegra's job-timeout cap (``BG_JOB_TIMEOUT_SECS``) kills a run from
+        OUTSIDE: no node code runs, the run finalizes ``error`` ("Job exceeded
+        maximum execution time"), and the thread is left a ZOMBIE — state
+        frozen at planning/running, no interrupt, no decision point (issue 13).
+        This pass finds each zombie, writes the escalation breadcrumb + a
+        consumable kill marker, and starts a command-form run: the re-executed
+        node consumes the marker (agents.py's entry check) and returns the
+        escalation dict WITHOUT re-prompting the agent — the existing router
+        carries it to the decision node, whose real interrupt renders the
+        existing card; continue/restart/cancel then work as for any escalation.
+        """
+        r = await self.client.post(
+            "/threads/search",
+            json={
+                "metadata": {"graph": ASSISTANT},
+                "status": "error",
+                "limit": SEARCH_LIMIT,
+            },
+        )
+        r.raise_for_status()
+        threads = [t for t in (r.json() or []) if t.get("thread_id")]
+        acted = 0
+        for t in threads:
+            if acted >= KILL_SCAN_CAP:
+                break
+            thread_id = str(t["thread_id"])
+            try:
+                if await self._escalate_one_killed(thread_id):
+                    acted += 1
+            except Exception:  # noqa: BLE001 — one bad thread never blocks the rest
+                log.exception("watchdog: failed to escalate a killed run on %s", thread_id)
+
+    async def _escalate_one_killed(self, thread_id: str) -> bool:
+        """Escalate ONE killed-run thread if it is a zombie. Returns whether
+        the pass acted (the caller's cap counts actions, not examinations)."""
+        state = await self._thread_state(thread_id)
+        if state is None:
+            return False  # deleted between search and fetch
+        values = state.get("values") or {}
+        # Zombie iff the state still claims an in-flight stage. ``git_resume``
+        # set = a manual recovery is in flight (the issue-13 pattern) — hands
+        # off. The escalated status written below takes the thread out of this
+        # predicate: later ticks skip it (idempotent).
+        if values.get("status") not in ("planning", "running"):
+            return False
+        if values.get("git_resume"):
+            return False
+        pending = state.get("next") or []
+        killed = str(pending[0]) if pending else ""
+        if not killed:
+            return False  # no pending task to re-execute — nothing to drive
+        # The kill's own error text (the runs list is newest-first; best
+        # effort — the generic text stands when the fetch fails).
+        error = (
+            "platform job timeout — the run exceeded the deployment's "
+            "job-timeout cap (BG_JOB_TIMEOUT_SECS)"
+        )
+        run_id = None
+        try:
+            rr = await self.client.get(f"/threads/{thread_id}/runs")
+            if rr.is_success:
+                runs = rr.json() or []
+                latest = runs[0] if runs else {}
+                if isinstance(latest, dict):
+                    run_id = latest.get("run_id")
+                    message = latest.get("error_message")
+                    if isinstance(message, str) and message.strip():
+                        error = message.strip()
+        except Exception:  # noqa: BLE001 — best effort; the generic text stands
+            pass
+        # The breadcrumb + the consumable kill marker (the recovery run's node
+        # consumes the marker; the decision's continue/restart clear it).
+        r = await self.client.post(
+            f"/threads/{thread_id}/state",
+            json={
+                "values": {
+                    "status": "escalated",
+                    "stage_error": {"node": killed, "error": error},
+                    "escalation": {"node": killed, "reason": "stage_error", "error": error},
+                    "platform_kill": {
+                        "node": killed,
+                        "run_id": run_id,
+                        "killed_at": datetime.now(timezone.utc).isoformat(
+                            timespec="seconds"
+                        ),
+                    },
+                    "timeline": [
+                        timeline_event(killed, {"status": "escalated", "error": error})
+                    ],
+                }
+            },
+        )
+        r.raise_for_status()
+        # The recovery run — COMMAND-form: spike-verified accepted on errored
+        # threads and re-executing the pending task (the goto value is ignored
+        # under current Aegra; if ever honored, goto-to-the-killed-node remains
+        # the correct target). A 409 means something else already started the
+        # thread — the marker stands; no retry.
+        r = await self.client.post(
+            f"/threads/{thread_id}/runs",
+            json={"assistant_id": ASSISTANT, "command": {"goto": killed}},
+        )
+        if r.is_success:
+            log.warning(
+                "watchdog: escalated a platform-killed run on %s (node %s: %s)",
+                thread_id,
+                killed,
+                error,
+            )
+        elif r.status_code == 409:
+            log.info(
+                "watchdog: thread %s already busy — kill marker stands, "
+                "recovery run skipped",
+                thread_id,
+            )
+        else:
+            log.error(
+                "watchdog: recovery-run creation for %s failed (HTTP %s) — "
+                "escalation state written, no retry; the thread needs a "
+                "manual start",
+                thread_id,
+                r.status_code,
+            )
+        return True
 
     # -- Aegra / store surface -------------------------------------------------
 

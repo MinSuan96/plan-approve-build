@@ -180,5 +180,15 @@ class PipelineState(TypedDict, total=False):
     # work node that runs, so a raced stop never fires on an unrelated later
     # retry).
     stop_request: str | None
+    # Platform-kill marker (the queue worker's WATCHDOG writes it when Aegra's
+    # job-timeout cap (BG_JOB_TIMEOUT_SECS) killed a run mid-node — an external
+    # teardown no node code sees, leaving the thread a zombie: state frozen at
+    # planning/running, no interrupt, no decision point). Shape: {node, run_id,
+    # killed_at}. The recovery run the watchdog starts re-executes the pending
+    # task; the node it names consumes the marker on entry (returning the
+    # escalation dict WITHOUT re-prompting the agent), and the decision point's
+    # continue/restart branches clear it — a stale marker can never short-circuit
+    # an unrelated later run (the entry check is node-keyed).
+    platform_kill: dict | None
     # Append-only run-activity history (the reducer merges node writes).
     timeline: Annotated[list[TimelineEvent], add]
