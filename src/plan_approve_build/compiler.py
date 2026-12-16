@@ -329,7 +329,12 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     merge_pr_stage: str | None = None
     merge_skip_target: str | None = None
     if merge_index is not None:
-        merge_pr_stage = stages[merge_index - 1].id
+        pr_stage = stages[merge_index - 1]
+        merge_pr_stage = pr_stage.id
+        # The behind-check resolves its target with the SAME priority as this
+        # pr stage's rebase base (target_branch -> work.base -> auto) — pass
+        # work.base through so the two never measure against different refs.
+        merge_work_base = (pr_stage.work or WorkSettings()).base
         # Where a SKIP at the pr gate lands AFTER the merge: the gate's skip
         # target (the deploy stage is skipped — merge, don't ship; "done" in
         # the base pipeline). None when the gate's next stage is not
@@ -339,7 +344,10 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
             pr_gate_next.optional or pr_gate_next.kind == "deploy"
         ):
             merge_skip_target = _skip_target(stages, merge_index + 1)
-        builder.add_node("merge", make_merge_node(services, merge_pr_stage, max_rounds))
+        builder.add_node(
+            "merge",
+            make_merge_node(services, merge_pr_stage, max_rounds, work_base=merge_work_base),
+        )
 
     for index, stage in enumerate(stages):
         builder.add_node(stage.id, _executor_for(index, stage, stages, services, max_rounds))

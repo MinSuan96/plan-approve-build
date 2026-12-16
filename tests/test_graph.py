@@ -1937,6 +1937,197 @@ def test_merge_conflict_recovery_after_resolution():
 
 
 # --------------------------------------------------------------------------
+# Review-finding regressions: the force-with-lease URL bug, the mid-rebase
+# recovery hole, and the behind-check ref mismatch.
+# --------------------------------------------------------------------------
+
+
+def test_push_branch_force_uses_explicit_lease_with_resolved_oid():
+    """The rebase/reset force-push resolves the remote's CURRENT oid via
+    ``ls-remote`` and pushes ``--force-with-lease=<ref>:<oid>`` — NOT the bare
+    ``--force-with-lease``. A URL push target (the tokenized GitHub URL, never
+    equal to the clone-time origin URL) cannot resolve the remote-tracking ref
+    the bare lease needs, so git falls back to expecting the ref NOT to exist
+    and rejects any update to an existing branch with ``stale info`` (verified
+    on git 2.55 — in production EVERY force push failed, breaking the
+    rebase-on-divergence contract end-to-end). The explicit lease keeps the
+    protection: a human's concurrent push (the remote moved since ls-remote)
+    still fails it. A branch the remote does not hold yet is created by a
+    plain push (no lease to check)."""
+    from plan_approve_build.nodes.agents import push_branch
+
+    services, mock, gh = mock_services()
+    state = {"repo": "demo", "branch": "feat"}
+
+    # Remote branch absent -> the force-push is a plain create (no lease yet).
+    push_branch(services, "dev", state, "feat", "/repo/demo", force=True)
+    assert "feat" in mock.remote_branches
+    assert mock.force_pushes == []  # a create is a plain push, no lease
+
+    # Branch now on the remote -> the next force-push uses the EXPLICIT lease
+    # with the oid ls-remote just resolved (not the bare form git rejects).
+    push_branch(services, "dev", state, "feat", "/repo/demo", force=True)
+    assert len(mock.force_pushes) == 1
+    pushed = mock.force_pushes[0]
+    assert f"--force-with-lease=refs/heads/feat:{mock.remote_oids['feat']}" in pushed
+    # The lease resolved the remote's CURRENT oid via ls-remote first...
+    assert any(
+        "git ls-remote" in c and "refs/heads/feat" in c for c in _commands(mock)
+    )
+    # ...and NO bare --force-with-lease was sent (git rejects it for a URL).
+    assert not any(
+        "--force-with-lease " in c and "--force-with-lease=" not in c
+        for c in _commands(mock)
+    )
+
+
+def test_mock_force_with_lease_rejects_bare_url_push():
+    """Pins the git behavior the explicit-lease fix works around: a BARE
+    ``--force-with-lease`` against a URL push target cannot resolve the
+    remote-tracking ref git needs, so it rejects an update to an EXISTING ref
+    with ``stale info`` (verified on git 2.55). The explicit
+    ``--force-with-lease=<ref>:<oid>`` is checked against the remote's current
+    oid: a stale expectation is rejected, the current one lands."""
+    from plan_approve_build.nodes.agents import _github_url
+
+    services, mock, gh = mock_services()
+    state = {"repo": "demo", "branch": "feat"}
+    client = services.client_for("dev")
+    url = _github_url(services, state, auth=True)
+
+    # Land the branch first (a plain push).
+    client.run_shell_command(f'git push "{url}" HEAD:refs/heads/feat', cwd="/repo/demo")
+    assert "feat" in mock.remote_branches
+    current = mock.remote_oids["feat"]
+
+    # BARE lease against the URL target -> rejected "stale info".
+    code, out = client.run_shell_command(
+        f'git push --force-with-lease "{url}" HEAD:refs/heads/feat', cwd="/repo/demo"
+    )
+    assert code == 1 and "stale info" in out
+
+    # Explicit lease with a STALE expected oid -> rejected.
+    code, out = client.run_shell_command(
+        f'git push --force-with-lease=refs/heads/feat:{"0" * 40} "{url}" '
+        "HEAD:refs/heads/feat",
+        cwd="/repo/demo",
+    )
+    assert code == 1 and "stale info" in out
+
+    # Explicit lease with the CURRENT oid -> accepted (lands).
+    code, out = client.run_shell_command(
+        f'git push --force-with-lease=refs/heads/feat:{current} "{url}" '
+        "HEAD:refs/heads/feat",
+        cwd="/repo/demo",
+    )
+    assert code == 0
+
+
+def test_abort_in_progress_rebase_clears_mid_rebase_state():
+    """``_abort_in_progress_rebase`` is the recovery primitive BOTH the pr
+    conflict path and ``reset_issue_workspace`` run first: a best-effort
+    ``git rebase --abort`` that clears a MID-REBASE worktree (empty ``git
+    branch --show-current``, blocked ``git checkout``) back to a clean
+    checkout. It never raises — when no rebase is in progress the abort fails
+    harmlessly and is ignored."""
+    from plan_approve_build.nodes.agents import _abort_in_progress_rebase
+
+    services, mock, gh = mock_services()
+    client = services.client_for("dev")
+    wt = "/repo/demo"
+
+    # MID-REBASE: the worktree is detached (no current branch) and the
+    # checkout is blocked until the rebase is aborted.
+    mock.rebase_in_progress.add(wt)
+    code, out = client.run_shell_command("git branch --show-current", cwd=wt)
+    assert code == 0 and out == ""  # detached, like real git mid-rebase
+    code, out = client.run_shell_command("git checkout feat", cwd=wt)
+    assert code == 1 and "resolve your current index" in out  # blocked
+
+    # The abort clears it: the worktree is a clean checkout again.
+    _abort_in_progress_rebase(client, wt)
+    assert wt not in mock.rebase_in_progress
+    code, _ = client.run_shell_command("git branch --show-current", cwd=wt)
+    assert code == 0
+
+    # Best-effort: aborting when NO rebase is in progress never raises.
+    _abort_in_progress_rebase(client, wt)
+
+
+def test_pr_conflict_path_recovers_from_mid_rebase():
+    """A previous run's conflicting rebase died before ``rebase --continue``,
+    leaving the dev worktree MID-REBASE: ``git branch --show-current`` reads
+    empty and ``git checkout`` is blocked ("you need to resolve your current
+    index first"), so the pr conflict path would WEDGE at
+    ``_ensure_checkout_branch`` and every "continue" re-escalated at the same
+    spot (``git reset --hard`` does not clear ``.git/rebase-merge`` either —
+    only an abort escapes). The conflict path aborts the rebase FIRST (before
+    the checkout postcondition), so the flow recovers: the abort clears the
+    mid-rebase state, the rebase applies cleanly, the branch is force-pushed,
+    and the run is BACK TO gate3 — not a wedge."""
+    graph, cfg, mock, gh = _full_graph("mid-rebase-recovery")
+    mock.remote_branches.add("main")
+    mock.behind_count = 2  # the merge bounces -> the pr conflict path runs
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr (draft) -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    worktree = result["worktree"]
+
+    # The dev worktree is MID-REBASE (the recovery hole): a prior run's
+    # conflicting rebase was never continued.
+    mock.rebase_in_progress.add(worktree)
+
+    # Approve -> the merge behind-check bounces -> the pr conflict path aborts
+    # the rebase, rebases cleanly, force-pushes -> BACK TO gate3.
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["pr_outcome"] == "resolved"
+    cmds = _commands(mock)
+    # The recovery abort ran BEFORE the fresh rebase (the worktree is clean).
+    assert "git rebase --abort" in cmds
+    assert any(c.startswith("git rebase origin/main") for c in cmds)
+    assert cmds.index("git rebase --abort") < cmds.index("git rebase origin/main")
+    # The mid-rebase state is cleared and the branch was force-pushed.
+    assert worktree not in mock.rebase_in_progress
+    assert any("--force-with-lease=" in c for c in mock.force_pushes)
+
+
+def test_target_behind_count_resolves_work_base_like_pr_rebase():
+    """The merge behind-check resolves its target with the SAME priority as
+    the pr stage's rebase base: issue ``target_branch`` -> the pr stage's
+    ``work.base`` -> auto-detection (main/master). They MUST agree — a
+    behind-check measured against a DIFFERENT ref than the rebase targets
+    never resolves (after a clean rebase onto ``work.base`` the branch is
+    still "behind" the auto-detected ref), so the merge bounced back to pr
+    forever until the round cap and escalated with the divergence never
+    resolved. Here ``work.base`` is the only ref on the remote: with it, the
+    check measures origin/release (behind=2); without it, auto-detection finds
+    no remote main/master and the gate never fires (None) — the mismatch."""
+    from plan_approve_build.nodes.merge import _target_behind_count
+
+    services, mock, gh = mock_services()
+    mock.remote_branches.add("release")  # only origin/release exists
+    mock.behind_count = 2
+    state = {"repo": "demo", "worktree": "/repo/demo"}  # no issue target
+
+    # work.base set (no issue target): the check measures origin/release.
+    assert _target_behind_count(services, state, work_base="release") == 2
+    # No work.base and no issue target: auto-detection (main/master) is NOT
+    # on the remote -> the check cannot run (None) — the wrong-ref mismatch.
+    assert _target_behind_count(services, state, work_base=None) is None
+
+    # The issue target_branch BEATS work.base (the pr rebase's priority):
+    # with ONLY origin/feature on the remote, the check must measure
+    # target_branch (feature -> behind=2), NOT work.base (release -> absent).
+    mock.remote_branches.discard("release")
+    mock.remote_branches.add("feature")
+    state_t = {**state, "target_branch": "feature"}
+    assert _target_behind_count(services, state_t, work_base="release") == 2
+
+
+# --------------------------------------------------------------------------
 # Node config knobs: default model, prompt overrides, max_rounds
 # --------------------------------------------------------------------------
 

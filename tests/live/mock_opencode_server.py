@@ -236,6 +236,8 @@ class MockServerApp:
         m.removed_branches = []
         m.branches = set()
         m.remote_branches = set()
+        m.remote_oids = {}
+        m.rebase_in_progress = set()
         m.interrupts = []
         m.fail_worktree_removal = False
         m.fail_branch_removal = False

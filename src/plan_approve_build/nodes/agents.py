@@ -1071,6 +1071,35 @@ def sync_deploy_checkout(
         )
 
 
+def _remote_head_oid(client: Any, url: str, branch: str, directory: str) -> str | None:
+    """The current oid of ``refs/heads/<branch>`` on ``<url>`` — ``None``
+    when the ref is not on the remote or the query fails.
+
+    ``ls-remote`` queries the REMOTE directly: the trustworthy expected oid
+    for the explicit ``--force-with-lease=<ref>:<oid>`` lease. The bare
+    ``--force-with-lease`` cannot be used here — when the push target is a
+    URL (the tokenized GitHub URL, never equal to the clone-time origin
+    URL) git cannot resolve the remote-tracking ref the bare lease needs, so
+    it falls back to expecting the ref NOT to exist and rejects any update to
+    an existing remote branch with ``! [rejected] (stale info)`` (verified on
+    git 2.55). A local ``refs/remotes/origin/<branch>`` read would work only
+    right after a fetch and can be stale; ls-remote is the accurate source."""
+    try:
+        code, out = client.run_shell_command(
+            f'git ls-remote --heads "{url}" refs/heads/{branch}', cwd=directory
+        )
+    except Exception:  # noqa: BLE001 — a failed query degrades to "unknown"
+        return None
+    if code != 0:
+        return None
+    want = f"refs/heads/{branch}"
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == want:
+            return parts[0]
+    return None
+
+
 def push_branch(
     services: Any,
     role: str,
@@ -1089,9 +1118,16 @@ def push_branch(
     Transient network/GitHub failures retry within the bounded schedule
     (:func:`_run_network_git`) before escalating.
 
-    ``force`` (the rebase/reset paths only): ``--force-with-lease`` — the
-    rewritten history replaces ``origin/<branch>``, but a human's concurrent
-    push still fails loudly (the lease check) instead of being clobbered.
+    ``force`` (the rebase/reset paths only): ``--force-with-lease=<ref>:<oid>``
+    with the remote's CURRENT oid resolved via ``ls-remote`` — the rewritten
+    history replaces ``origin/<branch>``, but a human's concurrent push still
+    fails loudly (the lease check: the remote moved since the ls-remote)
+    instead of being clobbered. The EXPLICIT lease is required: the bare
+    ``--force-with-lease`` cannot resolve the remote-tracking ref against a
+    URL push target and rejects an existing ref with "stale info" (see
+    :func:`_remote_head_oid`). When the branch is not on the remote yet, a
+    plain push creates it (a race that creates it meanwhile is rejected
+    non-fast-forward, never clobbered).
     ``source``: what to push (default HEAD — the worktree's own head; the
     branch-only reset path passes the branch name, where HEAD would be the
     repo's default branch instead).
@@ -1105,11 +1141,19 @@ def push_branch(
     client = services.client_for(role)
     url = _github_url(services, state, auth=True) or "origin"
     refspec = f"{source}:refs/heads/{branch}"
-    command = (
-        f'git push --force-with-lease "{url}" {refspec}'
-        if force
-        else f'git push "{url}" {refspec}'
-    )
+    if force:
+        expected = _remote_head_oid(client, url, branch, directory)
+        if expected:
+            command = (
+                f'git push --force-with-lease=refs/heads/{branch}:{expected} '
+                f'"{url}" {refspec}'
+            )
+        else:
+            # Not on the remote yet — a plain push creates it (no lease to
+            # check; see the docstring for the race safety).
+            command = f'git push "{url}" {refspec}'
+    else:
+        command = f'git push "{url}" {refspec}'
     code, out, attempts = _run_network_git(client, command, directory, services)
     if code != 0:
         message = (
@@ -1457,6 +1501,29 @@ def issue_start_ref(
     if _ref_exists(client, directory, f"remotes/origin/{base}"):
         return f"origin/{base}"
     return base
+
+
+def _abort_in_progress_rebase(client: Any, cwd: str) -> None:
+    """Best-effort: abort an IN-PROGRESS rebase, returning the worktree to a
+    clean pre-rebase state.
+
+    A conflicting ``git rebase`` whose pr-session agent died before
+    ``rebase --continue`` (an opencode-class error, a signal timeout, a user
+    stop, or a run crash) leaves the worktree MID-REBASE:
+    ``git branch --show-current`` returns empty and ``git checkout
+    <branch>`` is blocked ("error: you need to resolve your current index
+    first" — verified on git 2.55), so the next run wedges at
+    ``_ensure_checkout_branch`` and every ``continue`` re-escalates at the
+    same spot. ``git reset --hard`` does NOT clear ``.git/rebase-merge``
+    either, so the restart reset wedges too — only an abort escapes. Running
+    it before the checkout postcondition (the pr conflict path) and before
+    the reset (``reset_issue_workspace``) makes both recovery paths work.
+    Best-effort by contract: when no rebase is in progress the abort fails
+    harmlessly ("No rebase in progress?") and is ignored."""
+    try:
+        client.run_shell_command("git rebase --abort", cwd=cwd)
+    except Exception:  # noqa: BLE001 — best-effort; a failure never blocks
+        pass
 
 
 def _ensure_checkout_branch(client: Any, directory: str, branch: str) -> None:
@@ -1937,6 +2004,13 @@ def reset_issue_workspace(
                     )
             if start is not None:
                 if worktree:
+                    # A MID-REBASE worktree (a previous run's conflicting
+                    # rebase that died before `rebase --continue`) survives
+                    # `git reset --hard` — .git/rebase-merge is NOT cleared,
+                    # so the reset would leave a wedged detached checkout.
+                    # Abort the rebase first (best-effort: a no-op when none
+                    # is in progress) so the reset lands on a clean tree.
+                    _abort_in_progress_rebase(client, worktree)
                     code, out = client.run_shell_command(
                         f"git reset --hard {start}", cwd=worktree
                     )

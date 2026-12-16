@@ -43,17 +43,24 @@ from plan_approve_build.opencode.github import MergeConflictError
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
 
-def _target_behind_count(services, state: PipelineState) -> int | None:
+def _target_behind_count(
+    services, state: PipelineState, work_base: str | None = None
+) -> int | None:
     """How many commits the PR's target branch has that the issue branch
     hasn't seen (``git rev-list --count HEAD..origin/<target>``) — ``None``
     when the check cannot run or fails (best-effort: the merge proceeds and
     GitHub's own mergeability stays the verdict of record).
 
-    The target resolves like the pr stage's base: the issue's
-    ``target_branch`` selection, else auto-detection (main/master). The count
-    runs in the DEV worktree (its HEAD is the issue branch); the fetch keeps
-    the origin refs fresh (a human may have pushed to the target between
-    nodes)."""
+    The target resolves with the SAME priority as the pr stage's rebase base
+    (pr.py): the issue's ``target_branch`` selection, then the pr stage's
+    ``work.base``, then auto-detection (main/master). They MUST agree — a
+    behind-check measured against a DIFFERENT ref than the rebase targets
+    never resolves (after a clean rebase onto ``work.base`` the branch is
+    still "behind" the auto-detected ref), so the merge bounces back to pr
+    forever until the round cap and escalates with the divergence never
+    resolved. The count runs in the DEV worktree (its HEAD is the issue
+    branch); the fetch keeps the origin refs fresh (a human may have pushed
+    to the target between nodes)."""
     worktree = (state.get("worktree") or "").strip()
     if services is None or not worktree:
         return None
@@ -61,7 +68,9 @@ def _target_behind_count(services, state: PipelineState) -> int | None:
         client = services.client_for("dev")
         directory = repo_dir(services, "dev", state)
         _fetch_origin(client, services, state, worktree)
-        target = (state.get("target_branch") or "").strip()
+        target = (
+            (state.get("target_branch") or "").strip() or (work_base or "").strip()
+        )
         if not target:
             target = detect_base_branch(client, directory)
         if not _ref_exists(client, directory, f"remotes/origin/{target}"):
@@ -76,9 +85,18 @@ def _target_behind_count(services, state: PipelineState) -> int | None:
         return None
 
 
-def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) -> RunnableLambda:
+def make_merge_node(
+    services,
+    pr_stage_id: str,
+    max_rounds: int = MAX_ROUNDS,
+    work_base: str | None = None,
+) -> RunnableLambda:
     """Build the merge executor. ``pr_stage_id`` is the pr stage whose session
-    resolves conflicts (and whose attempts bound the divergence loop)."""
+    resolves conflicts (and whose attempts bound the divergence loop).
+    ``work_base`` is that pr stage's ``work.base`` — the behind-check resolves
+    its target with the SAME priority as the pr stage's rebase base
+    (target_branch -> work.base -> auto), so the two never measure against
+    different refs."""
 
     def merge(state: PipelineState, config: dict) -> dict:
         gh = services.github_client()  # raises when unconfigured -> escalation
@@ -149,7 +167,7 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
         # would still merge cleanly (the branch stays linear with the target —
         # the issue's contract). Best-effort check: a failure here never
         # blocks the merge (the merge itself is the verdict of record).
-        behind = _target_behind_count(services, state)
+        behind = _target_behind_count(services, state, work_base)
         if behind is not None and behind > 0:
             return conflict_path(behind=behind)
 

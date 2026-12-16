@@ -43,6 +43,7 @@ from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
+    _abort_in_progress_rebase,
     _ensure_checkout_branch,
     _fetch_origin,
     _recover_signal,
@@ -152,6 +153,14 @@ def make_pr_node(
             # the force-push (``--force-with-lease``) publishes whatever the
             # worktree now holds — a human's concurrent push still fails the
             # lease check loudly instead of being clobbered.
+            #
+            # A PREVIOUS run's conflicting rebase may have died before
+            # `rebase --continue`, leaving the worktree MID-REBASE (empty
+            # `git branch --show-current`, checkout blocked) — abort it first
+            # so the checkout postcondition below AND the fresh rebase run
+            # from a clean state instead of wedging (best-effort: a no-op when
+            # no rebase is in progress).
+            _abort_in_progress_rebase(dev_client, worktree)
             _fetch_origin(dev_client, services, state, worktree)
             _ensure_checkout_branch(dev_client, worktree, branch)
 

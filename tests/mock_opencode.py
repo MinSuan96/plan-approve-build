@@ -76,6 +76,15 @@ class MockOpenCode:
         self.fail_branch_removal = False
         self.branches: set[str] = set()  # existing refs/heads names
         self.remote_branches: set[str] = set()  # refs/remotes/origin names
+        # Current oid per remote branch (the expected value the explicit
+        # --force-with-lease lease checks against; ls-remote reports it). Set
+        # when a push lands the branch; default head_sha.
+        self.remote_oids: dict[str, str] = {}
+        # Worktree dirs MID-REBASE (a conflicting rebase the agent died before
+        # `rebase --continue`): `git branch --show-current` reads empty and
+        # `git checkout` is blocked until `git rebase --abort` clears it — the
+        # recovery hole the pr conflict path / reset_issue_workspace abort.
+        self.rebase_in_progress: set[str] = set()
         self.base_branches = {"main", "master"}
         self.shell_handler = None  # callable(command, cwd) -> (exit, output) | None
         self.respond = None  # callable(prompt_text, session_id) -> str | None
@@ -166,6 +175,54 @@ class MockOpenCode:
             )
         return "done"
 
+    def _push_lease_rejection(self, cmd: str) -> tuple[int, str] | None:
+        """Emulate git's ``--force-with-lease`` for a push command: return the
+        ``(exit, output)`` rejection when the lease fails, ``None`` to accept.
+
+        - EXPLICIT ``--force-with-lease=refs/heads/<b>:<oid>``: reject when the
+          remote holds ``<b>`` at an oid OTHER than ``<oid>`` (a human pushed
+          since the ls-remote resolved it — the lease's whole point).
+        - BARE ``--force-with-lease`` against a URL push target: git cannot
+          resolve the remote-tracking ref the bare lease needs, so it falls
+          back to expecting the ref NOT to exist and rejects an update to an
+          EXISTING ref with ``stale info`` (verified on git 2.55 — the bug the
+          explicit lease fixes). Against a remote NAME (``origin``) it works.
+
+        A push to a branch the remote does not hold creates it (no lease to
+        check) — accepted."""
+        m = re.search(r"--force-with-lease=refs/heads/[^:\s]+:([0-9a-fA-F]+)", cmd)
+        explicit_oid = m.group(1) if m else None
+        bare = "--force-with-lease" in cmd and explicit_oid is None
+        tm = re.search(r'"([^"]*)"', cmd)  # the quoted push target (url/remote)
+        target = tm.group(1) if tm else ""
+        is_url = target.startswith("http")
+        branch = None
+        for tok in cmd.split():
+            if tok.startswith("-"):  # a flag (incl. the lease itself)
+                continue
+            if "refs/heads/" in tok:  # the refspec (<source>:refs/heads/<branch>)
+                branch = tok.split("refs/heads/")[-1]
+                break
+        if not branch or branch not in self.remote_branches:
+            return None  # not on the remote — the push creates it.
+        if explicit_oid is not None:
+            current = self.remote_oids.get(branch)
+            if current is not None and explicit_oid != current:
+                return (
+                    1,
+                    f"! [rejected] {branch} -> {branch} (stale info)  "
+                    f"expected {explicit_oid}, remote is at {current}",
+                )
+            return None  # the lease matches the remote — accept.
+        if bare and is_url:
+            return (
+                1,
+                f"! [rejected] {branch} -> {branch} (stale info)  "
+                f"--force-with-lease cannot resolve the remote-tracking ref "
+                f"for a URL push target",
+            )
+        return None  # a bare lease against a remote name (or no lease) works.
+
     def default_shell(self, command: str, cwd: str | None) -> tuple[int, str]:
         cmd = (command or "").strip()
         if cmd.startswith("git show-ref"):
@@ -190,6 +247,10 @@ class MockOpenCode:
                 return (0, ref) if known else (1, "")
             return (0, ref) if ref in self.base_branches else (1, "")
         if cmd.startswith("git branch --show-current"):
+            # MID-REBASE the worktree is detached (no current branch) — the
+            # state the recovery abort clears (empty output, like real git).
+            if cwd in self.rebase_in_progress:
+                return (0, "")
             return (0, self.worktree_branches.get(cwd) or "HEAD")
         if cmd.startswith("git branch -D"):
             # ``git branch -D <name>`` — delete the local branch. A missing
@@ -231,12 +292,15 @@ class MockOpenCode:
         if cmd.startswith("git ls-remote --heads"):
             # ``git ls-remote --heads <url> refs/heads/<name>`` — report from
             # the recorded remote branches (empty output = ref not on origin;
-            # the cleanup helper reads that as "already gone").
+            # the cleanup helper reads that as "already gone"). The oid is the
+            # tracked one (what a push landed) — push_branch's explicit
+            # --force-with-lease lease expects exactly this value.
             ref = cmd.split()[-1]
             if ref.startswith("refs/heads/"):
                 name = ref[len("refs/heads/") :]
                 if name in self.remote_branches:
-                    return (0, f"{'0' * 40}\trefs/heads/{name}")
+                    oid = self.remote_oids.get(name, "0" * 40)
+                    return (0, f"{oid}\trefs/heads/{name}")
             return (0, "")
         if cmd.startswith("git push"):
             # record what landed on origin (the test stage fetches it back):
@@ -244,7 +308,7 @@ class MockOpenCode:
             # `git push -u origin <branch>` form is handled too.
             if "--force-with-lease" in cmd:
                 # The rebase/reset paths' history-rewriting push — recorded
-                # for assertions (the refspec scan below still lands it).
+                # for assertions (the lease check below may still reject it).
                 self.force_pushes.append(cmd)
             if "--delete" in cmd:
                 # ``git push <url> --delete refs/heads/<name>`` — delete the
@@ -257,18 +321,31 @@ class MockOpenCode:
                 if name not in self.remote_branches:
                     return (1, "error: remote ref does not exist")
                 self.remote_branches.discard(name)
+                self.remote_oids.pop(name, None)
                 self.removed_branches.append(name)
                 return (0, "")
+            # --force-with-lease semantics: the BARE lease against a URL
+            # target cannot resolve the remote-tracking ref git needs and
+            # rejects an update to an existing ref with "stale info" (the bug
+            # the explicit lease fixes); the EXPLICIT lease is checked against
+            # the tracked oid. Rejected pushes do NOT land.
+            rejection = self._push_lease_rejection(cmd)
+            if rejection is not None:
+                return rejection
             tokens = cmd.split()
+            landed: str | None = None
             for tok in tokens:
                 if "refs/heads/" in tok:
-                    self.remote_branches.add(tok.split("refs/heads/")[-1])
+                    landed = tok.split("refs/heads/")[-1]
+                    self.remote_branches.add(landed)
                     break
-            else:
-                if "origin" in tokens:
-                    idx = tokens.index("origin")
-                    if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
-                        self.remote_branches.add(tokens[idx + 1])
+            if landed is None and "origin" in tokens:
+                idx = tokens.index("origin")
+                if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+                    landed = tokens[idx + 1]
+                    self.remote_branches.add(landed)
+            if landed:
+                self.remote_oids[landed] = self.head_sha
             return (0, "")
         if cmd.startswith("git worktree add"):
             # ``git worktree add <path> <branch>`` checks the branch out at
@@ -309,6 +386,15 @@ class MockOpenCode:
                 lines.append("")
             return (0, "\n".join(lines))
         if cmd.startswith("git checkout"):
+            # MID-REBASE the index is mid-conflict: git refuses a checkout
+            # ("you need to resolve your current index first") until the
+            # rebase is aborted — the wedge the recovery abort clears.
+            if cwd in self.rebase_in_progress:
+                return (
+                    1,
+                    "error: you need to resolve your current index first\n"
+                    "fatal: cannot checkout branch: mid-rebase",
+                )
             parts = cmd.split()
             if len(parts) >= 3 and cwd is not None:
                 self.worktree_branches[cwd] = parts[-1]
@@ -328,9 +414,12 @@ class MockOpenCode:
         if cmd.startswith("git rebase"):
             # `git rebase origin/<ref>` (the pr stage's divergence flow):
             # clean by default; scripted CONFLICT when rebase_conflict is set.
-            # `git rebase --abort` always succeeds (the worktree returns to
-            # its pre-rebase state).
+            # `git rebase --abort` clears the mid-rebase state (the recovery
+            # the pr conflict path / reset_issue_workspace runs) and succeeds —
+            # a no-op when no rebase was in progress (like real git, which
+            # just reports "No rebase in progress?").
             if cmd.endswith("--abort"):
+                self.rebase_in_progress.discard(cwd)
                 return (0, "")
             if self.rebase_conflict:
                 return (
