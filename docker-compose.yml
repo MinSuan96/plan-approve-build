@@ -54,6 +54,13 @@ services:
       - PORT=${PORT:-2026}
       - REDIS_BROKER_ENABLED=true
       - REDIS_URL=redis://redis:6379/0
+      # Platform job cap: the whole RUN's wall-clock ceiling (Aegra kills a
+      # run that exceeds it — issue 13's stranding). 6h covers the worst
+      # single-stage wait (the 2h agent default) plus a multi-stage chain
+      # with headroom; a chain that still exceeds it is killed -> the queue
+      # worker's watchdog escalates the thread to a decision point. Not in
+      # .env (gitignored): compose is the tracked location.
+      - BG_JOB_TIMEOUT_SECS=21600
     depends_on:
       postgres:
         condition: service_healthy
