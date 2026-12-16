@@ -1864,6 +1864,54 @@ def test_clean_rebase_needs_no_agent():
     assert any("--force-with-lease" in c for c in mock.force_pushes)
 
 
+def test_pr_conflict_rebase_failure_aborts_and_escalates():
+    """The pr stage's divergence path, NON-conflict rebase failure: the
+    pipeline runs ``git rebase`` and it fails for a reason that is NOT a
+    conflict (no conflict signature in the output), so the node ABORTS the
+    rebase (``git rebase --abort`` — the worktree returns clean) and escalates
+    loudly (node=pr, stage_error, error_class=other — a plain RuntimeError,
+    not a conflict resolution). NO force-push happens, the agent is never
+    re-prompted, and ``pr_outcome`` stays ``created`` (the abort path runs
+    before any resolution lands)."""
+    graph, cfg, mock, gh = _full_graph("rebase-abort")
+    # The merge reports the PR dirty every time -> the conflict path routes to
+    # the pr stage; the pipeline's `git rebase` fails NON-conflict (exit 128,
+    # output without a conflict signature) -> the abort path.
+    gh.merge_state_script = lambda n, i: "dirty"
+
+    def rebase_failure(command, cwd):
+        if command.startswith("git rebase") and not command.endswith("--abort"):
+            return (128, "fatal: internal error during rebase (mock)")
+        return None  # everything else: the default shell simulator
+
+    mock.shell_handler = rebase_failure
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr (draft) -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    pr_session = result["sessions"]["pr"]
+    assert result["pr_outcome"] == "created"
+    assert len(mock.prompts_for(pr_session)) == 1  # the draft ran once
+
+    # approve -> merge dirty -> the pr node's rebase fails NON-conflict ->
+    # abort + escalate (stage_error, NOT a conflict resolution).
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert intr["reason"] == "stage_error"
+    assert result["escalation"]["error_class"] == "other"  # a plain RuntimeError
+    # The rebase was aborted (the worktree is clean again)...
+    assert any(c == "git rebase --abort" for c in _commands(mock))
+    # ...NO force-push happened (the rebase failed before any push)...
+    assert mock.force_pushes == []
+    # ...the agent was NEVER re-prompted (the abort path precedes the agent)...
+    assert len(mock.prompts_for(pr_session)) == 1
+    # ...and pr_outcome is unchanged (still the draft's ``created``).
+    assert result["pr_outcome"] == "created"
+
+
 def test_merge_conflict_recovery_after_resolution():
     """First merge check dirty (conflict -> pr resolves -> BACK TO gate3 for
     re-approval), then clean: approving at the gate merges the PR and the
@@ -5725,6 +5773,87 @@ def test_non_opencode_error_continue_keeps_the_old_session():
     assert result["sessions"]["plan"] == failed_session
     prompts = mock.prompts_for(failed_session)
     assert prompts[0].startswith("You are being re-run")  # the CONTINUE continuation
+
+
+def _pr_error_reporter(services, message, kind, bus):
+    """An ``on_prompt`` hook scoped to the PR stage: the pr agent reports an
+    ERROR signal (AgentReportedError -> error_class=opencode); every OTHER
+    stage signals normally through ``bus`` (the default SignalBus report
+    ``mock_services`` wired — ``mock.on_prompt``)."""
+    from plan_approve_build.mcp_signals import error_payload
+
+    def report_error(session_id, text):
+        store = services.store
+        item = store.get(tuple(services.mcp_registry_ns), session_id)
+        reg = item.value if item else {}
+        if reg.get("stage_id") == "pr":
+            store.put(
+                tuple(services.signals_ns) + (reg.get("thread_id"),),
+                reg.get("stage_key"),
+                error_payload(message, kind),
+            )
+            return
+        bus(session_id, text)  # every other stage: the normal signal
+
+    return report_error
+
+
+def test_pr_opencode_error_continue_appends_feedback_to_the_new_session():
+    """Plan item E4 — the pr fresh-session feedback. An OPENCODE-class failure
+    AT THE PR STAGE (the agent reports an error through the MCP server) retries
+    the pr stage in a NEW session (the new-session policy). The PR template has
+    NO ``{feedback}`` variable, so the fresh session's prompt is the FULL
+    template PLUS the feedback section appended (the error FIRST, then the
+    user's guidance) — never a CONTINUE continuation."""
+    services, mock, gh = mock_services()
+    store = _FakeStore()
+    services.store = store
+    services.sessions_ns = SESSIONS_NS
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "pr-feedback"}}
+    bus = mock.on_prompt  # the SignalBus mock_services wired
+    mock.on_prompt = _pr_error_reporter(services, "the model is overloaded", "fatal", bus)
+
+    result = graph.invoke(_initial(), cfg)  # gate1
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    result = graph.invoke(_approve(), cfg)  # implement/verify/test/review -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    result = graph.invoke(_approve(), cfg)  # pr stage -> the agent reports an error
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert result["escalation"]["error_class"] == "opencode"
+
+    # The failed pr session: created + prompted (the draft), but the node never
+    # RETURNED (the agent reported an error), so its id never reached state.
+    failed_session = next(
+        sid
+        for sid, s in mock.sessions.items()
+        if s.get("prompts") and "PULL REQUEST stage" in s["prompts"][0]
+    )
+
+    # Restore the bus: the retry's pr agent drafts normally.
+    mock.on_prompt = bus
+    result = graph.invoke(
+        Command(resume={"action": "continue", "feedback": "narrow the rate-limit window"}),
+        cfg,
+    )
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["pr_number"] == 1  # the PR was created
+
+    # The NEW session's single prompt: the FULL PR template + the appended
+    # feedback (the error FIRST, then the user's guidance) — never a CONTINUE.
+    new_session = result["sessions"]["pr"]
+    assert new_session != failed_session
+    prompts = mock.prompts_for(new_session)
+    assert len(prompts) == 1
+    assert "PULL REQUEST stage" in prompts[0]  # the FULL template ...
+    assert not prompts[0].startswith("You are being re-run")  # ... never a CONTINUE
+    assert "the model is overloaded" in prompts[0]  # the error (as feedback)
+    assert "narrow the rate-limit window" in prompts[0]  # the user's guidance
+    assert prompts[0].index("the model is overloaded") < prompts[0].index(
+        "narrow the rate-limit window"
+    )
 
 
 def test_restart_without_a_branch_falls_back_to_a_fresh_cut():
