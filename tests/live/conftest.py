@@ -61,11 +61,17 @@ belong to the dev stack; never point these tests at it:
         docker exec pab-it-postgres psql -U pab_it -c "CREATE DATABASE pab_it_kill"
    b. The hang-mode mock (NO --stack-url):
         uv run python tests/live/mock_opencode_server.py --port 4101
-   c. The kill-capable Aegra (step 3's recipe + the low cap + the new DB):
+   c. A Redis for the kill stack's broker — the job-timeout kill lives in the
+      REDIS worker executor (the local asyncio executor has no cap; without
+      the broker a "kill stack" never kills):
+        docker run -d --name pab-it-redis-kill -p 6380:6379 redis:7-alpine
+   d. The kill-capable Aegra (step 3's recipe + the broker + the low cap +
+      the new DB):
         $env:POSTGRES_USER="pab_it"; $env:POSTGRES_PASSWORD="pab_it";
         $env:POSTGRES_HOST="localhost"; $env:POSTGRES_PORT="5433";
         $env:POSTGRES_DB="pab_it_kill"; $env:AUTH_TYPE="noop"; $env:PORT="2098";
-        $env:REDIS_BROKER_ENABLED="false"; $env:BG_JOB_TIMEOUT_SECS="20";
+        $env:REDIS_BROKER_ENABLED="true"; $env:REDIS_URL="redis://localhost:6380/0";
+        $env:BG_JOB_TIMEOUT_SECS="20";
         uv run aegra db upgrade
         uv run aegra serve --port 2098
 

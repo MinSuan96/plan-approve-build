@@ -12,8 +12,10 @@ marker so the retried node runs FOR REAL — and gets killed again, which the
 watchdog escalates too (the marker state machine's second-kill path); and
 ``cancel`` ends the thread terminally.
 
-Requires the kill-capable stack (conftest step 5 — its own database, a ~20s
-cap, a hang-mode mock on its own port). Without that gate this module SKIPS.
+Requires the kill-capable stack (conftest step 5 — its own database, a Redis
+broker (the job-timeout kill lives in the Redis worker executor — the local
+executor has no cap), a ~20s cap, and a hang-mode mock on its own port).
+Without that gate this module SKIPS.
 The test measures the kill's SHAPE (error status + the timeout error
 message), not the exact cap value, so a somewhat different cap still passes;
 both kill cycles fit the 5-minute budget with room at the recipe's 20s.
@@ -41,8 +43,9 @@ CONFIG = "it-watchdog-kill"
 SKIP_REASON = (
     "kill-capable stack required: PAB_LIVE_KILL_STACK_URL / "
     "PAB_LIVE_KILL_MOCK_URL unset or unhealthy — boot it per step 5 of "
-    "tests/live/conftest.py (own database pab_it_kill, BG_JOB_TIMEOUT_SECS~20, "
-    "hang-mode mock on 4101)"
+    "tests/live/conftest.py (own database pab_it_kill, a Redis broker on "
+    "6380 — the kill path lives in the Redis worker executor — "
+    "BG_JOB_TIMEOUT_SECS~20, hang-mode mock on 4101)"
 )
 
 
