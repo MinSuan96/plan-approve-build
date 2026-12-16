@@ -186,7 +186,6 @@ def make_test_node(
                 model=work.model,
                 directory=directory,
                 permissions=permissions_for("test"),
-                timeout=work.timeout,
                 thread_id=thread_id,
                 run_id=run_id,
                 kind="test",

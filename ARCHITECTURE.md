@@ -236,13 +236,18 @@ validation, not at run time:
 
 | Kind | Allowed `work` fields |
 | --- | --- |
-| `plan` | `model`, `prompt`, `timeout` |
-| `implement` | `model`, `prompt`, `timeout` |
-| `verify` | `command`, `cwd`, `timeout` |
-| `review` | `model`, `prompt`, `timeout`, `reviewers` |
-| `test` | `model`, `prompt`, `command`, `timeout` |
-| `pr` | `model`, `prompt`, `timeout`, `base` |
-| `deploy` | `command`, `cwd`, `timeout`, `server` |
+| `plan` | `model`, `prompt` |
+| `implement` | `model`, `prompt` |
+| `verify` | `command`, `cwd` |
+| `review` | `model`, `prompt`, `reviewers` |
+| `test` | `model`, `prompt`, `command` |
+| `pr` | `model`, `prompt`, `base` |
+| `deploy` | `command`, `cwd`, `server` |
+
+Timeouts are NOT per-stage: the two named defaults (Settings → `pipeline/meta`
+`agent_timeout` / `shell_timeout`; unset → 7200s / 1800s) apply to every stage
+of their kind. An old pinned config carrying `work.timeout` still loads —
+pydantic ignores the extra field; the stale value is inert.
 
 Field meanings: `model` (`"provider/model-id"` or `{providerID, id}`; unset →
 the default model, then the server default), `prompt` (override the hardcoded
@@ -252,8 +257,7 @@ template — contract variables still interpolate; see
 resolved **repo override (Settings → Repo commands,
 `pipeline/repo_commands`) → this field → the built-in default**, so a
 repo-specific command beats the config's), `cwd`,
-`timeout` (agent stages: the wait-for-idle cap; shell stages: the command
-timeout), `reviewers` (parallel read-only reviewers, default 1), `server`
+`reviewers` (parallel read-only reviewers, default 1), `server`
 (deploy target: `testing`/`production`, default production), `base` (pr: the
 merge target for issues that don't pick one on the new-issue page — the
 issue's `target_branch` wins when set; auto-detect main/master when neither
@@ -996,10 +1000,12 @@ goes idle:
   end when the server deleted it (a 404 recreates instead of sending into a
   void).
 - The run is `send_prompt` → **wait for the agent's SIGNAL** (the MCP report
-  above — polled from the store, timeout resolution: `work.timeout` →
-  `services.default_timeout` → a 6000s fallback cap). The session going idle
+  above — polled from the store; the wait cap: the configured `agent_timeout`
+  (`pipeline/meta`), else the 7200s / 2h default). The session going idle
   ends nothing: the report is the only completion signal, and the timeout is
-  the only safety net.
+  the only safety net. A SEPARATE global cap — Aegra's `BG_JOB_TIMEOUT_SECS`
+  (deployment-level, not user-facing) — kills the whole RUN when it fires;
+  the queue worker's watchdog escalates the killed thread to a decision point.
 
 ### The shell-stage session (`run_stage_shell`)
 
@@ -1316,8 +1322,10 @@ clients through it:
 - `registry` — role → `ServerInfo`.
 - `github` — `GitHubConfig(owner, token)` or `None` (a stray `repo` key in
   older store entries is ignored — the repo is per call).
-- `default_model` / `default_timeout` / `default_shell_timeout` — from
-  `pipeline/meta` (model resolution and timeout resolution, [§6](#6-stage-execution)).
+- `default_model` / `agent_timeout` / `shell_timeout` — from
+  `pipeline/meta` (model resolution and timeout resolution, [§6](#6-stage-execution);
+  the legacy `default_timeout` / `default_shell_timeout` keys are still read
+  as a fallback).
 - `repo_commands` — `pipeline/repo_commands` → per-repo `RepoCommands`
   (verify/test/deploy commands) that **beat** the config's `work.command`
   for that repo (repo-keyed — shared across every config; curated on
@@ -1447,8 +1455,8 @@ reference for where everything lives.
 | `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
 | `pipeline/meta` | `default` | `{"name": "<config>"}` — the config new runs use |
 | `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
-| `pipeline/meta` | `default_timeout` | `{"seconds": n}` — default wait cap for agent stages whose `work.timeout` is unset |
-| `pipeline/meta` | `default_shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) |
+| `pipeline/meta` | `agent_timeout` | `{"seconds": n}` — default wait cap for agent stages (unset → 7200s = 2h; the legacy `default_timeout` key is still read as a fallback) |
+| `pipeline/meta` | `shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) (unset → 1800s = 30min; the legacy `default_shell_timeout` key is still read as a fallback) |
 | `pipeline/meta` | `repos` | `{"names": [...]}` — the repos curated on Settings → issue picker repos (read by the dashboard's new-issue page only; the graph never reads it) |
 | `pipeline/repo_commands` | `<repo name>` | `{"verify", "test", "deploy"}` — per-repo command overrides curated on Settings → Repo commands; each beats the config's `work.command` for that repo (keyed by the repo basename — legacy slash paths match; empty/null field = fall back). Repo-keyed, shared across configs; **not pinned** — an edit takes effect from the next node run |
 | `pipeline/meta` | `models` | `{"models": [...]}` — the models curated on Settings → model picker (read by the dashboard's gate + escalation cards only) |

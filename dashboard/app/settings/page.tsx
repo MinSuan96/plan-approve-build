@@ -289,12 +289,18 @@ export default function SettingsPage() {
       const metaItem = metaItems.find((i) => i.key === "default_model");
       const mv = metaItem?.value as { model?: string } | undefined;
       setDefaultModel(typeof mv?.model === "string" ? mv.model : "");
-      const timeoutItem = metaItems.find((i) => i.key === "default_timeout");
+      // New keys first, legacy ones as display fallback (the backend reads
+      // them the same way; the legacy keys go inert on the next save).
+      const timeoutItem =
+        metaItems.find((i) => i.key === "agent_timeout") ??
+        metaItems.find((i) => i.key === "default_timeout");
       const tv = timeoutItem?.value as { seconds?: number } | undefined;
       setDefaultTimeout(
         typeof tv?.seconds === "number" && tv.seconds >= 1 ? String(tv.seconds) : "",
       );
-      const shellTimeoutItem = metaItems.find((i) => i.key === "default_shell_timeout");
+      const shellTimeoutItem =
+        metaItems.find((i) => i.key === "shell_timeout") ??
+        metaItems.find((i) => i.key === "default_shell_timeout");
       const stv = shellTimeoutItem?.value as { seconds?: number } | undefined;
       setDefaultShellTimeout(
         typeof stv?.seconds === "number" && stv.seconds >= 1 ? String(stv.seconds) : "",
@@ -658,17 +664,17 @@ export default function SettingsPage() {
     setBusy(true);
     try {
       // Store items must be dicts. Empty timeout -> {"seconds": null}
-      // (cleared -> stages fall back to the built-in caps).
+      // (cleared -> stages fall back to the built-in defaults: 2h / 30min).
       await storePut(META_NS, "default_model", { model: defaultModel.trim() });
       const nodeSeconds = Number(defaultTimeout);
-      await storePut(META_NS, "default_timeout", {
+      await storePut(META_NS, "agent_timeout", {
         seconds:
           defaultTimeout.trim() !== "" && Number.isInteger(nodeSeconds) && nodeSeconds >= 1
             ? nodeSeconds
             : null,
       });
       const shellSeconds = Number(defaultShellTimeout);
-      await storePut(META_NS, "default_shell_timeout", {
+      await storePut(META_NS, "shell_timeout", {
         seconds:
           defaultShellTimeout.trim() !== "" &&
           Number.isInteger(shellSeconds) &&
@@ -680,8 +686,8 @@ export default function SettingsPage() {
         variant: "success",
         title: "Defaults saved",
         description: defaultModel.trim() || defaultTimeout.trim() || defaultShellTimeout.trim()
-          ? `Model: ${defaultModel.trim() || "(server default)"} · Node: ${defaultTimeout.trim() || "(6000)"}s · Shell: ${defaultShellTimeout.trim() || "(900)"}s`
-          : "Stages fall back to the server default model and built-in timeouts.",
+          ? `Model: ${defaultModel.trim() || "(server default)"} · Agent: ${defaultTimeout.trim() || "(7200)"}s · Shell: ${defaultShellTimeout.trim() || "(1800)"}s`
+          : "Stages fall back to the server default model and the built-in timeout defaults.",
       });
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
@@ -1221,9 +1227,11 @@ export default function SettingsPage() {
         <p className="text-sm text-muted-foreground">
           Agent stages (plan / implement / review / test / pr) use the default model when
           their pipeline config doesn&apos;t set <span className="font-mono">work.model</span>.
-          Timeouts resolve per stage: <span className="font-mono">work.timeout</span> first,
-          then the matching default below, then the built-in cap. Per-stage overrides live
-          in the node drawer on the Pipeline page.
+          Timeouts are global per stage kind — the two defaults below apply to every stage
+          (no per-stage overrides). A global, non-modifiable platform timeout also applies
+          to the whole run; the exact value depends on the deployment&apos;s
+          <span className="font-mono"> BG_JOB_TIMEOUT_SECS</span>. A run exceeding it is
+          killed and escalated with a decision point.
         </p>
         <div className="rounded-lg border border-border bg-card p-4">
           <Field
@@ -1260,28 +1268,28 @@ export default function SettingsPage() {
           </Field>
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
             <Field
-              label="Default node timeout (seconds)"
+              label="Default agent timeout (seconds)"
               htmlFor="default-timeout"
-              hint="Wait cap for agent stages — empty = the client's 6000s cap"
+              hint="Wait cap for agent stages — empty = 2 hours (7200s)"
             >
               <TextInput
                 id="default-timeout"
                 value={defaultTimeout}
                 onChange={setDefaultTimeout}
-                placeholder="e.g. 6000"
+                placeholder="e.g. 7200"
                 mono
               />
             </Field>
             <Field
               label="Default shell timeout (seconds)"
               htmlFor="default-shell-timeout"
-              hint="Timeout for shell commands (verify / deploy) — empty = 900s"
+              hint="Command cap for shell stages (verify / deploy) — empty = 30 minutes (1800s)"
             >
               <TextInput
                 id="default-shell-timeout"
                 value={defaultShellTimeout}
                 onChange={setDefaultShellTimeout}
-                placeholder="e.g. 900"
+                placeholder="e.g. 1800"
                 mono
               />
             </Field>

@@ -12,12 +12,14 @@ Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
                           issue property (state.repo), passed per call
 - ``pipeline/meta``     — key ``default_model`` -> {"model": "provider/model-id"}
                           used when a stage's ``work.model`` is unset
-- ``pipeline/meta``     — key ``default_timeout`` -> {"seconds": n}: the
-                          default wait cap for AGENT stages whose
-                          ``work.timeout`` is unset
-- ``pipeline/meta``     — key ``default_shell_timeout`` -> {"seconds": n}:
-                          the default command timeout for SHELL stages
-                          (verify/deploy) whose ``work.timeout`` is unset
+- ``pipeline/meta``     — key ``agent_timeout`` -> {"seconds": n}: the default
+                          wait cap for AGENT stages (unset -> 7200s = 2h). The
+                          LEGACY key ``default_timeout`` is still read as a
+                          fallback (inert once the Settings page saves).
+- ``pipeline/meta``     — key ``shell_timeout`` -> {"seconds": n}: the default
+                          command timeout for SHELL stages (verify/deploy)
+                          (unset -> 1800s = 30min). The LEGACY key
+                          ``default_shell_timeout`` is still read as a fallback.
 - ``pipeline/repo_commands`` — key ``<repo name>`` -> {"verify", "test",
                           "deploy"}: per-repo command overrides that BEAT
                           the config's ``work.command`` (repo-keyed, shared
@@ -108,14 +110,14 @@ class PipelineServices:
     # Default model for agent stages whose ``work.model`` is unset
     # (pipeline/meta -> default_model). Unset = the server's own default.
     default_model: str | None = None
-    # Default timeout (seconds) for AGENT stages whose ``work.timeout`` is
-    # unset (pipeline/meta -> default_timeout) — the wait cap on the agent
-    # session. Unset = the client's own cap.
-    default_timeout: int | None = None
-    # Default timeout (seconds) for SHELL command stages (verify/deploy) whose
-    # ``work.timeout`` is unset (pipeline/meta -> default_shell_timeout).
-    # Unset = the built-in 900s fallback.
-    default_shell_timeout: int | None = None
+    # Default timeout (seconds) for AGENT stages (pipeline/meta ->
+    # agent_timeout) — the wait cap on the agent's MCP report. Unset = the
+    # built-in 7200s (2h) default.
+    agent_timeout: int | None = None
+    # Default timeout (seconds) for SHELL command stages (verify/deploy)
+    # (pipeline/meta -> shell_timeout). Unset = the built-in 1800s (30min)
+    # default.
+    shell_timeout: int | None = None
     # Per-repo command overrides (pipeline/repo_commands -> <repo name>):
     # the verify/test/deploy commands that BEAT the config's ``work.command``
     # for that repo — different repos need different commands, and the
@@ -242,22 +244,33 @@ class PipelineServices:
             candidate = value.get("model") if isinstance(value, dict) else value
             if isinstance(candidate, str) and candidate.strip():
                 default_model = candidate.strip()
-        default_timeout: int | None = None
-        timeout_item = await store.aget(user_scoped(user_id, ("pipeline", "meta")), "default_timeout")
+        agent_timeout: int | None = None
+        timeout_item = await store.aget(
+            user_scoped(user_id, ("pipeline", "meta")), "agent_timeout"
+        )
+        if timeout_item is None or not timeout_item.value:
+            # Legacy fallback: the old key (inert once Settings saves the new one).
+            timeout_item = await store.aget(
+                user_scoped(user_id, ("pipeline", "meta")), "default_timeout"
+            )
         if timeout_item is not None and timeout_item.value:
             value = timeout_item.value
             candidate = value.get("seconds") if isinstance(value, dict) else value
             if isinstance(candidate, int) and candidate >= 1:
-                default_timeout = candidate
-        default_shell_timeout: int | None = None
+                agent_timeout = candidate
+        shell_timeout: int | None = None
         shell_item = await store.aget(
-            user_scoped(user_id, ("pipeline", "meta")), "default_shell_timeout"
+            user_scoped(user_id, ("pipeline", "meta")), "shell_timeout"
         )
+        if shell_item is None or not shell_item.value:
+            shell_item = await store.aget(
+                user_scoped(user_id, ("pipeline", "meta")), "default_shell_timeout"
+            )
         if shell_item is not None and shell_item.value:
             value = shell_item.value
             candidate = value.get("seconds") if isinstance(value, dict) else value
             if isinstance(candidate, int) and candidate >= 1:
-                default_shell_timeout = candidate
+                shell_timeout = candidate
         # Per-repo command overrides (one item per repo). The ASYNC interface
         # comes first: Aegra injects an AsyncPostgresStore whose SYNC API
         # raises InvalidStateError when called from the main event loop — and
@@ -288,8 +301,8 @@ class PipelineServices:
             registry=registry,
             github=github,
             default_model=default_model,
-            default_timeout=default_timeout,
-            default_shell_timeout=default_shell_timeout,
+            agent_timeout=agent_timeout,
+            shell_timeout=shell_timeout,
             repo_commands=repo_commands,
             # Shell stages write their FULL output as side items under this
             # (user-scoped) namespace; the dashboard reads them back.

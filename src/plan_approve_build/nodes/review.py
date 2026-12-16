@@ -189,7 +189,6 @@ def make_review_node(
                         directory=worktree,
                         permissions=permissions_for("review"),
                         session_key=key,
-                        timeout=work.timeout,
                         thread_id=thread_id,
                         run_id=run_id,
                         kind="review",

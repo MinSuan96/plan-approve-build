@@ -51,16 +51,19 @@ CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 # Which ``work`` settings fields each kind may set (the rest must stay unset —
 # a misconfigured stage fails loudly at config validation, not at run time).
 # ``prompt`` overrides the stage's hardcoded prompt template (variables like
-# {issue}/{branch} are still interpolated when present — see prompts.render);
-# ``timeout`` bounds an agent stage's wait (shell stages: the command itself).
+# {issue}/{branch} are still interpolated when present — see prompts.render).
+# Timeouts are NOT per-stage anymore: the two named defaults (Settings ->
+# pipeline/meta agent_timeout / shell_timeout) apply to every stage of their
+# kind. An old pinned config carrying ``work.timeout`` still LOADS (pydantic
+# ignores the extra field) — the stale value is simply inert.
 _WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
-    "plan": frozenset({"model", "prompt", "timeout"}),
-    "implement": frozenset({"model", "prompt", "timeout"}),
-    "verify": frozenset({"command", "cwd", "timeout"}),
-    "review": frozenset({"model", "prompt", "timeout", "reviewers"}),
-    "test": frozenset({"model", "prompt", "command", "timeout"}),
-    "pr": frozenset({"model", "prompt", "timeout", "base"}),
-    "deploy": frozenset({"command", "cwd", "timeout", "server"}),
+    "plan": frozenset({"model", "prompt"}),
+    "implement": frozenset({"model", "prompt"}),
+    "verify": frozenset({"command", "cwd"}),
+    "review": frozenset({"model", "prompt", "reviewers"}),
+    "test": frozenset({"model", "prompt", "command"}),
+    "pr": frozenset({"model", "prompt", "base"}),
+    "deploy": frozenset({"command", "cwd", "server"}),
 }
 
 
@@ -114,9 +117,6 @@ class WorkSettings(BaseModel):
     # verify/deploy: working directory (default: the issue worktree on dev,
     # the server's directory elsewhere).
     cwd: str | None = None
-    # All work stages: how long the step may take, seconds (agent stages:
-    # the wait-for-idle cap; shell stages: the command timeout).
-    timeout: int | None = Field(default=None, ge=1)
     # review: how many parallel read-only reviewers (default 1).
     reviewers: int | None = Field(default=None, ge=1)
     # deploy: target server role (default "production").

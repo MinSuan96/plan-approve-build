@@ -89,7 +89,7 @@ def make_verify_node(
             role="dev",
             command=command,
             cwd=cwd,
-            timeout=effective_shell_timeout(work.timeout, services),
+            timeout=effective_shell_timeout(services),
             thread_id=thread_id,
             run_id=run_id,
         )

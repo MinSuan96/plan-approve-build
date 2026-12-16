@@ -84,7 +84,6 @@ def make_plan_node(
             model=work.model,
             directory=worktree,
             permissions=permissions_for("plan"),
-            timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
             kind="plan",

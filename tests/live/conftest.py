@@ -173,8 +173,8 @@ REPO = "demo"
 # The agent-stage signal-wait cap seeded into ``pipeline/meta`` (the stack
 # fixture): with the bus wired (the mock server's --stack-url) a signal lands
 # within the poll cadence, so a minute is pure headroom — and any future
-# bus-wiring gap escalates in ~60s instead of hanging to the ~100-minute
-# fallback cap (SIGNAL_WAIT_FALLBACK) with a busy thread nobody can explain.
+# bus-wiring gap escalates in ~60s instead of hanging to the 2h default
+# (DEFAULT_AGENT_TIMEOUT_SECS) with a busy thread nobody can explain.
 LIVE_DEFAULT_TIMEOUT_SECS = 60
 
 
@@ -334,6 +334,6 @@ def stack(_client):
             {"url": MOCK_URL, "workspace": WORKSPACE, "password": None},
         )
     s.store_put(
-        ["pipeline", "meta"], "default_timeout", {"seconds": LIVE_DEFAULT_TIMEOUT_SECS}
+        ["pipeline", "meta"], "agent_timeout", {"seconds": LIVE_DEFAULT_TIMEOUT_SECS}
     )
     yield s

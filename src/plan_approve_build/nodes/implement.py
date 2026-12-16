@@ -143,7 +143,6 @@ def make_implement_node(
             model=work.model,
             directory=worktree,
             permissions=permissions_for("implement"),
-            timeout=work.timeout,
             thread_id=thread_id,
             run_id=run_id,
             kind="implement",

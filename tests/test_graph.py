@@ -4689,6 +4689,7 @@ def test_run_stage_agent_times_out_without_a_signal():
     services, mock, gh = mock_services()
     mock.on_prompt = None  # the agent never reports
     services.signal_poll_interval = 0.05
+    services.agent_timeout = 1  # the only knob: the named agent default
     with pytest.raises(AgentSignalTimeout) as ei:
         run_stage_agent(
             {"sessions": {}},
@@ -4698,7 +4699,6 @@ def test_run_stage_agent_times_out_without_a_signal():
             prompt="PLANNING stage: write the plan",
             kind="plan",
             thread_id="tid-silent",
-            timeout=0.3,
         )
     assert "did not report" in str(ei.value)
     assert "opencode mcp list" in str(ei.value)
@@ -4888,10 +4888,11 @@ def test_agent_that_never_reports_times_out_into_escalation():
     services, mock, gh = mock_services()
     mock.on_prompt = None
     services.signal_poll_interval = 0.05
+    services.agent_timeout = 1  # the named default is the only knob now
     config = PipelineConfig.model_validate(
         {
             "name": "silent",
-            "stages": [{"id": "plan", "kind": "plan", "work": {"timeout": 1}}],
+            "stages": [{"id": "plan", "kind": "plan"}],
         }
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)

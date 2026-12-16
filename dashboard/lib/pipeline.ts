@@ -34,8 +34,6 @@ export interface WorkSettings {
   command?: string;
   /** verify/deploy: working directory. */
   cwd?: string;
-  /** All work stages: seconds (agent stages: wait cap; shell: command timeout). */
-  timeout?: number;
   /** review: parallel reviewer count. */
   reviewers?: number;
   /** deploy: target server role. */

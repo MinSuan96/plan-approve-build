@@ -56,9 +56,6 @@ export function NodeDrawer({
     typeof stage.work?.model === "string" ? stage.work.model : "",
   );
   const [prompt, setPrompt] = useState(stage.work?.prompt ?? "");
-  const [timeout, setTimeoutVal] = useState(
-    stage.work?.timeout != null ? String(stage.work.timeout) : "",
-  );
   const [command, setCommand] = useState(stage.work?.command ?? "");
   const [cwd, setCwd] = useState(stage.work?.cwd ?? "");
   const [reviewers, setReviewers] = useState(
@@ -89,14 +86,10 @@ export function NodeDrawer({
     if (AGENT_KINDS.includes(kind)) {
       if (model.trim()) work.model = model.trim();
       if (prompt.trim()) work.prompt = prompt;
-      const t = numField(timeout);
-      if (t != null) work.timeout = t;
     }
     if (kind === "verify" || kind === "deploy") {
       if (command.trim()) work.command = command;
       if (cwd.trim()) work.cwd = cwd;
-      const t = numField(timeout);
-      if (t != null) work.timeout = t;
     }
     if (kind === "review") {
       const r = numField(reviewers);
@@ -248,24 +241,10 @@ export function NodeDrawer({
                   re-brief.
                 </p>
               </div>
-              <div>
-                <label htmlFor="nd-timeout" className={labelCls}>
-                  Timeout (seconds)
-                </label>
-                <input
-                  id="nd-timeout"
-                  type="number"
-                  min={1}
-                  value={timeout}
-                  onChange={(e) => setTimeoutVal(e.target.value)}
-                  placeholder="empty = default timeout (Settings)"
-                  className={inputCls}
-                />
-              </div>
             </>
           )}
 
-          {/* verify / deploy: command + cwd + timeout */}
+          {/* verify / deploy: command + cwd */}
           {(kind === "verify" || kind === "deploy") && (
             <>
               <div>
@@ -298,20 +277,6 @@ export function NodeDrawer({
                   placeholder="empty = issue worktree / server directory"
                   spellCheck={false}
                   className={`${inputCls} font-mono`}
-                />
-              </div>
-              <div>
-                <label htmlFor="nd-timeout2" className={labelCls}>
-                  Timeout (seconds)
-                </label>
-                <input
-                  id="nd-timeout2"
-                  type="number"
-                  min={1}
-                  value={timeout}
-                  onChange={(e) => setTimeoutVal(e.target.value)}
-                  placeholder="empty = default timeout (Settings), then 900"
-                  className={inputCls}
                 />
               </div>
             </>

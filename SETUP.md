@@ -257,12 +257,16 @@ with the server password). The stage kind fixes the server role:
   port allowed through the firewall.
 - **Default model & timeouts**: agent stages resolve their model as
   `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
-  Settings page) → the server's own default. Timeouts resolve per kind:
-  agent stages `work.timeout` → `pipeline/meta` / `default_timeout` → the
-  client's 6000s cap; shell stages (verify/deploy) `work.timeout` →
-  `pipeline/meta` / `default_shell_timeout` → 900s. The stage's prompt comes
-  from `work.prompt` if set, otherwise the hardcoded template in
-  `nodes/prompts.py`.
+  Settings page) → the server's own default. Timeouts are global per stage
+  kind (Settings page): agent stages wait for the MCP report up to
+  `pipeline/meta` / `agent_timeout` (unset → 7200s = 2h); shell stages
+  (verify/deploy) cap their command at `pipeline/meta` / `shell_timeout`
+  (unset → 1800s = 30min). The legacy keys `default_timeout` /
+  `default_shell_timeout` are still read as a fallback. A global,
+  non-modifiable platform timeout (Aegra's `BG_JOB_TIMEOUT_SECS`, deployment
+  config) also caps the whole run — a run exceeding it is killed and escalated
+  with a decision point. The stage's prompt comes from `work.prompt` if set,
+  otherwise the hardcoded template in `nodes/prompts.py`.
 - **Panel evidence**: what each stage shows on the thread page is stored in
   state — implement keeps the agent's final message (`implement_summary`),
   review keeps the reviewers' summary (`review_summary`; the verdict contract

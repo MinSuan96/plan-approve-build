@@ -240,7 +240,7 @@ def test_work_settings_valid_per_kind():
             "name": "c",
             "stages": [
                 {"id": "p", "kind": "plan"},
-                {"id": "v", "kind": "verify", "work": {"command": "make ci", "cwd": "/x", "timeout": 120}},
+                {"id": "v", "kind": "verify", "work": {"command": "make ci", "cwd": "/x"}},
                 {"id": "r", "kind": "review", "work": {"reviewers": 3, "model": "p/m"}},
                 {"id": "d", "kind": "deploy", "work": {"server": "testing", "command": "make deploy"}},
             ],
@@ -252,22 +252,21 @@ def test_work_settings_valid_per_kind():
 
 
 def test_work_settings_new_knobs_valid_per_kind():
-    """prompt + timeout on every agent stage; max_rounds at config level."""
+    """prompt on every agent stage; max_rounds at config level."""
     config = PipelineConfig.model_validate(
         {
             "name": "c",
             "stages": [
-                {"id": "p", "kind": "plan", "work": {"prompt": "do it", "timeout": 90}},
-                {"id": "i", "kind": "implement", "work": {"prompt": "go", "timeout": 300}},
-                {"id": "r", "kind": "review", "work": {"prompt": "review", "timeout": 60}},
-                {"id": "t", "kind": "test", "work": {"prompt": "boot", "timeout": 120}},
-                {"id": "pr", "kind": "pr", "work": {"prompt": "open pr", "timeout": 120}},
+                {"id": "p", "kind": "plan", "work": {"prompt": "do it"}},
+                {"id": "i", "kind": "implement", "work": {"prompt": "go"}},
+                {"id": "r", "kind": "review", "work": {"prompt": "review"}},
+                {"id": "t", "kind": "test", "work": {"prompt": "boot"}},
+                {"id": "pr", "kind": "pr", "work": {"prompt": "open pr"}},
             ],
             "max_rounds": 5,
         }
     )
     assert config.stages[0].work.prompt == "do it"
-    assert config.stages[0].work.timeout == 90
     assert config.stages[4].work.prompt == "open pr"
     assert config.max_rounds == 5
     # unset max_rounds stays None (-> the built-in cap at compile time)
@@ -275,6 +274,24 @@ def test_work_settings_new_knobs_valid_per_kind():
         {"name": "c", "stages": [{"id": "p", "kind": "plan"}]}
     )
     assert plain.max_rounds is None
+
+
+def test_old_config_with_work_timeout_still_loads():
+    """Timeout consolidation: ``work.timeout`` is gone from the schema, but old
+    PINNED configs carry it — pydantic ignores the extra field, so the config
+    loads and the stale value is simply inert (the named defaults apply)."""
+    config = PipelineConfig.model_validate(
+        {
+            "name": "legacy",
+            "stages": [
+                {"id": "p", "kind": "plan", "work": {"timeout": 90}},
+                {"id": "v", "kind": "verify", "work": {"command": "make ci", "timeout": 120}},
+            ],
+        }
+    )
+    assert config.stages[0].work is not None
+    assert not hasattr(config.stages[0].work, "timeout")
+    assert config.stages[1].work.command == "make ci"
 
 
 def test_gate_settings_defaults():
@@ -285,35 +302,38 @@ def test_gate_settings_defaults():
     assert config.stages[1].gate.note_required is True
 
 
-def test_effective_timeout_resolution():
-    """Agent wait: work.timeout -> services.default_timeout -> fallback -> None."""
-    from plan_approve_build.nodes.agents import effective_timeout
+def test_effective_agent_timeout_resolution():
+    """Agent wait cap: the configured agent_timeout, else the 2h default.
+    Always a number — the signal wait is bounded, never endless."""
+    from plan_approve_build.nodes.agents import (
+        DEFAULT_AGENT_TIMEOUT_SECS,
+        effective_agent_timeout,
+    )
     from plan_approve_build.opencode.servers import ServerRegistry
 
-    with_default = PipelineServices(registry=ServerRegistry({}), default_timeout=900)
-    without = PipelineServices(registry=ServerRegistry({}))
-    assert effective_timeout(120, with_default, 600) == 120.0  # stage wins
-    assert effective_timeout(None, with_default, 600) == 900.0  # services default
-    assert effective_timeout(None, without, 600) == 600.0  # fallback
-    assert effective_timeout(None, without) is None  # client's own cap
+    configured = PipelineServices(registry=ServerRegistry({}), agent_timeout=900)
+    unset = PipelineServices(registry=ServerRegistry({}))
+    assert effective_agent_timeout(configured) == 900.0  # configured wins
+    assert effective_agent_timeout(unset) == DEFAULT_AGENT_TIMEOUT_SECS
+    assert DEFAULT_AGENT_TIMEOUT_SECS == 7200.0  # the named default: 2 hours
+    assert effective_agent_timeout(None) == DEFAULT_AGENT_TIMEOUT_SECS
 
 
 def test_effective_shell_timeout_resolution():
-    """Shell commands: work.timeout -> services.default_shell_timeout -> 900s.
-    Always a number (shell commands never run uncapped), and the node default
-    does NOT leak into shell stages."""
-    from plan_approve_build.nodes.agents import effective_shell_timeout
+    """Shell command cap: the configured shell_timeout, else the 30min default.
+    Always a number (shell commands never run uncapped)."""
+    from plan_approve_build.nodes.agents import (
+        DEFAULT_SHELL_TIMEOUT_SECS,
+        effective_shell_timeout,
+    )
     from plan_approve_build.opencode.servers import ServerRegistry
 
-    both = PipelineServices(
-        registry=ServerRegistry({}), default_timeout=900, default_shell_timeout=300
-    )
-    node_only = PipelineServices(registry=ServerRegistry({}), default_timeout=900)
-    without = PipelineServices(registry=ServerRegistry({}))
-    assert effective_shell_timeout(120, both) == 120.0  # stage wins
-    assert effective_shell_timeout(None, both) == 300.0  # shell default
-    assert effective_shell_timeout(None, node_only) == 900.0  # node default ignored
-    assert effective_shell_timeout(None, without) == 900.0  # built-in fallback
+    configured = PipelineServices(registry=ServerRegistry({}), shell_timeout=300)
+    unset = PipelineServices(registry=ServerRegistry({}))
+    assert effective_shell_timeout(configured) == 300.0  # configured wins
+    assert effective_shell_timeout(unset) == DEFAULT_SHELL_TIMEOUT_SECS
+    assert DEFAULT_SHELL_TIMEOUT_SECS == 1800.0  # the named default: 30 minutes
+    assert effective_shell_timeout(None) == DEFAULT_SHELL_TIMEOUT_SECS
 
 
 # --------------------------------------------------------------------------
@@ -771,25 +791,48 @@ def test_services_load_default_model():
 
 
 def test_services_load_default_timeout():
-    """pipeline/meta -> default_timeout / default_shell_timeout ({"seconds": n})
-    become the services' defaults; blank/absent/invalid entries stay unset."""
+    """pipeline/meta -> agent_timeout / shell_timeout ({"seconds": n}) become
+    the services' defaults; the LEGACY keys (default_timeout /
+    default_shell_timeout) are read as a fallback; blank/absent/invalid stay
+    unset (the built-in defaults apply at resolution time)."""
     store = FakeStore(
         {
-            (_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 900},
-            (_ns(("pipeline", "meta")), "default_shell_timeout"): {"seconds": 120},
+            (_ns(("pipeline", "meta")), "agent_timeout"): {"seconds": 900},
+            (_ns(("pipeline", "meta")), "shell_timeout"): {"seconds": 120},
         }
     )
     services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
-    assert services.default_timeout == 900
-    assert services.default_shell_timeout == 120
+    assert services.agent_timeout == 900
+    assert services.shell_timeout == 120
     # The outputs side-item namespace travels with the services (user-scoped).
     assert services.store is store
     assert services.outputs_ns == _ns(("pipeline", "outputs"))
 
-    bad = FakeStore({(_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 0}})
+    # Legacy keys still load (migration: old deployments keep working).
+    legacy = FakeStore(
+        {
+            (_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 600},
+            (_ns(("pipeline", "meta")), "default_shell_timeout"): {"seconds": 300},
+        }
+    )
+    legacy_services = asyncio.run(PipelineServices.from_store(legacy, "anonymous"))
+    assert legacy_services.agent_timeout == 600
+    assert legacy_services.shell_timeout == 300
+
+    # The new key WINS over a stale legacy one.
+    both = FakeStore(
+        {
+            (_ns(("pipeline", "meta")), "agent_timeout"): {"seconds": 900},
+            (_ns(("pipeline", "meta")), "default_timeout"): {"seconds": 600},
+        }
+    )
+    both_services = asyncio.run(PipelineServices.from_store(both, "anonymous"))
+    assert both_services.agent_timeout == 900
+
+    bad = FakeStore({(_ns(("pipeline", "meta")), "agent_timeout"): {"seconds": 0}})
     loaded = asyncio.run(PipelineServices.from_store(bad, "anonymous"))
-    assert loaded.default_timeout is None
-    assert loaded.default_shell_timeout is None
+    assert loaded.agent_timeout is None
+    assert loaded.shell_timeout is None
 
 
 def test_services_load_repo_commands():

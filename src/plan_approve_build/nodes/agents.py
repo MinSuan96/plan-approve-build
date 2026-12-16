@@ -99,35 +99,38 @@ def bump_attempts(state: PipelineState, stage_id: str) -> dict[str, int]:
     return attempts
 
 
-def effective_timeout(
-    value: int | None, services: Any, fallback: float | None = None
-) -> float | None:
-    """Timeout resolution for AGENT stages: ``work.timeout`` -> the services'
-    default timeout (pipeline/meta -> default_timeout) -> ``fallback`` ->
-    ``None`` (the client's own cap)."""
-    if value:
-        return float(value)
-    default = getattr(services, "default_timeout", None) if services is not None else None
-    if default:
-        return float(default)
-    return float(fallback) if fallback is not None else None
+# The two named timeout defaults (timeout consolidation): one per stage kind,
+# both settable in ONE place (Settings -> pipeline/meta agent_timeout /
+# shell_timeout). Unset store values fall through to these. The GLOBAL
+# platform timeout (Aegra's ``BG_JOB_TIMEOUT_SECS``, deployment-level, not
+# user-facing) is a separate layer: a run that exceeds it is killed by the
+# platform and the queue worker's watchdog escalates the killed thread —
+# that is NOT a stage timeout.
+DEFAULT_AGENT_TIMEOUT_SECS = 7200.0  # 2 hours — agent stages' MCP-report wait
+DEFAULT_SHELL_TIMEOUT_SECS = 1800.0  # 30 minutes — shell stages' command cap
 
 
-def effective_shell_timeout(
-    value: int | None, services: Any, fallback: float = 900
-) -> float:
-    """Timeout resolution for SHELL command stages (verify/deploy):
-    ``work.timeout`` -> the services' default shell timeout (pipeline/meta ->
-    default_shell_timeout) -> ``fallback`` (900s). Always a number — shell
-    commands never run uncapped."""
-    if value:
+def _configured_timeout(services: Any, attr: str) -> float | None:
+    """The store-configured timeout behind ``attr`` (a valid int >= 1), else
+    ``None`` (absent/malformed -> the caller's built-in default applies)."""
+    value = getattr(services, attr, None) if services is not None else None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
         return float(value)
-    default = (
-        getattr(services, "default_shell_timeout", None) if services is not None else None
-    )
-    if default:
-        return float(default)
-    return float(fallback)
+    return None
+
+
+def effective_agent_timeout(services: Any) -> float:
+    """Agent stages' (plan/implement/review/test/pr) wait cap: the configured
+    ``agent_timeout`` (pipeline/meta), else the default (2h). Always a number
+    — the signal wait is bounded, never endless."""
+    return _configured_timeout(services, "agent_timeout") or DEFAULT_AGENT_TIMEOUT_SECS
+
+
+def effective_shell_timeout(services: Any) -> float:
+    """Shell stages' (verify/deploy) command cap: the configured
+    ``shell_timeout`` (pipeline/meta), else the default (30min). Always a
+    number — shell commands never run uncapped."""
+    return _configured_timeout(services, "shell_timeout") or DEFAULT_SHELL_TIMEOUT_SECS
 
 
 # Cap on the full-output side items the work stages write to the store (~2MB:
@@ -399,11 +402,6 @@ class ThreadDeleted(RuntimeError):
     on)."""
 
 
-# Fallback wait cap when nothing resolves a timeout (the old ``wait_until_idle``
-# path fell back to the client's own 6000s cap; the signal loop keeps the same
-# ceiling so an unconfigured stage is bounded, never endless).
-SIGNAL_WAIT_FALLBACK = 6000.0
-
 # The shell-stage halt watchdog's poll interval: the session shell route
 # BLOCKS on one POST (no client-side loop to check), so ``run_stage_shell``
 # watches the thread's halt marker from a daemon thread at this cadence —
@@ -621,9 +619,8 @@ def _wait_for_signal(
 
     The session going idle is NOT a completion criterion — the report IS (an
     idle main agent that delegated its work away is the false-completion this
-    replaces). Raises :class:`AgentSignalTimeout` past the deadline (the
-    stage's timeout — ``work.timeout`` -> ``default_timeout`` -> the fallback
-    cap).
+    replaces). Raises :class:`AgentSignalTimeout` past the deadline (the agent
+    timeout — the configured ``agent_timeout``, else the 2h default).
 
     WAKE-UP: with an event bus (Redis) configured, the node listens on the
     thread's channel — publishers poke it after writing the store marker —
@@ -2171,7 +2168,6 @@ def run_stage_agent(
     permissions: list[dict] | None = None,
     env: dict[str, str] | None = None,
     session_key: str | None = None,
-    timeout: float | None = None,
     thread_id: str | None = None,
     retry_prompt: str | None = None,
     run_id: str | None = None,
@@ -2214,8 +2210,8 @@ def run_stage_agent(
     STALE signal for the stage key is cleared; the run then waits for the
     signal (:func:`_wait_for_signal`). ``complete`` -> ``(output, payload)``;
     ``error`` -> :class:`AgentReportedError`; nothing by the deadline ->
-    :class:`AgentSignalTimeout` (the stage timeout — ``work.timeout`` ->
-    ``services.default_timeout`` -> the fallback cap).
+    :class:`AgentSignalTimeout` (the agent timeout — the configured
+    ``agent_timeout``, else the 2h default).
 
     CRASH RECOVERY (``run_id``): a run that died mid-stage is re-enqueued by
     Aegra's lease reaper and the graph resumes at the last checkpoint — the
@@ -2343,8 +2339,7 @@ def run_stage_agent(
         role=role,
         run_id=run_id,
     )
-    wait_timeout = effective_timeout(timeout, services)
-    wait_secs = wait_timeout if wait_timeout else SIGNAL_WAIT_FALLBACK
+    wait_secs = effective_agent_timeout(services)
     if run_id and tracked.get("run_id") == run_id and tracked.get("message_id"):
         # This run already sent its prompt (the intent marker carries the
         # current run_id — the session may be the state's own (a later
