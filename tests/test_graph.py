@@ -2127,6 +2127,98 @@ def test_target_behind_count_resolves_work_base_like_pr_rebase():
     assert _target_behind_count(services, state_t, work_base="release") == 2
 
 
+def test_restart_aborts_a_mid_rebase_worktree_before_reset():
+    """The RESTART half of the mid-rebase recovery: a previous run's conflicting
+    rebase died before ``rebase --continue``, leaving the dev worktree
+    MID-REBASE. ``git reset --hard`` does NOT clear ``.git/rebase-merge`` — the
+    restart's in-place reset would leave a wedged detached checkout and every
+    run re-escalates. The escalation restart aborts the rebase FIRST
+    (``git rebase --abort`` BEFORE ``git reset --hard`` — the command order is
+    the pin), clearing the mid-rebase state, then force-pushes the reset branch
+    and re-runs: BACK TO gate1 with the workspace outcome on the timeline."""
+    graph, cfg, mock, gh = _new_graph("restart-midrebase")
+    mock.remote_branches.add("main")  # the start-ref resolution's origin path
+
+    result = graph.invoke(_initial(), cfg)  # plan runs -> worktree -> gate1
+    worktree = result["worktree"]
+    branch = result["branch"]
+    assert worktree == "/wt/0"
+
+    # The dev worktree is MID-REBASE (the recovery hole) when the restart runs.
+    mock.rebase_in_progress.add(worktree)
+
+    graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    result = graph.invoke(Command(resume={"action": "restart"}), cfg)
+    # The restarted pipeline re-ran the plan stage and paused at gate1 again.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+
+    cmds = _commands(mock)
+    # The recovery abort ran BEFORE the hard reset — the order that clears
+    # .git/rebase-merge (a reset alone would leave the wedged mid-rebase
+    # checkout, and the next _ensure_checkout_branch would fail on it).
+    assert "git rebase --abort" in cmds
+    assert any(c.startswith("git reset --hard") for c in cmds)
+    assert cmds.index("git rebase --abort") < next(
+        i for i, c in enumerate(cmds) if c.startswith("git reset --hard")
+    )
+    # The mid-rebase state is cleared and the reset branch force-pushed.
+    assert worktree not in mock.rebase_in_progress
+    assert any("--force-with-lease=" in c for c in mock.force_pushes)
+    # The branch + worktree SURVIVE the in-place reset (never re-cut).
+    assert branch in mock.branches and branch in mock.remote_branches
+    assert worktree not in mock.removed_worktrees
+    # The workspace outcome rides the escalation's timeline event.
+    esc = [e for e in result["timeline"] if e["node"] == "escalated"]
+    assert "dev reset to origin/main" in esc[-1]["delta"]["workspace"]
+
+
+def test_merge_behind_check_uses_compiled_work_base():
+    """The compiler wires the pr stage's ``work.base`` into the merge node's
+    behind-check (``make_merge_node(..., work_base=...)``), so the check
+    resolves its target with the SAME priority as the pr stage's rebase base.
+    This pins the WIRING end-to-end (the function-level test bypasses the
+    compiler): with ``work.base=release`` and ONLY origin/release on the
+    remote, the behind-check measures origin/release (behind=2) and the merge
+    BOUNCES to the pr stage (rebase onto origin/release, PR unmerged, BACK TO
+    gate3). WITHOUT the wiring, the check would measure an auto-detected ref
+    that is not on the remote (None), the gate would never fire, and the merge
+    would run straight through to a merged 'done' — the loop fix #3 removes."""
+    config = PipelineConfig.model_validate(
+        {
+            "name": "work-base-wiring",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "pr", "kind": "pr", "work": {"base": "release"}},
+                {"id": "gate3", "kind": "gate"},
+            ],
+        }
+    )
+    services, mock, gh = mock_services()
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "work-base-wiring"}}
+    # ONLY origin/release on the remote; the issue branch is behind it by 2.
+    mock.remote_branches.add("release")
+    mock.behind_count = 2
+
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    result = graph.invoke(_approve(), cfg)  # gate1 -> pr (base=release) -> gate3
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert gh.create_calls[-1]["base"] == "release"  # the PR targets work.base
+
+    # Approve at the pr gate -> the merge behind-check measures origin/release
+    # (the compiled work.base), NOT an auto-detected ref -> BOUNCE to pr.
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"  # NOT "done"
+    assert result["pr_outcome"] == "resolved"
+    assert result["merge_outcome"] == "conflict"
+    # The pr stage rebased onto origin/release (the compiled work.base)...
+    assert any(c.startswith("git rebase origin/release") for c in _commands(mock))
+    # ...force-pushed, and the PR is UNMERGED (the divergence bounces, not merges).
+    assert any("--force-with-lease=" in c for c in mock.force_pushes)
+    assert gh.merged == []
+
+
 # --------------------------------------------------------------------------
 # Node config knobs: default model, prompt overrides, max_rounds
 # --------------------------------------------------------------------------
