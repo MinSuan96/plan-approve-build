@@ -55,14 +55,16 @@ CONFIG_NAME_PATTERN = r"^[a-z][a-z0-9_-]*$"
 # Timeouts are NOT per-stage anymore: the two named defaults (Settings ->
 # pipeline/meta agent_timeout / shell_timeout) apply to every stage of their
 # kind. An old pinned config carrying ``work.timeout`` still LOADS (pydantic
-# ignores the extra field) — the stale value is simply inert.
+# ignores the extra field) — the stale value is simply inert. ``work.base``
+# (the removed pr fallback — the issue's ``target_branch`` selection is
+# authoritative now, normalized at provisioning) is inert the same way.
 _WORK_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
     "plan": frozenset({"model", "prompt"}),
     "implement": frozenset({"model", "prompt"}),
     "verify": frozenset({"command", "cwd"}),
     "review": frozenset({"model", "prompt", "reviewers"}),
     "test": frozenset({"model", "prompt", "command"}),
-    "pr": frozenset({"model", "prompt", "base"}),
+    "pr": frozenset({"model", "prompt"}),
     "deploy": frozenset({"command", "cwd", "server"}),
 }
 
@@ -121,8 +123,6 @@ class WorkSettings(BaseModel):
     reviewers: int | None = Field(default=None, ge=1)
     # deploy: target server role (default "production").
     server: Literal["testing", "production"] | None = None
-    # pr: base branch for the PR (default: the repo's default branch).
-    base: str | None = None
 
 
 class StageConfig(BaseModel):

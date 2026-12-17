@@ -20,8 +20,8 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     ensure_worktree,
     head_commit_url,
-    issue_start_ref,
     permissions_for,
+    prompt_branch_refs,
     run_stage_agent,
     work_node,
 )
@@ -54,12 +54,21 @@ def make_implement_node(
         worktree = wt_updates.get("worktree", state.get("worktree"))
         branch = wt_updates.get("branch") or state.get("branch", "")
 
+        client = services.client_for("dev")
+        # The prompt's branch context + the artifact guard's branch point —
+        # ONE resolution (ensure_worktree normalized the selections; the
+        # selections are ALWAYS non-empty downstream).
+        refs = prompt_branch_refs(client, services, state, worktree, wt_updates)
+        base = refs["base_ref"]
+
         prompt = prompts.render(
             work.prompt,
             prompts.IMPLEMENT,
             issue=state.get("issue", ""),
             plan=state.get("plan", ""),
             branch=branch,
+            base_ref=base,
+            target_ref=refs["target_ref"],
             feedback_section=prompts.feedback_section(
                 state.get("feedback"), "feedback to address"
             ),
@@ -89,12 +98,10 @@ def make_implement_node(
         # agent can "finish" with a sentence and zero changes — that sails
         # through CI and burns review rounds on an empty diff. Fail loudly
         # instead (stage_error escalation: switch model + continue, or cancel).
-        client = services.client_for("dev")
         # The guard counts the agent's commits on top of the BRANCH POINT —
-        # the shared start-ref resolution (base → target → auto main/master),
-        # the same ref the branch was cut from, so guard / cut / test-base all
-        # agree on the branch point.
-        base = issue_start_ref(client, services, state, worktree)
+        # the SAME cut ref the prompt carried (resolved above via
+        # prompt_branch_refs), so guard / cut / test-base all agree on the
+        # branch point.
         code, count_out = client.run_shell_command(
             f"git rev-list --count {base}..HEAD", cwd=worktree
         )

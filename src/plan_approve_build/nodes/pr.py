@@ -52,7 +52,6 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     bump_attempts,
-    detect_base_branch,
     ensure_worktree,
     issue_start_ref,
     permissions_for,
@@ -118,17 +117,21 @@ def make_pr_node(
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
         branch = wt_updates.get("branch") or state.get("branch", "")
+        # The merged state: ensure_worktree's updates (the normalized branch
+        # selections) may not be in `state` yet on this very run.
+        resolved = {**state, **(wt_updates or {})}
 
         dev_client = services.client_for("dev")
-        # Target resolution (the PR BASE — what the PR merges into): the
-        # issue's explicit selection wins, then the stage config (work.base),
-        # then auto-detection (main/master). The CUT ref (the rebase source)
-        # resolves separately, below — the two branches CAN differ.
-        target = (
-            (state.get("target_branch") or "").strip()
-            or work.base
-            or detect_base_branch(dev_client, repo_dir(services, "dev", state))
-        )
+        # The PR BASE — what the PR merges into: the issue's target branch
+        # selection, ALWAYS non-empty (normalized at provisioning — no
+        # fallback any more). The CUT ref (the rebase source — the base
+        # branch) resolves separately, below; the two CAN differ.
+        target = (resolved.get("target_branch") or "").strip()
+        if not target:
+            raise RuntimeError(
+                "issue has no target branch — the pr stage cannot resolve the "
+                "PR base (the selections are normalized at provisioning)"
+            )
         target_ref = f"origin/{target}"
 
         if state.get("conflict"):
@@ -138,7 +141,7 @@ def make_pr_node(
             # was rewritten — the agent pushes its own resolution; the
             # pipeline never pushes here).
             cut_ref = issue_start_ref(
-                dev_client, services, state, repo_dir(services, "dev", state)
+                dev_client, services, resolved, repo_dir(services, "dev", state)
             )
 
             # The unified retry prompt — a worktree left mid-rebase/mid-merge
@@ -185,12 +188,12 @@ def make_pr_node(
             }
 
         # Round 1: the agent syncs the branch, pushes, creates the PR, and
-        # reports. The CUT ref (the rebase source — issue_start_ref:
-        # base_branch -> target_branch -> auto-detect) resolves locally (the
-        # agent fetches before rebasing, so a stale local ref converges).
+        # reports. The CUT ref (the rebase source — issue_start_ref: the
+        # issue's base_branch, normalized) resolves locally (the agent fetches
+        # before rebasing, so a stale local ref converges).
         in_progress = _git_op_in_progress(dev_client, worktree)
         cut_ref = issue_start_ref(
-            dev_client, services, state, repo_dir(services, "dev", state)
+            dev_client, services, resolved, repo_dir(services, "dev", state)
         )
 
         diffstat_code, diffstat = dev_client.run_shell_command(

@@ -1148,7 +1148,9 @@ def test_verify_repo_override_is_per_repo():
 
 def test_deploy_repo_override_runs_on_the_target_server():
     """The deploy stage resolves the same way: repo override -> work.command
-    -> the placeholder. The evidence (deploy_command) shows what ran."""
+    -> the placeholder. The evidence (deploy_command) shows what ran. The
+    target selection is seeded — deploy syncs the issue's ``target_branch``
+    (ALWAYS non-empty: normalized at provisioning / migrated at intake)."""
     services, mock, gh = mock_services()
     services.repo_commands = {"demo": RepoCommands(deploy="make ship")}
     config = PipelineConfig.model_validate(
@@ -1156,7 +1158,8 @@ def test_deploy_repo_override_runs_on_the_target_server():
     )
     g = build_graph(config=config, services=services)
     result = g.invoke(
-        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "rcd1"}}
+        {**_initial(), "repo": "demo", "target_branch": "main"},
+        {"configurable": {"thread_id": "rcd1"}},
     )
     assert result["status"] == "done"
     assert result["deploy_command"] == "make ship"

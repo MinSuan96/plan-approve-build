@@ -422,8 +422,9 @@ host port is `MCP_PORT` (default 2027).
 A Next.js 16 (TypeScript, Tailwind 4) web UI in `dashboard/` — the interactive
 layer: issues list with a "needs your attention" section, markdown issue entry
 (with a repo picker fed by the settings page's curated selection, base/target
-branch inputs — empty = auto-detect main/master, the target is what the PR
-merges into and what review diffs against — and a
+branch inputs — empty = the detected default (main/master) picked at
+provisioning, the target is what the PR merges into and what review diffs
+against — and a
 per-issue pipeline-config picker), thread detail with an issue section (the
 first panel, minimized) and the gate card (approve / skip-optional-or-deploy-stage /
 reject-with-required-note

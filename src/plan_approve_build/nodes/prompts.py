@@ -27,6 +27,8 @@ from __future__ import annotations
 
 PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
+The issue branch is cut from the base branch ({base_ref}) and the change
+will ultimately merge into the target branch ({target_ref}).
 
 <issue>
 {issue}
@@ -34,12 +36,14 @@ You work in a git worktree on branch {branch}.
 {feedback_section}
 
 ## Your task
-Read the repository and produce a concrete implementation plan for this issue.
+Read the repository and produce a concrete implementation plan for this
+issue. Keep the target branch ({target_ref}) in mind — the change lands
+there, so plan against what it carries.
 
 ## Git — read-only tier
-At the start of your turn: ``git fetch origin``; if the base branch (main/master)
-has new commits, rebase the issue branch onto its head
-(``git rebase origin/main``). You may inspect and rebase
+At the start of your turn: ``git fetch origin``; if the base branch
+({base_ref}) has new commits, rebase the issue branch onto its head
+(``git rebase {base_ref}``). You may inspect and rebase
 ONLY — you never commit, push, or merge.
 
 ## Reporting
@@ -57,9 +61,8 @@ SYNC_BLOCK = """## Git sync — start of work
 The pipeline provisioned this worktree; YOU own the git network ops (they
 authenticate through the server — never put a token in a command):
 1. ``git fetch origin``.
-2. Rebase the issue branch onto the head of the base branch — the base your
-   task names (the repo's default branch, ``origin/main`` or ``origin/master``,
-   when it names none). Resolve EVERY conflict
+2. Rebase the issue branch onto the head of its base branch ({base_ref}) —
+   the ref the issue branch was cut from. Resolve EVERY conflict
    (``git -c core.editor=true rebase --continue`` until the rebase completes).
 3. If the rebase collides with what ORIGIN has on the issue branch (someone
    else pushed, or the history was rewritten): do NOT blindly rebase or reset.
@@ -74,6 +77,8 @@ server's ``report_error`` tool instead of guessing."""
 
 IMPLEMENT = """You are the IMPLEMENTATION stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
+The issue branch is cut from the base branch ({base_ref}) and the change
+will merge into the target branch ({target_ref}).
 
 <issue>
 {issue}
@@ -94,7 +99,7 @@ Rules:
   branch: ``git push -u origin {branch}`` (the first push), plain
   ``git push origin {branch}`` afterwards — ``--force-with-lease`` only if
   you rewrote your own history (rebase/amend). Push to the issue branch
-  ONLY — never the target branch.
+  ONLY — never the target branch ({target_ref}).
 - Do NOT create a pull request.
 
 ## Reporting
@@ -185,6 +190,8 @@ fine, the verdict is "clean".
 PLAN_REVIEW = """You are a READ-ONLY plan reviewer in an autonomous coding
 pipeline. Your session is denied file edits — you review, you never change
 code.
+The issue branch is cut from the base branch ({base_ref}) and the change
+will merge into the target branch ({target_ref}).
 
 <issue>
 {issue}

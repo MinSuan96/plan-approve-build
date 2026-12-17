@@ -1107,8 +1107,11 @@ def test_ref_priority_base_beats_target_for_the_cut():
     assert not any("origin/release/1.x" in c and c.startswith("git branch ") for c in commands)
 
 
-def test_ref_priority_target_is_the_fallback_cut_source():
-    """Only target_branch selected -> the branch is cut from the TARGET."""
+def test_target_only_selection_cuts_from_the_normalized_base():
+    """Only target_branch selected -> base_branch is EMPTY -> normalization
+    auto-picks the detected default (main/master) at provisioning: the branch
+    is cut from origin/main, and the normalized selection persists (the
+    fields are ALWAYS non-empty downstream — no consumer falls back)."""
     services, mock, gh = mock_services()
     mock.base_branches.add("release/1.x")
     mock.remote_branches.add("release/1.x")
@@ -1118,8 +1121,12 @@ def test_ref_priority_target_is_the_fallback_cut_source():
     cfg = {"configurable": {"thread_id": "ref-target-only"}}
     result = graph.invoke({**_initial(), "target_branch": "release/1.x"}, cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
+    # The normalization persisted both selections.
+    assert result["base_branch"] == "main"
+    assert result["target_branch"] == "release/1.x"
     commands = [s["command"] for s in mock.shells.values()]
-    assert any(f"git branch {_branch('ref-target-only')} origin/release/1.x" in c for c in commands)
+    assert any(f"git branch {_branch('ref-target-only')} origin/main" in c for c in commands)
+    assert not any("origin/release/1.x" in c and c.startswith("git branch ") for c in commands)
 
 
 def test_missing_explicit_base_escalates():
@@ -1134,6 +1141,63 @@ def test_missing_explicit_base_escalates():
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert "base branch 'nope' not found on origin" in (intr.get("error") or "")
+
+
+def test_empty_selections_are_normalized_at_provisioning():
+    """Empty base/target selections are auto-picked ONCE at provisioning (the
+    detected default, main/master) and persisted — the fields are ALWAYS
+    non-empty downstream, and the prompts name the concrete refs (no
+    main/master guessing left in any template)."""
+    services, mock, gh = mock_services()
+    graph = build_graph(
+        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+    )
+    cfg = {"configurable": {"thread_id": "normalize"}}
+    result = graph.invoke(_initial(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["base_branch"] == "main"
+    assert result["target_branch"] == "main"
+    commands = [s["command"] for s in mock.shells.values()]
+    assert any(f"git branch {_branch('normalize')} origin/main" in c for c in commands)
+    plan_prompt = mock.prompts_for(result["sessions"]["plan"])[0]
+    assert "cut from the base branch (origin/main)" in plan_prompt
+    assert "merge into the target branch (origin/main)" in plan_prompt
+    assert "git rebase origin/main" in plan_prompt
+    assert "main/master" not in plan_prompt
+
+
+def test_prompts_carry_the_issue_branch_refs():
+    """PLAN + IMPLEMENT prompts name the issue's base/target refs concretely
+    (from the selections); the shared SYNC_BLOCK names the base ref (the
+    rebase source)."""
+    services, mock, gh = mock_services()
+    mock.base_branches.update({"develop", "release/1.x"})
+    mock.remote_branches.update({"develop", "release/1.x"})
+    config = PipelineConfig.model_validate(
+        {
+            "name": "branch-refs",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "branch-refs"}}
+    result = graph.invoke(
+        {**_initial(), "base_branch": "develop", "target_branch": "release/1.x"}, cfg
+    )
+    plan_prompt = mock.prompts_for(result["sessions"]["plan"])[0]
+    assert "cut from the base branch (origin/develop)" in plan_prompt
+    assert "merge into the target branch (origin/release/1.x)" in plan_prompt
+    assert "git rebase origin/develop" in plan_prompt
+    impl_prompt = mock.prompts_for(result["sessions"]["implement"])[0]
+    assert "cut from the base branch (origin/develop)" in impl_prompt
+    assert "never the target branch (origin/release/1.x)" in impl_prompt
+    assert (
+        "Rebase the issue branch onto the head of its base branch (origin/develop)"
+        in impl_prompt
+    )
 
 
 def test_issue_target_branch_drives_review_and_pr():
@@ -1158,7 +1222,10 @@ def test_issue_target_branch_drives_review_and_pr():
 
 
 def _branch_selection_config():
-    """plan..g2 -> pr (work.base=cfg-base) -> g3: the precedence playground."""
+    """plan..g2 -> pr (stale work.base=cfg-base) -> g3: the branch-selection
+    playground — the pr stage's ``work.base`` is REMOVED (the issue's
+    ``target_branch`` is authoritative); a stored config still carrying it
+    loads with the value inert (pydantic ignores the unknown work field)."""
     return PipelineConfig.model_validate(
         {
             "name": "branch-sel",
@@ -1176,7 +1243,7 @@ def _branch_selection_config():
     )
 
 
-def test_issue_target_beats_pr_work_base():
+def test_issue_target_beats_stale_work_base():
     services, mock, gh = mock_services()
     mock.base_branches.update({"release/1.x", "cfg-base"})
     _seed_agent_pr(gh, "prio")
@@ -1193,7 +1260,10 @@ def test_issue_target_beats_pr_work_base():
     assert "cfg-base" not in pr_prompt
 
 
-def test_pr_work_base_applies_without_issue_target():
+def test_pr_targets_the_normalized_default_without_selection():
+    """No issue selections -> normalization auto-picks the detected default
+    (main/master): the PR targets origin/main — the stale ``work.base`` in
+    the config is inert (the field is removed; pydantic ignores it)."""
     services, mock, gh = mock_services()
     mock.base_branches.add("cfg-base")
     _seed_agent_pr(gh, "prio-fallback")
@@ -1206,7 +1276,8 @@ def test_pr_work_base_applies_without_issue_target():
     result = graph.invoke(_approve(), cfg)  # -> pr -> g3
     assert result["__interrupt__"][0].value["kind"] == "g3"
     pr_prompt = mock.prompts_for(result["sessions"]["pr"])[0]
-    assert "git merge origin/cfg-base" in pr_prompt
+    assert "git merge origin/main" in pr_prompt
+    assert "cfg-base" not in pr_prompt
 
 
 def test_restart_carries_repo_and_branch_selections():
@@ -1321,7 +1392,7 @@ def test_review_findings_bounce_to_implement_then_clean():
     review_prompts = mock.prompts_for(result["sessions"]["review:0"])
     assert len(review_prompts) == 2
     assert "READ-ONLY code reviewer" not in review_prompts[1]
-    assert "git diff main...HEAD" in review_prompts[1]
+    assert "git diff origin/main...HEAD" in review_prompts[1]
 
 
 def test_review_findings_cap_is_beyond_max_rounds():
@@ -1397,6 +1468,9 @@ def test_plan_review_reviews_the_plan_output():
     assert '"clean"' in review_prompt and '"findings"' in review_prompt
     assert "# Feedback" not in review_prompt  # the text-section contract is gone
     assert "git diff" not in review_prompt  # nothing to diff
+    # The branch context reaches the reviewer (normalized selections).
+    assert "cut from the base branch (origin/main)" in review_prompt
+    assert "merge into the target branch (origin/main)" in review_prompt
     # The timeline records what was reviewed.
     review_events = [e for e in result["timeline"] if e["node"] == "review"]
     assert review_events[-1]["delta"]["target"] == "plan"
@@ -1597,11 +1671,16 @@ def test_review_prompt_templates():
         prompts.PLAN_REVIEW,
         issue="I",
         plan="P",
+        base_ref="origin/develop",
+        target_ref="origin/release/1.x",
         gate_feedback_section="",
     )
     assert "git diff" not in plan_text
     assert "<plan>" in plan_text and "\nP\n</plan>" in plan_text
     assert "READ-ONLY" in plan_text
+    # The branch context: the reviewer knows where the change lands.
+    assert "cut from the base branch (origin/develop)" in plan_text
+    assert "merge into the target branch (origin/release/1.x)" in plan_text
 
     # The contract is ONE constant composed into both templates.
     assert diff_text.endswith(prompts._REVIEW_CONTRACT)
@@ -1726,7 +1805,7 @@ def test_test_prompt_carries_the_ci_evidence_from_state():
     assert "make test — exit 0" in prompt
     assert "already run by the verify stage" in prompt
     assert "pipeline_test_submit" in prompt  # the reporting contract
-    assert "git diff main...HEAD" in prompt  # the resolved diff base
+    assert "git diff origin/main...HEAD" in prompt  # the resolved diff base
     assert "INTEGRATION and REGRESSION" in prompt  # the scope framing
 
 
@@ -2876,7 +2955,10 @@ def test_verify_runs_its_command_in_a_tracked_session():
 
 def test_deploy_runs_its_command_in_a_tracked_session():
     """Same for deploy: the command runs on the target server's role through a
-    tracked session (role = the deploy target), tracked before it runs."""
+    tracked session (role = the deploy target), tracked before it runs. The
+    target selection is seeded — deploy syncs the issue's ``target_branch``
+    (ALWAYS non-empty: normalized at provisioning / migrated at intake; a
+    deploy-only issue that never ran an agent stage fails loudly instead)."""
     services, mock, gh = mock_services()
     store = _FakeStore()
     services.store = store
@@ -2888,7 +2970,10 @@ def test_deploy_runs_its_command_in_a_tracked_session():
         ),
         services=services,
     )
-    result = graph.invoke(_initial(), {"configurable": {"thread_id": "ses-deploy"}})
+    result = graph.invoke(
+        {**_initial(), "target_branch": "main"},
+        {"configurable": {"thread_id": "ses-deploy"}},
+    )
     assert result["status"] == "done"
 
     session_id = result["sessions"]["deploy"]
@@ -4200,9 +4285,12 @@ def test_existing_branch_name_self_heals_with_a_reset():
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     assert result["branch"] == branch
     # The branch was reset to the base and re-pushed (the refspec push form
-    # the test stage fetches back).
+    # the test stage fetches back). The start ref is the STRICT origin form
+    # (the issue's base branch, normalized — issue_start_ref verifies
+    # origin/<base> and never falls back to the local ref).
     assert any(
-        s["command"] == f"git branch -f {branch} main" for s in mock.shells.values()
+        s["command"] == f"git branch -f {branch} origin/main"
+        for s in mock.shells.values()
     )
     # branch is in mock.branches ONLY because the reset handler added it.
     assert branch in mock.branches and branch in mock.remote_branches

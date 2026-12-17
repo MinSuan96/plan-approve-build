@@ -62,7 +62,6 @@ export function NodeDrawer({
     stage.work?.reviewers != null ? String(stage.work.reviewers) : "",
   );
   const [server, setServer] = useState(stage.work?.server ?? "");
-  const [base, setBase] = useState(stage.work?.base ?? "");
   const [noteRequired, setNoteRequired] = useState(stage.gate?.note_required ?? true);
   const [roundCap, setRoundCap] = useState(
     stage.gate?.round_cap != null ? String(stage.gate.round_cap) : "",
@@ -96,7 +95,6 @@ export function NodeDrawer({
       if (r != null) work.reviewers = r;
     }
     if (kind === "test" && command.trim()) work.command = command;
-    if (kind === "pr" && base.trim()) work.base = base;
     if (kind === "deploy" && server) work.server = server;
 
     const next: StageConfig = { id: trimmedId, kind };
@@ -327,24 +325,6 @@ export function NodeDrawer({
                 A repo override on the Settings page (&quot;Repo commands&quot;)
                 takes precedence for the issue&apos;s repo.
               </p>
-            </div>
-          )}
-
-          {/* pr extras */}
-          {kind === "pr" && (
-            <div>
-              <label htmlFor="nd-base" className={labelCls}>
-                Base branch
-              </label>
-              <input
-                id="nd-base"
-                type="text"
-                value={base}
-                onChange={(e) => setBase(e.target.value)}
-                placeholder="empty = the repo's default branch"
-                spellCheck={false}
-                className={`${inputCls} font-mono`}
-              />
             </div>
           )}
 

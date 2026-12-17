@@ -346,7 +346,8 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
             if isinstance(new_repo, str) and new_repo.strip():
                 updates["repo"] = new_repo.strip()
             # Branch selections ride the restart too; an empty value clears
-            # back to auto-detect (main/master).
+            # the selection — provisioning re-normalizes it (the detected
+            # main/master) before the first stage of the restarted run.
             for field in ("base_branch", "target_branch"):
                 value = decision.get(field)
                 if isinstance(value, str):
