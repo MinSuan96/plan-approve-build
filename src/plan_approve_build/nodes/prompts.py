@@ -296,7 +296,7 @@ to do.
 
 ### Test
 If phases 1-2 changed ANY code (including your conflict resolutions), run the
-FULL test suite (make test) and fix failures — commit the fixes.
+FULL test suite and fix failures — commit the fixes.
 
 ### The body
 Then write the pull request body as markdown — the pipeline posts it verbatim.
