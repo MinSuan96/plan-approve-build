@@ -253,8 +253,9 @@ Example:
               report="Booted the system; the changed endpoint is broken.")"""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
-Draft the pull request body — the pipeline creates the PR itself. You never
-call the GitHub API, never push, and never modify files.
+Prepare the branch so the pull request merges cleanly, then draft the body —
+the pipeline creates the PR itself. You never call the GitHub API and never
+push.
 
 <issue>
 {issue}
@@ -279,8 +280,28 @@ Testing: {test_summary}
 </evidence>
 
 ## Your task
-Write the pull request body as markdown — the pipeline posts it verbatim. It
-must contain:
+
+### Phase 1 — rebase onto the base branch
+The base branch ({base_ref}) may have new commits since this branch was cut.
+Rebase onto it: ``git rebase {base_ref}``. Resolve EVERY conflict git reports,
+keeping the intent of both sides, and continue (``git -c core.editor=true
+rebase --continue``) until the rebase completes. An up-to-date branch reports
+"Current branch is up to date" — that is fine.
+
+### Phase 2 — merge the target branch
+The target branch ({target_ref}) is what the pull request MERGES into, and it
+may have moved too. Merge it into your branch: ``git merge {target_ref}``.
+Resolve EVERY conflict and commit the merge. "Already up to date" — nothing
+to do.
+
+### Test
+If phases 1-2 changed ANY code (including your conflict resolutions), run the
+FULL test suite (make test) and fix failures — commit the fixes.
+
+### The body
+Then write the pull request body as markdown — the pipeline posts it verbatim.
+The diffstat above predates your rebase/merge: refresh it (``git diff --stat
+{target_ref}...HEAD``). It must contain:
 1. a summary of the plan,
 2. a summary of the diff
 3. the evidence above
@@ -290,28 +311,53 @@ Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with
 the body as `body` — the TOOL CALL is the stage's output (your final chat
 message is NOT read). End your turn after the tool confirms."""
 
-REBASE = """The pull request for branch {branch} cannot merge: the target
-branch ({base}) has new commits, and the pipeline's rebase of this branch
-onto it hit MERGE CONFLICTS — the worktree is MID-REBASE right now
-(``git status`` shows the conflict list).
+# The ONE retry prompt shared by BOTH re-sync paths — the dirty retry (the
+# pipeline created the PR but GitHub reports it unmergeable) and the conflict
+# bounce (the merge node found the PR dirty / the merge failed). The work to
+# redo is identical, so there is ONE prompt, not two. It speaks GIT, never
+# GitHub: the agent has no GitHub access and never learns a PR number. The
+# ref names are injected FRESH at send time (the base ref is re-resolved
+# every run). Contains "merge conflicts" so the mock harness's conflict-reply
+# branch fires — keep the phrase when editing.
+REDO_SYNC = """You are being re-run: your branch still cannot merge cleanly
+into the target branch — either merge conflicts remain from your rebase/merge,
+or the target moved while you were working.
 
-<issue>
-{issue}
-</issue>
+## Your task — redo both phases, then resubmit the body
+1. Rebase onto {base_ref}: resolve every conflict (``git -c core.editor=true
+   rebase --continue`` until the rebase completes).
+2. Merge {target_ref} into the branch: resolve every conflict and commit the
+   merge.
+3. If any code changed, run the FULL test suite (make test) and fix failures —
+   commit the fixes.
+4. Do NOT push — the pipeline pushes.
+5. Resubmit the pull request body as markdown (a summary of the plan, a
+   summary of the diff — refresh it with ``git diff --stat {target_ref}...
+   HEAD``, and the evidence) by calling the `pipeline` MCP server's `pr_submit`
+   tool (`pipeline_pr_submit`) with the body as `body` — the TOOL CALL is the
+   stage's output (your final chat message is NOT read). End your turn after
+   the tool confirms."""
+
+# Crash re-entry: the run died DURING the agent's sync turn and the worktree
+# is left mid-rebase / mid-merge. The node skips the ff-only sync (it would
+# fail against that state) and the agent FINISHES the interrupted operation —
+# then drafts the body as usual.
+FINISH_INTERRUPTED = """Your previous turn was cut short: the worktree is
+MID-{operation} right now (``git status`` shows the details).
 
 ## Your task
-1. Resolve EVERY conflict git reports, keeping the intent of both sides.
-2. Stage the resolved files and continue the rebase:
-   ``git -c core.editor=true rebase --continue`` — repeat (resolve, stage,
-   continue) until the rebase completes.
-3. Re-run the test suite (make test) and fix anything it catches (commit the
-   fixes).
-4. Do NOT push — the pipeline force-pushes the rebased branch (``--force-with-
-   lease``; the rebase rewrote the history).
-5. Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`)
-   with a short summary of what you resolved as `body` — the pipeline
-   consumes the TOOL CALL (chat messages are not read) and pushes the
-   resolution."""
+Finish the {operation}: resolve every remaining conflict and complete it —
+``git -c core.editor=true rebase --continue`` until the rebase completes (a
+rebase), or ``git commit`` to conclude it (a merge). If any code changed, run
+the FULL test suite (make test) and fix failures — commit the fixes. Do NOT
+push — the pipeline pushes.
+
+Then draft the pull request body as briefed (markdown: a summary of the plan,
+a summary of the diff — refresh it with ``git diff --stat {target_ref}...
+HEAD``, and the evidence) and call the `pipeline` MCP server's `pr_submit`
+tool (`pipeline_pr_submit`) with the body as `body` — the TOOL CALL is the
+stage's output (your final chat message is NOT read). End your turn after the
+tool confirms."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
 

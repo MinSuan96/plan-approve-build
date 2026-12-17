@@ -52,7 +52,9 @@ The decision arrives as ``Command(resume=...)``:
   kept, excluded from needs-attention). EVERY OpenCode session the issue
   owns is force-stopped FIRST (the agents must stop editing before the
   checkout goes), then the terminal cancel branch deletes the worktrees AND
-  the branch family (disposable — the merged PR is the record);
+  the branch family (disposable — the merged PR is the record) and CLOSES
+  the issue's PR when one is open (cancel is the only path that disposes of
+  it; a round-cap escalation leaves the PR open);
 - ``done`` — mark the issue done from the escalation (terminal ``done``
   status — the pipeline counts it COMPLETE). Like cancel it deletes the
   issue's worktrees, but RETAINS the branch (the work may be wanted).
@@ -75,6 +77,7 @@ from plan_approve_build.nodes.agents import (
     clear_tracked_sessions,
     family_branches,
     interrupt_all_sessions,
+    repo_name,
     reset_issue_workspace,
     tracked_stage_keys,
 )
@@ -82,6 +85,22 @@ from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.state import PipelineState
 
 VALID_ACTIONS = ("continue", "restart", "cancel", "done")
+
+
+def _close_open_pr(services, state: PipelineState) -> str:
+    """Best-effort: close the issue's PR when one exists — CANCEL is the ONE
+    path that disposes of the PR (GitHub has no PR delete: closing is the
+    terminal state; the branch cleanup deletes the head). Never raises: a
+    failure rides the timeline, never blocks the cancellation. Returns a
+    short outcome for the timeline ("none" / "closed" / "failed")."""
+    number = state.get("pr_number")
+    if services is None or not number:
+        return "none"
+    try:
+        services.github_client().close_pull(repo_name(state), number)
+        return "closed"
+    except Exception:  # noqa: BLE001 - best-effort by contract
+        return "failed"
 
 
 def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | None = None):
@@ -135,7 +154,9 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
             # stop editing before the worktrees go), then the terminal
             # cleanup: the worktrees AND branch family are disposable (the
             # merged PR is the record) — delete them so the VMs don't keep
-            # the checkout / the branches don't linger. Best-effort: a
+            # the checkout / the branches don't linger. The issue's PR is
+            # CLOSED here — cancel is the one path that disposes of it (a
+            # round-cap escalation leaves the PR open). Best-effort: a
             # cleanup failure rides the timeline, never blocks the
             # cancellation.
             interrupt_all_sessions(services, state, thread_id)
@@ -143,6 +164,7 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
             branch_updates, branch_outcome = cleanup_branches(
                 services, state, extra_branches=family_branches(state, thread_id)
             )
+            pr_outcome = _close_open_pr(services, state)
             return {
                 "status": "cancelled",
                 "escalation_choice": action,
@@ -155,6 +177,7 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                             "status": "cancelled",
                             "worktrees": outcome,
                             "branches": branch_outcome,
+                            "pr": pr_outcome,
                         },
                     )
                 ],

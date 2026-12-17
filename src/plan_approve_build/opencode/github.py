@@ -2,11 +2,13 @@
 
 The pipeline merges PRs itself (deterministic, auditable) and CREATES them
 from the pr stage agent's drafted body — agents never see the token. The
-AGENT only resolves merge conflicts when GitHub reports the PR dirty. Routes
-used:
+AGENT resolves the branch's conflicts (rebase + target merge) in the pr
+stage; the pipeline verifies the created PR's mergeability and retries the
+agent through the pr node when GitHub reports it dirty. Routes used:
 
 - ``POST /repos/{o}/{r}/pulls``           — create the PR (from the drafted body)
 - ``GET  /repos/{o}/{r}/pulls/{n}``        — PR state (``mergeable_state``)
+- ``PATCH /repos/{o}/{r}/pulls/{n}``       — edit the body / close (cancel)
 - ``PUT  /repos/{o}/{r}/pulls/{n}/merge`` — merge (merge commit / squash / rebase)
 - ``GET  /repos/{o}/{r}/pulls``           — find the PR for a branch
 
@@ -90,6 +92,21 @@ class GitHubClient:
 
     def get_pull(self, repo: str, number: int) -> dict:
         return self._request("GET", f"/repos/{self.owner}/{repo}/pulls/{number}")
+
+    def update_pull(self, repo: str, number: int, body: str) -> dict:
+        """Edit the PR's body — the agent resubmitted it after a fix round
+        (the re-sync retry), so GitHub shows the CURRENT draft."""
+        return self._request(
+            "PATCH", f"/repos/{self.owner}/{repo}/pulls/{number}", json={"body": body}
+        )
+
+    def close_pull(self, repo: str, number: int) -> dict:
+        """Close the PR WITHOUT merging. GitHub has no PR delete — closing is
+        the terminal state; the escalation's cancel branch is the only caller
+        (the branch cleanup deletes the head)."""
+        return self._request(
+            "PATCH", f"/repos/{self.owner}/{repo}/pulls/{number}", json={"state": "closed"}
+        )
 
     def mergeable_state(self, repo: str, number: int, *, settle_timeout: float = 60.0) -> str:
         """``clean`` / ``dirty`` / ``merged`` / ... — GitHub computes

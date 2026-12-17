@@ -128,7 +128,7 @@ class PipelineState(TypedDict, total=False):
     target_branch: str | None
     worktree: str | None  # the issue's worktree directory on the dev server
     test_worktree: str | None  # the issue's worktree directory on the TESTING server
-    conflict: str | None  # divergence context for pr retries (the merge node found a dirty PR or a behind target — the pr stage rebases)
+    conflict: str | None  # divergence context for pr retries (the merge node found a dirty PR or the merge failed — the pr stage re-syncs the branch in its session)
     pr_outcome: str | None  # "created" (-> gate) | "resolved" (-> gate — re-approved before the merge retries)
     verify_status: str | None  # "pass" | "fail" | "fail_capped" (verify stage)
     review_status: str | None  # "clean" | "findings" | "findings_capped" (review stage)

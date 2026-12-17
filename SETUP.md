@@ -300,21 +300,26 @@ with the server password). The stage kind fixes the server role:
   `origin/<issue-branch>` (`--ff-only`) before running — commits a human
   pushed between nodes are picked up automatically; a diverged or dirty
   worktree fails loudly (escalation), never a silent merge.
-- **Release flow**: the pr stage's agent drafts the PR body; the NODE creates
-  the PR (number/url straight from the GitHub API response). The gate that
-  directly follows the pr stage (gate3) is where shipping is decided:
-  approve — the compiler-internal merge node merges via the GitHub API (both
-  against the issue's
-  repo, `GitHubClient` takes the repo per call; the config stores owner +
-  token only), then the deploy stage runs; skip — the PR still merges, the
-  deploy stage never runs (merge, don't deploy). A dirty PR (conflicts) routes
-  back to the pr stage — its
-  session resolves the conflicts LOCALLY (PAB fetched; PAB pushes) — round-
-  capped, then escalating with reason `merge_conflict`. A resolved conflict is
-  **not** auto-merged: it returns to the gate and is re-approved there before
-  the merge retries. The issue branch is
-  created from the freshly fetched
-  `origin/<base>` ref, so it never starts from a stale local base.
+- **Release flow**: the pr stage's agent first SYNCs the branch so the PR
+  merges cleanly — it rebases onto the base branch (the cut ref), merges the
+  target branch in, resolves every conflict, and runs the full test suite when
+  any code changed — then drafts the PR body; the NODE creates the PR (number/
+  url straight from the GitHub API response) and checks its mergeability. A
+  PR GitHub reports dirty re-runs the SAME agent session in-node (REDO_SYNC —
+  rebase + merge the target, resolve, re-test) and republishes, round-capped;
+  at the cap it escalates (reason `pr_not_mergeable`) with the PR left OPEN —
+  only a user cancel closes a PR. The gate that directly follows the pr stage
+  (gate3) is where shipping is decided: approve — the compiler-internal merge
+  node merges via the GitHub API (both against the issue's repo, `GitHubClient`
+  takes the repo per call; the config stores owner + token only), then the
+  deploy stage runs; skip — the PR still merges, the deploy stage never runs
+  (merge, don't deploy). A merge that fails on a dirty PR (the target moved
+  between creation and the merge) routes back to the pr stage — its session
+  re-syncs the branch LOCALLY (PAB fetched; PAB pushes) — round-capped, then
+  escalating with reason `merge_conflict`. A resolved conflict is **not**
+  auto-merged: it returns to the gate and is re-approved there before the merge
+  retries. The issue branch is created from the freshly fetched `origin/<base>`
+  ref, so it never starts from a stale local base.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
   config) escalates with `stage_error`; "continue" retries that node.
 

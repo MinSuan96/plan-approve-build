@@ -799,8 +799,9 @@ def test_skip_deploy_conflict_then_reskip_merges_without_deploy():
     pr stage, the gate RE-PAUSES — and skipping AGAIN merges without
     deploying (the fresh decision governs where the merge lands)."""
     graph, cfg, mock, gh = _full_graph("skip-conflict")
-    # First merge check dirty (conflict), then clean.
-    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
+    # The pr node's post-creation check (1) is clean; the merge node's first
+    # check (2) is dirty (conflict); the retry (3) is clean.
+    gh.merge_state_script = lambda n, i: "dirty" if i == 2 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
@@ -830,7 +831,9 @@ def test_skip_deploy_conflict_then_approve_deploys():
     approving at the re-pause merges AND deploys (the earlier skip intent
     does not carry over)."""
     graph, cfg, mock, gh = _full_graph("skip-conflict-approve")
-    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
+    # The pr node's post-creation check (1) is clean; the merge node's first
+    # check (2) is dirty (conflict); the retry (3) is clean.
+    gh.merge_state_script = lambda n, i: "dirty" if i == 2 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
@@ -1788,17 +1791,16 @@ def test_test_stage_without_commits_does_not_push():
 
 def test_merge_conflict_loops_pr_session_then_caps():
     graph, cfg, mock, gh = _full_graph("conflict")
-    # Every merge check reports dirty (the PR the node creates starts clean),
-    # and every pipeline rebase hits CONFLICTS — the agent-resolution path.
-    gh.merge_state_script = lambda n, i: "dirty"
-    mock.rebase_conflict = True
+    # The PR is born clean (the round-1 mergeability check passes) but every
+    # merge-node check reports dirty — the bounce path.
+    gh.merge_state_script = lambda n, i: "clean" if i == 1 else "dirty"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3 (the pr gate)
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
 
-    # approve -> the merge node finds it dirty -> pr rebases (conflicted) and
+    # approve -> the merge node finds it dirty -> pr re-syncs (REDO_SYNC) and
     # the session resolves -> BACK TO gate3 (re-approve, NOT auto-merged).
     # Each resolution re-pauses at the gate.
     result = graph.invoke(_approve(), cfg)
@@ -1818,13 +1820,13 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert result["merge_outcome"] == "conflict_capped"
     assert result["attempts"]["pr"] == 3
 
-    # The pr session was resumed with the REBASE prompt (not a fresh PR), and
-    # every resolution force-pushed the rebased branch.
+    # The pr session was resumed with the REDO_SYNC prompt (not a fresh PR),
+    # and every resolution force-pushed the re-synced branch.
     pr_session = result["sessions"]["pr"]
     prompts = mock.prompts_for(pr_session)
     assert len(prompts) == 3  # create + 2 resolutions
-    assert "MID-REBASE" in prompts[1]
-    assert "MID-REBASE" in prompts[2]
+    assert "redo both phases" in prompts[1]
+    assert "redo both phases" in prompts[2]
     assert any("--force-with-lease" in c for c in mock.force_pushes)
 
     # Continue retries the conflict resolution with a FRESH bounce budget:
@@ -1833,43 +1835,171 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     assert result["attempts"]["pr"] == 1  # budget reset, one resolution so far
     prompts = mock.prompts_for(pr_session)
-    assert "MID-REBASE" in prompts[3]
+    assert "redo both phases" in prompts[3]
 
 
-def test_clean_rebase_needs_no_agent():
-    """The target has new commits (the behind-check) but the rebase applies
-    cleanly: the PIPELINE rebases + force-pushes with NO agent run — the pr
-    session's prompt count is unchanged (draft only)."""
-    graph, cfg, mock, gh = _full_graph("clean-rebase")
+def test_target_ahead_no_longer_bounces():
+    """The behind-check is GONE: the target having new commits no longer
+    bounces a clean PR — GitHub's mergeability verdict is the only bounce
+    trigger (the pr stage's round-1 sync already rebased onto the cut ref
+    and merged the target, so linear history is no longer the contract)."""
+    graph, cfg, mock, gh = _full_graph("target-ahead")
     mock.remote_branches.add("main")
-    mock.behind_count = 2  # the target has 2 commits the branch hasn't seen
+    mock.behind_count = 2  # irrelevant: nothing counts anymore
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     pr_session = result["sessions"]["pr"]
-    assert len(mock.prompts_for(pr_session)) == 1  # draft only, no resolution
+    assert len(mock.prompts_for(pr_session)) == 1  # draft only
 
-    # approve -> the behind-check fires -> the pr node rebases cleanly ->
-    # force-push -> BACK TO gate3 (re-approve, NOT auto-merged).
+    # approve -> merges straight through (no bounce, no pipeline rebase, no
+    # second agent run).
     result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["pr_outcome"] == "resolved"
-    assert result["attempts"]["pr"] == 2  # create + 1 resolution run
+    assert result["status"] == "done"
+    assert result["merge_outcome"] == "merged"
+    assert gh.merged == [1]
     assert len(mock.prompts_for(pr_session)) == 1  # the agent NEVER ran again
-    assert any(
-        c.startswith("git rebase origin/main") for c in _commands(mock)
+    assert not any(c.startswith("git rebase") for c in _commands(mock))
+
+
+def test_pr_dirty_after_create_retries_the_session_in_node():
+    """The PR was created but GitHub reports it dirty: the pr node retries
+    ITSELF — the same session gets the REDO_SYNC prompt, republishes, and
+    re-checks — until clean (bounded by the round cap). No gate pause, no
+    merge bounce: the fix happens INSIDE the pr stage."""
+    graph, cfg, mock, gh = _full_graph("dirty-retry")
+    gh.merge_state_script = lambda n, i: "dirty" if i <= 3 else "clean"
+    # Count the pushes that follow a REDO prompt (one per redo round) — the
+    # pipeline's usual pushes (implement/test/defensive/post-agent) predate
+    # the first redo and are not counted.
+    redo_pushes = {"n": 0}
+    armed = {"on": False}
+    original_respond = mock.respond
+
+    def respond(text, sid):
+        if "redo both phases" in text:
+            armed["on"] = True
+        return (original_respond or mock.default_respond)(text, sid)
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if armed["on"] and c.startswith("git push") and "HEAD:refs/heads/" in c:
+            redo_pushes["n"] += 1
+        return mock.default_shell(c, cwd)
+
+    mock.respond = respond
+    mock.shell_handler = handler
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["pr_outcome"] == "created"
+    assert result["pr_number"] == 1
+    assert result["attempts"]["pr"] == 1  # ONE node run (the retries are inside)
+
+    pr_session = result["sessions"]["pr"]
+    prompts = mock.prompts_for(pr_session)
+    assert len(prompts) == 4  # draft + 3 redo rounds
+    assert all("redo both phases" in p for p in prompts[1:])
+    assert redo_pushes["n"] == 3  # one push per redo round
+    # The resubmitted body replaced the PR's body on GitHub.
+    assert gh.pulls[1]["body"] == "Resolved the conflicts, tests pass, pushed."
+    assert result["pr_description"] == gh.pulls[1]["body"]
+
+
+def test_pr_never_mergeable_escalates_with_the_pr_open():
+    """Dirty through the round cap: the pr node escalates (reason
+    pr_not_mergeable) with the PR LEFT OPEN — the pipeline never deletes a
+    PR on retry; only a user cancel closes it."""
+    graph, cfg, mock, gh = _full_graph("not-mergeable")
+    gh.merge_state_script = lambda n, i: "dirty"  # never clean
+
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr escalates
+        result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "pr"
+    assert intr["reason"] == "pr_not_mergeable"
+    assert result["status"] == "escalated"
+    assert result["pr_number"] == 1  # the PR exists in state ...
+    assert result["pr_url"]  # ... with its url ...
+    assert 1 not in gh.closed  # ... and stays OPEN
+    pr_session = result["sessions"]["pr"]
+    prompts = mock.prompts_for(pr_session)
+    assert len(prompts) == 4  # draft + 3 redo rounds (the cap)
+
+    # Cancel closes the PR (the one path that disposes of it).
+    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
+    assert result["status"] == "cancelled"
+    assert gh.closed == [1]
+
+
+def test_pr_resumes_a_mid_rebase_worktree():
+    """Crash recovery: the run died during the sync turn and the worktree is
+    left MID-REBASE — the node skips the ff-only sync (it would fail against
+    that state) and the agent's prompt FINISHES the interrupted operation
+    (never a re-brief)."""
+    graph, cfg, mock, gh = _full_graph("mid-rebase")
+    seen = {"armed": False}
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if "git-path rebase-merge" in c and not seen["armed"]:
+            # The pr node's entry check: the worktree IS mid-rebase — once
+            # (the post-turn sanity check must see it finished).
+            seen["armed"] = True
+            return (0, "yes")
+        return mock.default_shell(c, cwd)
+
+    mock.shell_handler = handler
+    result = graph.invoke(_initial(), cfg)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    assert result["pr_number"] == 1
+    pr_session = result["sessions"]["pr"]
+    prompts = mock.prompts_for(pr_session)
+    assert "MID-rebase" in prompts[0]  # the FINISH prompt, not the template
+    assert "PULL REQUEST stage" not in prompts[0]
+
+
+def test_pr_prompt_carries_the_two_phase_sync_contract():
+    """The PR template is the sync brief: rebase onto the CUT ref (the base
+    branch), merge the TARGET ref, run the full test suite when code changed,
+    never push — and carry the freshly resolved ref names (the two branches
+    can differ)."""
+    services, mock, gh = mock_services()
+    mock.base_branches.update({"develop", "release/1.x"})
+    graph = build_graph(checkpointer=MemorySaver(), services=services)
+    cfg = {"configurable": {"thread_id": "pr-prompt"}}
+    graph.invoke(
+        {**_initial(), "base_branch": "develop", "target_branch": "release/1.x"}, cfg
     )
-    assert any("--force-with-lease" in c for c in mock.force_pushes)
+    for _ in range(2):  # gate1, gate2 -> pr -> gate3
+        result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate3"
+    prompt = mock.prompts_for(result["sessions"]["pr"])[0]
+    assert "git rebase origin/develop" in prompt  # phase 1: the cut ref
+    assert "git merge origin/release/1.x" in prompt  # phase 2: the target ref
+    assert "FULL test suite" in prompt
+    assert "make test" in prompt
+    assert "never push" in " ".join(prompt.split())  # line-wrapped in the template
+    assert "pipeline_pr_submit" in prompt  # the reporting contract
 
 
 def test_merge_conflict_recovery_after_resolution():
-    """First merge check dirty (conflict -> pr resolves -> BACK TO gate3 for
-    re-approval), then clean: approving at the gate merges the PR and the
+    """First merge-node check dirty (conflict -> pr re-syncs -> BACK TO gate3
+    for re-approval), then clean: approving at the gate merges the PR and the
     deploy stage ships it — done. The resolution is never auto-merged."""
     graph, cfg, mock, gh = _full_graph("conflict-ok")
-    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
+    # Check 1 is the pr node's post-creation check (clean — the PR is born
+    # mergeable); check 2 is the merge node's (dirty -> the bounce); check 3
+    # is the merge retry (clean -> merged).
+    gh.merge_state_script = lambda n, i: "dirty" if i == 2 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):
@@ -4324,6 +4454,7 @@ def test_escalation_cancel_deletes_worktree_and_stops_sessions():
         "status": "cancelled",
         "worktrees": "removed dev",
         "branches": "removed dev + origin",
+        "pr": "none",  # no PR was ever opened (nothing to close)
     }
 
 
@@ -5514,22 +5645,22 @@ def test_git_resume_marker_naming_another_stage_is_ignored():
 
 
 def test_pr_conflict_push_failure_continue_retries_only_the_push():
-    """The divergence-resolution push is the third resume site: the rebase hit
-    conflicts, the agent resolved + committed locally, the (force) push fails
+    """The divergence-resolution push is the third resume site: the merge
+    bounced, the agent re-synced + committed locally, the (force) push fails
     -> "continue" re-pushes WITHOUT re-running the resolution agent."""
     graph, cfg, mock, gh = _full_graph("conflict-push-resume")
-    gh.merge_state_script = lambda n, i: "dirty"  # every merge check is dirty
-    mock.rebase_conflict = True  # the pipeline's rebase hits conflicts
-    # Only the REBASE-resolution push fails (arm on the rebase prompt).
-    pushes = _push_failure_script(mock, arm_markers=("MID-REBASE",))
+    # The PR is born clean; every merge-node check after that is dirty.
+    gh.merge_state_script = lambda n, i: "clean" if i == 1 else "dirty"
+    # Only the REDO_SYNC-resolution push fails (arm on the redo prompt).
+    pushes = _push_failure_script(mock, arm_markers=("redo both phases",))
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
 
-    # approve -> merge dirty -> pr round 2 rebases (conflicted) + the agent
-    # resolves -> its force-push FAILS.
+    # approve -> merge dirty -> pr round 2 re-syncs (REDO_SYNC) -> its
+    # force-push FAILS.
     result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
@@ -5537,7 +5668,7 @@ def test_pr_conflict_push_failure_continue_retries_only_the_push():
     assert intr["reason"] == "stage_error"
     assert intr["resume"] == {"stage": "pr", "op": "push", "role": "dev"}
     pr_session = result["sessions"]["pr"]
-    assert len(mock.prompts_for(pr_session)) == 2  # draft + rebase prompt
+    assert len(mock.prompts_for(pr_session)) == 2  # draft + redo prompt
 
     # Continue: the resume path re-pushes WITHOUT re-running the agent.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)

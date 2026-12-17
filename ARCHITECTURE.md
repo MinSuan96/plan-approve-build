@@ -320,7 +320,8 @@ and compiles it. `max_rounds = config.max_rounds or MAX_ROUNDS`.
   - **`escalated`** (`nodes/escalation.py:make_escalation_node`) — the
     escalation **decision point** (an interrupt, not terminal; see below). Its
     terminal `cancel` branch force-stops every session, then deletes the
-    worktrees AND the branch family; its `done` branch deletes the worktrees
+    worktrees AND the branch family and CLOSES the issue's open PR (cancel is
+    the only path that disposes of a PR); its `done` branch deletes the worktrees
     but keeps the branch; its `restart` branch resets the workspace in place.
 - **`merge`** (`nodes/merge.py:make_merge_node`) — added when a gate DIRECTLY
   FOLLOWS a `pr` stage (the pr gate — topology-derived, no config flag; the
@@ -443,7 +444,10 @@ and accepts:
   FIRST (`interrupt_all_sessions` — the agents must stop editing before the
   checkout goes), then the worktrees AND the branch family are deleted
   (disposable — the merged PR is the record): the issue's branch plus its
-  LEGACY thread-suffixed `issue/<slug>` candidates (`family_branches`).
+  LEGACY thread-suffixed `issue/<slug>` candidates (`family_branches`), and
+  the issue's PR is **CLOSED** (`close_pull` — GitHub has no PR delete;
+  cancel is the ONE path that disposes of a PR: a round-cap escalation
+  leaves it open; best-effort, the outcome rides the timeline).
 - **`done`** — mark the issue done from the escalation: terminal `done`
   status (the pipeline counts it COMPLETE); the worktrees are deleted, the
   branch is RETAINED (the work may be wanted).
@@ -518,7 +522,7 @@ carries its own payload.
 | `test_status` | `str \| None` | `"pass"` / `"fail"` / `"fail_capped"` |
 | `pr_outcome` | `str \| None` | `"created"` (→ gate) / `"resolved"` (→ gate — re-approved before the merge retries) |
 | `merge_outcome` | `str \| None` | `"merged"` / `"conflict"` / `"conflict_capped"` (the pr gate's merge node) |
-| `conflict` | `str \| None` | divergence context for pr retries (the merge node found a dirty PR OR the target is ahead — `git rev-list --count HEAD..origin/<target>` > 0) |
+| `conflict` | `str \| None` | divergence context for pr retries (the merge node found a dirty PR / the merge failed — the pr stage re-syncs the branch in its session) |
 | `stage_error` | `dict \| None` | `{node, error}` — a work node failed hard |
 | `status` | `Literal` | `draft` (submitted but NOT started — no run exists; the thread page's Start button queues it) / `queued` (Start pressed — awaits a dispatcher slot in the FIFO queue; no run exists yet) / `planning` / `running` / `awaiting_gate` / `done` / `escalated` / `cancelled` |
 
@@ -639,12 +643,14 @@ mark the failure instead:
   stage it names and is cleared by that stage's successful return — it can
   never fire on an unrelated later run.
 - **The resume path.** The post-agent push sites — **implement** (after the
-  artifact guard), **test** (after the ahead-count), and **pr** (the
-  merge-conflict resolution / rebase force-push) — check `git_resume` at the
+  artifact guard), **test** (after the ahead-count), and **pr** (the post-sync
+  push of the agent's rebase/merge result, and the divergence-resolution
+  force-push) — check `git_resume` at the
   top of their body (after the idempotent `ensure_worktree`). When it names
   them with `op == "push"`, they skip the agent-facing work entirely (sync,
   agent run, implement's artifact guard — the push publishes exactly the HEAD
-  that passed) and re-run ONLY the git step. The pr stage additionally checks
+  that passed) and re-run ONLY the git step (pr: then publishes — create the
+  PR from the recovered body and run the mergeability check). The pr stage additionally checks
   `op == "create_pull"`: it skips the agent AND the defensive push, recovers
   the drafted body from the agent's signal, and retries ONLY the create. The
   agent's REPORT — the resume path's only missing input — is recovered by
@@ -654,7 +660,7 @@ mark the failure instead:
   the recovered output as `implement_summary`; test routes the recovered
   verdict (the pass/fail/cap routing is unchanged); pr returns
   `pr_outcome: "resolved"` (or re-opens the PR with the recovered body). The
-  round-1 pr push and every other git op (`ensure_worktree`'s best-effort
+  pr stage's round-1 DEFENSIVE push and every other git op (`ensure_worktree`'s best-effort
   pushes, branch-cut fetches, `sync_deploy_checkout`, start-of-node
   `sync_worktree`) carry NO marker — there the agent hasn't run, so a
   full-node retry IS the correct pipeline-only retry.
@@ -772,38 +778,50 @@ worktree fails loudly (stage escalation) — never a silent merge.
   booted and leaves the worktree clean before reporting (the report carries
   the teardown confirmation) — nothing is left running on the testing
   server; the gate reviews the report, not a live system.
-- **pr** (`pr.py:make_pr_node`) — the merge target resolves as
-  `state.target_branch` → `work.base` → auto-detect (main/master), and is
-  validated against origin before anything depends on it (a typo fails loudly
-  here, not as a GitHub 422). Round 1: the agent **drafts the PR body
-  only** (prompt: issue, plan, implement summary, diffstat, evidence;
-  contract: output ONLY the body markdown — no API calls, no push, no edits);
-  the NODE creates the PR via `GitHubClient.create_pull` (deterministic —
-  the number/url come straight from the response; the token never reaches
-  the session). Output: `pr_number`, `pr_url`, `pr_description`,
-  `pr_outcome: "created"`. A retry of the drafting round RESUMES the session
-  with the short CONTINUE continuation carrying the feedback — the full PR
-  template is never re-injected (§6's session model applies here too). The
-  PR create is a pipeline op AFTER the agent's work: a `GitHubApiError` is
-  wrapped in `PrCreateError` (tagged `error_class = "github"`) carrying the
-  `create_pull` resume point — "continue" retries ONLY the create (the
-  drafted body is recovered from the agent's signal, the agent never
-  re-prompted). **An OPENCODE-class escalation of this stage still retries in
-  a NEW session** (§4's policy). Round 2+ (divergence — the merge node
-  bounced here on a dirty PR or a behind target): the pipeline runs the
-  **rebase** itself (deterministic — fetch origin, `git rebase
-  origin/<base>`). A CLEAN rebase needs NO agent: force-push
-  (`--force-with-lease`) + repair the test checkout → `pr_outcome:
-  "resolved"`. A CONFLICTED rebase resumes the SAME session with the
-  built-in `REBASE` prompt (not overridable — an internal recovery prompt, a
-  new task by design): the agent resolves the conflicts in the worktree
-  (mid-rebase) and reports through the signal bus, then the node force-pushes
-  + repairs. Any OTHER rebase failure aborts (`git rebase --abort`, clean
-  worktree) and fails loudly — the agent hasn't run, so a full re-run is the
-  correct retry. The force-push carries the resume marker: a failed push
-  escalates with a resume point and "continue" re-runs ONLY the push — the
-  resolution agent is never re-run (the round-1 defensive push carries no
-  marker; there a full re-run is the correct retry).
+- **pr** (`pr.py:make_pr_node`) — TWO branch refs, no collapsing: the **target**
+  (the PR base — what the PR merges into) resolves as `state.target_branch` →
+  `work.base` → auto-detect (main/master); the **cut ref** (the rebase source —
+  where the issue branch was cut from) resolves via `issue_start_ref`
+  (`base_branch` → `target_branch` → auto-detect). Both are validated against
+  origin before anything depends on them (a typo fails loudly here, not as a
+  GitHub 422). Round 1: the agent **syncs the branch, then drafts the PR body**
+  (ONE turn, prompt: issue, plan, implement summary, diffstat, evidence):
+  **Phase 1** — `git rebase <cut ref>`, resolving every conflict; **Phase 2** —
+  `git merge origin/<target>`, resolving every conflict; the FULL test suite
+  when any code changed; then the body (contract: `pr_submit(body)` — no API
+  calls, no push). The NODE then pushes (force-with-lease when HEAD moved
+  during the agent's turn), creates the PR via `GitHubClient.create_pull`
+  (deterministic — the number/url come straight from the response; the token
+  never reaches the session), and **checks the PR's mergeability**: a DIRTY PR
+  resumes the SAME session in-node with the built-in `REDO_SYNC` prompt (git
+  language only — the agent never learns a PR number), republishes, and
+  re-checks — bounded by the round cap; at the cap the node escalates (reason
+  `pr_not_mergeable`) with the PR LEFT OPEN (only a user cancel closes it).
+  Output: `pr_number`, `pr_url`, `pr_description`, `pr_outcome: "created"`. A
+  retry of the drafting round RESUMES the session with the short CONTINUE
+  continuation carrying the feedback — the full PR template is never
+  re-injected (§6's session model applies here too). The PR create is a
+  pipeline op AFTER the agent's work: a `GitHubApiError` is wrapped in
+  `PrCreateError` (tagged `error_class = "github"`) carrying the `create_pull`
+  resume point — "continue" retries ONLY the create (the drafted body is
+  recovered from the agent's signal, the agent never re-prompted). **An
+  OPENCODE-class escalation of this stage still retries in a NEW session**
+  (§4's policy). CRASH RECOVERY: a worktree left MID-REBASE / MID-MERGE (the
+  run died during the sync turn) skips the ff-only sync (it would fail against
+  that state) and the agent gets the built-in `FINISH_INTERRUPTED` prompt —
+  it finishes the interrupted operation, then drafts the body. The
+  divergence path (the merge node bounced here on a dirty PR / a failed
+  merge): the SAME unified agent turn (`REDO_SYNC` — rebase onto the cut ref,
+  merge the target, test, resubmit the body) runs in the SAME session; the
+  node force-pushes (`--force-with-lease`) + repairs the test checkout →
+  `pr_outcome: "resolved"`. A resolved divergence is NOT auto-merged: the gate
+  re-approves it and the merge retries. The push carries the resume marker: a
+  failed push escalates with a resume point and "continue" re-runs ONLY the
+  push (then publishes) — the agent is never re-run (the round-1 defensive
+  push carries no marker; there a full re-run is the correct retry). The
+  post-agent turn sanity check fails loudly if the worktree is STILL
+  mid-rebase/mid-merge when the report lands — the push would publish a
+  broken state.
 - **deploy** (`deploy.py:make_deploy_node`) — shell command on the target
   server (`work.server`: testing/production, default production), run **in a
   tracked OpenCode session** (`run_stage_shell`, like verify), resolved
@@ -832,23 +850,22 @@ worktree fails loudly (stage escalation) — never a silent merge.
 - **merge** (`merge.py:make_merge_node`) — compiler-internal PR-merge step
   (exists when a gate directly follows a `pr` stage — the pr gate; approve
   AND skip both route here): checks `mergeable_state` (an already-merged PR
-  IS the merged outcome — crash recovery; dirty → conflict path), then a
-  **behind-check** (`_target_behind_count`: `git rev-list --count
-  HEAD..origin/<target>` > 0 — the target has new commits the issue branch
-  hasn't seen) takes the conflict path EVEN when GitHub would still merge
-  cleanly (the issue's contract: "if target branch has new commits, rebase" —
-  the branch stays linear with the target), then merges via
-  `GitHubClient.merge_pull` (a `MergeConflictError` between check and merge
-  takes the same path). The conflict path sets `merge_outcome: "conflict"` →
-  the pr stage's REBASE flow resolves the divergence (a clean rebase needs no
-  agent; a conflicted one resumes the pr session), then the gate RE-APPROVES
-  before the merge retries; when `attempts[pr_stage] >= max_rounds` →
-  `"conflict_capped"` + escalation (reason `merge_conflict`) — and the
-  conflict context is set on BOTH paths, so "continue" retries conflict
-  *resolution*, not PR creation. The merge node's OWN hard failures (a GitHub
-  5xx, not a conflict) escalate with `node="merge"` — the escalation router
-  retries the MERGE op itself (idempotent: the already-merged check leads),
-  never a whole stage.
+  IS the merged outcome — crash recovery; dirty → conflict path), then merges
+  via `GitHubClient.merge_pull` (a `MergeConflictError` between check and
+  merge takes the same path). The conflict path is the ONLY bounce: the pr
+  stage's round-1 sync already rebased onto the cut ref and merged the
+  target, and GitHub's mergeability is the verdict of record — a proactive
+  behind-check would bounce PRs GitHub would merge fine (the branch carries a
+  merge of the target, so linear history is no longer the contract). The
+  conflict path sets `merge_outcome: "conflict"` → the pr stage re-syncs the
+  branch in its session (REDO_SYNC — rebase + merge the target, conflicts
+  resolved there), then the gate RE-APPROVES before the merge retries; when
+  `attempts[pr_stage] >= max_rounds` → `"conflict_capped"` + escalation
+  (reason `merge_conflict`) — and the conflict context is set on BOTH paths,
+  so "continue" retries conflict *resolution*, not PR creation. The merge
+  node's OWN hard failures (a GitHub 5xx, not a conflict) escalate with
+  `node="merge"` — the escalation router retries the MERGE op itself
+  (idempotent: the already-merged check leads), never a whole stage.
 - **done / escalated terminals** (`done.py`) — set `status` and append a
   timeline event. `done` deletes the issue's worktrees (`cleanup_worktrees` —
   best-effort + forced; the outcome rides the timeline event) but NEVER the
@@ -861,7 +878,8 @@ worktree fails loudly (stage escalation) — never a silent merge.
   terminal; the compiler-internal `escalated` **node** is the interrupt-driven
   decision point (`nodes/escalation.py`, see
   [§4](#4-the-compiler--routing)), whose `cancel` branch deletes the worktrees
-  AND the branch family (after force-stopping every session).
+  AND the branch family (after force-stopping every session) and CLOSES the
+  issue's open PR.
 
 ### The reporting contract (the MCP signal bus)
 
@@ -1190,7 +1208,10 @@ then cuts the branch/worktree on its first execution.
   thread's cleanup, and the canonical primary goes only as `state.branch`,
   since it may belong to another issue with the same title) — AFTER
   force-stopping EVERY issue session (`interrupt_all_sessions`: the agents
-  must stop editing before the checkout goes). The deletes themselves are the
+  must stop editing before the checkout goes) — and CLOSES the issue's open
+  PR (`close_pull`: GitHub has no PR delete; cancel is the ONE path that
+  disposes of a PR — a round-cap escalation leaves it open). The deletes
+  themselves are the
   same best-effort contract: the local branch on the dev server (plus its
   origin branch via `git push --delete` when the remote still lists it — never
   pushed / already auto-deleted counts as gone) and on the testing server
@@ -1367,16 +1388,20 @@ clients through it:
 Minimal REST client for the release flow — Bearer-token auth, **repo passed
 per call** (each issue picks its own repo). Routes: `POST
 /repos/{o}/{r}/pulls` (create the PR — the node does it from the agent's
-drafted body), `GET /repos/{o}/{r}/pulls/{n}` (PR state), `PUT
-/repos/{o}/{r}/pulls/{n}/merge` (merge commit/squash/rebase; 405/409 with a
-conflict message → `MergeConflictError`), `GET /repos/{o}/{r}/pulls` (find by
-head branch). `mergeable_state` polls until GitHub's async mergeability
-computation settles (≤ 60s; `"unknown"` past that).
+drafted body), `GET /repos/{o}/{r}/pulls/{n}` (PR state), `PATCH
+/repos/{o}/{r}/pulls/{n}` (edit the body — the pr stage's fix round
+resubmits it; `state: closed` — the escalation's cancel cleanup, GitHub has
+no PR delete), `PUT /repos/{o}/{r}/pulls/{n}/merge` (merge commit/squash/
+rebase; 405/409 with a conflict message → `MergeConflictError`), `GET
+/repos/{o}/{r}/pulls` (find by head branch). `mergeable_state` polls until
+GitHub's async mergeability computation settles (≤ 60s; `"unknown"` past
+that).
 
 ### Prompts (`nodes/prompts.py`)
 
 Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `PLAN_REVIEW`,
-`TEST`, `PR`, `REBASE`, `CONTINUE`, `DEPLOY_PLACEHOLDER`) — prompts are part
+`TEST`, `PR`, `REDO_SYNC`, `FINISH_INTERRUPTED`, `CONTINUE`,
+`DEPLOY_PLACEHOLDER`) — prompts are part
 of the engine, not the topology. `work.prompt` overrides a stage's template via
 `render(override, default, **variables)`: variables interpolate when the
 template contains them (unused variables are fine); an override with stray
@@ -1408,8 +1433,9 @@ precedes it (injected tagged as ``<test_report>``). The `REVIEW`,
 `PLAN_REVIEW`, and `TEST` templates state their contracts — the two review
 templates compose the SAME contract constant, so the review node is
 kind-agnostic; the pr stage's
-`work.prompt` overrides the PR-BODY-DRAFTING prompt only — divergence
-(rebase) resolution keeps the built-in `REBASE` template.
+`work.prompt` overrides the round-1 sync+drafting prompt only — the internal
+recovery prompts (`REDO_SYNC` — the shared re-sync retry, `FINISH_INTERRUPTED`
+— crash re-entry) are built-in, not overridable.
 
 ### The pipeline MCP server (`mcp_server.py` / `mcp_signals.py`)
 
