@@ -1832,9 +1832,10 @@ def test_ci_evidence_prefers_the_store_full_output():
     prompt's <ci_evidence> PREFERS the store's FULL CI output (the verify
     node's side item, capped for the prompt) when it exists, and falls back
     to the state tail when the side item is missing (no store configured)."""
-    # ~10k chars of numbered lines: above the 2K state cap, below the 2MB
-    # store cap. Line 0 sits OUTSIDE the 2K tail window (the LAST ~2K chars),
-    # so its presence in the prompt proves the FULL output was used.
+    # ~10k chars of numbered lines: above the 2K state cap (the store side
+    # item is uncapped, so it holds all of it). Line 0 sits OUTSIDE the 2K
+    # tail window (the LAST ~2K chars), so its presence in the prompt proves
+    # the FULL output was used.
     long_output = "".join(f"ci line {i}\n" for i in range(1_000))
     assert len(long_output) > 2_000
 

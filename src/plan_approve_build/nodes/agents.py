@@ -139,10 +139,11 @@ def effective_shell_timeout(services: Any) -> float:
     return _configured_timeout(services, "shell_timeout") or DEFAULT_SHELL_TIMEOUT_SECS
 
 
-# Cap on the full-output side items the work stages write to the store (~2MB:
-# a runaway CI log must not bloat the store; the item carries a "truncated"
-# marker when this cap bites).
-FULL_OUTPUT_STORE_CAP = 2_000_000
+# The full-output side items written below (``pipeline/outputs``) hold the
+# COMPLETE command output — deliberately UN-CAPPED (no truncation anywhere in
+# the chain the node card reads; the item's "truncated" flag is False for
+# every new write, legacy capped items keep their own ``true`` marker). The
+# graph state still keeps only the short preview tail (checkpoints stay lean).
 
 # Work kinds whose node body writes its OWN full-output side item (the RAW
 # command output + exit code — richer than the state field's truncated tail):
@@ -169,16 +170,22 @@ def store_full_output(
 ) -> None:
     """Best-effort side-item write of a work stage's FULL output.
 
-    The graph state keeps only the truncated tail/preview (feedback +
-    checkpoints stay small); the dashboard's "view full output" reads these
-    items back (``pipeline/outputs/<thread_id>``):
+    The stored text is the COMPLETE output — UN-CAPPED, no truncation (the
+    previous-run cards must show the full text, so nothing in the chain may
+    cut it). The graph state keeps only the short preview tail (feedback +
+    checkpoints stay small); the dashboard reads these items
+    back (``pipeline/outputs/<thread_id>``):
 
     - key ``<stage_id>``: the LATEST run (overwritten each run — what the
-      live node panel's "Full output" disclosure loads);
+      live node panel's full-output view loads);
     - key ``<stage_id>#<run>`` (when ``run`` is given): THIS run's full
       output, kept per run so superseded runs stay viewable from the node
       card's "Previous runs" list — ``stage_history`` entries carry their
-      ``run`` number.
+      ``run`` number and lazy-load their run's FULL text on expand.
+
+    The item keeps its schema for compatibility: ``truncated`` is False for
+    every new write (legacy capped items retain their own ``true`` marker —
+    the UI stays honest about them), ``chars`` is the stored length.
 
     A failed write never fails the stage — the panel just won't offer the
     full text.
@@ -191,8 +198,8 @@ def store_full_output(
         "stage": stage_id,
         "command": command,
         "exit": exit_code,
-        "output": output[:FULL_OUTPUT_STORE_CAP],
-        "truncated": len(output) > FULL_OUTPUT_STORE_CAP,
+        "output": output,
+        "truncated": False,
         "chars": len(output),
     }
     try:

@@ -906,7 +906,7 @@ def test_verify_writes_full_output_side_item():
     services.store = store
     services.outputs_ns = _ns(("pipeline", "outputs"))
     big_output = "test line output\n" * 18_000  # ~306k chars: 5 API pages;
-    # above the state tail cap (2k), below the 2MB store cap.
+    # above the state tail cap (2k).
     def handler(cmd, cwd):
         c = (cmd or "").strip()
         if c == "make test":
@@ -946,19 +946,69 @@ def test_verify_writes_full_output_side_item():
     assert big_output.endswith(tail[1:])
 
 
-def test_minimized_output_is_shorter_than_full_output():
-    """Regression (issue: "deploy and verify node has 2 outputs … both of
-    them have the same length"): a command output ABOVE the state cap (2K) but
-    below the store cap — the common case the old 20K cap let through
-    UNCHANGED, so the dashboard's "minimized" output was byte-identical to
-    the full one — must land in state as a SHORT preview (tail() prepends
-    "…") while the store side item holds the FULL text: the two outputs
-    actually differ. Covers both shell stages (verify AND deploy)."""
+def test_verify_full_output_side_item_is_uncapped():
+    """The store side item holds the COMPLETE output — UN-CAPPED: an output
+    ABOVE the old ~2MB store cap lands UNCHANGED (no truncation, ``truncated``
+    False, ``chars`` the full length). The previous-run cards show the full
+    output, so nothing in the chain may cut it.
+
+    The mock emulates OpenCode's ~64KB output pages + cursor, so the ~2.5MB
+    output is collected through ~40 cursor pages — which also proves the
+    collection itself is unbounded (the old 4MB collection cap is gone)."""
     services, mock, gh = mock_services()
     store = FakeStore()
     services.store = store
     services.outputs_ns = _ns(("pipeline", "outputs"))
-    # ~4.5k chars: above the 2K state cap, below the 2MB store cap.
+    # ~2.55M chars: above the old 2MB store cap.
+    big_output = "test line output\n" * 150_000
+    assert len(big_output) > 2_000_000
+
+    def handler(cmd, cwd):
+        c = (cmd or "").strip()
+        if c == "make test":
+            return (0, big_output)
+        return mock.default_shell(c, cwd)  # git plumbing keeps its real answers
+
+    mock.shell_handler = handler
+    config = PipelineConfig.model_validate(
+        {"name": "c", "stages": [{"id": "v", "kind": "verify"}]}
+    )
+    g = build_graph(config=config, services=services)
+    result = g.invoke(
+        {**_initial(), "repo": "demo"}, {"configurable": {"thread_id": "tbig"}}
+    )
+    assert result["status"] == "done"
+    ns = ("users", "anonymous", "pipeline", "outputs", "tbig")
+    item = store.items.get((ns, "v"))
+    assert item is not None
+    assert item["output"] == big_output  # the FULL text, UNCHANGED
+    assert item["truncated"] is False
+    assert item["chars"] == len(big_output)
+    # The per-run key carries the identical item — the "Previous runs" entry
+    # lazy-loads it and shows the complete text.
+    run_item = store.items.get((ns, "v#1"))
+    assert run_item == item
+    # The checkpoint state STILL keeps only the short tail (checkpoints stay
+    # lean — the full text lives in the store item).
+    tail = result["verify_output"]
+    assert len(tail) <= 2_001
+    assert tail.startswith("…")
+    assert big_output.endswith(tail[1:])
+
+
+def test_minimized_output_is_shorter_than_full_output():
+    """Regression (issue: "deploy and verify node has 2 outputs … both of
+    them have the same length"): a command output ABOVE the state cap (2K) —
+    the common case the old 20K cap let through UNCHANGED, so the dashboard's
+    "minimized" output was byte-identical to the full one — must land in state
+    as a SHORT preview (tail() prepends "…") while the store side item holds
+    the FULL text: the two outputs actually differ. Covers both shell stages
+    (verify AND deploy)."""
+    services, mock, gh = mock_services()
+    store = FakeStore()
+    services.store = store
+    services.outputs_ns = _ns(("pipeline", "outputs"))
+    # ~4.5k chars: above the 2K state cap.
     long_output = "ci line output\n" * 400
     assert len(long_output) > 2_000
     def handler(cmd, cwd):

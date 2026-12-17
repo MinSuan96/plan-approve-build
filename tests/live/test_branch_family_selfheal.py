@@ -83,11 +83,15 @@ def test_self_heal_existing_branch_resets_to_the_base(stack):
     assert after["branch"] == branch
     assert after["worktree"]
     ms = stack.mock_state()
-    # The branch stands and was reset to the base + re-pushed clean.
+    # The branch stands and was reset to the base + re-pushed clean. The
+    # reset targets the issue's START ref — the ``base_branch`` (normalized
+    # to the detected default at provisioning; the mock detects "main"),
+    # pinned as the remote-tracking ref (unit suite: test_graph.py's
+    # self-heal pin).
     assert branch in ms["branches"]
     assert branch in ms["remote_branches"]
     assert any(
-        sh["command"] == f"git branch -f {branch} main"
+        sh["command"] == f"git branch -f {branch} origin/main"
         for sh in ms["shells"].values()
     )
 

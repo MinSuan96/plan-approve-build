@@ -38,7 +38,14 @@ the OpenCode API) drive the tests:
   fires for the FIRST N matching commands only; ``ordinal`` (int, 1-based)
   — the rule fires for the Nth matching command only. Both count every
   match (even ones the other window skips); rules without either field
-  fire on every match, exactly as before.
+  fire on every match, exactly as before. A THIRD optional field delays
+  the reply: ``delay_secs`` (float) — the handler sleeps that long BEFORE
+  answering, so the stage's blocking session-shell POST stays in flight
+  for the window (the stale-in-flight dashboard tests need a stage that
+  stays RUNNING while the browser inspects it). The sleep blocks this
+  single-threaded mock for its duration — only script it when nothing
+  else needs the mock during the window (the tests that do own the mock
+  exclusively).
 - ``POST /_mock/fail``  — ``{"prompts": N, "shells": M}``: the next N agent
   prompts (or N session-shell commands) die like a crashed OpenCode server
   (hard-failure / stage_error escalation tests); the per-test reset zeroes both.
@@ -69,6 +76,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -161,7 +169,10 @@ def build_shell_handler(mock: MockOpenCode, rules: list[dict]):
     handler answers ``None`` — so unmatched commands (the git plumbing) keep
     their real answers. Optional per-rule firing windows: ``times`` (first N
     matches fire) and ``ordinal`` (only the Nth match fires) — both count
-    EVERY match, so a rule that falls through still consumes its window."""
+    EVERY match, so a rule that falls through still consumes its window.
+    Optional ``delay_secs``: a firing rule sleeps that long BEFORE answering
+    (the caller's blocking POST stays in flight — the stage stays RUNNING for
+    the window; see the module doc's warning about the single-threaded mock)."""
 
     counts: dict[int, int] = {}
 
@@ -178,6 +189,9 @@ def build_shell_handler(mock: MockOpenCode, rules: list[dict]):
             ordinal = rule.get("ordinal")
             if ordinal is not None and counts[index] != ordinal:
                 continue
+            delay = rule.get("delay_secs")
+            if delay:
+                time.sleep(float(delay))
             return (rule.get("exit", 0), rule.get("output", ""))
         return None
 
