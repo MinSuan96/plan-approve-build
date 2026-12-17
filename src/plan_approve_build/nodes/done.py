@@ -62,7 +62,8 @@ def make_escalated_node(services) -> RunnableLambda:
     PR's head branch is retained — deleting it would close the PR)."""
 
     def escalated(state: PipelineState) -> dict:
-        # README: loops are capped at three rounds, then escalate to you.
+        # README: loops allow three automatic retry rounds and escalate on a
+        # failure beyond that cap.
         updates, outcome = cleanup_worktrees(services, state)
         branch_updates, branch_outcome = _cleanup_branches_guarded(services, state)
         return {

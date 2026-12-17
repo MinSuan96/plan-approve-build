@@ -5,8 +5,8 @@ the evidence." The command runs in the issue's worktree, resolved as
 repo override (Settings) -> ``work.command`` -> ``make test`` — through a
 tracked OpenCode session (``run_stage_shell``), so the command and its live
 progress are visible in the web UI like any agent stage's. Red CI
-bounces back to the implement stage with the output appended — up to
-MAX_ROUNDS, then escalate.
+bounces back to the implement stage with the output appended — through
+MAX_ROUNDS attempts; a failure beyond that cap escalates.
 """
 
 from __future__ import annotations
@@ -125,7 +125,7 @@ def make_verify_node(
                 ],
             }
 
-        capped = bounce_attempts >= max_rounds
+        capped = bounce_attempts > max_rounds
         status = "escalated" if capped else ("awaiting_gate" if next_is_gate else "running")
         updates: dict = {
             "verify_status": "fail_capped" if capped else "fail",

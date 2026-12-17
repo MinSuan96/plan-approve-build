@@ -369,7 +369,7 @@ def stack(_client):
     point every role at the mock server (the unit suite's mock_services
     shape, over real HTTP) + the agent-stage wait cap lowered so a missing
     signal escalates instead of hanging."""
-    _client.post(f"{self.mock_url}/_mock/reset")
+    _client.post(f"{MOCK_URL}/_mock/reset")
     s = Stack(_client)
     for role in ("dev", "test", "production"):
         s.store_put(

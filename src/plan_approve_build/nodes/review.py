@@ -22,7 +22,8 @@ so the review node is kind-agnostic. An unusable report counts as findings
 (the safe side — the loop bounces rather than shipping an unreviewed change).
 Findings bounce back to the nearest preceding
 implement stage (else the previous stage — a plan review sits after plan, so
-its findings bounce to plan), then escalate. A clean review proceeds onward.
+its findings bounce to plan); findings beyond MAX_ROUNDS attempts escalate. A
+clean review proceeds onward.
 """
 
 from __future__ import annotations
@@ -210,7 +211,7 @@ def make_review_node(
         attempts = bump_attempts(state, stage_id)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
         dirty = len(all_findings) > 0
-        capped = dirty and bounce_attempts >= max_rounds
+        capped = dirty and bounce_attempts > max_rounds
 
         if not dirty:
             review_status = "clean"

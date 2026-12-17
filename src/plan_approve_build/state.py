@@ -16,9 +16,9 @@ from __future__ import annotations
 from operator import add
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
-# Hard cap on automatic retry rounds before escalation (README: loops capped
-# at 3): a work stage runs at most MAX_ROUNDS times (initial run + retries);
-# a failure beyond the cap escalates instead of bouncing again.
+# Cap on automatic retry rounds (README: three automatic retry rounds by
+# default): failures through MAX_ROUNDS bounce; a failure on a round BEYOND
+# the cap (round 4 by default) escalates instead of bouncing again.
 MAX_ROUNDS = 3
 
 
@@ -105,8 +105,9 @@ class PipelineState(TypedDict, total=False):
     # OpenCode session per stage: created on the stage's first run, resumed on
     # every retry (README: "retries resume the old session").
     sessions: dict[str, str]
-    # Per-stage execution count — the automatic-loop cap reads this: a stage
-    # runs at most MAX_ROUNDS times before its failure escalates.
+    # Per-stage execution count — the automatic-loop cap reads this. Failures
+    # through MAX_ROUNDS bounce; a failure when the count exceeds the cap
+    # escalates. Escalation retry preserves these counts (restart resets them).
     attempts: dict[str, int]
     branch: str | None  # the issue's branch (<slug>-<number>) on the dev server
     # Branch selections from the new-issue page (empty = auto-detect the

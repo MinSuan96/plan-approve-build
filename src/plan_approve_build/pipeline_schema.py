@@ -170,9 +170,9 @@ class StageConfig(BaseModel):
 class PipelineConfig(BaseModel):
     name: str = Field(pattern=CONFIG_NAME_PATTERN)
     stages: list[StageConfig] = Field(min_length=1)
-    # Config-level cap on automatic retry rounds (verify red / review findings
-    # / test failures / merge conflicts bounce back to implement/pr). Unset =
-    # MAX_ROUNDS (3).
+    # Cap on automatic retry rounds (verify red / review findings / test
+    # failures / merge conflicts bounce through this many rounds; a failure
+    # beyond it escalates). Unset = MAX_ROUNDS (3).
     max_rounds: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
@@ -240,8 +240,9 @@ class PipelineConfig(BaseModel):
 # The review stage comes AFTER testing: its subject is the implement diff
 # (derived from the topology), with the test stage's report injected as
 # evidence. Automatic loops (verify red / review findings / test failures /
-# merge conflict) bounce to the implement stage (pr for conflicts) up to
-# MAX_ROUNDS, then escalate. gate3 is a PLAIN gate, but both topology rules
+# merge conflict) bounce to the implement stage (pr for conflicts) through
+# MAX_ROUNDS; failures beyond that cap escalate. gate3 is a PLAIN gate, but
+# both topology rules
 # apply to it: it directly follows the pr stage (approve ALWAYS merges the PR
 # via the compiler's merge node, then deploys) and it precedes a deploy stage
 # (deploy is always optional — skip merges the PR but skips the deploy:

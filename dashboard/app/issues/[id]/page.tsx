@@ -45,6 +45,8 @@ interface ThreadState {
     deploy_command?: string;
     branch?: string;
     status?: string;
+    /** Internal plan-stage pass counter. Node cards use ``attempts`` below;
+     * this value is retained only for checkpoint/API compatibility. */
     round?: number;
     /** Per-stage completed-run counts (stage id -> runs); the in-flight run
      * is ``attempts + 1`` (committed when the node finishes). */
@@ -896,7 +898,7 @@ export default function ThreadDetailPage() {
    * run carrying ``stop_request`` for the stage. The resumed work node bails
    * before any work (interrupting its OpenCode session) and escalates with
    * reason "stopped" — the SAME decision point as every escalation, so the
-   * card below offers continue (fresh budget) / restart / cancel as always.
+   * card below offers retry / restart / cancel as always.
    */
   async function stopNode(stageId: string) {
     setActing(true);
@@ -1396,7 +1398,7 @@ export default function ThreadDetailPage() {
       />
 
       {/* Escalation decision point: the pipeline paused waiting for the
-          human's call (continue / restart / edit+restart / mark done /
+          human's call (retry / restart / edit+restart / mark done /
           cancel). */}
       {interrupt &&
         (interrupt.value as { kind?: string }).kind === "escalation" && (
@@ -1408,9 +1410,9 @@ export default function ThreadDetailPage() {
               node?: string;
               reason?: string;
               error?: string;
-              round?: number;
               resume?: { stage?: string; op?: string; role?: string };
             }}
+            attempts={values.attempts}
             currentModel={currentModel ?? undefined}
             sourceKind={escalationSourceStage?.kind}
             sourceCommand={escalationSourceCommand}
@@ -1538,15 +1540,15 @@ export default function ThreadDetailPage() {
                     className="inline-block size-1.5 animate-pulse rounded-full bg-accent"
                     aria-hidden="true"
                   />
-                  round {stageAttempts + 1} running…
+                  attempt {stageAttempts + 1} running…
                 </span>
               ) : (
                 stageAttempts > 0 && (
                   <span
                     className="ms-2 text-xs text-muted-foreground"
-                    title="Completed runs of this node"
+                    title="Completed attempts of this node"
                   >
-                    round {stageAttempts}
+                    attempt {stageAttempts}
                   </span>
                 )
               )}
@@ -1763,10 +1765,11 @@ export default function ThreadDetailPage() {
                         payload={
                           interrupt.value as {
                             kind?: string;
-                            round?: number;
+                            after?: string;
                             skip?: string;
                           }
                         }
+                        attempts={values.attempts}
                         currentModel={currentModel ?? undefined}
                         mergeOnApprove={
                           stageList[stageList.indexOf(stage) - 1]?.kind === "pr"

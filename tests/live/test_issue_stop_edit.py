@@ -783,6 +783,33 @@ def test_edit_escalated_issue_still_restarts(page, _client):
         assert r.status_code < 300, f"escalate failed: {r.status_code} {r.text[:300]}"
         assert stack_interrupt_kind(_client, tid) == "escalation"
 
+        # The escalation UI names the actual retry target and shows its real
+        # state.attempts count — not the plan-pass round. The primary action is
+        # labeled Retry (while the wire action remains "continue").
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("text=Escalated — your call", timeout=20_000)
+        retry_btn = page.get_by_role("button", name="Retry", exact=True)
+        retry_btn.wait_for(state="visible", timeout=20_000)
+        assert page.get_by_role("button", name="Continue", exact=True).count() == 0
+        assert "after 1 attempt" in page.inner_text("body")
+        plan_summary = page.locator("#panel-plan > summary")
+        assert "attempt 1" in plan_summary.inner_text()
+        assert "round" not in plan_summary.inner_text().lower()
+
+        # Mobile rule: the decision card and node panels stay usable at ~360px
+        # with no horizontal page scroll.
+        page.set_viewport_size({"width": 360, "height": 844})
+        try:
+            page.wait_for_timeout(250)
+            scroll = page.evaluate(
+                "() => ({w: document.documentElement.scrollWidth, "
+                "c: document.documentElement.clientWidth})"
+            )
+            assert scroll["w"] <= scroll["c"] + 1, f"horizontal page scroll: {scroll}"
+            assert retry_btn.is_visible()
+        finally:
+            page.set_viewport_size({"width": 1280, "height": 800})
+
         # The edit page: escalated copy + the RESTART button (not the draft's).
         page.goto(f"{DASHBOARD_URL}/issues/new?edit={tid}")
         page.wait_for_selector("text=Edit issue", timeout=20_000)

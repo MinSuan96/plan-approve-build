@@ -20,8 +20,8 @@ from the unit suite — the agent re-runs it once after committing to prove it.
 It reports through the ``pipeline_test_submit`` MCP tool (``verdict`` pass/fail
 + the failed checks as structured items carrying their error codes); a failure
 bounces to
-the implement stage with those items as feedback — up to MAX_ROUNDS, then
-escalate (reason ``test_failed``). The
+the implement stage with those items as feedback — through MAX_ROUNDS
+attempts; a failure beyond that cap escalates (reason ``test_failed``). The
 report lands in ``test_output``; the gate after this stage is where the
 human reads the evidence. The test environment is EPHEMERAL: the agent tears
 down everything it booted and commits everything it wrote before reporting
@@ -174,7 +174,7 @@ def make_test_node(
         verdict, findings = _test_verdict(signal)
         attempts = bump_attempts(state, stage_id)
         bounce_attempts = (state.get("attempts") or {}).get(bounce_target, 0)
-        capped = verdict == "fail" and bounce_attempts >= max_rounds
+        capped = verdict == "fail" and bounce_attempts > max_rounds
 
         status = "awaiting_gate" if next_is_gate else "running"
         if verdict == "pass":

@@ -14,9 +14,10 @@ GitHub's own (``mergeable_state``) — a proactive behind-check would bounce
 PRs GitHub would merge fine (the branch carries a merge of the target, so
 linear history is no longer the contract).
 
-Divergence retries follow the round cap: at MAX_ROUNDS the merge escalates
-instead (reason ``merge_conflict``), and "continue" from escalation retries
-the pr node once more. The merge node's OWN hard failures escalate with
+Divergence retries follow the attempt cap: through MAX_ROUNDS PR attempts the
+merge bounces; beyond that cap it escalates (reason ``merge_conflict``), and
+"continue" from escalation retries the pr node once more. The merge node's OWN
+hard failures escalate with
 ``node="merge"`` — the escalation router retries the MERGE op itself
 (idempotent: the already-merged check leads), not a whole stage.
 
@@ -47,7 +48,7 @@ def make_merge_node(services, pr_stage_id: str, max_rounds: int = MAX_ROUNDS) ->
 
         def conflict_path() -> dict:
             bounce_attempts = (state.get("attempts") or {}).get(pr_stage_id, 0)
-            capped = bounce_attempts >= max_rounds
+            capped = bounce_attempts > max_rounds
             timeline_delta = {"status": "escalated" if capped else "running", "pr": pr_number}
             # The divergence context is set on BOTH paths: when the cap is hit,
             # "continue" from escalation must retry the divergence RESOLUTION

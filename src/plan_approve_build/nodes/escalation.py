@@ -3,14 +3,15 @@
 Instead of dead-ending, the pipeline pauses here and asks how to proceed.
 The decision arrives as ``Command(resume=...)``:
 
-- ``continue`` — retry the TRIGGERING node: automatic escalations carry
-  ``escalation.node`` (the stage to retry — implement for CI/findings caps,
-  pr for merge conflicts, merge for a failed merge op, the failed stage for
-  hard errors); manual gate escalations carry ``gate`` and go back to the
-  gate itself. The retry gets a FRESH bounce budget (attempts reset — the cap
-  that triggered this escalation must not re-fire immediately), and the
-  escalation's ``error`` (when it carries one — a hard failure or the agent's
-  MCP error report) is injected into ``state.feedback`` FIRST, then any user
+- ``continue`` (labeled "Retry" in the dashboard) — retry the TRIGGERING
+  node: automatic escalations carry ``escalation.node`` (the stage to retry —
+  implement for CI/findings caps, pr for merge conflicts, merge for a failed
+  merge op, the failed stage for hard errors); manual gate escalations carry
+  ``gate`` and go back to the gate itself. The retry PRESERVES ``attempts`` —
+  it runs as the next attempt, so a cap escalation whose count is already
+  beyond the cap re-escalates immediately — and the escalation's ``error``
+  (when it carries one — a hard failure or the agent's MCP error report) is
+  injected into ``state.feedback`` FIRST, then any user
   ``feedback`` (like a gate-reject note), so the retried node sees why it is
   retried. The retry is UNIFORM: the WHOLE node re-runs (there are no
   per-failure resume paths — the agents own the git ops). The session the
@@ -126,7 +127,6 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                 "reason": context.get("reason"),
                 "error": context.get("error"),
                 "issue": state.get("issue", ""),
-                "round": state.get("round", 0),
             }
         )
 
@@ -191,9 +191,10 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                 ],
             }
 
-        # Continue retries the triggering target with a FRESH bounce budget
-        # (the cap that triggered this escalation must not re-fire on the
-        # retry's first bounce). WHERE it lands decides the status:
+        # Continue retries the triggering target while PRESERVING its attempt
+        # count: the retry is attempt n+1, not a fresh budget. A cap that is
+        # already beyond the limit therefore re-escalates on the next failure.
+        # WHERE it lands decides the status:
         # - a work-node escalation (context carries "node" — stop /
         #   stage_error / verify / review / merge-conflict cap): continue runs
         #   that node NOW, so mark it "running" — the gate's own pattern — or
@@ -209,7 +210,6 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
         updates: dict = {
             "status": status,
             "escalation_choice": action,
-            "attempts": {},
             # A platform-kill marker is consumed by the decision: continue
             # re-runs the killed node FOR REAL (a stale marker would
             # short-circuit it back here — an endless decision loop), and
@@ -287,6 +287,10 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                     # leak into the restarted pipeline's verify/deploy.
                     "retry_command": None,
                     "gate_attempts": {},
+                    # Restart is the ONLY escalation decision that clears the
+                    # per-stage execution counts; continue preserves them so
+                    # the retry runs as attempt n+1.
+                    "attempts": {},
                     # Fresh sessions: with no session ids the restarted
                     # pipeline's stages CREATE new sessions and get the FULL
                     # template — never a CONTINUE continuation of the old

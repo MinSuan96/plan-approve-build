@@ -9,19 +9,20 @@ Topology rules (deliberately narrow):
 - a gate that DIRECTLY FOLLOWS a pr stage (the pr gate) ALWAYS merges the PR
   on approve — via the compiler-internal ``merge`` node — then continues to
   the gate's next stage; a merge conflict bounces to the pr stage (its
-  session resolves conflicts, round-capped), the gate re-approves, and the
-  merge retries; at the cap it escalates;
+  session resolves conflicts, attempt-capped), the gate re-approves, and the
+  merge retries; beyond the cap it escalates;
 - every DEPLOY stage is OPTIONAL: the gate before it offers ``skip``. At the
   pr gate skip enters the SAME merge node (the PR merges) and the merge router
   lands it past the deploy stage (merge, don't ship); at any other gate it
   jumps past the optional stage (and its gate);
 - verify red / review findings / test failures bounce back to the implement
-  stage (its old session + the error/findings/failed checks appended) up to
-  ``MAX_ROUNDS``, then escalate;
+  stage (its old session + the error/findings/failed checks appended) through
+  ``MAX_ROUNDS``; a failure beyond that cap escalates;
 - a work node's hard failure escalates (``stage_error``) instead of crashing
   the run — "continue" retries exactly the triggering node;
-- escalate -> the built-in ``escalated`` decision point: continue (back to
-  the triggering node/gate), restart (first stage), cancel / done (END).
+- escalate -> the built-in ``escalated`` decision point: continue (the
+  dashboard's retry; back to the triggering node/gate with attempts preserved),
+  restart (first stage; the only attempt reset), cancel / done (END).
 
 ``services`` (OpenCode clients + GitHub config) is injected by the graph
 factory; without it, work nodes fail per-thread at the escalation decision
