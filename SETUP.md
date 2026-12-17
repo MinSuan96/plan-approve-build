@@ -218,15 +218,18 @@ with the server password). The stage kind fixes the server role:
   cloned into `workspace/<name>` at the first work stage that needs it (token
   from settings). A run without a repo fails loudly at the first work stage.
 - **Worktrees**: the first dev stage creates the issue's branch
-  (`issue/<slug-from-title>`, thread-suffixed on collision) and its worktree
-  on the dev server; every dev stage reuses them, and the branch is pushed
-  best-effort. The **test stage gets its own worktree on the testing server**
-  (fetched from origin, already on the issue branch) so two issues on the same
-  repo never share a checkout; the agent boots from it on a free port,
-  integration-tests the change, commits the live tests it authors (the
-  pipeline pushes them — the next run inherits the suite), and tears
-  everything down before reporting — failed checks (with their error codes,
-  coverage gaps included) bounce back to implementation.
+  (`<slug>-<number>`, deterministic from the issue number) and its worktree
+  on the dev server, and **publishes the branch to origin immediately** (the
+  pipeline's one git push — required, so any topology finds it on origin);
+  every dev stage reuses them. The **test stage gets its own worktree on the
+  testing server** (provisioned on the local default branch — provisioning is
+  local-only; the test agent fetches origin and checks the issue branch out
+  itself) so two issues on the same repo never share a checkout; the agent
+  boots from it on a free port, integration-tests the change, commits and
+  pushes the live tests it authors to the issue branch (the next run inherits
+  the suite), and tears everything down before reporting — failed checks
+  (with their error codes, coverage gaps included) bounce back to
+  implementation.
   Fresh clones have no OpenCode project registration (there is no register
   API), so they fall back to plain `git worktree add` under
   `<workspace>/.worktrees/` — sessions don't need registration, only the
@@ -284,42 +287,49 @@ with the server password). The stage kind fixes the server role:
   Each gate panel shows its OWN decision (read from the timeline), so a later
   gate never echoes an earlier gate's. While the pr stage resolves a merge
   conflict, `conflict` is set and the pr panel shows a warning.
-- **Permissions**: per-session rulesets — plan denies edits and shell;
-  review denies edits (shell allowed — reviewers run `git diff`); test keeps
-  shell AND edits (it authors live tests and commits them — "test files only"
-  is prompt-enforced); `.env` reads denied for plan/review/test (committed
-  tests must never embed secrets). **No session
-  ever receives the GitHub token**: PAB alone does network git (one-shot
-  authenticated URLs for clone/fetch/push — never persisted in `.git/config`
-  or the session env) and creates the PR itself. Trade-off: those one-shot
-  commands carry the token in their text, so it appears in the OpenCode
-  servers' shell-command logs (your own infrastructure — accepted for the
-  sloppy-agent model; a server-side credential helper is the hardening path,
-  see [§7](ARCHITECTURE.md#7-git--workspace-lifecycle)).
-- **Sync**: every work node fetches origin and fast-forwards the worktree to
-  `origin/<issue-branch>` (`--ff-only`) before running — commits a human
-  pushed between nodes are picked up automatically; a diverged or dirty
-  worktree fails loudly (escalation), never a silent merge.
+- **Permissions**: per-session rulesets in THREE tiers — plan: inspect +
+  fetch + rebase only (a catch-all shell deny, no edits); review: read-only
+  (shell allowed for `git diff`, edits and the git write verbs denied);
+  implement/test: local writes + pushes to the ISSUE BRANCH only (the
+  catch-all push deny precedes the branch-specific allows — last match wins;
+  `--force-with-lease` allowed after the agent's own rebase/amend); pr:
+  tier 2 plus the GitHub CLI (`gh` — it creates/updates the PR). `.env` reads
+  denied for plan/review/test (committed tests must never embed secrets).
+  The fence is best-effort (patterns match command TEXT); **GitHub branch
+  protection on the target branch is the hard backstop**.
+- **Git credentials**: **no session ever receives the GitHub token** in a
+  command text, URL, or config — the OpenCode servers' git credential helper
+  reads `GITHUB_TOKEN` from the server environment (set it when starting each
+  server and configure the helper once per server; see
+  [§7](ARCHITECTURE.md#7-git--workspace-lifecycle)), and `gh` reads the same
+  env. The agents own the git network ops; the pipeline's git is provisioning
+  (clone, branch cut, the required publish) + cleanup + the deploy checkout
+  sync. Trade-off (accepted for the accidents-not-intent model): any
+  shell-capable session could read the env var — a scoped, expiring
+  fine-grained token bounds a leak.
+- **Sync**: the AGENTS sync — every work prompt opens with "fetch origin and
+  rebase the issue branch onto the head of the base", with guardrails
+  (never force-push to reconcile, never discard uncommitted work, escalate
+  when a commit's purpose is unknowable). Commits a human pushed between
+  nodes are picked up by the agent's own fetch.
 - **Release flow**: the pr stage's agent first SYNCs the branch so the PR
-  merges cleanly — it rebases onto the base branch (the cut ref), merges the
-  target branch in, resolves every conflict, and runs the full test suite when
-  any code changed — then drafts the PR body; the NODE creates the PR (number/
-  url straight from the GitHub API response) and checks its mergeability. A
-  PR GitHub reports dirty re-runs the SAME agent session in-node (REDO_SYNC —
-  rebase + merge the target, resolve, re-test) and republishes, round-capped;
-  at the cap it escalates (reason `pr_not_mergeable`) with the PR left OPEN —
-  only a user cancel closes a PR. The gate that directly follows the pr stage
-  (gate3) is where shipping is decided: approve — the compiler-internal merge
-  node merges via the GitHub API (both against the issue's repo, `GitHubClient`
-  takes the repo per call; the config stores owner + token only), then the
-  deploy stage runs; skip — the PR still merges, the deploy stage never runs
-  (merge, don't deploy). A merge that fails on a dirty PR (the target moved
-  between creation and the merge) routes back to the pr stage — its session
-  re-syncs the branch LOCALLY (PAB fetched; PAB pushes) — round-capped, then
-  escalating with reason `merge_conflict`. A resolved conflict is **not**
-  auto-merged: it returns to the gate and is re-approved there before the merge
-  retries. The issue branch is created from the freshly fetched `origin/<base>`
-  ref, so it never starts from a stale local base.
+  merges cleanly — it fetches origin, rebases onto the base branch (the cut
+  ref), merges the target branch in, resolves every conflict, and runs the
+  full test suite when any code changed — then PUSHES the result and creates
+  the PR itself through the GitHub CLI (`gh`; if `gh` is missing the agent
+  decides: report the error through the MCP tool, or fall back to the REST
+  API with curl), reporting the PR's number/url through `pr_submit`. The gate
+  that directly follows the pr stage (gate3) is where shipping is decided:
+  approve — the compiler-internal merge node merges via the GitHub API (both
+  against the issue's repo, `GitHubClient` takes the repo per call; the
+  config stores owner + token only), then the deploy stage runs; skip — the
+  PR still merges, the deploy stage never runs (merge, don't deploy). A merge
+  that fails on a dirty PR (the target moved between creation and the merge)
+  routes back to the pr stage — its session re-syncs the branch and pushes the
+  resolution (rebase + merge the target, conflicts resolved there,
+  round-capped), then escalates with reason `merge_conflict` at the cap. A
+  resolved conflict is **not** auto-merged: it returns to the gate and is
+  re-approved there before the merge retries.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
   config) escalates with `stage_error`; "continue" retries that node.
 

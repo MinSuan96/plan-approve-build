@@ -26,6 +26,7 @@ implement review when a test stage precedes it (also injected tagged).
 from __future__ import annotations
 
 PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
+You work in a git worktree on branch {branch}.
 
 <issue>
 {issue}
@@ -35,11 +36,41 @@ PLAN = """You are the PLANNING stage of an autonomous coding pipeline.
 ## Your task
 Read the repository and produce a concrete implementation plan for this issue.
 
+## Git — read-only tier
+At the start of your turn: ``git fetch origin``; if the base branch (main/master)
+has new commits, rebase the issue branch onto its head
+(``git rebase origin/main``, resolving conflicts). You may inspect and rebase
+ONLY — you never commit, push, or merge.
+
 ## Reporting
 You are NOT done until the pipeline has your result: call the `pipeline` MCP
 server's `plan_submit` tool (`pipeline_plan_submit`) with the plan as `plan`.
 The TOOL CALL is the stage's output — a human approver sees it verbatim; your
 final chat message is NOT read. End your turn after the tool confirms."""
+
+# The git-sync + guardrails block shared by the writing stages (implement,
+# pr): the agents OWN the git network ops — the pipeline only provisions.
+# Test gets a lighter variant (its worktree starts on the default branch and
+# checks the issue branch out); plan/review never see this (their tiers are
+# read-only / inspect-only).
+SYNC_BLOCK = """## Git sync — start of work
+The pipeline provisioned this worktree; YOU own the git network ops (they
+authenticate through the server — never put a token in a command):
+1. ``git fetch origin``.
+2. Rebase the issue branch onto the head of the base branch — the base your
+   task names (the repo's default branch, ``origin/main`` or ``origin/master``,
+   when it names none). Resolve EVERY conflict
+   (``git -c core.editor=true rebase --continue`` until the rebase completes).
+3. If the rebase collides with what ORIGIN has on the issue branch (someone
+   else pushed, or the history was rewritten): do NOT blindly rebase or reset.
+   Compare your local commits with ``origin/{branch}`` (``git cherry`` /
+   patch-id): drop commits whose changes are already in origin, replay the
+   ones that aren't, and restore any stashed work.
+
+HARD RULES: never force-push to reconcile — ``--force-with-lease`` only, and
+only over your OWN rebased/amended history; never discard uncommitted work;
+if you can't tell what an incoming commit is for, call the pipeline MCP
+server's ``report_error`` tool instead of guessing."""
 
 IMPLEMENT = """You are the IMPLEMENTATION stage of an autonomous coding pipeline.
 You work in a git worktree on branch {branch}.
@@ -52,14 +83,18 @@ You work in a git worktree on branch {branch}.
 {plan}
 </plan>
 {feedback_section}
+""" + SYNC_BLOCK + """
 
 ## Your task
 Implement the plan in this worktree.
 
 Rules:
-- Run the test suite (make test) before finishing; fix failures.
-- Commit your work with a descriptive message. Do NOT push — the pipeline
-  pushes your commits.
+- Run the repo's test suite before finishing; fix failures.
+- Commit your work with a descriptive message, then PUSH it to the issue
+  branch: ``git push -u origin {branch}`` (the first push), plain
+  ``git push origin {branch}`` afterwards — ``--force-with-lease`` only if
+  you rewrote your own history (rebase/amend). Push to the issue branch
+  ONLY — never the target branch.
 - Do NOT create a pull request.
 
 ## Reporting
@@ -183,8 +218,21 @@ fine, the verdict is "clean".
 """ + _REVIEW_CONTRACT
 
 TEST = """You are the TESTING stage of an autonomous coding pipeline.
-You are on the testing server, in a git worktree already checked out to the
-issue branch {branch} — do not switch branches.
+You are on the testing server, in a git worktree the pipeline provisioned on
+the repo's default branch — the issue branch {branch} is yours to check out.
+
+## Git — start of work
+The pipeline provisioned this worktree; YOU own the git network ops (they
+authenticate through the server — never put a token in a command):
+1. ``git fetch origin``.
+2. Check the issue branch out: ``git checkout -B {branch} origin/{branch}``
+   (the worktree is disposable — a hard reset to origin is always safe).
+3. If local state conflicts with origin (a previous round's commits never
+   made it there), reconcile deliberately — compare with
+   ``git cherry origin/{branch}``; if you can't tell what something is for,
+   call the pipeline MCP server's ``report_error`` tool instead of guessing.
+   Never force-push to reconcile — ``--force-with-lease`` only, over your
+   own history; never discard uncommitted work.
 
 <issue>
 {issue}
@@ -212,10 +260,12 @@ keeping in the repo, so the next issue's testing stage inherits it.
 - Product code is off-limits. Test files and the minimal wiring to run them
   (markers, conftest, Makefile targets) are yours to write — never embed
   secrets.
-- Commit the tests you ran; the pipeline pushes — you do NOT push and do NOT
-  open a PR. Zero commits is a valid outcome. New tests must stay excluded
-  from the unit suite (the repo's markers/profiles) — after committing,
-  re-run the suite once to prove it.
+- Commit the tests you ran, then PUSH them to the issue branch
+  (``git push origin {branch}`` — ``--force-with-lease`` only if you rewrote
+  your own history). Push to the issue branch ONLY; do NOT open a PR. Zero
+  commits is a valid outcome. New tests must stay excluded from the unit
+  suite (the repo's markers/profiles) — after committing, re-run the suite
+  once to prove it.
 - The repo may carry live-system tests from earlier testing stages: run the
   ENTIRE inherited suite, never a subset.
 - A FAILED check is broken behavior, a red unit suite, or a coverage gap on
@@ -253,9 +303,8 @@ Example:
               report="Booted the system; the changed endpoint is broken.")"""
 
 PR = """You are the PULL REQUEST stage of an autonomous coding pipeline.
-Prepare the branch so the pull request merges cleanly, then draft the body —
-the pipeline creates the PR itself. You never call the GitHub API and never
-push.
+Prepare the branch so the pull request merges cleanly, push it, and create
+the PR yourself through the GitHub CLI.
 
 <issue>
 {issue}
@@ -278,6 +327,7 @@ CI: {verify_summary}
 Review: {review_summary}
 Testing: {test_summary}
 </evidence>
+""" + SYNC_BLOCK + """
 
 ## Your task
 
@@ -298,50 +348,62 @@ to do.
 If phases 1-2 changed ANY code (including your conflict resolutions), run the
 FULL test suite and fix failures — commit the fixes.
 
-### The body
-Then write the pull request body as markdown — the pipeline posts it verbatim.
-The diffstat above predates your rebase/merge: refresh it (``git diff --stat
-{target_ref}...HEAD``). It must contain:
+### Phase 3 — push
+Push the branch: ``git push --force-with-lease origin {branch}`` — your
+rebase/merge rewrote history, and the lease check still refuses to clobber a
+concurrent human push. Push to the issue branch ONLY — never the target.
+
+### Phase 4 — create the PR
+Write the pull request body as markdown. The diffstat above predates your
+rebase/merge: refresh it (``git diff --stat {target_ref}...HEAD``). It must
+contain:
 1. a summary of the plan,
 2. a summary of the diff
 3. the evidence above
 
+Then create the PR through the GitHub CLI: ``gh pr create`` against the
+target branch ({target_ref}), with the issue's title and your body. ``gh``
+reads the server's token automatically — never put a token in a command. If
+``gh`` is unavailable on this server, decide yourself: report through the
+pipeline MCP server's ``report_error`` tool, or create the PR through the
+GitHub REST API with curl using the server's GITHUB_TOKEN.
+
 ## Reporting
 Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with
-the body as `body` — the TOOL CALL is the stage's output (your final chat
-message is NOT read). End your turn after the tool confirms."""
+the body as `body`, the PR number as `pr_number`, and the PR URL as
+`pr_url` — the TOOL CALL is the stage's output (your final chat message is
+NOT read). End your turn after the tool confirms."""
 
-# The ONE retry prompt shared by BOTH re-sync paths — the dirty retry (the
-# pipeline created the PR but GitHub reports it unmergeable) and the conflict
-# bounce (the merge node found the PR dirty / the merge failed). The work to
-# redo is identical, so there is ONE prompt, not two. It speaks GIT, never
-# GitHub: the agent has no GitHub access and never learns a PR number. The
-# ref names are injected FRESH at send time (the base ref is re-resolved
+# The ONE retry prompt for the conflict bounce (the merge node found the PR
+# dirty / the merge failed): the agent re-resolves and pushes its own fix.
+# The ref names are injected FRESH at send time (the base ref is re-resolved
 # every run). Contains "merge conflicts" so the mock harness's conflict-reply
 # branch fires — keep the phrase when editing.
 REDO_SYNC = """You are being re-run: your branch still cannot merge cleanly
 into the target branch — either merge conflicts remain from your rebase/merge,
 or the target moved while you were working.
 
-## Your task — redo both phases, then resubmit the body
+## Your task — redo both phases, push, then resubmit
 1. Rebase onto {base_ref}: resolve every conflict (``git -c core.editor=true
    rebase --continue`` until the rebase completes).
 2. Merge {target_ref} into the branch: resolve every conflict and commit the
    merge.
 3. If any code changed, run the FULL test suite and fix failures —
    commit the fixes.
-4. Do NOT push — the pipeline pushes.
-5. Resubmit the pull request body as markdown (a summary of the plan, a
+4. Push the branch: ``git push --force-with-lease origin {branch}`` (your
+   rebase/merge rewrote history; the lease check refuses to clobber a
+   concurrent human push). Push to the issue branch ONLY.
+5. Submit a short summary of what you resolved (a summary of the plan, a
    summary of the diff — refresh it with ``git diff --stat {target_ref}...
-   HEAD``, and the evidence) by calling the `pipeline` MCP server's `pr_submit`
-   tool (`pipeline_pr_submit`) with the body as `body` — the TOOL CALL is the
-   stage's output (your final chat message is NOT read). End your turn after
-   the tool confirms."""
+   HEAD``, and the evidence) by calling the `pipeline` MCP server's
+   `pr_submit` tool (`pipeline_pr_submit`) with the summary as `body` — the
+   TOOL CALL is the stage's output (your final chat message is NOT read). End
+   your turn after the tool confirms."""
 
 # Crash re-entry: the run died DURING the agent's sync turn and the worktree
-# is left mid-rebase / mid-merge. The node skips the ff-only sync (it would
-# fail against that state) and the agent FINISHES the interrupted operation —
-# then drafts the body as usual.
+# is left mid-rebase / mid-merge. The agent FINISHES the interrupted operation
+# — then pushes, and creates the PR (round 1) or just reports the resolution
+# (the conflict path, where the PR already exists).
 FINISH_INTERRUPTED = """Your previous turn was cut short: the worktree is
 MID-{operation} right now (``git status`` shows the details).
 
@@ -349,15 +411,20 @@ MID-{operation} right now (``git status`` shows the details).
 Finish the {operation}: resolve every remaining conflict and complete it —
 ``git -c core.editor=true rebase --continue`` until the rebase completes (a
 rebase), or ``git commit`` to conclude it (a merge). If any code changed, run
-the FULL test suite (make test) and fix failures — commit the fixes. Do NOT
-push — the pipeline pushes.
+the FULL test suite and fix failures — commit the fixes. Then
+push the branch: ``git push --force-with-lease origin {branch}`` (the history
+was rewritten; the lease check guards against a concurrent human push).
 
-Then draft the pull request body as briefed (markdown: a summary of the plan,
-a summary of the diff — refresh it with ``git diff --stat {target_ref}...
-HEAD``, and the evidence) and call the `pipeline` MCP server's `pr_submit`
-tool (`pipeline_pr_submit`) with the body as `body` — the TOOL CALL is the
-stage's output (your final chat message is NOT read). End your turn after the
-tool confirms."""
+If a PR already exists for the branch, submit a short summary of what you
+resolved through the `pipeline` MCP server's `pr_submit` tool
+(`pipeline_pr_submit`) with the summary as `body`. Otherwise draft the pull
+request body as briefed (markdown: a summary of the plan, a summary of the
+diff — refresh it with ``git diff --stat {target_ref}...HEAD``, and the
+evidence), create the PR through the GitHub CLI (``gh pr create`` against
+{target_ref}; gh reads the server's token — never put a token in a command),
+and call `pr_submit` with the body as `body`, the PR number as `pr_number`,
+and the PR URL as `pr_url` — the TOOL CALL is the stage's output (your final
+chat message is NOT read). End your turn after the tool confirms."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
 

@@ -119,12 +119,16 @@ def complete_payload(
     stage_key: str | None = None,
     verdict: str | None = None,
     findings: list[str] | None = None,
+    pr_number: int | None = None,
+    pr_url: str | None = None,
 ) -> dict[str, Any]:
     """A COMPLETE signal: ``output`` is the stage's primary text (the plan /
     summary / PR body / report — what the node stores in its state field).
     ``verdict``/``findings`` ride along for the kinds that have them (review:
     clean|findings, test: pass|fail — the machine-read parts, structured
-    instead of parsed out of prose)."""
+    instead of parsed out of prose); ``pr_number``/``pr_url`` ride along for
+    the pr kind (the agent created the PR through the GitHub CLI — the
+    pipeline records them for the merge node / dashboard)."""
     payload: dict[str, Any] = {
         "status": STATUS_COMPLETE,
         "output": output,
@@ -137,6 +141,10 @@ def complete_payload(
         payload["verdict"] = verdict
     if findings is not None:
         payload["findings"] = findings
+    if pr_number is not None:
+        payload["pr_number"] = pr_number
+    if pr_url is not None:
+        payload["pr_url"] = pr_url
     return payload
 
 

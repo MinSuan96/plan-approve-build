@@ -13,10 +13,6 @@ which is where the policy's moving parts actually meet:
   node never returned, so the id only ever lived in the tracking) and the
   retried node creates a fresh session with the FULL template + the error as
   feedback; the broken session is never re-prompted;
-- a resume marker (a pipeline git/GitHub op failed AFTER the agent's work was
-  done) retries ONLY that op — the agent is never re-prompted, the draft is
-  recovered from the agent's SIGNAL (the store-side item its MCP report
-  wrote); a re-failure re-escalates with the SAME marker (human-gated);
 - SHELL stages (verify) are the exception to the new-session policy: their
   session is a command host, so the retry ADOPTS the tracked session and runs
   the command THERE (session continuity, no prompts involved);
@@ -125,91 +121,7 @@ def test_opencode_error_continue_creates_a_new_session(stack):
 
 
 # --------------------------------------------------------------------------
-# 2. A resume marker (GitHub op failed after the agent drafted) retries ONLY
-#    the op — the agent is never re-prompted
-# --------------------------------------------------------------------------
-
-
-def test_pr_create_failure_continue_retries_only_the_create(stack):
-    """The pr stage's agent drafts fine but the GitHub API rejects the fake
-    token (this stack has no real GitHub) — a GITHUB-class failure AFTER the
-    agent's work, wrapped with the create_pull resume point. ``continue`` must
-    retry ONLY the create: the draft is recovered from the agent's SIGNAL, the
-    agent is NEVER re-prompted (the prompt history proves it). The create
-    fails again (the fake token is still bad) and escalates AGAIN with the
-    SAME marker — the retry budget is the human's decision."""
-    # Seed the github config so the pr node gets PAST client resolution and
-    # the agent draft runs; PR creation itself fails (fake token, 401).
-    # CLEANUP: the store persists across runs (the fixture only resets the
-    # mock) — a leaked github config would flip later runs' "no GitHub"
-    # expectations (test_pr_gate_release), so the seed goes after us.
-    stack.store_put(["pipeline", "github"], "config", {"owner": "octo", "token": "ghp_fake_token"})
-    try:
-        config = stack.put_config(
-            "it-retry-prcreate",
-            [PLAN_STAGE, GATE1, {"id": "pr", "kind": "pr"}, {"id": "gate3", "kind": "gate"}],
-        )
-        tid = stack.create_thread()
-        stack.start(tid, "PR create resume", config_name=config["name"], config=config)
-        stack.resume(tid, {"action": "approve", "note": None})
-
-        state = stack.state(tid)
-        values = state["values"]
-        assert values["status"] == "escalated", values.get("status")
-        intr = state["interrupts"][0]["value"]
-        assert intr["kind"] == "escalation"
-        assert intr["node"] == "pr"
-        assert intr["reason"] == "stage_error"
-        # The resume point rides the interrupt (the dashboard's hint + the
-        # continue decision's marker both read it from here) and the class is
-        # github — NOT opencode, so the new-session policy must NOT fire.
-        assert intr["resume"] == {"stage": "pr", "op": "create_pull", "role": "dev"}
-        assert (values.get("escalation") or {}).get("error_class") == "github"
-        assert "PR creation" in (intr.get("error") or "")
-
-        pr_session = _tracked(stack, tid)["pr"]["session"]
-        assert pr_session and pr_session not in (values.get("sessions") or {})
-        # The draft ran exactly once (the failed attempt's template).
-        prompts = stack.mock_state()["sessions"][pr_session]["prompts"]
-        assert len(prompts) == 1
-        assert "PULL REQUEST stage" in prompts[0]
-
-        # Continue: the resume path retries ONLY the create — the draft is
-        # recovered from the agent's signal, NO new prompt anywhere. The
-        # create fails again (the fake token) -> escalated AGAIN with the same
-        # marker (human-gated: never an automatic continue).
-        stack.resume(tid, {"action": "continue"})
-        state = stack.state(tid)
-        assert state["values"]["status"] == "escalated", state["values"].get("status")
-        intr = state["interrupts"][0]["value"]
-        assert intr["kind"] == "escalation"
-        assert intr["node"] == "pr"
-        assert intr["resume"] == {"stage": "pr", "op": "create_pull", "role": "dev"}
-        # The agent was NEVER re-prompted across either attempt (the resume
-        # path skipped it both times) and the tracking never moved.
-        prompts = stack.mock_state()["sessions"][pr_session]["prompts"]
-        assert len(prompts) == 1, "the agent was re-prompted"
-        assert _tracked(stack, tid)["pr"]["session"] == pr_session
-        # No loud fallback (the draft was recovered): the timeline carries no
-        # "agent draft lost" note.
-        notes = [
-            e
-            for e in (state["values"].get("timeline") or [])
-            if e.get("node") == "pr" and "draft lost" in (e.get("delta", {}).get("note") or "")
-        ]
-        assert notes == []
-    finally:
-        # Tear the seed down (best-effort): a leaked github config flips
-        # later runs' "no GitHub on this stack" expectations.
-        stack.client.request(
-            "DELETE",
-            f"{STACK_URL}/store/items",
-            json={"namespace": ["pipeline", "github"], "key": "config"},
-        )
-
-
-# --------------------------------------------------------------------------
-# 3. Shell stages: the exception to the new-session policy — verify keeps ONE
+# 2. Shell stages: the exception to the new-session policy — verify keeps ONE
 #    session even on an OPENCODE-class failure
 # --------------------------------------------------------------------------
 

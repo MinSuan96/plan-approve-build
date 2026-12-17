@@ -385,20 +385,19 @@ decisions; `gate_attempts` is an informational per-gate tally only.
 
 `nodes/escalation.py:make_escalation_node` interrupts with the escalation
 context (`{gate, previous}` for manual gate escalations; `{node, reason,
-error, error_class, resume}` for automatic ones — reasons `verify_failed`,
+error, error_class}` for automatic ones — reasons `verify_failed`,
 `review_findings`, `test_failed`, `merge_conflict`, `stage_error`, `stopped`)
 and accepts:
 
 - **`continue`** — retry the triggering node/gate with a fresh bounce budget;
-  the escalation's `error` (when it carries one — a hard failure or a stop)
-  is injected into `state.feedback` FIRST, then any user `feedback`, so the
-  retried node sees why it is retried (both ride the `gate_note` channel for
-  the reviewers too). Which SESSION the retry runs in follows the failure's
-  `error_class` (the work wrapper tags it — `_error_class`):
-  - a **`resume`** marker (a pipeline git/GitHub op failed AFTER the node's
-    agent work was done — a `PipelineGitError` push or the pr stage's PR
-    create) rides as `state.git_resume` and the named stage retries ONLY that
-    op — the agent is never re-prompted ([§6](#6-stage-execution));
+  the escalation's `error` (when it carries one — a hard failure, an agent's
+  MCP error report, or a stop) is injected into `state.feedback` FIRST, then
+  any user `feedback`, so the retried node sees why it is retried (both ride
+  the `gate_note` channel for the reviewers too). The retry is UNIFORM: the
+  WHOLE node re-runs (there are no per-failure resume paths — the agents own
+  the git ops, and a failed git step IS the agent's failure). Which SESSION
+  the retry runs in follows the failure's `error_class` (the work wrapper
+  tags it — `_error_class`):
   - **`"opencode"`** (the OpenCode server/session/agent runtime is the broken
     component — `OpenCodeError`/`OpenCodeTimeout`/`AgentSignalTimeout`/
     `AgentReportedError`) retries an **agent** stage in a **NEW session**: the
@@ -406,7 +405,7 @@ and accepts:
     is tombstoned (`clear_tracked_sessions(keys=...)`), so the retried node
     creates a fresh session with the FULL template — never a CONTINUE
     continuation of the broken one;
-  - everything else (`"github"`, `"git"`, `"other"`, a loop cap, a stop) and
+  - everything else (`"github"`, `"other"`, a loop cap, a stop) and
     every **shell** stage (verify/deploy — their session is a command host,
     not an agent): the retried node **resumes the triggering node's OLD
     session** — including after a hard failure or a stop, whose session id
@@ -417,14 +416,12 @@ and accepts:
 
   A shell-stage escalation (verify/deploy) may also carry a `command`: it
   rides as `state.retry_command` and the retried shell stage runs it (consumed
-  on its success). An unrelated `continue` clears any stale `git_resume`
-  marker.
+  on its success).
 - **`restart`** — full reset (round, plan, gate, feedback, gate attempts,
   attempts, **sessions** — every stage starts a fresh session with the full
   template, and the **store-side session tracking is wiped too**
   (`clear_tracked_sessions` — it is what a retry adopts the old session
   from, so the trail must go for a genuinely fresh start) — plus
-  **`git_resume`** (a stale push marker must not fire in the fresh start) and
   **`retry_command`**). The **workspace resets IN PLACE**
   (`reset_issue_workspace`): EVERY OpenCode session is force-stopped first
   (`interrupt_all_sessions` — the old agents are about to be orphaned), then
@@ -462,10 +459,10 @@ and accepts:
 | 2 | `gate1` | gate | — | reject → `plan` (no implement precedes it) |
 | 3 | `implement` | implement | dev agent | artifact guard: must have committed |
 | 4 | `verify` | verify | dev shell (`make test`) | red → `implement`, ≤ `max_rounds` |
-| 5 | `test` | test | testing agent | integration+regression against the booted system + coverage audit; authors live tests and commits them (the node pushes); fail → `implement`, ≤ `max_rounds` |
+| 5 | `test` | test | testing agent | integration+regression against the booted system + coverage audit; authors live tests, commits AND pushes them to the issue branch; fail → `implement`, ≤ `max_rounds` |
 | 6 | `review` | review | dev agents (read-only) | reviews the implement diff — with the test report (stage 5) injected as **evidence**; findings → `implement`, ≤ `max_rounds` |
 | 7 | `gate2` | gate | — | reject → `implement` |
-| 8 | `pr` | pr | dev agent | creates the PR; conflict resolutions return here |
+| 8 | `pr` | pr | dev agent | syncs + pushes the branch, creates the PR via `gh`; conflict resolutions return here |
 | 9 | `gate3` | gate | — | the **pr gate** (plain gate): approve → merge → deploy; **skip** → merge → `done` (merge the PR, don't deploy); reject → `implement`; escalate |
 | 10 | `deploy` | deploy | production shell | ALWAYS optional (skippable from gate3); on approve: runs after the merge |
 
@@ -541,10 +538,9 @@ carries its own payload.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, error, error_class, resume}` (automatic — `error_class` (opencode/github/git/other) drives the continue session policy; a pipeline git/GitHub failure also carries `resume`) |
+| `escalation` | `dict \| None` | decision context: `{gate, previous}` (manual) or `{node, reason, error, error_class}` (automatic — `error_class` (opencode/github/other) drives the continue session policy) |
 | `escalation_choice` | `str \| None` | the resume decision (`continue` / `restart` / `cancel` / `done`) |
 | `retry_command` | `str \| None` | command override for the next verify/deploy run (the escalation card's "command for the retry"); consumed on the shell stage's success |
-| `git_resume` | `dict \| None` | consumed-on-use **pipeline-only op retry** marker: `{stage, op, role}` (`op` = `push` or `create_pull`) — set by an escalation's `continue` when the escalated failure was a pipeline git/GitHub op AFTER the node's agent work was done; the named stage retries ONLY that op ([§6](#6-stage-execution)) and clears it on success (a restart clears it too — it never fires on an unrelated later run) |
 | `stop_request` | `str \| None` | the stage id the dashboard's Stop button targeted |
 
 **History**
@@ -616,88 +612,56 @@ fn, services, kind=...)`, which turns a plain state→updates function into a
 3. **Hard failure → escalation, never a crash** — any exception from the body
    becomes `stage_error: {node, error}` + `escalation: {node, reason:
    "stage_error"}` + `status: "escalated"`, so "continue" from the escalation
-   decision point retries exactly the triggering node. When the exception is
-   a `PipelineGitError` (a pipeline-owned git op failed AFTER the agent's
-   work was done), the escalation ALSO carries its `resume` payload
-   ({stage, op, role}) — the decision point turns it into `state.git_resume`
-   so "continue" retries ONLY the git step (below). On success the wrapper
-   clears any stale `stage_error` / `stop_request` and merges the archived
-   updates with the body's result.
+   decision point retries exactly the triggering node. An agent that cannot
+   finish reports through the MCP error tool (`report_error` →
+   `AgentReportedError`): its message IS the error and rides into the retry
+   feedback. On success the wrapper clears any stale `stage_error` /
+   `stop_request` and merges the archived updates with the body's result.
 
-### Pipeline-only git retry (`git_resume`)
+### Agent-owned git (uniform retry — no pipeline-only resume paths)
 
-A work node's git work splits in two: the AGENT's work (sessions, prompts,
-commits) and PAB's pipeline ops (fetch/push, the PR create). When a
-pipeline-owned op fails AFTER the agent's work is done, re-running the whole
-node burns the agent's completed work to retry a single step — so those sites
-mark the failure instead:
+The AGENTS own every git action that moves history: fetch, sync, commit,
+push, merge/rebase, conflict resolution — and the pr stage creates the PR
+through the GitHub CLI. The pipeline's git role is provisioning and cleanup
+only ([§7](#7-git--workspace-lifecycle)): clone, cut the worktree + issue
+branch, **publish the branch** (required — a test-before-implement topology
+fetches it), the end-of-issue cleanup, and the deploy checkout sync.
 
-- **The marker.** `push_branch` takes an optional `resume` payload
-  ({stage, op, role}); with it, a failed push raises `PipelineGitError`
-  (carrying the payload) instead of a plain `RuntimeError`. The pr stage's PR
-  create wraps a `GitHubApiError` in `PrCreateError` (tagged
-  `error_class = "github"`) carrying the same {stage, op: "create_pull", role}
-  payload. `work_node` lifts `resume` into the escalation context; the
-  escalation decision point's `continue` writes it to `state.git_resume` (and
-  its `restart` clears it — a fresh start). The marker is honored ONLY by the
-  stage it names and is cleared by that stage's successful return — it can
-  never fire on an unrelated later run.
-- **The resume path.** The post-agent push sites — **implement** (after the
-  artifact guard), **test** (after the ahead-count), and **pr** (the post-sync
-  push of the agent's rebase/merge result, and the divergence-resolution
-  force-push) — check `git_resume` at the
-  top of their body (after the idempotent `ensure_worktree`). When it names
-  them with `op == "push"`, they skip the agent-facing work entirely (sync,
-  agent run, implement's artifact guard — the push publishes exactly the HEAD
-  that passed) and re-run ONLY the git step (pr: then publishes — create the
-  PR from the recovered body and run the mergeability check). The pr stage additionally checks
-  `op == "create_pull"`: it skips the agent AND the defensive push, recovers
-  the drafted body from the agent's signal, and retries ONLY the create. The
-  agent's REPORT — the resume path's only missing input — is recovered by
-  `_recover_signal`: the failed run's updates never committed, but its signal
-  item is on file in the store (the report may even have landed during the
-  outage), so the result comes back without re-prompting. implement returns
-  the recovered output as `implement_summary`; test routes the recovered
-  verdict (the pass/fail/cap routing is unchanged); pr returns
-  `pr_outcome: "resolved"` (or re-opens the PR with the recovered body). The
-  pr stage's round-1 DEFENSIVE push and every other git op (`ensure_worktree`'s best-effort
-  pushes, branch-cut fetches, `sync_deploy_checkout`, start-of-node
-  `sync_worktree`) carry NO marker — there the agent hasn't run, so a
-  full-node retry IS the correct pipeline-only retry.
-- **The fallback contract.** When the agent's REPORT is gone (never made —
-  e.g. cleared), `_recover_signal` returns `None` and the node falls back
-  to today's full run (the agent session is recreated with the full template,
-  the error rides as feedback) — loud via the timeline, never a crash. (The
-  session's liveness no longer matters: the report lives in the store.)
-- **Transient retry, first line of defense.** The same network ops retry
-  flaky failures automatically before any of this ([§7](#7-git--workspace-lifecycle))
-  — the resume markers are for the failures the retries could not absorb.
+A failed git op inside an agent turn is therefore the AGENT's failure: it
+retries what it judges retryable and reports what it cannot through the MCP
+error tool — the uniform retry re-runs the WHOLE node with the error as
+feedback (the agent's committed work survives in the worktree, so nothing is
+lost). The old pipeline-only resume machinery (`PipelineGitError`,
+`state.git_resume`, the push/create-only retry paths, `_recover_signal`) is
+GONE by design: one failure class, one retry path.
 
 ### Per-kind executors
 
 All live in `src/plan_approve_build/nodes/`; each `make_*_node(...)` returns a
-`work_node`-wrapped executor. Every work node that runs against a worktree
-starts with `sync_worktree` (fetch origin + `--ff-only` to `origin/<issue-
-branch>`): a human may push commits to the branch between nodes, and the
-fetch is PAB's (agents never touch the network). A diverged or dirty
-worktree fails loudly (stage escalation) — never a silent merge.
+`work_node`-wrapped executor. Syncing is the AGENTS' job: every work prompt
+opens with "fetch origin and rebase the issue branch onto the head of the
+base", with guardrails (never force-push to reconcile — `--force-with-lease`
+only over the agent's own history; never discard uncommitted work; escalate
+when a commit's purpose is unknowable). The pipeline never fetches for an
+agent stage.
 
 - **plan** (`plan.py:make_plan_node`) — ensures the dev worktree
   ([§7](#7-git--workspace-lifecycle)), renders the `PLAN` prompt (issue +
-  feedback section), runs the agent with the read-only `permissions_for
-  ("plan")` ruleset. Output: `plan`, `round + 1`, `feedback` cleared.
+  branch + feedback section), runs the agent with the tier-1 `permissions_for
+  ("plan", branch)` ruleset (inspect + fetch + rebase only). Output: `plan`,
+  `round + 1`, `feedback` cleared.
 - **implement** (`implement.py:make_implement_node`) — same worktree/prompt
-  pattern (issue, plan, branch, feedback). Then an **artifact guard**:
+  pattern (issue, plan, branch, feedback + the sync block). The agent commits
+  AND pushes its own work to the issue branch (tier-2 permissions: the issue
+  branch only — a failed push is the agent's failure: MCP error report + the
+  uniform node retry). Then an **artifact guard**:
   `git rev-list --count <base>..HEAD` must be > 0 — a stalled agent that
   "finishes" with zero changes fails loudly (stage_error escalation) instead
   of burning CI/review rounds on an empty diff. The guard's reference is the
   branch point: `origin/<base_branch>` when the issue picked one, else the
-  detected base. Then **PAB pushes** the agent's commits (`push_branch` — the
-  agent never pushes; it holds no credentials; the push carries the resume
-  marker — a failed push escalates with a resume point and "continue"
-  re-runs ONLY the push, see [the pipeline-only git retry](#pipeline-only-git-retry-git_resume)). Output:
-  `implement_summary` (the agent's final message), `feedback` cleared. After
-  the push the node also records `implement_commit_url` (`git rev-parse HEAD` →
+  detected base. Output:
+  `implement_summary` (the agent's reported summary), `feedback` cleared. The
+  node also records `implement_commit_url` (`git rev-parse HEAD` →
   `https://github.com/<owner>/<repo>/commit/<sha>`, timeline delta key `commit`)
   — display metadata for the panel's commit link: a missing GitHub config or a
   failing rev-parse yields None, never a failed stage.
@@ -767,13 +731,13 @@ worktree fails loudly (stage escalation) — never a silent merge.
   bounce to the implement stage with the failed checks as `feedback`, capped
   → escalation (reason `test_failed`). A check
   that cannot run (system unbootable, surface unobservable) is a FAILURE,
-  never a silent pass. Every test worth keeping is COMMITTED (test files +
-  minimal wiring — product code stays off-limits, prompt-enforced; `.env`
-  reads stay denied so tests never embed secrets); new tests stay excluded
-  from the unit suite (the agent re-runs it once after committing to prove
-  it); the NODE pushes those commits exactly like the implement stage's (zero
-  commits is valid — the push carries the resume marker), so the next issue's
-  testing stage inherits the suite.
+  never a silent pass. Every test worth keeping is COMMITTED and PUSHED by
+   the agent itself to the issue branch (test files + minimal wiring —
+   product code stays off-limits, prompt-enforced; `.env` reads stay denied
+   so tests never embed secrets; tier-2 permissions fence the push to the
+   issue branch); new tests stay excluded from the unit suite (the agent
+   re-runs it once after committing to prove it; zero commits is valid), so
+   the next issue's testing stage inherits the suite.
   The test environment is EPHEMERAL: the agent tears down everything it
   booted and leaves the worktree clean before reporting (the report carries
   the teardown confirmation) — nothing is left running on the testing
@@ -782,45 +746,37 @@ worktree fails loudly (stage escalation) — never a silent merge.
   (the PR base — what the PR merges into) resolves as `state.target_branch` →
   `work.base` → auto-detect (main/master); the **cut ref** (the rebase source —
   where the issue branch was cut from) resolves via `issue_start_ref`
-  (`base_branch` → `target_branch` → auto-detect). Both are validated against
-  origin before anything depends on them (a typo fails loudly here, not as a
-  GitHub 422). Round 1: the agent **syncs the branch, then drafts the PR body**
-  (ONE turn, prompt: issue, plan, implement summary, diffstat, evidence):
+  (`base_branch` → `target_branch` → auto-detect). Round 1: the agent (tier-3
+  permissions — tier 2 + the GitHub CLI) does the WHOLE turn in ONE session:
+  **sync** (fetch origin, rebase the issue branch onto the head of the base),
   **Phase 1** — `git rebase <cut ref>`, resolving every conflict; **Phase 2** —
   `git merge origin/<target>`, resolving every conflict; the FULL test suite
-  when any code changed; then the body (contract: `pr_submit(body)` — no API
-  calls, no push). The NODE then pushes (force-with-lease when HEAD moved
-  during the agent's turn), creates the PR via `GitHubClient.create_pull`
-  (deterministic — the number/url come straight from the response; the token
-  never reaches the session), and **checks the PR's mergeability**: a DIRTY PR
-  resumes the SAME session in-node with the built-in `REDO_SYNC` prompt (git
-  language only — the agent never learns a PR number), republishes, and
-  re-checks — bounded by the round cap; at the cap the node escalates (reason
-  `pr_not_mergeable`) with the PR LEFT OPEN (only a user cancel closes it).
-  Output: `pr_number`, `pr_url`, `pr_description`, `pr_outcome: "created"`. A
+  when any code changed; then it **pushes** (`--force-with-lease` — its
+  rebase/merge rewrote its own history) and **creates the PR through `gh`**
+  (the CLI reads the server's GITHUB_TOKEN env — the token never appears in a
+  command text; if `gh` is missing the agent decides: report through the MCP
+  error tool, or fall back to the REST API with curl). The agent reports the
+  body + PR number + URL through `pr_submit`; the NODE records them (a
+  missing number falls back to a find-by-branch lookup — `GitHubClient` stays
+  in the pipeline for the merge/close ops only). Output: `pr_number`,
+  `pr_url`, `pr_description`, `pr_outcome: "created"`. A
   retry of the drafting round RESUMES the session with the short CONTINUE
   continuation carrying the feedback — the full PR template is never
-  re-injected (§6's session model applies here too). The PR create is a
-  pipeline op AFTER the agent's work: a `GitHubApiError` is wrapped in
-  `PrCreateError` (tagged `error_class = "github"`) carrying the `create_pull`
-  resume point — "continue" retries ONLY the create (the drafted body is
-  recovered from the agent's signal, the agent never re-prompted). **An
+  re-injected (§6's session model applies here too). **An
   OPENCODE-class escalation of this stage still retries in a NEW session**
   (§4's policy). CRASH RECOVERY: a worktree left MID-REBASE / MID-MERGE (the
-  run died during the sync turn) skips the ff-only sync (it would fail against
-  that state) and the agent gets the built-in `FINISH_INTERRUPTED` prompt —
-  it finishes the interrupted operation, then drafts the body. The
+  run died during the sync turn) gives the agent the built-in
+  `FINISH_INTERRUPTED` prompt —
+  it finishes the interrupted operation, then pushes + creates/reports the PR. The
   divergence path (the merge node bounced here on a dirty PR / a failed
   merge): the SAME unified agent turn (`REDO_SYNC` — rebase onto the cut ref,
-  merge the target, test, resubmit the body) runs in the SAME session; the
-  node force-pushes (`--force-with-lease`) + repairs the test checkout →
+  merge the target, test, push) runs in the SAME session →
   `pr_outcome: "resolved"`. A resolved divergence is NOT auto-merged: the gate
-  re-approves it and the merge retries. The push carries the resume marker: a
-  failed push escalates with a resume point and "continue" re-runs ONLY the
-  push (then publishes) — the agent is never re-run (the round-1 defensive
-  push carries no marker; there a full re-run is the correct retry). The
+  re-approves it and the merge retries. A failed push is the agent's own
+  failure: it reports through the MCP error tool and the uniform retry
+  re-runs the node (the committed work survives in the worktree). The
   post-agent turn sanity check fails loudly if the worktree is STILL
-  mid-rebase/mid-merge when the report lands — the push would publish a
+  mid-rebase/mid-merge when the report lands — the branch would carry a
   broken state.
 - **deploy** (`deploy.py:make_deploy_node`) — shell command on the target
   server (`work.server`: testing/production, default production), run **in a
@@ -1084,39 +1040,24 @@ as `workspace + repo`.
 ### Checkout (`ensure_checkout`)
 
 The first stage that needs a repo clones it if it isn't there:
-`git clone https://x-access-token:<token>@github.com/<owner>/<name>.git`
-(token from `pipeline/github`), then **immediately neutralizes `origin`**
-(`git remote set-url origin https://github.com/<owner>/<name>.git`) — the
-token must NOT persist in `.git/config`, where every shell-capable stage
-could read it. Network git runs through PAB's one-shot authenticated URLs
-instead (`_fetch_origin` / `push_branch`). An existing non-git folder is an
-error ("pick a repo, not a plain folder"); no GitHub config + no checkout is
-an error.
+`git clone https://github.com/<owner>/<name>.git` — a PLAIN url: the
+OpenCode server's git credential helper authenticates (it reads the
+server's `GITHUB_TOKEN` env), so no token appears in the command text and
+none persists in `.git/config`. An existing non-git folder is an error
+("pick a repo, not a plain folder"); no GitHub config + no checkout is an
+error.
 
-### Network git retry (`_run_network_git`)
+### Agent-owned git ops
 
-The two network ops that run **mid-node** — `_fetch_origin` (both the
-authenticated and the neutral-origin branches) and `push_branch` — go through
-a bounded transient retry (`_run_network_git`, 3 attempts, backoff 2s/5s/10s):
-a flaky network/GitHub failure self-heals instead of escalating a node whose
-work is already done. The transient pattern list is CONSERVATIVE (`Empty
-reply from server`, `Could not resolve host`, `Connection reset`, `Connection
-timed out`, `unable to access`, `RPC failed`, `early EOF`, `The requested URL
-returned error: 5`) and a PERMANENT-indicator list VETOES it (4xx, auth
-denied, `rejected`, `not found`) — real git wraps both transient and
-permanent HTTP errors in `fatal: unable to access ...`, so a 403 must not
-retry just because the wrapper matched. Anything outside the transient list
-fails fast on the first attempt: retries never mask real errors. The final
-failure message keeps its shape (`git fetch failed (exit N): …` / `push of
-<branch> failed …`) plus a `retries exhausted after N attempts` suffix when
-the schedule was burned — the escalation card stays actionable.
-
-Everything else stays untouched: clone, the `ls-remote`/`--delete` sweeps in
-the cleanup helpers, and all local git (branch, merge, worktree) run as
-before — the best-effort paths already swallow failures, and a loud failure
-there is a human decision. When a retried push STILL fails after the agent's
-work is done, the escalation carries a resume point so "continue" retries
-only the git step ([§6](#pipeline-only-git-retry-git_resume)).
+The AGENTS own every network git op that moves history (fetch/sync/push/
+merge/PR): they authenticate through the servers' credential helper — no
+token in a command text, URL, or config. The pipeline's remaining git
+network ops are provisioning and cleanup only: the branch PUBLISH
+(`ensure_worktree`), the restart reset (`reset_issue_workspace`), the
+cleanup sweeps (`cleanup_branches`), and the deploy checkout sync
+(`sync_deploy_checkout`) — all plain `origin`, no retry schedule: a failure
+escalates like any other node failure, and the uniform retry re-runs the
+whole node ([§6](#agent-owned-git-uniform-retry--no-pipeline-only-resume-paths)).
 
 ### Deploy checkout sync (`sync_deploy_checkout`)
 
@@ -1125,15 +1066,17 @@ trail the just-merged PR. Before the command, the deploy node syncs it:
 
 - A directory that is NOT a git repo (an explicit `work.cwd` pointing
   elsewhere) is skipped — the deploy command handles its own checkout.
-- `_fetch_origin` (one-shot authenticated URL, token never persisted), then
-  the target branch — the issue's `target_branch` selection, else auto-detect
-  (`main`/`master`), mirroring the pr stage's base resolution.
+- `_fetch_origin` (plain `git fetch origin` — the credential helper
+  authenticates), then the target branch — the issue's `target_branch`
+  selection, else auto-detect (`main`/`master`), mirroring the pr stage's
+  base resolution.
 - The branch lands on the checkout (`_ensure_checkout_branch` verifies /
   repairs), then `git merge --ff-only origin/<branch>`: a **diverged or dirty
   checkout fails loudly** (stage escalation — resolving it is a human
-  decision, the same contract as `sync_worktree`; never a silent merge or
-  reset). A target branch that is not on origin deploys the checkout as-is
-  (the fetch happened; there is simply nothing to pull).
+  decision; never a silent merge or reset). A target branch that is not on
+  origin deploys the checkout as-is (the fetch happened; there is simply
+  nothing to pull). The deploy stage is a SHELL stage (no agent to sync its
+  own checkout), so this stays pipeline-owned.
 
 ### Worktrees (`ensure_worktree`)
 
@@ -1159,31 +1102,37 @@ then cuts the branch/worktree on its first execution.
   failed before returning) or a cleanup leftover: if a worktree HOLDS it, the
   branch + worktree are REUSED (the resume model — git also refuses a
   force-update of a checked-out branch); if NOTHING holds it, it is a leftover
-  ref — RESET to the start ref (`git branch -f <branch> <start>`) and re-pushed
-  clean, so the run converges on the single branch at the base instead of
-  crashing. A reset git refuses fails loudly with the `git worktree list`
-  output. The branch is cut from the **freshly fetched** start ref
-  (`_fetch_origin` first — a stale local base would diverge and conflict on
-  merge). **Ref priority** (`issue_start_ref` — shared by the restart reset,
+  ref — RESET to the start ref (`git branch -f <branch> <start>`) and
+  force-re-published clean, so the run converges on the single branch at the
+  base instead of crashing. A reset git refuses fails loudly with the
+  `git worktree list` output. The branch is cut from the start ref
+  (`issue_start_ref`) — the LOCAL remote-tracking ref (provisioning does NOT
+  fetch; a stale cut converges when the agents rebase onto the head of the
+  base). **Ref priority** (`issue_start_ref` — shared by the restart reset,
   the implement artifact guard, and the test diff base): the issue's explicit
   `base_branch` — STRICT vs origin: `origin/<base_branch>` must exist (a typo
   fails loudly, never a silent fallback) — then `target_branch` (STRICT vs
   origin the same way), then auto-detect (`main`, then `master`: `origin/<base>`
-  when the remote ref is there, else the local base ref). Pushed best-effort
-  (`push_branch` — PAB's one-shot authenticated URL) so the testing server can
-  fetch it.
+  when the remote ref is there, else the local base ref). The fresh branch is
+  **PUBLISHED immediately** (`git push origin <branch>:refs/heads/<branch>` —
+  REQUIRED, not best-effort: a test-before-implement topology fetches it, so
+  a publish failure fails the node loudly and the uniform retry re-runs it).
 - **Checkout postcondition** (`_ensure_checkout_branch`): after materializing
   or reusing a worktree, it must actually be checked out ON the branch —
   OpenCode's worktree API can land a DETACHED HEAD when the branch can't be
   applied (e.g. already checked out in another worktree), and the agent would
   commit into the detachment. Verify (`git branch --show-current`), repair
   (`git checkout <branch>`), re-verify; unrepairable → loud escalation with
-  `git worktree list` (shows who holds the branch). `sync_worktree` repeats
-  the check at every work node (retries skip `ensure_worktree`'s early
-  return; detachments can happen mid-run).
-- **test role**: the branch must exist on origin (the dev stages pushed it);
-  fetched, materialized locally, and checked out in its **own** worktree on
-  the testing server — two issues on the same repo never share a checkout.
+  `git worktree list` (shows who holds the branch). The check runs at
+  provisioning (every dev worktree); mid-run detachments are the agents'
+  business (their prompts own the checkout state).
+- **test role**: the worktree is provisioned on the LOCAL default branch
+  (provisioning is local-only — no fetch, and the issue branch may not exist
+  locally yet); the TEST AGENT's first action fetches origin and checks the
+  issue branch out (`git checkout -B <branch> origin/<branch>` — the worktree
+  is disposable, so a hard reset to origin is always safe). It gets its
+  **own** worktree on the testing server — two issues on the same repo never
+  share a checkout.
 - Worktree materialization: via the OpenCode **worktree API** when the
   checkout has a project registration (reusing an existing worktree for the
   branch when there is one); fresh clones have no registration (there is no
@@ -1237,57 +1186,58 @@ then cuts the branch/worktree on its first execution.
 
 ### Per-session permissions (`permissions_for`)
 
-Applied on top of the agent's own rules at session creation:
+Applied on top of the agent's own rules at session creation — THREE tiers
+(the fence is best-effort: patterns match command TEXT; GitHub branch
+protection on the target branch is the hard backstop):
 
 | Kind | Rules |
 | --- | --- |
-| `plan` | deny edit, deny shell, deny `.env` reads, deny questions |
-| `review` | deny edit, deny `.env` reads, deny questions (shell allowed — the reviewer runs `git diff` itself) |
-| `test` | allow edit (authors live tests and commits them — "test files only, never product code" is prompt-enforced), deny `.env` reads, deny questions (shell allowed — it boots and probes things) |
-| `implement`, `pr` | allow `.env` reads (sandbox worktree), deny questions |
+| `plan` (tier 1) | catch-all shell deny, then allow: git inspect (`status/diff/log/show/rev-parse/rev-list/branch/remote/worktree list`) + `fetch` + `rebase` only; deny edit, deny `.env` reads, deny questions |
+| `review` | deny edit, deny the git write verbs (`push`/`commit`/`merge`/`rebase`), deny `.env` reads, deny questions (shell at the server default — the reviewer runs `git diff` itself) |
+| `test` (tier 2) | allow edit (authors live tests — "test files only, never product code" is prompt-enforced) + the local-write git set (`add/commit/checkout/switch/merge/rebase/reset/stash/cherry-pick`) + pushes to the ISSUE BRANCH only; deny `.env` reads, deny questions |
+| `implement` (tier 2) | as `test`, but `.env` reads allowed (sandbox worktree) |
+| `pr` (tier 3) | tier 2 + `gh` allowed (the PR lifecycle runs through the GitHub CLI — it reads the server's GITHUB_TOKEN env) |
 | `verify`, `deploy` | no ruleset — the stages run no agent; their command runs in a session created without permissions (nothing is ever prompted) |
 
+The tier-2/3 push fence is ORDERED: the catch-all `git push *` deny comes
+BEFORE the branch-specific allows (`git push origin <branch>`, `-u`,
+`--force-with-lease` — last match wins), so every push EXCEPT the issue
+branch's stays denied — plain `--force` and main/master pushes included.
 Headless pipeline: questions are denied everywhere (nobody can answer them);
 only the orchestrator would ever answer permission requests, and the
-pipeline's rulesets pre-empt them. **No session ever receives the GitHub
-token**: PAB owns all network git (clone/fetch/push through one-shot
-authenticated URLs — never persisted in `.git/config`, session env, or prompt
-text) and creates the PR itself from the pr agent's drafted body. The pr
-session's shell/edit access serves the merge-conflict resolution path (round
-2+); its drafting round uses neither.
+pipeline's rulesets pre-empt them.
 
 ### Security posture & trade-offs
 
-The credential boundary is structural: **no agent session holds a git
-credential** — the token lives only inside PAB's one-shot command texts
-(`_fetch_origin` / `push_branch` / the clone in `ensure_checkout`), never in
-`.git/config` (origin is neutralized right after the clone), session env, or
-prompt text. Agents do local git only (commit, diff, conflict resolution);
-every network operation is a PAB action with a clear audit point. Known
-trade-offs, in order of weight:
+The credential model: **no token ever appears in a command text, URL,
+`.git/config`, session env, or prompt** — the OpenCode servers' git
+credential helper reads `GITHUB_TOKEN` from the server environment (an ops
+step per server), and `gh` reads the same env. The agents own the git
+network ops; the pipeline's git is provisioning + cleanup + the deploy sync.
+Known trade-offs, in order of weight:
 
-- **The token is visible in the OpenCode servers' shell-command logs.** PAB
-  reaches git only through OpenCode's shell API, which takes the command text
-  but no per-command environment — so authentication rides in the URL, and
-  anything that records command text (server logs, `ps` while it runs, shell
-  session records) records the token too. Accepted under the pipeline's
-  **sloppy-agent** threat model (the logs live on your own infrastructure; a
-  sloppy agent won't read them) — but an *adversarial* agent sharing the
-  machine could read them back. Hardening, in order: a credential
-  helper/askpass on each OpenCode server (moves the secret from logs to a
-  restricted file), running network git from PAB's own host, or a real git
-  proxy.
+- **Any shell-capable session could read the env var** (or the credential
+  helper's file). Accepted under the pipeline's **accidents-not-intent**
+  threat model — and the token is a SCOPED, expiring fine-grained PAT
+  (Contents + Pull-requests write, limited to the managed repos), so a leak
+  is bounded in time and blast radius. Hardening, in order: shorter expiry +
+  automatic rotation, per-agent tokens (the permission rules are already
+  written per kind — only the URL helper grows a `kind` parameter), or a
+  token-injecting git proxy.
+- **The permission fence is pattern-based.** An alias, `sh -c`, or a
+  full-URL push can dodge the command-text patterns. The hard guarantees
+  live on GitHub's side: branch protection on the target branch (no direct
+  push, no force-push, PRs + status checks required).
 - **Unrestricted shell ≠ containment.** A shell-capable agent (implement,
-  review, test, pr-conflict) can exfiltrate the working tree with `curl` or
-  web tools regardless of git policy. If code exfiltration matters, contain
-  it at the network level (egress rules on the servers) — no git-side design
-  fixes that.
-- **No agent-initiated pushes.** Pushes happen at node boundaries (after
-  implement's commit guard, after conflict resolution) — the staged pipeline
-  defines when work ships, and agents cannot push mid-task. A side effect:
-  divergence between the worktree and `origin/<branch>` (a human force-push,
-  a failed earlier push) fails loudly at the next sync instead of auto-
-  merging; resolving it is a human decision by design.
+  review, test, pr) can exfiltrate the working tree with `curl` or web tools
+  regardless of git policy. If code exfiltration matters, contain it at the
+  network level (egress rules on the servers) — no git-side design fixes
+  that.
+- **Agents push mid-task.** Pushes happen when the agent decides (after its
+  commits) — the fence limits WHERE it can push, not WHEN. Divergence between
+  the worktree and `origin/<branch>` (a human force-push, a failed push) is
+  reconciled by the agent per its prompt's guardrails (never force-push to
+  reconcile; escalate when a commit's purpose is unknowable).
 - **The deploy checkout is synced, but only fast-forward.** `deploy` fetches
   origin and fast-forwards the target branch before running its command
   ([§7 — deploy checkout sync](#deploy-checkout-sync-sync_deploy_checkout));
@@ -1669,7 +1619,8 @@ server is up, so the suite is green server-free.
 
 | File | What it pins |
 | --- | --- |
-| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip merges but skips the deploy — merge, don't ship, including the conflict re-skip / re-approve paths, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart resets the workspace IN PLACE: the branch + dev worktree SURVIVE (hard-reset to the fetched start ref + force-pushed), the test worktree is removed, brand-new sessions with the full template, the store-side tracking wiped), the retry classification (`error_class`: an OPENCODE-class failure retries an agent stage in a NEW session, a `resume` marker retries ONLY the op, github/git/other + shell stages keep the OLD session), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel; shell stages: the halt watchdog kills the running command mid-flight and bails/ends on Stop/Delete, the fresh start consumes a stale marker), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming (deterministic `<slug>-<number>`) / self-heal (a worktree-held branch is REUSED, an unheld leftover is RESET to the base) / ref priority (`issue_start_ref`: base → target → auto), worktree cleanup at terminal states (`done` deletes the worktrees but NEVER the branch; the escalation `cancel` deletes the worktrees + the branch family after force-stopping every session; the terminal `escalated` config stage keeps the open-PR branch guard — an unmerged PR's branch is retained; API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree, restart resets in place), PAB-only git (no token in any session env, the PR created from the agent's reported body, implement pushes server-side, worktree sync fetches origin, diverged worktree escalates) |
+| `tests/test_graph.py` | Unit tests of the **orchestration machinery** — `MemorySaver` checkpointer + mocked OpenCode/GitHub: the approve path, reject loops (feedback + session resume, note-required, gate-2 → implement not review, `gate_note` lifecycle), the pr gate (approve = merge + deploy in one button, skip merges but skips the deploy — merge, don't ship, including the conflict re-skip / re-approve paths, legacy `merge`/`merge_and_deploy` resumes accepted as approve aliases, per-call repo targeting), skip + `reject_target` override, rerun archiving, all escalation decisions (continue/restart/rewrite/cancel, feedback carry, fresh budget — restart resets the workspace IN PLACE: the branch + dev worktree SURVIVE (hard-reset to the fetched start ref + force-pushed), the test worktree is removed, brand-new sessions with the full template, the store-side tracking wiped), the retry classification (`error_class`: an OPENCODE-class
+failure retries an agent stage in a NEW session, github/other + shell stages keep the OLD session — the retry is uniform: the WHOLE node re-runs with the error as feedback), the automatic loops (verify red, review findings, merge conflict — bounce then cap), review subjects derived from the topology (plan review: the plan injected tagged, findings bounce to plan with the UPDATED plan on retry, missing-plan placeholder, the `PLAN_REVIEW` template; diff review: the test report injected as `<test_report>` evidence when a test stage precedes, no injection otherwise; both review templates compose ONE contract constant), model resolution (default, override, no ref, session recreation on model change), prompt overrides (including stray-brace verbatim fallback), `max_rounds` config, stage-error escalation + continue retry, the implement artifact guard, Stop (`stop_request` bail, session interrupts, store-tracked orphans, raced flags — plus the event-bus halt: a marker landing mid-wait bails into the SAME "stopped" escalation, a stale halt is cleared by the fresh send, a halt SURVIVES crash recovery, the entry bail pokes the channel; shell stages: the halt watchdog kills the running command mid-flight and bails/ends on Stop/Delete, the fresh start consumes a stale marker), the event-bus delete (the deleted halt marker ends the run — ThreadDeleted re-raises past the escalation wrapper; the halt outranks a concurrent complete signal), store-side session tracking, the MCP signal bus (the registry written before the send, stale signals cleared before a fresh send, an error signal escalating with the agent's message + kind, a silent agent timing out into escalation, parallel reviewers reporting independently through their own registry entries) AND its Redis wake-up layer (the wait wakes on the poke, the fallback cadence picks the report up when pokes are lost, no-Redis degrades to pure polling, the deadline fires within one chunk on the event loop), shell-stage sessions (verify/deploy run in a tracked session, tracked before the command runs, reused across rounds, Stop kills the running command), crash recovery (the `run_id` intent marker: agent stages recover the in-flight run — wait for the SIGNAL, never re-send; a prompt that never landed sends fresh; a stale intent from another run is ignored; a dead tracked session recreates — shell stages recover a completed command WITHOUT re-running it (the self-deploy case), poll a still-running one, consume the marker for later rounds; the full flow stays coherent with a `run_id` in the config), deploy checkout sync (fetch + fast-forward the target branch before the command, diverged → escalation, non-git `work.cwd` skipped), release-flow crash recovery (an already-merged PR is the merged outcome — never merged twice; an already-opened PR is reused — never duplicated), worktree branch naming (deterministic `<slug>-<number>`) / self-heal (a worktree-held branch is REUSED, an unheld leftover is RESET to the base) / ref priority (`issue_start_ref`: base → target → auto), worktree cleanup at terminal states (`done` deletes the worktrees but NEVER the branch; the escalation `cancel` deletes the worktrees + the branch family after force-stopping every session; the terminal `escalated` config stage keeps the open-PR branch guard — an unmerged PR's branch is retained; API + shell-worktree variants, dev + test worktrees, cleanup failure stays best-effort, continue keeps the worktree, restart resets in place), agent-owned git (no token in any session env or command text, the PR created by the agent through gh, the implement agent pushes its own work, provisioning publishes the issue branch, the three-tier permission fence) |
 | `tests/test_pipeline.py` | **Schema + compiler + factory**: the built-in config's shape, invalid-config rejection (incl. two gates directly after a pr stage), legacy `release`-flag tolerance (ignored — topology decides), merge-node wiring follows the topology (only a gate directly after a pr stage gets one), per-kind work settings, timeout resolution, per-repo command overrides (services loading incl. malformed/absent; verify/deploy/test resolution — override beats `work.command`, fallbacks, per-repo scoping), multi-stage sequential runs, unlimited manual rejects, status coherence, terminal `escalated` (+ worktree cleanup), timeline accumulation, test-stage behavior (+ its worktree cleaned at `done`), repo error paths (no repo, uncloned → clone + shell worktree, plain folder, nested checkout), services loading (incl. legacy fallbacks, empty store), and the factory's config lifecycle: empty/no store → built-in, pin-on-run, pinned name over a newer default, snapshot surviving a config edit, legacy version pins, state reads/updates never writing pins, auth-user scoping, invalid stored config raising |
 | `tests/test_resume.py` | **Integration against a running Aegra server** (real PostgreSQL checkpointer) over the Agent Protocol REST API: health, start-pauses-at-gate, a reject cycle persisting across runs, thread listing. Skipped when `LANGGRAPH_URL` is unreachable; pipeline-dependent tests additionally require `PAB_OPENCODE_URL` |
 | `tests/test_queue.py` | **The issue-queue dispatcher** (`queue_worker.py`, driven tick-by-tick over `httpx.MockTransport` against a fake Aegra): the Start body the dispatcher creates is exactly the old Start-button run; FIFO by `enqueued_at` (not creation time); slot holding (`busy`+`planning`, `interrupted`+`awaiting_gate`/`escalated` hold; `done`, `error`, draft/queued never do; >100 candidates count the overflow conservatively); concurrency defaults/clamping (missing/malformed/0/negative → 1); concurrency 2 starts the next issues in order; the pause flag (a paused tick dispatches nothing and touches nothing; malformed values behave as not paused; clearing it resumes; a mid-queue pause still drains FIFO on resume); stale items pruned (thread deleted / no longer `queued`); a 409 run creation is a prune, not a failure; the poison pill (3× 500 → dequeue + demote to draft, loudly); and the write surface — the worker writes nothing but queue-item prunes/updates and the demote |

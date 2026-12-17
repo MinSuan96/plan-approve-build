@@ -276,13 +276,10 @@ class QueueWorker:
         if state is None:
             return False  # deleted between search and fetch
         values = state.get("values") or {}
-        # Zombie iff the state still claims an in-flight stage. ``git_resume``
-        # set = a manual recovery is in flight (the issue-13 pattern) — hands
-        # off. The escalated status written below takes the thread out of this
-        # predicate: later ticks skip it (idempotent).
+        # Zombie iff the state still claims an in-flight stage. The escalated
+        # status written below takes the thread out of this predicate: later
+        # ticks skip it (idempotent).
         if values.get("status") not in ("planning", "running"):
-            return False
-        if values.get("git_resume"):
             return False
         pending = state.get("next") or []
         killed = str(pending[0]) if pending else ""

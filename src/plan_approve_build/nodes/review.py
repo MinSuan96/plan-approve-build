@@ -38,7 +38,6 @@ from plan_approve_build.nodes.agents import (
     repo_dir,
     run_parallel,
     run_stage_agent,
-    sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes.events import timeline_event
@@ -72,16 +71,6 @@ def make_review_node(
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
-        # Fresh code first: the reviewer diffs what origin now has (a human
-        # may have pushed between nodes). Plan reviews keep the sync too
-        # (idempotent; sessions still run IN the worktree).
-        sync_worktree(
-            services,
-            "dev",
-            state,
-            worktree,
-            wt_updates.get("branch") or state.get("branch", ""),
-        )
 
         # What is under review is derived from the TOPOLOGY (the compiler
         # resolved it from the stage list): the implement diff, or — when no

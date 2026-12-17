@@ -683,8 +683,7 @@ def test_watchdog_generic_error_text_when_the_kill_text_is_unavailable():
 
 def test_watchdog_skips_non_zombie_error_threads():
     # Error threads whose state does NOT claim an in-flight stage are not
-    # zombies: terminal/queued statuses, no pending task, and a manual
-    # recovery already in flight (git_resume — the issue-13 pattern).
+    # zombies: terminal/queued statuses and no pending task.
     fake = FakeAegra()
     for status in ("done", "cancelled", "escalated", "draft", "queued"):
         fake.add_thread(
@@ -697,7 +696,6 @@ def test_watchdog_skips_non_zombie_error_threads():
         "e-novalues", thread_status="error", pipeline_status=None, next_nodes=["implement"]
     )
     fake.add_thread("e-nopending", thread_status="error", pipeline_status="running")
-    _zombie(fake, "e-gitresume", git_resume={"stage": "implement", "op": "push"})
     tick(fake)
     assert fake.state_updates == []
     assert fake.runs == []
