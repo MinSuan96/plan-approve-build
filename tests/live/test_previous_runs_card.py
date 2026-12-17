@@ -298,13 +298,19 @@ def test_agent_kind_entry_renders_full_output_as_markdown(
 # --------------------------------------------------------------------------
 
 
-def _begin_stale_window(stack, page, delay_secs: int = STALE_DELAY_SECS):
+def _begin_stale_window(
+    stack, page, delay_secs: int = STALE_DELAY_SECS, extra_values: dict | None = None
+):
     """Seed the stale-window thread (a deploy stage with a superseded run),
     warm the issue route, script the deploy command with the mock's
     ``delay_secs`` knob, start the run in a background thread, and wait until
     the run has checkpointed its pending node. Returns
     ``(tid, run_thread, errors, items_ns)`` — the deploy node stays IN FLIGHT
     (the delayed command holds it) for ``delay_secs`` seconds.
+
+    ``extra_values`` merges into the seeded state (e.g. ``attempts`` — the
+    rerun then archives the superseded entry with a RUN pointer instead of the
+    legacy run-0 shape).
 
     The route is warmed BEFORE the run: next dev compiles the page on its
     FIRST hit — the compile must not eat the window. The checkpoint wait
@@ -319,37 +325,38 @@ def _begin_stale_window(stack, page, delay_secs: int = STALE_DELAY_SECS):
     tid = r.json()["thread_id"]
     items_ns = ["pipeline", "outputs", tid]
     pins_ns = ["pipeline", "pins"]
+    values = {
+        "title": f"{TITLE} — stale window",
+        "issue": "Stale-window seed: a deploy rerun in flight.",
+        "repo": "demo",
+        "target_branch": "main",
+        "plan": "",
+        "gate": None,
+        "feedback": None,
+        "round": 1,
+        # Non-terminal enough for the warm-up render; the run's input flips
+        # the status as it starts.
+        "status": "done",
+        "deploy_command": STALE_DEPLOY_CMD,
+        "deploy_output": STALE_PREVIEW,
+        "stage_history": {
+            "deploy": [
+                {
+                    "at": "2026-12-01T10:00:00+00:00",
+                    "output": "…\nOLD RUN PREVIEW",
+                    "run": 1,
+                    "chars": 9000,
+                    "truncated": True,
+                },
+            ]
+        },
+        "timeline": [],
+    }
+    if extra_values:
+        values.update(extra_values)
     s = stack.client.post(
         f"{STACK}/threads/{tid}/state",
-        json={
-            "values": {
-                "title": f"{TITLE} — stale window",
-                "issue": "Stale-window seed: a deploy rerun in flight.",
-                "repo": "demo",
-                "target_branch": "main",
-                "plan": "",
-                "gate": None,
-                "feedback": None,
-                "round": 1,
-                # Non-terminal enough for the warm-up render; the run's
-                # input flips the status as it starts.
-                "status": "done",
-                "deploy_command": STALE_DEPLOY_CMD,
-                "deploy_output": STALE_PREVIEW,
-                "stage_history": {
-                    "deploy": [
-                        {
-                            "at": "2026-12-01T10:00:00+00:00",
-                            "output": "…\nOLD RUN PREVIEW",
-                            "run": 1,
-                            "chars": 9000,
-                            "truncated": True,
-                        },
-                    ]
-                },
-                "timeline": [],
-            }
-        },
+        json={"values": values},
     )
     assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
     config = {
@@ -586,5 +593,60 @@ def test_stale_entry_after_rerun_completes_shows_its_own_preview(
         assert "STALE LIVE PREVIEW" in text, (
             f"the transformed entry lost its own preview: {text}"
         )
+    finally:
+        _end_stale_window(stack, tid, items_ns)
+
+
+def test_stale_entry_transform_autoloads_its_own_run_item(stack, browser_page):
+    """The PRODUCTION-relevant transformation: with attempts tracked, the
+    superseded in-flight entry becomes an archived entry carrying a RUN
+    pointer (run=1 -> store key ``deploy#1``), not the legacy run-0 shape.
+    The transformed entry is STILL OPEN, so the hook's reset on the storeKey
+    change (``deploy`` -> ``deploy#1``) must be followed by its load effect
+    refetching under the NEW key — the entry auto-loads its OWN run's full
+    item (``deploy#1``), never the superseded run's loaded text.
+
+    Complements the run-0 test above (which covers the reset landing on the
+    preview): this is the fix's headline behaviour — a transformed OPEN entry
+    with a run pointer shows its own full output right away, with no manual
+    re-expand."""
+    tid, run_thread, errors, items_ns = _begin_stale_window(
+        stack, browser_page, delay_secs=40, extra_values={"attempts": {"deploy": 1}}
+    )
+    try:
+        browser_page.reload()
+        _open_panel(browser_page, "deploy")
+        entries = _previous_run_entries(browser_page, "deploy")
+        entries.nth(1).wait_for(state="visible", timeout=10_000)
+        # Expand the unarchived entry during the window — it loads the plain
+        # key's FULL text (the state the transformation then inherits).
+        entries.nth(1).locator("summary").click()
+        browser_page.wait_for_function(
+            """() => [...document.querySelectorAll("#panel-deploy pre")]
+                   .some(p => p.textContent.includes("SUPERSEDED RUN FULL MARKER"))""",
+            timeout=15_000,
+        )
+        # Close the window: the node RETURNS, the archive commits the superseded
+        # output as a run-1 entry, the entry transforms under the open instance.
+        run_thread.join(timeout=180)
+        assert not run_thread.is_alive(), "the run never finished"
+        assert not errors, f"the run failed: {errors!r}"
+        # The transformed entry (index 1 — now archived, run=1) AUTO-LOADS its
+        # own run's item (deploy#1) under the new key — the superseded run's
+        # loaded text is gone and its own full text renders instead.
+        browser_page.wait_for_function(
+            """() => [...document.querySelectorAll("#panel-deploy pre")]
+                   .some(p => p.textContent.includes("OLD RUN #1 FULL MARKER"))""",
+            timeout=20_000,
+        )
+        text = entries.nth(1).inner_text()
+        assert "OLD RUN #1 FULL MARKER" in text, (
+            f"the transformed entry did not auto-load its own run item: {text}"
+        )
+        assert "SUPERSEDED RUN FULL MARKER" not in text, (
+            "the transformed entry still shows the superseded run's loaded "
+            f"full text: {text}"
+        )
+        assert _chars_re(STALE_OLD_RUN_CHARS).search(text), text
     finally:
         _end_stale_window(stack, tid, items_ns)
