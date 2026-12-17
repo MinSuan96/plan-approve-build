@@ -82,17 +82,31 @@ def test_previous_runs_entry_lazy_loads_full_output() -> None:
     in-flight entry), agent kinds render through ``Markdown`` and shell
     kinds through a WRAPPING ``<pre>`` (no sideways scroll at ~360px), the
     metadata line carries command/chars/exit, the "(capped at 2MB)" marker
-    stays ONLY for legacy truncated items, and the old nested
-    ``FullOutputSection`` disclosure is gone."""
+    stays ONLY for legacy truncated items, the old nested
+    ``FullOutputSection`` disclosure is gone, and an entry whose identity
+    TRANSFORMS in place (stale in-flight -> archived at the same index when
+    the rerun completes) RESETS its loaded state — it never renders the
+    superseded run's full text under the transformed entry."""
     page = _read(_PAGE)
     assert "function PreviousRunEntry" in page
     assert "function FullOutputSection" not in page, (
         "the nested Full output disclosure must not survive — the entry "
         "shows the full output directly"
     )
-    # Lazy-load wiring: the entry's own <details> onToggle drives the load.
+    # Lazy-load wiring: the entry mirrors its <details> open state and an
+    # effect keyed on (open, storeKey) drives the load — so a transformed
+    # entry refetches under its NEW key right away.
     assert "useFullOutput(threadId, storeKey ?? \"\")" in page
     assert "`${stageId}#${entry.run}`" in page
+    assert re.search(
+        r"if \(open && status === \"idle\" && storeKey\) void load\(\);", page
+    ), "the load rides an effect on (open, storeKey), not the toggle event"
+    # The transformation reset: the hook tracks the key its state belongs to
+    # and resets to idle when the requested key changes under the instance.
+    assert "storeKey !== trackedKey" in page, (
+        "a transformed entry (stale in-flight -> archived) must reset its "
+        "loaded state — the superseded run's item must never render under it"
+    )
     # The stale in-flight (unarchived) entry lazy-loads the PLAIN
     # <stage_id> key — the superseded run's item (the archive + the new
     # latest-run item only land when the node RETURNS).

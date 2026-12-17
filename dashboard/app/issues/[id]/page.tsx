@@ -1976,6 +1976,13 @@ function StageHistory({
  * checkpointed before per-run items existed) never fetch and keep the
  * preview, with an honest note when the preview was truncated.
  *
+ * The entry's IDENTITY can transform under this instance without a remount
+ * (keyed by index): when the rerun completes, the stale in-flight entry
+ * becomes the archived entry at the same index. The hook resets on the
+ * storeKey change, so the entry NEVER shows the superseded run's loaded
+ * text — it shows its OWN view (its preview, and its own run's full text
+ * auto-loaded when it has one).
+ *
  * The renderer follows the stage kind: agent kinds (plan/implement/review/
  * test/pr) go through the plain ``Markdown`` renderer, shell kinds
  * (verify/deploy) through a wrapping ``<pre>`` (like the live full-output
@@ -2007,21 +2014,25 @@ function PreviousRunEntry({
       ? `${stageId}#${entry.run}`
       : null;
   const { status, item, error, load } = useFullOutput(threadId, storeKey ?? "");
+  // The <details>'s open state mirrored into React state so the lazy-load
+  // lives in an effect keyed on (open, storeKey): the FIRST expand triggers
+  // the load (collapsing again keeps what we have — no refetch), AND an entry
+  // whose identity TRANSFORMS under this instance (the stale in-flight entry
+  // becomes the archived entry at the same index when the rerun completes —
+  // the hook resets on the storeKey change) loads its OWN run's item right
+  // away instead of sitting on the preview until a manual re-expand.
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    // Lazy-load the run's FULL text while expanded; legacy entries (no store
+    // key) never fetch.
+    if (open && status === "idle" && storeKey) void load();
+  }, [open, status, storeKey, load]);
 
   return (
     <details
       className="rounded border border-border bg-background px-2 py-1"
-      onToggle={(e) => {
-        // Lazy-load the run's FULL text on first expand; collapsing again
-        // keeps what we have. Legacy entries (no store item) never fetch.
-        if (
-          (e.currentTarget as HTMLDetailsElement).open &&
-          status === "idle" &&
-          storeKey
-        ) {
-          void load();
-        }
-      }}
+      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
     >
       <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
         {entry.at ? (
@@ -2100,11 +2111,28 @@ interface FullOutputItem {
  * triggers the load, the loaded item sticks (no refetch when it collapses and
  * expands again). ``load()`` RESOLVES to the loaded item (or ``null`` on
  * missing/error) so callers — e.g. the copy-full-output button — can copy the
- * fresh text without waiting for the state update. */
+ * fresh text without waiting for the state update.
+ *
+ * When the requested key CHANGES under the instance, the state resets: a
+ * "Previous runs" entry's identity can transform in place (the stale in-flight
+ * entry becomes the archived entry at the same index when the rerun completes)
+ * — the loaded item belongs to the OLD key and must NEVER render under the
+ * new one. The reset is a render-time state adjustment (React re-renders
+ * before painting — no stale frame); the caller's load effect then refetches
+ * under the new key when the entry is open. The live panel toggle's key is
+ * stable, so the reset never fires there. */
 function useFullOutput(threadId: string, storeKey: string) {
   const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
   const [item, setItem] = useState<FullOutputItem | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const [trackedKey, setTrackedKey] = useState(storeKey);
+  if (storeKey !== trackedKey) {
+    setTrackedKey(storeKey);
+    setStatus("idle");
+    setItem(null);
+    setError(null);
+  }
 
   const load = useCallback(async (): Promise<FullOutputItem | null> => {
     setStatus("loading");

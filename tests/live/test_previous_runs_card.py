@@ -19,9 +19,10 @@ the paths the node-output-labels suite's seeded thread cannot reach:
   overwritten with the new run's full text, and the unarchived entry gives
   way to the archived one (the poller drops it).
 - the entry's TRANSFORMATION (unarchived -> archived) when the rerun
-  completes under an expanded entry: pinned as a KNOWN BUG (xfail, strict) —
-  the reused component instance keeps showing the superseded run's loaded
-  full text instead of the archived entry's own preview. See
+  completes under an expanded entry: the entry shows its OWN view (for the
+  legacy run-0 archived entry, its inline preview), never the superseded
+  run's loaded full text — the hook resets when the entry's storeKey
+  changes under the instance. See
   ``test_stale_entry_after_rerun_completes_shows_its_own_preview``.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
@@ -467,8 +468,8 @@ def test_stale_inflight_entry_loads_plain_key_full_output(stack, browser_page):
     commits, the latest-run key holds the NEW run's full text (uncapped
     shape), and the poller drops the unarchived entry.
 
-    The entry's TRANSFORMATION under an expanded entry is a separate concern
-    (a KNOWN BUG — pinned xfail-strict below)."""
+    The entry's TRANSFORMATION under an expanded entry is pinned separately
+    below (it shows its OWN view, never the superseded run's loaded text)."""
     tid, run_thread, errors, items_ns = _begin_stale_window(stack, browser_page)
     try:
         # --- THE WINDOW: the superseded run is the newest previous run ---
@@ -532,23 +533,6 @@ def test_stale_inflight_entry_loads_plain_key_full_output(stack, browser_page):
         _end_stale_window(stack, tid, items_ns)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN BUG (previous-runs-card-14, stale-window interaction): an "
-        "entry EXPANDED during the stale window keeps showing the SUPERSEDED "
-        "run's loaded full text after the rerun completes and the entry "
-        "transforms into the archived one. PreviousRunEntry is keyed by INDEX "
-        "(key={i}), so the component instance — and useFullOutput's "
-        "'loaded' state — survives the transformation; the storeKey change "
-        "does not reset it, and collapse/re-expand never refetches (the load "
-        "only fires while 'idle'). Expected: the transformed entry shows its "
-        "OWN view (for the legacy run-0 archived entry here, its inline "
-        "preview), never the superseded run's full output. Fix direction: "
-        "reset the hook when the entry's identity/storeKey changes, or key "
-        "the entry by identity instead of index."
-    ),
-)
 def test_stale_entry_after_rerun_completes_shows_its_own_preview(
     stack, browser_page
 ):
@@ -558,12 +542,12 @@ def test_stale_entry_after_rerun_completes_shows_its_own_preview(
     entry), and assert the transformed entry shows its OWN view — the
     archived inline preview — and NOT the superseded run's loaded full text.
 
-    Currently FAILS (xfail, strict): the reused component instance keeps the
-    superseded item's 'loaded' state and renders it under the transformed
-    entry (the empirical repro: metadata 'N chars, exit 0' + the superseded
-    marker under the archived entry's RelativeTime summary). When the bug is
-    fixed this XPASSes — strict flips the suite red so the marker gets
-    removed."""
+    REGRESSION (stale-window interaction): ``PreviousRunEntry`` is keyed by
+    index, so the component instance — and ``useFullOutput``'s state —
+    survives the transformation; the hook now RESETS when the requested
+    storeKey changes under the instance (and the entry's load effect refetches
+    under the new key when it has one), so the superseded item can never
+    render under the transformed entry."""
     tid, run_thread, errors, items_ns = _begin_stale_window(
         stack, browser_page, delay_secs=40
     )
