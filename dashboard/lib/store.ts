@@ -21,6 +21,21 @@ export async function storeSearch(namespace: string[], limit = 100): Promise<Sto
   return (data.items ?? []) as StoreItem[];
 }
 
+// Targeted single-item GET (Aegra: namespace is a dot-separated string, or
+// repeated params — the dot form keeps this a one-liner). 404 means "no item
+// here" and resolves to null; anything else non-OK throws. Use this instead
+// of a broad namespace search when the namespace+key are known: searches are
+// CAPPED, and an unbounded sibling namespace (pipeline/outputs accumulates
+// per-run items) can push the wanted item outside the returned page.
+export async function storeGet(namespace: string[], key: string): Promise<unknown | null> {
+  const params = new URLSearchParams({ namespace: namespace.join("."), key });
+  const res = await fetch(`/api/aegra/store/items?${params.toString()}`, { cache: "no-store" });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`store get failed: ${res.status}`);
+  const data = (await res.json()) as { value?: unknown };
+  return data.value ?? null;
+}
+
 export async function storePut(namespace: string[], key: string, value: unknown): Promise<void> {
   const res = await fetch("/api/aegra/store/items", {
     method: "PUT",

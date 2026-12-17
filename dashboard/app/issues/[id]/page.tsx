@@ -14,12 +14,13 @@ import { RelativeTime } from "@/components/relative-time";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
-import { storeDelete, storePut, storeSearch, type StoreItem } from "@/lib/store";
+import { storeDelete, storeGet, storePut, storeSearch, type StoreItem } from "@/lib/store";
 import { compareQueueOrder, isPausedMeta } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
 import type { PipelineConfig, StageConfig } from "@/lib/pipeline";
+import { resolveThreadConfig } from "@/lib/thread-config";
 import { streamRun, RunStreamHttpError } from "@/lib/sse";
 
 interface ThreadState {
@@ -84,7 +85,11 @@ interface ThreadState {
   interrupts: { id: string; value: Record<string, unknown> }[];
 }
 
-// Shown when the pinned config can't be resolved (empty store, store down).
+// Transient placeholder for the brief window before the config resolution
+// lands (``resolveThreadConfig`` below). NOT a post-resolution state: the
+// resolver degrades every store failure through its chain to the built-in
+// DEFAULT_PIPELINE_CONFIG, so ``stages`` is never null once loaded — the
+// old "[plan] stub" fallback matched no runnable pipeline and is gone.
 const FALLBACK_STAGES: StageConfig[] = [{ id: "plan", kind: "plan" }];
 
 // Store namespaces (the server auto-scopes to the user) + the stage kinds an
@@ -565,96 +570,63 @@ export default function ThreadDetailPage() {
     if (failure) setError(failure);
   }
 
-  // The thread's pipeline config, mirroring the server's resolution order:
-  // pinned snapshot > pinned name > legacy version pin > default pointer >
-  // legacy latest pointer. Drives the node-name panels.
+  // The thread's pipeline config — the SAME pipeline the issue will run,
+  // including DRAFT and QUEUED issues: their pins are NAME-ONLY until the
+  // issue starts (the server snapshots the pin only at start), and the old
+  // single broad, CAPPED store search (prefix "pipeline", limit 300) could
+  // miss the pin or the config a name-only pin points at once the unbounded
+  // pipeline/* namespaces (outputs/sessions/pins/…) grow past the cap — the
+  // display silently degraded to a stub/default pipeline "until start".
+  // lib/thread-config.ts mirrors the server's resolution order exactly
+  // (pinned snapshot > pinned name > legacy version > default pointer >
+  // legacy latest > built-in default) with TARGETED per-item reads and
+  // writes NOTHING (a read must never re-create a pin). Drives the node
+  // panels; the resolver never rejects (every store failure degrades to the
+  // built-in default), so ``stages`` is never null after this lands.
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      const resolved = await resolveThreadConfig(threadId);
+      if (cancelled) return;
+      setStages(resolved.config.stages ?? null);
+      setConfigName(resolved.label);
+
+      // The model in use: the resolved config's agent-stage override, else
+      // the store default (pipeline/meta -> default_model) — same precedence
+      // as before. A store blip here leaves the model unset (the pickers
+      // show no model) rather than losing the resolved pipeline.
+      const pinModel = resolved.config.stages
+        ?.find((s) => AGENT_STAGE_KINDS.has(s.kind) && s.work?.model)?.work?.model;
+      let storeDefault: string | undefined;
       try {
-        const items = await storeSearch(["pipeline"], 300);
-        const pin = items.find((i) => i.namespace.includes("pins") && i.key === threadId);
-        const pinVal = pin?.value as
-          | { name?: string; config?: PipelineConfig; version?: number }
-          | undefined;
-        let cfg: PipelineConfig | undefined;
-        let label: string | null = null;
-        if (pinVal?.config) {
-          cfg = pinVal.config;
-          label = pinVal.config.name ?? null;
-        } else if (pinVal?.name) {
-          label = pinVal.name;
-          cfg = items.find(
-            (i) => i.namespace.includes("configs") && i.key === pinVal.name,
-          )?.value as PipelineConfig | undefined;
-        } else if (pinVal?.version != null) {
-          label = `v${pinVal.version}`;
-          cfg = items.find(
-            (i) => i.namespace.includes("versions") && i.key === `v${pinVal.version}`,
-          )?.value as PipelineConfig | undefined;
-        } else {
-          const defName = (
-            items.find(
-              (i) => i.namespace.includes("meta") && i.key === "default",
-            )?.value as { name?: string } | undefined
-          )?.name;
-          if (defName) {
-            label = defName;
-            cfg = items.find(
-              (i) => i.namespace.includes("configs") && i.key === defName,
-            )?.value as PipelineConfig | undefined;
-          } else {
-            const legacyV = (
-              items.find(
-                (i) => i.namespace.includes("meta") && i.key === "latest",
-              )?.value as { version?: number } | undefined
-            )?.version;
-            if (legacyV != null) {
-              label = `v${legacyV}`;
-              cfg = items.find(
-                (i) => i.namespace.includes("versions") && i.key === `v${legacyV}`,
-              )?.value as PipelineConfig | undefined;
-            }
-          }
-        }
-        if (!cancelled) {
-          setStages(cfg?.stages ?? null);
-          setConfigName(label);
-        }
-
-        // The model in use: the pinned config's agent-stage override, else the
-        // store default (pipeline/meta -> default_model). Same store read.
-        const pinModel = cfg?.stages
-          ?.find((s) => AGENT_STAGE_KINDS.has(s.kind) && s.work?.model)?.work?.model;
-        const storeDefault = (
-          items.find(
-            (i) => i.namespace.includes("meta") && i.key === "default_model",
-          )?.value as { model?: string } | undefined
-        )?.model;
-        if (!cancelled) {
-          setCurrentModel(
-            (typeof pinModel === "string" && pinModel.trim()) ||
-              (typeof storeDefault === "string" && storeDefault.trim()) ||
-              null,
-          );
-        }
-
-        // The GitHub owner (commits link) rides along on the same store read.
-        let owner: string | null = null;
-        for (const i of items) {
-          const v = (i.value ?? {}) as Record<string, unknown>;
-          if (i.namespace.includes("github") && i.key === "config" && typeof v.owner === "string") {
-            owner = v.owner;
-          }
-        }
-        if (!cancelled) {
-          setGhOwner(owner);
-        }
+        storeDefault = ((await storeGet(META_NS, "default_model")) as
+          | { model?: string }
+          | null)?.model;
       } catch {
-        if (!cancelled) {
-          setStages(null);
-          setConfigName(null);
-        }
+        /* leave unset — display tolerance, like the resolver */
+      }
+      if (!cancelled) {
+        setCurrentModel(
+          (typeof pinModel === "string" && pinModel.trim()) ||
+            (typeof storeDefault === "string" && storeDefault.trim()) ||
+            null,
+        );
+      }
+
+      // The GitHub owner (commits link on the implement panel) — a targeted
+      // read (pipeline/github -> config) replaces the old scan of the broad
+      // search results; same tolerance as the model default above.
+      let owner: string | null = null;
+      try {
+        const gh = (await storeGet(["pipeline", "github"], "config")) as
+          | { owner?: string }
+          | null;
+        if (typeof gh?.owner === "string") owner = gh.owner;
+      } catch {
+        /* leave unset — display tolerance */
+      }
+      if (!cancelled) {
+        setGhOwner(owner);
       }
     })();
     return () => {
