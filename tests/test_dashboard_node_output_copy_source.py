@@ -30,6 +30,7 @@ contract so the wiring cannot drift when the live gate is closed:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
@@ -92,6 +93,13 @@ def test_previous_runs_entry_lazy_loads_full_output() -> None:
     # Lazy-load wiring: the entry's own <details> onToggle drives the load.
     assert "useFullOutput(threadId, storeKey ?? \"\")" in page
     assert "`${stageId}#${entry.run}`" in page
+    # The stale in-flight (unarchived) entry lazy-loads the PLAIN
+    # <stage_id> key — the superseded run's item (the archive + the new
+    # latest-run item only land when the node RETURNS).
+    assert re.search(r"entry\.unarchived\s*\?\s*stageId\b", page), (
+        "the unarchived (stale in-flight) entry must lazy-load the plain "
+        "<stage_id> key — the superseded run's full output"
+    )
     assert "kind={stage.kind}" in page, "the stage kind picks the renderer"
     assert "AGENT_STAGE_KINDS.has(kind)" in page
     assert "whitespace-pre-wrap" in page, (

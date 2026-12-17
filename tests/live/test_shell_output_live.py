@@ -207,3 +207,54 @@ def test_ci_evidence_carries_the_store_full_output(stack):
         "output was not read (line 0 only exists in the FULL text)"
     )
     assert f"ci line {LINES - 1}" in prompt  # the tail's end is there too
+
+
+# --------------------------------------------------------------------------
+# 4. The UNCAPPED chain end-to-end: an above-old-cap output lands unchanged
+# --------------------------------------------------------------------------
+
+
+def test_verify_full_output_above_old_store_cap_lands_unchanged(stack):
+    """The issue's core promise on the REAL stack: nothing in the chain
+    truncates. A verify output ABOVE the old ~2MB store cap (~2.55M chars —
+    the old code cut it at FULL_OUTPUT_STORE_CAP and cut the collection at
+    4MB) lands in the store UNCHANGED: the real client's cursor pagination
+    walks ~40 pages of ~64KB over real HTTP, the real async Postgres store
+    keeps the whole text on BOTH keys (the latest-run item AND the per-run
+    archive), ``truncated`` is False, ``chars`` the full length. The
+    checkpoint state still carries only the short preview tail (the archive
+    stays lean by design)."""
+    big_output = "ci line output\n" * 150_000  # ~2.55M chars: > the old 2MB cap
+    assert len(big_output) > 2_000_000
+    stack.mock_shell_script(
+        [{"command_contains": "make test", "exit": 0, "output": big_output}]
+    )
+    config = stack.put_config("it-shell-out-bigcap", [VERIFY_STAGE])
+    tid = stack.create_thread()
+    stack.start(
+        tid,
+        "Uncapped store item",
+        config_name=config["name"],
+        config=config,
+    )
+
+    values = stack.values(tid)
+    assert values["status"] == "done", values.get("status")
+    # The checkpoint keeps the MINIMIZED preview (unchanged contract) ...
+    _assert_preview_is_minimized(values["verify_output"], big_output)
+
+    # ... while the store side items hold the COMPLETE text, UNCHANGED —
+    # above the old cap, no truncation marker, the exact char count.
+    items = _store_items(stack, tid)
+    assert "ci" in items, "the verify node's side item never landed"
+    assert "ci#1" in items, "the per-run side item never landed"
+    item = items["ci"]
+    assert item["output"] == big_output, (
+        "the store item was truncated — the full-output chain cut it"
+    )
+    assert item["truncated"] is False
+    assert item["chars"] == len(big_output)
+    assert item["exit"] == 0
+    assert items["ci#1"] == item, (
+        "the per-run archive item differs from the latest-run item"
+    )
