@@ -33,10 +33,9 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     bump_attempts,
-    detect_base_branch,
     ensure_worktree,
     permissions_for,
-    repo_dir,
+    prompt_branch_refs,
     run_parallel,
     run_stage_agent,
     work_node,
@@ -75,8 +74,8 @@ def make_review_node(
 
         # What is under review is derived from the TOPOLOGY (the compiler
         # resolved it from the stage list): the implement diff, or — when no
-        # implement precedes — the plan's output (no diff to run, so no base
-        # resolution at all).
+        # implement precedes — the plan's output (no diff to run; the plan
+        # review still resolves the branch refs as CONTEXT).
         target = review_kind
         gate_feedback_section = prompts.feedback_section(
             state.get("gate_note"),
@@ -85,21 +84,24 @@ def make_review_node(
         if target == "diff":
             client = services.client_for("dev")
             # Review diffs against the PR TARGET — what the merge brings in (the
-            # PR diff GitHub shows is target...HEAD); auto-detect when the issue
-            # didn't pick one.
-            target_branch = (state.get("target_branch") or "").strip()
-            if target_branch:
-                base = f"origin/{target_branch}"
-                code, _ = client.run_shell_command(
-                    f"git rev-parse --verify --quiet {base}", cwd=worktree
+            # PR diff GitHub shows is target...HEAD). The target selection is
+            # ALWAYS non-empty (normalized at provisioning) — no fallback.
+            resolved = {**state, **(wt_updates or {})}
+            target_branch = (resolved.get("target_branch") or "").strip()
+            if not target_branch:
+                raise RuntimeError(
+                    "issue has no target branch — the review diff base cannot "
+                    "resolve (the selections are normalized at provisioning)"
                 )
-                if code != 0:
-                    raise RuntimeError(
-                        f"target branch '{target_branch}' not found on origin — check the "
-                        "issue's target branch selection"
-                    )
-            else:
-                base = detect_base_branch(client, repo_dir(services, "dev", state))
+            base = f"origin/{target_branch}"
+            code, _ = client.run_shell_command(
+                f"git rev-parse --verify --quiet {base}", cwd=worktree
+            )
+            if code != 0:
+                raise RuntimeError(
+                    f"target branch '{target_branch}' not found on origin — check the "
+                    "issue's target branch selection"
+                )
 
             # Test evidence (the base flow reviews AFTER testing): the test
             # stage's report rides into the prompt as evidence about the
@@ -146,6 +148,11 @@ def make_review_node(
             # An empty/missing plan gets a placeholder the prompt turns
             # into a finding — the bounce re-runs the plan stage, which
             # fills it; capped by max_rounds like every loop.
+            # The branch refs are CONTEXT (the reviewer checks the plan
+            # against the reality of the branches it lands between).
+            refs = prompt_branch_refs(
+                services.client_for("dev"), services, state, worktree, wt_updates
+            )
             plan = (state.get("plan") or "").strip() or (
                 "(no plan produced — the plan stage returned nothing)"
             )
@@ -154,6 +161,8 @@ def make_review_node(
                 prompts.PLAN_REVIEW,
                 issue=state.get("issue", ""),
                 plan=plan,
+                base_ref=refs["base_ref"],
+                target_ref=refs["target_ref"],
                 gate_feedback_section=gate_feedback_section,
             )
             retry_prompt = prompts.continue_prompt(

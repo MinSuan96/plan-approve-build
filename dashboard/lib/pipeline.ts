@@ -38,8 +38,6 @@ export interface WorkSettings {
   reviewers?: number;
   /** deploy: target server role. */
   server?: "testing" | "production";
-  /** pr: base branch. */
-  base?: string;
 }
 
 export interface StageConfig {
@@ -87,7 +85,7 @@ export const WORK_FIELDS_BY_KIND: Record<string, string[]> = {
   verify: ["command", "cwd", "timeout"],
   review: ["model", "prompt", "timeout", "reviewers"],
   test: ["model", "prompt", "command", "timeout"],
-  pr: ["model", "prompt", "timeout", "base"],
+  pr: ["model", "prompt", "timeout"],
   deploy: ["command", "cwd", "timeout", "server"],
 };
 

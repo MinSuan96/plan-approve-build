@@ -26,8 +26,9 @@ an idle session is NOT done: the agent may have delegated the work away).
 Worktrees: every dev-server stage runs in the issue's own worktree on the
 issue's branch — ``<slug>-<number>`` (the title's slug + the issue number,
 :func:`issue_branch_name`), cut from the issue's start ref
-(:func:`issue_start_ref`: base → target → auto main/master), created once (by
-the first dev stage to run) and reused.
+(:func:`issue_start_ref`: the issue's ``base_branch`` — normalized at
+provisioning by :func:`normalize_branch_selections`, so ALWAYS non-empty),
+created once (by the first dev stage to run) and reused.
 
 Hard failures are caught by :func:`work_node` and converted into escalation
 state (``stage_error`` + escalation context, tagged with an ``error_class``:
@@ -1009,8 +1010,9 @@ def sync_deploy_checkout(
     deploy stage is a SHELL stage (no agent to sync its own checkout), so
     this stays pipeline-owned — one of the pipeline's few network git ops.
 
-    The target branch resolves like the pr stage's base: the issue's
-    ``target_branch`` selection, then auto-detection (main/master). A
+    The target branch is the issue's ``target_branch`` selection — ALWAYS
+    non-empty (normalized at provisioning; there is no fallback any more — an
+    issue that never ran an agent stage fails loudly instead of guessing). A
     directory that is NOT a git repo (an explicit ``work.cwd`` pointing
     elsewhere) is skipped — the deploy command handles its own checkout. A
     target branch that is not on origin (yet) also deploys the checkout
@@ -1022,7 +1024,11 @@ def sync_deploy_checkout(
     _fetch_origin(client, directory)
     branch = (state.get("target_branch") or "").strip()
     if not branch:
-        branch = detect_base_branch(client, directory)
+        raise RuntimeError(
+            "issue has no target branch — the deploy checkout cannot sync "
+            "(the selections are normalized at provisioning; this issue never "
+            "ran an agent stage)"
+        )
     if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
         return  # the branch is not on origin (yet) — nothing to pull
     _ensure_checkout_branch(client, directory, branch)
@@ -1344,43 +1350,96 @@ def _issue_branch(
     return branch, True
 
 
+def normalize_branch_selections(
+    client: Any, directory: str, state: PipelineState
+) -> dict:
+    """The ONE auto-pick point for the issue's branch selections: an empty
+    ``base_branch`` / ``target_branch`` gets the repo's default (``main``,
+    else ``master`` — :func:`detect_base_branch`). The values are ALWAYS
+    non-empty downstream (prompts, the start-ref resolution, review/pr/deploy)
+    — no consumer falls back any more. Explicit selections pass through
+    untouched (their existence on origin is validated loudly where they are
+    used). Returns the state delta (empty when both are already set) for the
+    caller to persist — ``ensure_worktree`` rides it into the node's updates.
+    """
+    updates: dict = {}
+    for field in ("base_branch", "target_branch"):
+        if not (state.get(field) or "").strip():
+            updates[field] = detect_base_branch(client, directory)
+    return updates
+
+
 def issue_start_ref(
     client: Any, services: Any, state: PipelineState, directory: str
 ) -> str:
     """The ref the issue branch is cut from — SHARED by every consumer of the
     branch point so they all agree: ``ensure_worktree`` (create + reset), the
     escalation restart's in-place reset (:func:`reset_issue_workspace`), the
-    implement artifact guard, and the test stage's diff base.
+    implement artifact guard, the test stage's diff base, and the stage
+    prompts.
 
-    Priority (the single resolution order):
-    1. the issue's explicit ``base_branch`` — STRICT: the remote-tracking ref
-       must exist (a typo fails loudly, never a silent fallback);
-    2. the ``target_branch`` selection — STRICT vs origin the same way;
-    3. auto-detect ``main``/``master``: ``origin/<base>`` when the remote ref
-       is there, else the LOCAL base ref.
+    The issue's ``base_branch`` — ALWAYS non-empty: an empty selection is
+    normalized at provisioning (:func:`normalize_branch_selections` picks the
+    detected default, main/master), so there is NO resolution chain here any
+    more. STRICT: the remote-tracking ref must exist on origin (a typo fails
+    loudly, never a silent fallback).
 
     Provisioning does NOT fetch: the remote-tracking refs may be stale — the
     stage agents rebase the issue branch onto the head of the base at the
     start of their turn (the prompt's sync block), so a stale cut converges
     on fresh code there. The restart reset / deploy sync fetch first."""
-    for field, label in (("base_branch", "base branch"), ("target_branch", "target branch")):
-        explicit = (state.get(field) or "").strip()
-        if not explicit:
-            continue
-        code, _ = client.run_shell_command(
-            f"git rev-parse --verify --quiet origin/{explicit}",
-            cwd=directory,
+    base = (state.get("base_branch") or "").strip()
+    if not base:
+        raise RuntimeError(
+            "issue has no base branch — provisioning normalizes the "
+            "selections (ensure_worktree); this state predates that and never "
+            "re-provisioned"
         )
-        if code != 0:
-            raise RuntimeError(
-                f"{label} '{explicit}' not found on origin — "
-                f"check the issue's {field.replace('_', ' ')} selection"
-            )
-        return f"origin/{explicit}"
-    base = detect_base_branch(client, directory)
-    if _ref_exists(client, directory, f"remotes/origin/{base}"):
-        return f"origin/{base}"
-    return base
+    code, _ = client.run_shell_command(
+        f"git rev-parse --verify --quiet origin/{base}",
+        cwd=directory,
+    )
+    if code != 0:
+        raise RuntimeError(
+            f"base branch '{base}' not found on origin — "
+            "check the issue's base branch selection"
+        )
+    return f"origin/{base}"
+
+
+def prompt_branch_refs(
+    client: Any,
+    services: Any,
+    state: PipelineState,
+    directory: str,
+    wt_updates: dict | None = None,
+) -> dict[str, str]:
+    """The branch refs a stage prompt interpolates — ``base_ref`` (the cut
+    ref, :func:`issue_start_ref`) and ``target_ref`` (what the PR merges
+    into). The issue's selections are ALWAYS non-empty: ``ensure_worktree``
+    normalizes empty ones (the detected default) into ``wt_updates``, which
+    the caller passes here so the normalization rides along on the very first
+    run. Missing selections fail loudly (a state that predates normalization
+    AND never re-provisioned) — there is no fallback."""
+    resolved = {**state, **(wt_updates or {})}
+    base = (resolved.get("base_branch") or "").strip()
+    target = (resolved.get("target_branch") or "").strip()
+    if not base:
+        raise RuntimeError(
+            "issue has no base branch — provisioning normalizes the "
+            "selections (ensure_worktree); restart the issue or set its base "
+            "branch from the issue page"
+        )
+    if not target:
+        raise RuntimeError(
+            "issue has no target branch — provisioning normalizes the "
+            "selections (ensure_worktree); restart the issue or set its "
+            "target branch from the issue page"
+        )
+    return {
+        "base_ref": issue_start_ref(client, services, resolved, directory),
+        "target_ref": f"origin/{target}",
+    }
 
 
 def _ensure_checkout_branch(client: Any, directory: str, branch: str) -> None:
@@ -1455,38 +1514,52 @@ def ensure_worktree(
     issue: str,
 ) -> dict:
     """The issue's branch + worktree on a server role (idempotent) — PROVISIONING
-    only: clone, branch, worktree, and PUBLISHING the branch. Every other git
-    action (fetch/sync/push/merge) belongs to the stage agents.
+    only: clone, branch, worktree, PUBLISHING the branch, and NORMALIZING the
+    branch selections (:func:`normalize_branch_selections` — an empty
+    base/target gets the detected default, main/master; the fields are ALWAYS
+    non-empty downstream). Every other git action (fetch/sync/push/merge)
+    belongs to the stage agents.
 
     - ``dev``: branch ``<slug>-<number>`` (``issue_branch_name`` — the issue
       number makes it unique, so start never collides) cut from the start ref
-      (``issue_start_ref``: base → target → auto main/master — the LOCAL
-      remote-tracking ref, possibly stale; the agents rebase onto the head of
-      the base at the start of their turn) and PUBLISHED immediately
+      (``issue_start_ref`` — the issue's ``base_branch``, normalized; the
+      LOCAL remote-tracking ref, possibly stale — the agents rebase onto the
+      head of the base at the start of their turn) and PUBLISHED immediately
       (``git push origin <branch>``) — REQUIRED: the testing server's stage
       fetches this branch (a test-before-implement topology depends on it),
       so a publish failure fails the node loudly. A leftover of the same name
       from earlier runs is self-healed — RESET to the start ref
-      (``git branch -f``) and force-re-published; returns ``{branch, worktree}``.
+      (``git branch -f``) and force-re-published; returns ``{branch, worktree}``
+      (+ ``base_branch``/``target_branch`` when normalization filled them).
     - ``test``: the worktree is provisioned on the LOCAL default branch (no
       fetch — provisioning is local-only, and the issue branch may not exist
       locally yet); the test agent's first action fetches origin and checks
       the issue branch out (``git fetch origin && git checkout -B <branch>
       origin/<branch>`` — the worktree is disposable, so a hard reset to
-      origin is always safe); returns ``{branch, test_worktree}``.
+      origin is always safe); returns ``{branch, test_worktree}`` (+ the
+      normalized selections).
 
-    Empty when already set up. A missing repo/workspace/registration is an
+    Empty when already set up (AND the branch selections are already set — a
+    legacy state with empty selections takes the slow path once, so the
+    normalization persists them). A missing repo/workspace/registration is an
     actionable error, never a silent wrong-directory run.
     """
     dev = role == "dev"
-    if dev and state.get("branch") and state.get("worktree"):
+    selected = bool(state.get("base_branch")) and bool(state.get("target_branch"))
+    if dev and state.get("branch") and state.get("worktree") and selected:
         return {}
-    if not dev and state.get("branch") and state.get("test_worktree"):
+    if not dev and state.get("branch") and state.get("test_worktree") and selected:
         return {}
     if services is None:
         raise RuntimeError("OpenCode services not configured — cannot set up the issue worktree")
     directory = ensure_checkout(services, role, state)
     client = services.client_for(role)
+    # The ONE auto-pick point for the branch selections: empty base/target ->
+    # the detected default (main/master). The delta rides the returned updates
+    # (the nodes spread them into the state) — everything downstream assumes
+    # both are non-empty and never falls back.
+    norm = normalize_branch_selections(client, directory, state)
+    resolved = {**state, **norm}
     project = client.find_project(directory)
 
     branch = state.get("branch")
@@ -1500,15 +1573,17 @@ def ensure_worktree(
             # Cut from the start ref — the LOCAL remote-tracking ref (no
             # fetch: provisioning is local-only; a stale cut converges when
             # the agents rebase onto the head of the base).
-            start = issue_start_ref(client, services, state, directory)
-            code, _ = client.run_shell_command(
+            start = issue_start_ref(client, services, resolved, directory)
+            code, out = client.run_shell_command(
                 f"git branch {branch} {start}", cwd=directory
             )
-            if code != 0 and not start.startswith("origin/"):
-                # No remote-tracking ref (detached): fall back to the local
-                # base rather than failing the stage.
-                base = detect_base_branch(client, directory)
-                client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
+            if code != 0:
+                # No fallback: the start ref resolved (issue_start_ref
+                # verified it on origin), so a failure here is a genuinely
+                # broken state — fail loudly, never cut from a guessed base.
+                raise RuntimeError(
+                    f"git branch {branch} {start} failed (exit {code}): {tail(out, 200)}"
+                )
             # PUBLISH immediately — required (the test stage fetches this
             # branch). A failure fails the node loudly: the only acceptable
             # failure mode is a network blip, and the uniform retry re-runs
@@ -1521,7 +1596,7 @@ def ensure_worktree(
             # RESET the branch to the start ref — a re-run cuts a FRESH
             # branch position, never carries the previous run's commits — and
             # force-re-publish so origin converges with the reset.
-            start = issue_start_ref(client, services, state, directory)
+            start = issue_start_ref(client, services, resolved, directory)
             code, out = client.run_shell_command(
                 f"git branch -f {branch} {start}", cwd=directory
             )
@@ -1583,7 +1658,11 @@ def ensure_worktree(
                 _workspace_of(services, role),
                 start_point=detect_base_branch(client, directory),
             )
-    return {"branch": branch, ("worktree" if dev else "test_worktree"): worktree}
+    return {
+        "branch": branch,
+        ("worktree" if dev else "test_worktree"): worktree,
+        **norm,
+    }
 
 
 def _workspace_of(services: Any, role: str) -> str:
@@ -1837,9 +1916,10 @@ def reset_issue_workspace(
 
     A restart discards every change and brings the CURRENT branch + worktree
     up to date (not behind) against the issue's start ref
-    (:func:`issue_start_ref` — base → target → auto main/master), keeping both
-    (the pipeline re-runs from the first stage on a clean checkout instead of
-    re-cutting):
+    (:func:`issue_start_ref` — the issue's ``base_branch``, normalized; an
+    empty selection is auto-picked here so the reset never skips over it),
+    keeping both (the pipeline re-runs from the first stage on a clean
+    checkout instead of re-cutting):
 
     - dev server: fetch origin, then ``git reset --hard <start-ref>`` in the
       worktree — uncommitted edits AND the old run's commits go, the branch
@@ -1873,6 +1953,13 @@ def reset_issue_workspace(
         try:
             directory = repo_dir(services, "dev", state)
             client = services.client_for("dev")
+            # Normalize an empty selection first (the detected default) so a
+            # restart never skips the reset over a missing base branch; the
+            # delta persists with the restart's updates.
+            norm = normalize_branch_selections(client, directory, state)
+            if norm:
+                updates.update(norm)
+                state = {**state, **norm}
             fetched = True
             try:
                 _fetch_origin(client, directory)

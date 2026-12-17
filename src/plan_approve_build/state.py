@@ -110,11 +110,12 @@ class PipelineState(TypedDict, total=False):
     # escalates. Escalation retry preserves these counts (restart resets them).
     attempts: dict[str, int]
     branch: str | None  # the issue's branch (<slug>-<number>) on the dev server
-    # Branch selections from the new-issue page (empty = auto-detect the
-    # repo's main/master): base_branch is where the issue branch is CUT from;
+    # Branch selections from the new-issue page — ALWAYS non-empty downstream:
+    # an empty selection is normalized at provisioning (ensure_worktree picks
+    # the repo's default, main/master) and persisted, so no consumer falls
+    # back any more. base_branch is where the issue branch is CUT from;
     # target_branch is what the PR MERGES into — and what review diffs
-    # against (the PR diff is target...HEAD). Resolved in ensure_worktree /
-    # review / pr; work.base (pr stage config) is the fallback for target.
+    # against (the PR diff is target...HEAD), what deploy syncs.
     base_branch: str | None
     target_branch: str | None
     worktree: str | None  # the issue's worktree directory on the dev server

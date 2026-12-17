@@ -41,7 +41,6 @@ from langchain_core.runnables import RunnableLambda
 from plan_approve_build.nodes import prompts
 from plan_approve_build.nodes.agents import (
     bump_attempts,
-    detect_base_branch,
     ensure_worktree,
     issue_start_ref,
     load_full_output,
@@ -94,17 +93,13 @@ def make_test_node(
         branch = state.get("branch", "")
 
         # The diff base: where the issue branch was CUT from (what the change
-        # touches) — the shared start-ref resolution (base → target → auto
-        # main/master), the same ref the branch was cut from, so the guard /
-        # cut / diff-base all agree on the branch point. Provisioning does
-        # NOT fetch (local-only): a base the testing server's clone hasn't
-        # seen yet falls back to its local base — the diff base is prompt
-        # context only (a typo is caught loudly on the dev side, where the
-        # branch was cut).
-        try:
-            base_ref = issue_start_ref(test_client, services, state, directory)
-        except RuntimeError:
-            base_ref = detect_base_branch(test_client, directory)
+        # touches) — the shared start-ref resolution (the issue's base_branch,
+        # normalized at provisioning), the same ref the branch was cut from,
+        # so the guard / cut / diff-base all agree on the branch point. No
+        # fallback: a base the testing server's clone cannot see fails loudly
+        # (a typo is caught loudly on the dev side, where the branch was cut).
+        resolved = {**state, **(wt_updates or {})}
+        base_ref = issue_start_ref(test_client, services, resolved, directory)
 
         # Boot command resolution: repo override (Settings) -> work.command
         # -> unset (the agent works it out from the repo).

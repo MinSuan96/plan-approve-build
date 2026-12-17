@@ -16,6 +16,7 @@ from plan_approve_build.nodes.agents import (
     bump_attempts,
     ensure_worktree,
     permissions_for,
+    prompt_branch_refs,
     run_stage_agent,
     work_node,
 )
@@ -51,11 +52,20 @@ def make_plan_node(
         worktree = wt_updates.get("worktree", state.get("worktree"))
         branch = wt_updates.get("branch") or state.get("branch", "")
 
+        # The prompt's branch context: the issue's base/target branch —
+        # ALWAYS non-empty (ensure_worktree normalized the selections; the
+        # refs resolve from the merged state).
+        refs = prompt_branch_refs(
+            services.client_for("dev"), services, state, worktree, wt_updates
+        )
+
         prompt = prompts.render(
             work.prompt,
             prompts.PLAN,
             issue=state.get("issue", ""),
             branch=branch,
+            base_ref=refs["base_ref"],
+            target_ref=refs["target_ref"],
             feedback_section=prompts.feedback_section(
                 state.get("feedback"), "feedback from the previous round"
             ),

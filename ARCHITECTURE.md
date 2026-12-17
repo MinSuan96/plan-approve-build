@@ -258,10 +258,12 @@ resolved **repo override (Settings → Repo commands,
 `pipeline/repo_commands`) → this field → the built-in default**, so a
 repo-specific command beats the config's), `cwd`,
 `reviewers` (parallel read-only reviewers, default 1), `server`
-(deploy target: `testing`/`production`, default production), `base` (pr: the
-merge target for issues that don't pick one on the new-issue page — the
-issue's `target_branch` wins when set; auto-detect main/master when neither
-is set).
+(deploy target: `testing`/`production`, default production). The pr
+stage's old `base` field is REMOVED — the issue's `target_branch` selection
+is authoritative for the PR base (normalized at provisioning; an empty
+selection becomes the detected default, main/master), and a stored config
+carrying `work.base` loads with the stale value inert (pydantic ignores the
+extra field, like `work.timeout`).
 
 ### Pipeline-level validation (`PipelineConfig._validate`)
 
@@ -431,7 +433,7 @@ and accepts:
   (`reset_issue_workspace`): EVERY OpenCode session is force-stopped first
   (`interrupt_all_sessions` — the old agents are about to be orphaned), then
   origin is fetched and the CURRENT branch + worktree are hard-reset to the
-  issue's start ref (`issue_start_ref` — base → target → auto main/master —
+  issue's start ref (`issue_start_ref` — the issue's base branch, normalized —
   discarding every change: uncommitted edits AND the old run's commits) and
   the reset branch is force-pushed; the stale test checkout is removed. The
   branch and dev worktree SURVIVE (a restart is a reset, not a re-cut —
@@ -439,7 +441,7 @@ and accepts:
   with no branch (never ran) it degrades to the delete-family + clear-branch
   fallback and the restarted run cuts fresh. May carry a rewritten `issue`
   and/or `title`, the `repo`, and the `base_branch`/`target_branch` selections
-  (an empty value clears back to auto-detect) — the NEW selections drive the
+  (an empty value clears the selection — provisioning re-normalizes it to the detected default) — the NEW selections drive the
   reset's ref resolution.
 - **`cancel`** — terminal `cancelled` status; history kept, excluded from
   needs-attention. EVERY OpenCode session the issue owns is force-stopped
@@ -490,8 +492,8 @@ carries its own payload.
 | `issue` | `str` | the issue text, set at thread start |
 | `title` | `str` | human-readable title (falls back to the issue's first line) |
 | `repo` | `str \| None` | the issue's repo (workspace-relative), picked on the new-issue page |
-| `base_branch` | `str \| None` | where the issue branch is cut from (new-issue page; empty = auto-detect main/master) |
-| `target_branch` | `str \| None` | what the PR merges into — and what review diffs against (empty = auto; `work.base` is the pr-stage fallback) |
+| `base_branch` | `str \| None` | where the issue branch is cut from (new-issue page; normalized at provisioning — empty selection → the detected default, main/master — so ALWAYS non-empty downstream) |
+| `target_branch` | `str \| None` | what the PR merges into — and what review diffs against (same normalization; the pr stage's old `work.base` fallback is removed) |
 
 **Stage outputs (panel evidence)**
 
@@ -690,8 +692,8 @@ agent stage.
   themselves in the worktree (the node only resolves the base), so reviewer
   sessions allow shell but deny edits. The diff base is the issue's
   **target** branch (`origin/<target_branch>`, validated — when base ≠ target
-  the reviewers see exactly the PR diff, `target...HEAD`); auto-detected when
-  unset. When a **test** stage also precedes the review (the base flow:
+  the reviewers see exactly the PR diff, `target...HEAD`); the selection is
+  ALWAYS non-empty (normalized at provisioning — no fallback). When a **test** stage also precedes the review (the base flow:
   implement → verify → test → review), the test stage's report is injected
   into the prompt (tagged `<test_report>`) as **evidence** — the reviewers
   judge test quality and blind spots against it, never speculating without
@@ -725,8 +727,8 @@ agent stage.
   own judgement**), picks a free port, runs the repo's **entire inherited live
   suite** (the tests earlier testing stages left behind — never a filtered
   subset), plus a checklist derived from the issue/plan + `git diff
-  <base>...HEAD` (the issue's explicit base, validated against origin, else
-  auto-detected) — the prompt mandates exploration ("start from the diff, not
+  <base>...HEAD` (the issue's base branch — the start ref, strict vs origin;
+  normalized at provisioning) — the prompt mandates exploration ("start from the diff, not
   bound by it"), not a category menu. Failed checks are: broken behavior, a
   red unit suite, and coverage gaps on CHANGED surfaces (a regression CI
   would not catch there); gaps found OUTSIDE the changed areas are advisory
@@ -748,10 +750,10 @@ agent stage.
   the teardown confirmation) — nothing is left running on the testing
   server; the gate reviews the report, not a live system.
 - **pr** (`pr.py:make_pr_node`) — TWO branch refs, no collapsing: the **target**
-  (the PR base — what the PR merges into) resolves as `state.target_branch` →
-  `work.base` → auto-detect (main/master); the **cut ref** (the rebase source —
-  where the issue branch was cut from) resolves via `issue_start_ref`
-  (`base_branch` → `target_branch` → auto-detect). Round 1: the agent (tier-3
+  (the PR base — what the PR merges into) is the issue's `target_branch` —
+  ALWAYS non-empty (normalized at provisioning; no fallback); the **cut ref**
+  (the rebase source — where the issue branch was cut from) resolves via
+  `issue_start_ref` (the issue's `base_branch`, strict vs origin). Round 1: the agent (tier-3
   permissions — tier 2 + the GitHub CLI) does the WHOLE turn in ONE session:
   **sync** (fetch origin, rebase the issue branch onto the head of the base),
   **Phase 1** — `git rebase <cut ref>`, resolving every conflict; **Phase 2** —
@@ -1074,8 +1076,8 @@ trail the just-merged PR. Before the command, the deploy node syncs it:
   elsewhere) is skipped — the deploy command handles its own checkout.
 - `_fetch_origin` (plain `git fetch origin` — the credential helper
   authenticates), then the target branch — the issue's `target_branch`
-  selection, else auto-detect (`main`/`master`), mirroring the pr stage's
-  base resolution.
+  selection, ALWAYS non-empty (normalized at provisioning; an issue that
+  never ran an agent stage fails loudly instead of guessing).
 - The branch lands on the checkout (`_ensure_checkout_branch` verifies /
   repairs), then `git merge --ff-only origin/<branch>`: a **diverged or dirty
   checkout fails loudly** (stage escalation — resolving it is a human
@@ -1114,12 +1116,13 @@ then cuts the branch/worktree on its first execution.
   `git worktree list` output. The branch is cut from the start ref
   (`issue_start_ref`) — the LOCAL remote-tracking ref (provisioning does NOT
   fetch; a stale cut converges when the agents rebase onto the head of the
-  base). **Ref priority** (`issue_start_ref` — shared by the restart reset,
-  the implement artifact guard, and the test diff base): the issue's explicit
-  `base_branch` — STRICT vs origin: `origin/<base_branch>` must exist (a typo
-  fails loudly, never a silent fallback) — then `target_branch` (STRICT vs
-  origin the same way), then auto-detect (`main`, then `master`: `origin/<base>`
-  when the remote ref is there, else the local base ref). The fresh branch is
+  base). **Start ref** (`issue_start_ref` — shared by the restart reset,
+  the implement artifact guard, the test diff base, and the stage prompts):
+  the issue's `base_branch` — ALWAYS non-empty (normalized at provisioning:
+  an empty selection becomes the detected default, main/master — the ONE
+  auto-pick point, `normalize_branch_selections`), STRICT vs origin:
+  `origin/<base_branch>` must exist (a typo fails loudly, never a silent
+  fallback). No resolution chain — nothing to fall back to. The fresh branch is
   **PUBLISHED immediately** (`git push origin <branch>:refs/heads/<branch>` —
   REQUIRED, not best-effort: a test-before-implement topology fetches it, so
   a publish failure fails the node loudly and the uniform retry re-runs it).
@@ -1371,7 +1374,10 @@ template. Dropping a
 **contract** variable (e.g. `{branch}` or the reporting contract in
 review/test) changes what the agent sees — an override that drops the tool
 contract leaves the stage unable to report (it times out and escalates; the
-bus never falls back to reading prose).
+bus never falls back to reading prose). The plan / implement / plan-review
+templates also carry **`{base_ref}` / `{target_ref}`** contract variables (the
+issue's base/target branch refs — resolved from the selections normalized at
+provisioning, always non-empty).
 `feedback_section` renders the feedback block when
 present (empty string otherwise). Injected content (issue, plan, feedback,
 evidence) is wrapped in XML tags (``<issue>``, ``<plan>``, ``<feedback>``, …)
