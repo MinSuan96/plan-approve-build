@@ -1,0 +1,499 @@
+"""LIVE integration tests — the thread page's config resolver, EVERY branch.
+
+``tests/live/test_draft_queued_pipeline_display.py`` anchors issue #19's
+headline branch: a DRAFT/QUEUED issue pinned NAME-ONLY shows its config's
+panels even under a >300-item ``pipeline`` prefix. But ``resolveThreadConfig``
+(dashboard/lib/thread-config.ts) is a full mirror of the server's
+``_resolve_config`` with more branches, and the thread page's config effect
+carries two more targeted reads (``pipeline/meta`` -> ``default_model``,
+``pipeline/github`` -> ``config``). The static source pin
+(``tests/test_dashboard_thread_config_resolution.py``) proves those branches
+EXIST as strings; only a running system proves they RENDER:
+
+- a pinned SNAPSHOT (``{name, config}``) renders the snapshot's stages;
+- a LEGACY version pin (``{version}``) renders ``pipeline/versions/v<n>`` —
+  and the resolver upgrades NOTHING (a display read must never rewrite a pin);
+- with no pin, the store DEFAULT POINTER (``pipeline/meta`` -> ``default``)
+  renders its config — and the resolver writes no pin (the server pins only
+  at run time, ``pin_writes=True`` on ``threads.create_run``);
+- a name pin whose config is GONE (404) falls through to the default pointer
+  — the same degradation the server's chain performs;
+- with NOTHING in the store, the built-in ``DEFAULT_PIPELINE_CONFIG`` renders
+  (the old ``[plan]`` stub matched no runnable pipeline);
+- the ``storeGet`` wire format (dot-separated namespace through the dashboard
+  proxy) answers 200-with-value for a real item and 404 for a missing one —
+  the 404 is what every fall-through step rides on;
+- a draft's display FOLLOWS a config re-pin (the edit-then-start contract: a
+  draft follows config edits until start — the pin shape the issue editor
+  writes is what the page must render after);
+- the effect's targeted ``default_model`` read reaches the gate card's model
+  picker (``"<model> (current)"``) — and a pin snapshot's ``work.model``
+  override WINS over the store default (the precedence the old broad-search
+  scan also had).
+
+Boots per :mod:`tests.live.conftest` (isolated Postgres, mock OpenCode,
+``aegra serve``, dashboard from the checkout under test). Run with the live
+gate open::
+
+    $env:PAB_LIVE="1"; $env:PAB_DASHBOARD_URL="http://localhost:3123";
+    $env:PAB_DASHBOARD_PASSWORD="<pw>";
+    uv run --with playwright pytest tests/live -q
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import httpx
+import pytest
+
+from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import dashboard_gate
+
+PINS_NS = ["pipeline", "pins"]
+CONFIGS_NS = ["pipeline", "configs"]
+VERSIONS_NS = ["pipeline", "versions"]
+META_NS = ["pipeline", "meta"]
+
+DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
+DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
+
+# The built-in baseline's stage ids (dashboard/lib/pipeline.ts mirrors the
+# server's DEFAULT_PIPELINE_CONFIG): the built-in fallback must render ALL of
+# them — the old [plan] stub rendered only "plan".
+BUILTIN_STAGE_IDS = [
+    "plan", "gate1", "implement", "verify", "test",
+    "review", "gate2", "pr", "gate3", "deploy",
+]
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+
+def _put(client: httpx.Client, namespace: list[str], key: str, value: object) -> None:
+    r = client.put(
+        f"{STACK}/store/items", json={"namespace": namespace, "key": key, "value": value}
+    )
+    assert r.status_code < 300, f"store put {namespace}/{key} failed: {r.status_code} {r.text}"
+
+
+def _delete(client: httpx.Client, namespace: list[str], key: str) -> None:
+    try:
+        client.request("DELETE", f"{STACK}/store/items", json={"namespace": namespace, "key": key})
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+
+
+def _delete_thread(client: httpx.Client, tid: str) -> None:
+    """Best-effort thread cleanup (cancel live runs first, like the other
+    live modules' drains)."""
+    try:
+        r = client.delete(f"{STACK}/threads/{tid}")
+        if r.status_code >= 400:
+            rr = client.get(f"{STACK}/threads/{tid}/runs")
+            for run in (rr.json() if rr.status_code < 300 else []):
+                client.post(f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel")
+            time.sleep(1)
+            client.delete(f"{STACK}/threads/{tid}")
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+
+
+def _make_draft_thread(client: httpx.Client, tag: str) -> str:
+    """A draft thread the way the dashboard writes one: thread (graph +
+    graph_id metadata) + the draft state write. NO pin — callers seed pins
+    per branch under test."""
+    r = client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, r.text
+    tid = r.json()["thread_id"]
+    r = client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={"values": {
+            "title": f"Resolver paths {tag}",
+            "issue": f"Thread-config resolver path ({tag}).",
+            "repo": "demo",
+            "plan": "",
+            "gate": None,
+            "feedback": None,
+            "round": 0,
+            "status": "draft",
+        }},
+    )
+    assert r.status_code < 300, r.text
+    return tid
+
+
+def _pin_value(client: httpx.Client, tid: str) -> object:
+    """The thread's pin value as the store holds it (None when no pin)."""
+    r = client.post(
+        f"{STACK}/store/items/search",
+        json={"namespace_prefix": PINS_NS, "limit": 500},
+    )
+    assert r.status_code < 300, r.text
+    item = next((i for i in r.json().get("items", []) if i["key"] == tid), None)
+    return item["value"] if item else None
+
+
+def _wait_chip(page, name: str) -> None:
+    """The header chip names the resolved config (title-anchored, like the
+    anchor module)."""
+    chip = page.get_by_title("Pipeline config this thread runs")
+    chip.wait_for(state="visible", timeout=20_000)
+    assert name in (chip.inner_text() or ""), f"chip text: {chip.inner_text()!r}"
+
+
+def _wait_panels(page, stage_ids: list[str]) -> None:
+    for sid in stage_ids:
+        page.wait_for_selector(f"#panel-{sid}", timeout=20_000)
+
+
+# --------------------------------------------------------------------------
+# fixtures
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def page():
+    """One logged-in browser page for the module. FAILS (never skips) without
+    playwright, a password, or a reachable dashboard — same gate as
+    test_draft_queued_pipeline_display."""
+    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
+
+    driver = pw.sync_playwright().start()
+    browser = driver.chromium.launch(headless=True)
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    pg = ctx.new_page()
+    pg.set_default_timeout(15_000)
+    pg.goto(f"{DASHBOARD_URL}/login")
+    pg.fill("#password", DASHBOARD_PASSWORD)
+    pg.click("button[type=submit]")
+    try:
+        pg.wait_for_url("**/issues", timeout=20_000)
+    except Exception as exc:  # noqa: BLE001
+        browser.close()
+        driver.stop()
+        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
+    yield pg
+    ctx.close()
+    browser.close()
+    driver.stop()
+
+
+@pytest.fixture
+def seeded(_client: httpx.Client):
+    """The draft-thread + store-item scaffolding the branch tests need.
+    ``make(tag)`` writes the draft thread; ``store(ns, key, value)`` writes a
+    store item AND registers it for teardown. Teardown removes every thread
+    (runs cancelled first), its pin, and every seeded item."""
+    threads: list[str] = []
+    items: list[tuple[list[str], str]] = []
+
+    def make(tag: str) -> str:
+        tid = _make_draft_thread(_client, tag)
+        threads.append(tid)
+        return tid
+
+    def store(namespace: list[str], key: str, value: object) -> None:
+        _put(_client, namespace, key, value)
+        items.append((namespace, key))
+
+    yield make, store
+
+    for tid in threads:
+        _delete_thread(_client, tid)
+        _delete(_client, PINS_NS, tid)
+    for namespace, key in items:
+        _delete(_client, namespace, key)
+
+
+# --------------------------------------------------------------------------
+# the resolver's branches (dashboard/lib/thread-config.ts)
+# --------------------------------------------------------------------------
+
+
+def test_snapshot_pin_renders_its_stages(seeded, page, _client):
+    """Branch 1a: a ``{name, config}`` SNAPSHOT pin (what the server writes
+    when an issue STARTS, and what the issue page writes WITH a model
+    override) renders the snapshot's stages + chip — and stays untouched."""
+    make, store = seeded
+    tid = make("snapshot")
+    config = {
+        "name": "it-res-snapshot",
+        "stages": [{"id": "snapplan", "kind": "plan"}, {"id": "snapgate", "kind": "gate"}],
+    }
+    store(PINS_NS, tid, {"name": config["name"], "config": config})
+
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=Not started", timeout=20_000)
+    _wait_panels(page, ["snapplan", "snapgate"])
+    _wait_chip(page, "it-res-snapshot")
+    # A display read never rewrites the pin.
+    assert _pin_value(_client, tid) == {"name": config["name"], "config": config}
+
+
+def test_legacy_version_pin_renders_and_is_not_upgraded(seeded, page, _client):
+    """Branch 1c: a LEGACY ``{version}`` pin renders ``pipeline/versions/v<n>``
+    (chip ``v<n>``) — and the resolver upgrades NOTHING (the server upgrades
+    the pin only at run time; a display read must leave it be)."""
+    make, store = seeded
+    tid = make("legacy-version")
+    store(
+        VERSIONS_NS,
+        "v7",
+        {
+            "name": "it-res-legacy",
+            "stages": [{"id": "legplan", "kind": "plan"}, {"id": "leggate", "kind": "gate"}],
+        },
+    )
+    store(PINS_NS, tid, {"version": 7})
+
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=Not started", timeout=20_000)
+    _wait_panels(page, ["legplan", "leggate"])
+    _wait_chip(page, "v7")
+    # The resolver writes nothing: the legacy pin is still the legacy pin.
+    assert _pin_value(_client, tid) == {"version": 7}
+
+
+def test_default_pointer_renders_without_pin_and_writes_no_pin(seeded, page, _client):
+    """Branch 2: with NO pin, the store DEFAULT POINTER
+    (``pipeline/meta`` -> ``default``) renders its config — and the resolver
+    pins NOTHING (the server pins the resolved config only at run time,
+    ``pin_writes=True`` on ``threads.create_run``; a read must not)."""
+    make, store = seeded
+    tid = make("default-pointer")
+    store(CONFIGS_NS, "it-res-default-ptr", {
+        "name": "it-res-default-ptr",
+        "stages": [{"id": "defptrplan", "kind": "plan"}, {"id": "defptrgate", "kind": "gate"}],
+    })
+    store(META_NS, "default", {"name": "it-res-default-ptr"})
+    assert _pin_value(_client, tid) is None  # precondition: no pin
+
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=Not started", timeout=20_000)
+    _wait_panels(page, ["defptrplan", "defptrgate"])
+    _wait_chip(page, "it-res-default-ptr")
+    # The resolver created no pin — the thread still has none.
+    assert _pin_value(_client, tid) is None
+
+
+def test_missing_name_pin_falls_through_to_the_default_pointer(seeded, page, _client):
+    """The 404 fall-through: a name pin whose config is GONE (the config was
+    deleted under it) degrades to the NEXT step of the chain — the default
+    pointer — exactly like the server's ``_resolve_config``. The dangling pin
+    stays (the resolver deletes/upgrades nothing)."""
+    make, store = seeded
+    tid = make("fallthrough")
+    store(CONFIGS_NS, "it-res-fallthru", {
+        "name": "it-res-fallthru",
+        "stages": [{"id": "fallplan", "kind": "plan"}, {"id": "fallgate", "kind": "gate"}],
+    })
+    store(META_NS, "default", {"name": "it-res-fallthru"})
+    store(PINS_NS, tid, {"name": "it-res-config-gone"})
+
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=Not started", timeout=20_000)
+    # The default pointer's config rendered — not a stub, not the default's.
+    _wait_panels(page, ["fallplan", "fallgate"])
+    _wait_chip(page, "it-res-fallthru")
+    # The dangling pin is untouched (no upgrade, no delete).
+    assert _pin_value(_client, tid) == {"name": "it-res-config-gone"}
+
+
+def test_builtin_default_renders_when_store_resolves_nothing(seeded, page, _client):
+    """Branch 4: with NOTHING in the store for the thread (no pin, no default
+    pointer), the built-in ``DEFAULT_PIPELINE_CONFIG`` renders — ALL ten of
+    its stages (the old ``[plan]`` stub rendered one) — and NO chip (the
+    built-in has no store name to show). Precondition: the shared default /
+    latest pointers are cleared first (another module's leak would make the
+    fall-through correct but the built-in untestable)."""
+    make, store = seeded
+    # Precondition cleanup: the built-in branch needs the pointer chain empty.
+    for key in ("default", "latest"):
+        _delete(_client, META_NS, key)
+    tid = make("builtin")
+    assert _pin_value(_client, tid) is None  # precondition: no pin
+
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=Not started", timeout=20_000)
+    # The transient [plan] placeholder also renders #panel-plan — wait for a
+    # stage ONLY the built-in default has (deploy, last), then all ten.
+    page.wait_for_selector("#panel-deploy", timeout=20_000)
+    _wait_panels(page, BUILTIN_STAGE_IDS)
+    # The built-in fallback carries no name: the chip never appears.
+    assert page.get_by_title("Pipeline config this thread runs").count() == 0
+
+
+def test_store_get_wire_format_through_the_dashboard_proxy(page, _client):
+    """The ``storeGet`` wire contract against the REAL dashboard proxy +
+    Aegra: the dot-separated namespace form answers 200 with ``{value: ...}``
+    for an existing item and 404 for a missing key — the 404 is what every
+    resolver fall-through step rides on (``storeGet`` maps it to null)."""
+    ns = ["pipeline", "outputs", "it-res-probe"]
+    key = "wire-format"
+    _put(_client, ns, key, {"hello": "world"})
+    try:
+        result = page.evaluate(
+            """async ([nsDot, key]) => {
+                const res = await fetch(
+                    `/api/aegra/store/items?namespace=${encodeURIComponent(nsDot)}&key=${encodeURIComponent(key)}`,
+                    { cache: "no-store" },
+                );
+                let body = null;
+                try { body = await res.json(); } catch { /* 404 shape varies */ }
+                return { status: res.status, body };
+            }""",
+            [".".join(ns), key],
+        )
+        assert result["status"] == 200, f"existing item: {result}"
+        assert result["body"]["value"] == {"hello": "world"}, f"item value: {result}"
+
+        missing = page.evaluate(
+            """async ([nsDot, key]) => {
+                const res = await fetch(
+                    `/api/aegra/store/items?namespace=${encodeURIComponent(nsDot)}&key=${encodeURIComponent(key)}`,
+                    { cache: "no-store" },
+                );
+                return { status: res.status };
+            }""",
+            [".".join(ns), "it-res-probe-no-such-key"],
+        )
+        assert missing["status"] == 404, f"missing key must 404 (storeGet -> null): {missing}"
+    finally:
+        _delete(_client, ns, key)
+
+
+def test_draft_display_follows_a_config_repin(seeded, page, _client):
+    """The edit-then-start contract, display side: a draft follows its pin's
+    config — re-pin (the exact ``{name}`` write the issue editor's Save does)
+    and the thread page renders the NEW config's stages + chip, not the old
+    one. (The editor flow itself is covered by
+    ``test_issue_stop_edit.test_edit_draft_saves_in_place_and_re_pins``; this
+    proves the page RENDERS what that write leaves in the store.)"""
+    make, store = seeded
+    tid = make("repin")
+    store(CONFIGS_NS, "it-res-repin-a", {
+        "name": "it-res-repin-a",
+        "stages": [{"id": "repina_plan", "kind": "plan"}, {"id": "repina_gate", "kind": "gate"}],
+    })
+    store(CONFIGS_NS, "it-res-repin-b", {
+        "name": "it-res-repin-b",
+        "stages": [{"id": "repinb_plan", "kind": "plan"}, {"id": "repinb_gate", "kind": "gate"}],
+    })
+    store(PINS_NS, tid, {"name": "it-res-repin-a"})
+
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    page.wait_for_selector("text=Not started", timeout=20_000)
+    _wait_panels(page, ["repina_plan", "repina_gate"])
+    _wait_chip(page, "it-res-repin-a")
+
+    # The editor's Save-changes write: re-pin by name (no model override).
+    _put(_client, PINS_NS, tid, {"name": "it-res-repin-b"})
+
+    # A remount (the editor navigates back to the thread page) re-resolves.
+    page.reload()
+    page.wait_for_selector("text=Not started", timeout=20_000)
+    _wait_panels(page, ["repinb_plan", "repinb_gate"])
+    _wait_chip(page, "it-res-repin-b")
+    # The OLD config's panels are gone — the display follows the pin live.
+    assert page.locator("#panel-repina_plan").count() == 0
+
+
+# --------------------------------------------------------------------------
+# the effect's targeted reads (default_model -> the gate card's picker)
+# --------------------------------------------------------------------------
+
+
+def _run_to_gate(stack, config_name: str, stages: list[dict], tag: str) -> str:
+    """Start a real issue (mock OpenCode) with ``stages`` and wait for its
+    first gate interrupt — the thread page then renders the GateCard with its
+    model picker."""
+    tid = stack.create_thread()
+    config = stack.put_config(config_name, stages)
+    stack.start(tid, f"Resolver gate model {tag}", config_name=config_name, config=config)
+    assert stack.interrupt_kind(tid) is not None, "the run must pause at the gate"
+    return tid
+
+
+def test_default_model_reaches_the_gate_card_model_picker(page, stack, _client):
+    """The effect's targeted ``pipeline/meta`` -> ``default_model`` read: a
+    running issue paused at a gate shows the STORE DEFAULT model in the gate
+    card's picker (``"<model> (current)"``) — the read that replaced the old
+    broad-search meta scan. (The github-owner read's surface — the implement
+    panel's branch-history link — is covered by
+    ``test_implement_commit_link.test_issue_page_shows_commit_link_beside_branch_link``.)"""
+    config_name = "it-res-gate-model"
+    tid = None
+    _put(_client, META_NS, "default_model", {"model": "acme/store-default-x"})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [{"id": "gateplan", "kind": "plan"}, {"id": "gategate", "kind": "gate"}],
+            "store-default",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # The picker's default option carries the current model once the
+        # curated list loads ("Loading…" -> "<model> (current)").
+        page.wait_for_function(
+            """() => {
+                const el = document.querySelector('#gate-model option[value=""]');
+                return !!el && el.textContent.includes("acme/store-default-x (current)");
+            }""",
+            timeout=30_000,
+        )
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "default_model")
+        _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_pin_model_override_wins_over_the_store_default(page, stack, _client):
+    """The precedence: the resolved config's agent-stage ``work.model``
+    override WINS over the store default (same order as the old broad-search
+    scan) — the gate card shows the PINNED model, not the store default."""
+    config_name = "it-res-gate-pinmodel"
+    tid = None
+    _put(_client, META_NS, "default_model", {"model": "acme/store-default-z"})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [
+                {"id": "pinmodelplan", "kind": "plan", "work": {"model": "acme/pinned-model-y"}},
+                {"id": "pinmodelgate", "kind": "gate"},
+            ],
+            "pin-override",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        page.wait_for_function(
+            """() => {
+                const el = document.querySelector('#gate-model option[value=""]');
+                return !!el && el.textContent.includes("acme/pinned-model-y (current)");
+            }""",
+            timeout=30_000,
+        )
+        # And NOT the store default — the pinned override won.
+        option_text = page.evaluate(
+            """() => {
+                const el = document.querySelector('#gate-model option[value=""]');
+                return el ? el.textContent : "";
+            }"""
+        )
+        assert "acme/store-default-z" not in option_text, (
+            f"the store default overrode the pin's model: {option_text!r}"
+        )
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "default_model")
+        _delete(_client, CONFIGS_NS, config_name)
