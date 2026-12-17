@@ -14,6 +14,12 @@ contract so the wiring cannot drift when the live gate is closed:
   agent kinds render through ``Markdown`` and shell kinds through a wrapping
   ``<pre>``, the metadata line carries command/chars/exit, and the
   "(capped at 2MB)" marker survives ONLY for legacy truncated items;
+- ``useFullOutput`` guards the in-flight race: the hook resets when the
+  requested storeKey changes under the instance (an entry's identity can
+  transform in place — stale in-flight -> archived), and ``load`` drops its
+  result (no state commit) when a key change happened since it started, so a
+  stale fetch can neither render under the new key nor block the fresh
+  fetch's idle gate;
 - ``copy-button.tsx`` is the shared ``CopyButton``: a real ``<button>`` with
   the ``role="status"`` live region (announcing success AND failure),
   IconCopy/IconCheck feedback, the >=40px touch target, and the clipboard
@@ -128,6 +134,41 @@ def test_previous_runs_entry_lazy_loads_full_output() -> None:
     # LEGACY truncated items only.
     assert "item.chars.toLocaleString()" in page
     assert "(capped at 2MB)" in page
+
+
+def test_full_output_load_drops_stale_results() -> None:
+    """The in-flight race guard (stale-window transformation): a load started
+    under one storeKey must NEVER commit its result after the instance's key
+    changed under it — the entry's fetch can still be running when the rerun
+    completes and the entry transforms. ``useFullOutput`` bumps a generation
+    counter on the key-change reset, and ``load`` captures it at start and
+    drops ALL state commits (item / status / error) when it is no longer
+    current — a stale result can neither render under the new key nor occupy
+    the 'loaded' state that would block the fresh fetch's idle gate."""
+    page = _read(_PAGE)
+    # The generation ref, bumped by the render-time key-change reset.
+    assert "const generation = useRef(0);" in page
+    assert "generation.current += 1;" in page, (
+        "the key-change reset must bump the generation — in-flight loads from "
+        "the old key are stale the moment the entry transforms"
+    )
+    # The load captures its generation and drops the result when stale ...
+    assert "const gen = generation.current;" in page
+    assert "const dropped = () => gen !== generation.current;" in page
+    # ... in BOTH continuations: the success path (after the store search)
+    # AND the error path (a stale failure must not commit either).
+    assert page.count("if (dropped()) return null;") == 2, (
+        "both the success and the error continuation must drop a stale result"
+    )
+    # The guard sits BEFORE the commits: the store search's result is checked
+    # before it is looked up/committed (the anchor is the hook's OWN outputs-
+    # namespace search — the page has other storeSearch calls).
+    search_at = page.index('await storeSearch(["pipeline", "outputs", threadId], 500)')
+    guard_at = page.index("if (dropped()) return null;", search_at)
+    set_item_at = page.index("setItem(found);", search_at)
+    assert search_at < guard_at < set_item_at, (
+        "the stale check must run after the fetch and before the commit"
+    )
 
 
 def test_copy_button_live_region_touch_target_and_fallback() -> None:

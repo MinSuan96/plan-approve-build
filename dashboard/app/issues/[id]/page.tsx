@@ -2120,21 +2120,38 @@ interface FullOutputItem {
  * new one. The reset is a render-time state adjustment (React re-renders
  * before painting — no stale frame); the caller's load effect then refetches
  * under the new key when the entry is open. The live panel toggle's key is
- * stable, so the reset never fires there. */
+ * stable, so the reset never fires there.
+ *
+ * The reset also bumps a load GENERATION: an in-flight load started under the
+ * OLD key can resolve AFTER the transformation (the uncapped store items make
+ * each namespace search heavier — a wider race window) and must drop its
+ * result: committing it would render the superseded run's output under the
+ * new key, and a stale 'loaded' commit would also occupy the state the fresh
+ * fetch's idle gate checks — blocking the refetch for the page's lifetime.
+ * ``load`` captures the generation at start and skips ALL state commits when
+ * it is no longer current, so a stale result can neither commit under the new
+ * key nor block the fresh fetch. */
 function useFullOutput(threadId: string, storeKey: string) {
   const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
   const [item, setItem] = useState<FullOutputItem | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const generation = useRef(0);
   const [trackedKey, setTrackedKey] = useState(storeKey);
   if (storeKey !== trackedKey) {
     setTrackedKey(storeKey);
+    generation.current += 1;
     setStatus("idle");
     setItem(null);
     setError(null);
   }
 
   const load = useCallback(async (): Promise<FullOutputItem | null> => {
+    // The generation this load belongs to: a key change under the instance
+    // (the reset above) bumps it, and this load's result then drops — it
+    // belongs to the OLD key and must never commit here.
+    const gen = generation.current;
+    const dropped = () => gen !== generation.current;
     setStatus("loading");
     setError(null);
     try {
@@ -2142,6 +2159,7 @@ function useFullOutput(threadId: string, storeKey: string) {
       // the limit must cover the whole namespace or the wanted item can be
       // missed entirely.
       const items = await storeSearch(["pipeline", "outputs", threadId], 500);
+      if (dropped()) return null;
       const found = items.find((i) => i.key === storeKey)?.value as
         | FullOutputItem
         | undefined;
@@ -2153,6 +2171,7 @@ function useFullOutput(threadId: string, storeKey: string) {
       setStatus("loaded");
       return found;
     } catch (e) {
+      if (dropped()) return null;
       setError(String(e));
       setStatus("error");
       return null;
