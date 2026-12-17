@@ -64,8 +64,9 @@ interface ThreadState {
      * here the moment it starts (the update commits when the node finishes),
      * so the node card shows the SUPERSEDED runs collapsed ("previous runs")
      * while the live field holds the current one. ``output`` is an inline
-     * PREVIEW; ``run`` points at the store side item ``<stage_id>#<run>``
-     * holding that run's FULL output (lazy-loaded per entry). */
+     * PREVIEW (fallback only) — expanding an entry lazy-loads the run's FULL
+     * output from the store side item ``<stage_id>#<run>`` (``run`` points
+     * at it) and shows that directly. */
     stage_history?: Record<
       string,
       {
@@ -1801,7 +1802,10 @@ export default function ThreadDetailPage() {
                   output isn't archived yet (that commits when the node
                   RETURNS) — it joins this list as the newest entry. A
                   trailing entry duplicating the live output (old-model
-                  checkpoints) is dropped. */}
+                  checkpoints) is dropped. Each entry lazy-loads its run's
+                  FULL output from the store on expand (the ``kind`` picks
+                  the renderer: agent kinds render markdown, shell kinds a
+                  wrapping <pre>). */}
               {WORK_STAGE_KINDS.has(stage.kind) && (
                 <StageHistory
                   entries={values.stage_history?.[stage.id] ?? []}
@@ -1809,6 +1813,7 @@ export default function ThreadDetailPage() {
                   stale={staleOutput}
                   threadId={threadId}
                   stageId={stage.id}
+                  kind={stage.kind}
                 />
               )}
             </div>
@@ -1878,11 +1883,11 @@ function StageEmpty({ message, hasPrev }: { message: string; hasPrev: boolean })
  * field shows the current one. Each old run stays collapsed (expand to view)
  * instead of being lost or lingering as the live output.
  *
- * The inline text is a bounded PREVIEW; an archived entry carrying its ``run``
- * number also gets a "Full output" disclosure that lazy-loads that run's FULL
- * text from the store side item ``<stage_id>#<run>`` (entries without a run —
- * threads checkpointed before per-run items — fall back to the preview, with
- * a note when the preview was truncated).
+ * Expanding an entry lazy-loads that run's FULL output from the store side
+ * item (``pipeline/outputs/<thread_id>``) and shows it DIRECTLY — the inline
+ * checkpoint text is only a fallback preview, for entries whose full text is
+ * unavailable (legacy entries without a ``run`` pointer, a missing store
+ * item, or a store error); see ``PreviousRunEntry`` for the store-key rules.
  *
  * ``stale``: a rerun is IN FLIGHT and its superseded output is still the live
  * field (the server's archive only commits when the node RETURNS) — it joins
@@ -1895,6 +1900,7 @@ function StageHistory({
   stale,
   threadId,
   stageId,
+  kind,
 }: {
   entries: {
     at?: string;
@@ -1907,6 +1913,7 @@ function StageHistory({
   stale?: boolean;
   threadId: string;
   stageId: string;
+  kind: StageConfig["kind"];
 }) {
   // Drop a trailing entry that duplicates the LIVE output: threads
   // checkpointed under the older snapshot-on-completion model kept the current
@@ -1940,39 +1947,138 @@ function StageHistory({
       </summary>
       <div className="mt-2 space-y-2">
         {visible.map((entry, i) => (
-          <details
+          <PreviousRunEntry
             key={i}
-            className="rounded border border-border bg-background px-2 py-1"
-          >
-            <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-              {entry.at ? (
-                <RelativeTime iso={entry.at} />
-              ) : entry.unarchived ? (
-                "latest completed run"
-              ) : (
-                `Run ${i + 1}`
-              )}
-            </summary>
-            <div className="mt-1">
-              <Markdown content={entry.output} />
-              {entry.run ? (
-                // The run's FULL text (the inline preview above is bounded):
-                // lazy-loaded from the per-run store side item on expand.
-                <FullOutputSection
-                  threadId={threadId}
-                  storeKey={`${stageId}#${entry.run}`}
-                />
-              ) : entry.truncated ? (
-                // Legacy entry (no run pointer) whose preview was cut: say so
-                // instead of silently truncating.
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Preview truncated — the full output of this run is not
-                  available.
-                </p>
-              ) : null}
-            </div>
-          </details>
+            entry={entry}
+            index={i}
+            threadId={threadId}
+            stageId={stageId}
+            kind={kind}
+          />
         ))}
+      </div>
+    </details>
+  );
+}
+
+/**
+ * ONE "Previous runs" entry. On expand it lazy-loads that run's FULL output
+ * from its store side item and shows it DIRECTLY — un-truncated, the whole
+ * point of the card is to show the complete output. The inline checkpoint
+ * text is only the fallback preview (shown while loading and when the full
+ * text is unavailable).
+ *
+ * Store-key rules: an archived entry with a ``run`` pointer loads
+ * ``<stage_id>#<run>``; a stale in-flight entry (``unarchived`` — the
+ * superseded output is still the live field, not archived yet) loads the
+ * plain ``<stage_id>`` key (during the stale window that key holds the
+ * superseded run's item); legacy entries (``run`` 0/absent — threads
+ * checkpointed before per-run items existed) never fetch and keep the
+ * preview, with an honest note when the preview was truncated.
+ *
+ * The renderer follows the stage kind: agent kinds (plan/implement/review/
+ * test/pr) go through the plain ``Markdown`` renderer, shell kinds
+ * (verify/deploy) through a wrapping ``<pre>`` (like the live full-output
+ * view — no horizontal scroll on narrow viewports).
+ */
+function PreviousRunEntry({
+  entry,
+  index,
+  threadId,
+  stageId,
+  kind,
+}: {
+  entry: {
+    at?: string;
+    output: string;
+    run?: number;
+    chars?: number;
+    truncated?: boolean;
+    unarchived?: boolean;
+  };
+  index: number;
+  threadId: string;
+  stageId: string;
+  kind: StageConfig["kind"];
+}) {
+  const storeKey = entry.unarchived
+    ? stageId
+    : entry.run
+      ? `${stageId}#${entry.run}`
+      : null;
+  const { status, item, error, load } = useFullOutput(threadId, storeKey ?? "");
+
+  return (
+    <details
+      className="rounded border border-border bg-background px-2 py-1"
+      onToggle={(e) => {
+        // Lazy-load the run's FULL text on first expand; collapsing again
+        // keeps what we have. Legacy entries (no store item) never fetch.
+        if (
+          (e.currentTarget as HTMLDetailsElement).open &&
+          status === "idle" &&
+          storeKey
+        ) {
+          void load();
+        }
+      }}
+    >
+      <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
+        {entry.at ? (
+          <RelativeTime iso={entry.at} />
+        ) : entry.unarchived ? (
+          "latest completed run"
+        ) : (
+          `Run ${index + 1}`
+        )}
+      </summary>
+      <div className="mt-1">
+        {status === "loaded" && item ? (
+          <>
+            <p className="mb-1 text-xs text-muted-foreground">
+              {item.command ? `${item.command} — ` : ""}
+              {item.chars.toLocaleString()} chars
+              {typeof item.exit === "number" ? `, exit ${item.exit}` : ""}
+              {/* Legacy items written under the old store cap keep their
+                  honest marker; new items are never truncated. */}
+              {item.truncated ? " (capped at 2MB)" : ""}
+            </p>
+            {AGENT_STAGE_KINDS.has(kind) ? (
+              <Markdown content={item.output} />
+            ) : (
+              <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted px-3 py-2 text-xs">
+                {item.output}
+              </pre>
+            )}
+          </>
+        ) : (
+          <>
+            {status === "loading" && (
+              <p className="text-xs text-muted-foreground">Loading full output…</p>
+            )}
+            {status === "error" && (
+              <p role="alert" className="text-xs text-danger">
+                {error}
+              </p>
+            )}
+            {/* Fallback: the inline checkpoint preview, while loading and
+                whenever the full text is unavailable. */}
+            <Markdown content={entry.output} />
+            {(status === "missing" || status === "error") && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Full output not available for this run.
+              </p>
+            )}
+            {status === "idle" && !storeKey && entry.truncated && (
+              // Legacy entry (no run pointer) whose preview was cut: say so
+              // instead of silently truncating.
+              <p className="mt-1 text-xs text-muted-foreground">
+                Preview truncated — the full output of this run is not
+                available.
+              </p>
+            )}
+          </>
+        )}
       </div>
     </details>
   );
@@ -1990,11 +2096,11 @@ interface FullOutputItem {
 
 /** Lazy-load a run's FULL output from the store side item
  * (``pipeline/outputs/<thread_id>`` -> ``storeKey``). Shared by the live
- * panel's output toggle and the "Previous runs" per-run disclosures: the
- * FIRST expand triggers the load, the loaded item sticks (no refetch when
- * it collapses and expands again). ``load()`` RESOLVES to the loaded item
- * (or ``null`` on missing/error) so callers — e.g. the copy-full-output
- * button — can copy the fresh text without waiting for the state update. */
+ * panel's output toggle and the "Previous runs" entries: the FIRST expand
+ * triggers the load, the loaded item sticks (no refetch when it collapses and
+ * expands again). ``load()`` RESOLVES to the loaded item (or ``null`` on
+ * missing/error) so callers — e.g. the copy-full-output button — can copy the
+ * fresh text without waiting for the state update. */
 function useFullOutput(threadId: string, storeKey: string) {
   const [status, setStatus] = useState<"idle" | "loading" | "loaded" | "missing" | "error">("idle");
   const [item, setItem] = useState<FullOutputItem | null>(null);
@@ -2026,66 +2132,6 @@ function useFullOutput(threadId: string, storeKey: string) {
   }, [threadId, storeKey]);
 
   return { status, item, error, load };
-}
-
-/**
- * A run's FULL output: a native disclosure (arrow-right collapsed / arrow-down
- * expanded — same interaction as the node panels), lazy-loading the store side
- * item on first expand. The graph state keeps only the truncated tail/preview
- * (checkpoints stay small); the FULL output lives in
- * ``pipeline/outputs/<thread_id>`` -> ``storeKey``: the plain ``<stage_id>``
- * key is the LATEST run (the live panel), ``<stage_id>#<run>`` is a specific
- * archived run (a "Previous runs" entry).
- */
-function FullOutputSection({
-  threadId,
-  storeKey,
-}: {
-  threadId: string;
-  storeKey: string;
-}) {
-  const { status, item, error, load } = useFullOutput(threadId, storeKey);
-
-  return (
-    <details
-      className="mt-2"
-      onToggle={(e) => {
-        // Lazy-load on first expand; collapsing again keeps what we have.
-        if ((e.currentTarget as HTMLDetailsElement).open && status === "idle") {
-          void load();
-        }
-      }}
-    >
-      <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-        Full output
-        {item
-          ? ` — ${item.command ? `${item.command} — ` : ""}${item.chars.toLocaleString()} chars${
-              typeof item.exit === "number" ? `, exit ${item.exit}` : ""
-            }${item.truncated ? " (capped at 2MB)" : ""}`
-          : ""}
-      </summary>
-      <div className="mt-1">
-        {status === "loading" && (
-          <p className="text-xs text-muted-foreground">Loading full output…</p>
-        )}
-        {status === "error" && (
-          <p role="alert" className="text-xs text-danger">
-            {error}
-          </p>
-        )}
-        {status === "missing" && (
-          <p className="text-xs text-muted-foreground">
-            Full output not available for this run.
-          </p>
-        )}
-        {status === "loaded" && item && (
-          <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted px-3 py-2 text-xs">
-            {item.output}
-          </pre>
-        )}
-      </div>
-    </details>
-  );
 }
 
 /**

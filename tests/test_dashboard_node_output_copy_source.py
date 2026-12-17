@@ -6,8 +6,14 @@ contract so the wiring cannot drift when the live gate is closed:
 
 - the five agentic kinds (plan/implement/review/test/pr) render their output
   through ``MarkdownOutput`` (copy button + Show raw/Show rendered toggle),
-  while the issue description and the "Previous runs" entries keep the plain
-  ``Markdown`` renderer (untouched on purpose);
+  while the issue description and the "Previous runs" entries' FALLBACK
+  render keep the plain ``Markdown`` renderer (untouched on purpose);
+- the "Previous runs" entries show the run's FULL output DIRECTLY: each
+  entry lazy-loads its run's store side item on expand (``PreviousRunEntry``
+  + ``useFullOutput`` — the old nested ``FullOutputSection`` is gone),
+  agent kinds render through ``Markdown`` and shell kinds through a wrapping
+  ``<pre>``, the metadata line carries command/chars/exit, and the
+  "(capped at 2MB)" marker survives ONLY for legacy truncated items;
 - ``copy-button.tsx`` is the shared ``CopyButton``: a real ``<button>`` with
   the ``role="status"`` live region (announcing success AND failure),
   IconCopy/IconCheck feedback, the >=40px touch target, and the clipboard
@@ -57,8 +63,8 @@ def test_agentic_panels_render_markdown_output() -> None:
 
 def test_issue_description_and_history_keep_plain_markdown() -> None:
     """Out of scope on purpose: the issue-description panel and the
-    "Previous runs" entries keep the plain Markdown renderer (the history
-    disclosure already exposes the full raw text in a <pre>)."""
+    "Previous runs" entries' FALLBACK render (preview shown while loading
+    and when the full text is unavailable) keep the plain Markdown renderer."""
     page = _read(_PAGE)
     assert "<Markdown content={values.issue} />" in page
     assert "<Markdown content={entry.output} />" in page
@@ -66,6 +72,40 @@ def test_issue_description_and_history_keep_plain_markdown() -> None:
     assert page.count("<MarkdownOutput") == 5, (
         "MarkdownOutput belongs to the five agentic panels only"
     )
+
+
+def test_previous_runs_entry_lazy_loads_full_output() -> None:
+    """The previous-run cards show the FULL output directly: each entry
+    lazy-loads its run's store side item on expand (per-run key
+    ``<stage_id>#<run>``, the plain ``<stage_id>`` key for the stale
+    in-flight entry), agent kinds render through ``Markdown`` and shell
+    kinds through a WRAPPING ``<pre>`` (no sideways scroll at ~360px), the
+    metadata line carries command/chars/exit, the "(capped at 2MB)" marker
+    stays ONLY for legacy truncated items, and the old nested
+    ``FullOutputSection`` disclosure is gone."""
+    page = _read(_PAGE)
+    assert "function PreviousRunEntry" in page
+    assert "function FullOutputSection" not in page, (
+        "the nested Full output disclosure must not survive — the entry "
+        "shows the full output directly"
+    )
+    # Lazy-load wiring: the entry's own <details> onToggle drives the load.
+    assert "useFullOutput(threadId, storeKey ?? \"\")" in page
+    assert "`${stageId}#${entry.run}`" in page
+    assert "kind={stage.kind}" in page, "the stage kind picks the renderer"
+    assert "AGENT_STAGE_KINDS.has(kind)" in page
+    assert "whitespace-pre-wrap" in page, (
+        "the shell-kind full-output <pre> must wrap — no horizontal scroll"
+    )
+    # The honest fallback notes survive (preview + note when the full text
+    # is unavailable or the entry is legacy-truncated).
+    assert "Loading full output…" in page
+    assert "Full output not available for this run." in page
+    assert "Preview truncated — the full output of this run is not" in page
+    # The metadata line: command + chars + exit; the cap marker is for
+    # LEGACY truncated items only.
+    assert "item.chars.toLocaleString()" in page
+    assert "(capped at 2MB)" in page
 
 
 def test_copy_button_live_region_touch_target_and_fallback() -> None:

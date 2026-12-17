@@ -281,24 +281,21 @@ class OpenCodeClient:
             int(data.get("size") or 0),
         )
 
-    # Generous ceiling for output collection — above the store's side-item cap
-    # (2MB in nodes/agents.py) so the store's "truncated" marker stays the
-    # authoritative one for pathological logs.
-    SHELL_OUTPUT_COLLECT_CAP = 4_000_000
-
     def shell_output_full(
         self,
         shell_id: str,
-        cap: int = SHELL_OUTPUT_COLLECT_CAP,
         *,
         location: str | None = None,
     ) -> str:
         """The shell's COMPLETE output, following cursor pages (~64KB each).
 
-        Stops at ``cap`` characters — bounded memory for runaway logs; the
-        store-side cap below then marks the overflow. ``location`` scopes the
-        lookup as in :meth:`shell_output` (session shells live in their
-        session's working directory).
+        Collection is UN-CAPPED — every page until the cursor is exhausted
+        (empty page, no next cursor, a stalled cursor, or ``size`` reached),
+        so the text handed to the store side item is the command's COMPLETE
+        output. A pathological runaway log is bounded by the caller's timeout,
+        not by a silent cut here. ``location`` scopes the lookup as in
+        :meth:`shell_output` (session shells live in their session's working
+        directory).
         """
         parts: list[str] = []
         total = 0
@@ -312,11 +309,10 @@ class OpenCodeClient:
                 or nxt is None
                 or nxt <= (cursor or 0)  # cursor not advancing: stop, never loop forever
                 or total >= size  # everything the shell holds is in
-                or total >= cap
             ):
                 break
             cursor = nxt
-        return "".join(parts)[:cap]
+        return "".join(parts)
 
     def run_shell_command(
         self,
@@ -336,8 +332,8 @@ class OpenCodeClient:
         while True:
             status = self.shell_status(shell_id)
             if status.get("status") == "exited":
-                # The API caps each output page at ~64KB — collect the full
-                # output via cursor pages (bounded by SHELL_OUTPUT_COLLECT_CAP).
+                # The API caps each output page at ~64KB — collect the FULL
+                # output via cursor pages (uncapped; see shell_output_full).
                 return int(status.get("exit", 0)), self.shell_output_full(shell_id)
             if time.monotonic() > deadline:
                 self._request("DELETE", f"/api/shell/{shell_id}")

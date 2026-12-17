@@ -15,9 +15,13 @@ real full-output side items in the store —
   store on first expand, and after collapsing its summary keeps the
   ``N chars, exit N`` metadata but NO LONGER repeats the command
   (regression: the command beside "Show full output" was the issue);
-- the "Previous runs" → "Full output" disclosure INTENTIONALLY keeps the
-  command (it appears nowhere else in that context) — pinned so a future
-  cleanup does not silently strip it;
+- a "Previous runs" entry shows the run's FULL output DIRECTLY on expand
+  (lazy-loaded from the per-run store side item, un-truncated — no nested
+  "Full output" disclosure): the metadata line above the output keeps the
+  command (it appears nowhere else in that context); an entry WITHOUT a
+  run pointer (legacy) or with a missing store item falls back to the
+  preview with an honest note, and a legacy capped item keeps its
+  "(capped at 2MB)" marker;
 - the mobile layout (AGENTS.md: ~360 px) keeps no horizontal page scroll and
   the toggle stays a >=40px touch target after the element removals.
 
@@ -87,11 +91,22 @@ DEPLOY_FULL = (
 ARCHIVED_PREVIEW = "…\nARCHIVED RUN MARKER — old deploy tail"
 ARCHIVED_FULL = "OLD ARCHIVED FULL OUTPUT MARKER\n" * 3
 
+# The fallback/legacy previous-run cases: a LEGACY entry without a run
+# pointer, an entry whose store item never landed, and a LEGACY capped
+# store item (truncated: true — the old ~2MB writes).
+LEGACY_PREVIEW = "…\nLEGACY RUN PREVIEW MARKER"
+MISSING_ITEM_PREVIEW = "…\nMISSING ITEM RUN PREVIEW MARKER"
+CAPPED_ITEM_PREVIEW = "…\nCAPPED ITEM RUN PREVIEW MARKER"
+CAPPED_ITEM_FULL = "OLD CAPPED FULL OUTPUT MARKER\n" * 2
+
 # Char counts as the UI renders them (toLocaleString — comma-grouped on the
 # en locale CI runs; the assertions below accept either separator).
 VERIFY_CHARS = 12345
 DEPLOY_CHARS = 10636
 ARCHIVED_CHARS = 50000
+LEGACY_CHARS = 30000
+MISSING_ITEM_CHARS = 40000
+CAPPED_ITEM_CHARS = 2500000
 
 
 def _chars_re(n: int) -> re.Pattern[str]:
@@ -104,10 +119,14 @@ def _chars_re(n: int) -> re.Pattern[str]:
 @pytest.fixture(scope="module")
 def seeded(_client: httpx.Client) -> dict:
     """One thread pinned to a verify+deploy pipeline with live output in the
-    state, full-output side items in the store, and one ARCHIVED deploy run
-    (Previous runs). Seeded the way the dashboard's own flows write it —
-    direct state write (test_draft_start.py) + store puts. Teardown removes
-    everything it created."""
+    state, full-output side items in the store, and archived deploy runs
+    (Previous runs) covering every render path: a normal run whose FULL item
+    exists (shown directly), a LEGACY entry without a run pointer (preview
+    fallback), an entry whose store item never landed (preview + note), and
+    a run whose item is a LEGACY capped write ("(capped at 2MB)" marker).
+    Seeded the way the dashboard's own flows write it — direct state write
+    (test_draft_start.py) + store puts. Teardown removes everything it
+    created."""
     r = _client.post(
         f"{STACK}/threads",
         json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
@@ -136,19 +155,50 @@ def seeded(_client: httpx.Client) -> dict:
                     "verify_output": VERIFY_PREVIEW,
                     "deploy_command": DEPLOY_CMD,
                     "deploy_output": DEPLOY_PREVIEW,
-                    # One archived deploy run -> the "Previous runs" list and
-                    # its per-run "Full output" disclosure (store key
-                    # deploy#1). Its preview must NOT be a prefix of the live
-                    # output, or StageHistory drops it as a duplicate.
+                    # Archived deploy runs -> the "Previous runs" list. No
+                    # entry's preview may be a prefix of the live output, or
+                    # StageHistory drops the trailing one as a duplicate.
                     "stage_history": {
                         "deploy": [
+                            # Run 1: store item deploy#1 exists (current,
+                            # un-capped shape) — expanding shows the FULL
+                            # output directly.
                             {
                                 "at": "2026-12-01T10:00:00+00:00",
                                 "output": ARCHIVED_PREVIEW,
                                 "run": 1,
                                 "chars": ARCHIVED_CHARS,
                                 "truncated": True,
-                            }
+                            },
+                            # Legacy entry WITHOUT a run pointer (a thread
+                            # checkpointed before per-run items): never
+                            # fetches — preview + "Preview truncated" note.
+                            {
+                                "at": "2026-12-05T10:00:00+00:00",
+                                "output": LEGACY_PREVIEW,
+                                "chars": LEGACY_CHARS,
+                                "truncated": True,
+                            },
+                            # Run 2: store item deploy#2 deliberately NEVER
+                            # lands (the best-effort write failed) — preview
+                            # + "Full output not available" note.
+                            {
+                                "at": "2026-12-08T10:00:00+00:00",
+                                "output": MISSING_ITEM_PREVIEW,
+                                "run": 2,
+                                "chars": MISSING_ITEM_CHARS,
+                                "truncated": True,
+                            },
+                            # Run 3: store item deploy#3 is a LEGACY capped
+                            # write (truncated: true) — the loaded full text
+                            # keeps the honest "(capped at 2MB)" marker.
+                            {
+                                "at": "2026-12-10T10:00:00+00:00",
+                                "output": CAPPED_ITEM_PREVIEW,
+                                "run": 3,
+                                "chars": CAPPED_ITEM_CHARS,
+                                "truncated": True,
+                            },
                         ]
                     },
                     "timeline": [],
@@ -181,7 +231,10 @@ def seeded(_client: httpx.Client) -> dict:
         assert pin.status_code < 300, f"pin put failed: {pin.status_code} {pin.text}"
 
         # Full-output side items: pipeline/outputs/<thread_id> -> <stage_id>
-        # (live) and <stage_id>#<run> (archived) — lazy-loaded on expand.
+        # (live) and <stage_id>#<run> (archived runs) — lazy-loaded on
+        # expand. deploy#1 carries the CURRENT un-capped shape (truncated
+        # False); deploy#3 is a LEGACY capped write (truncated True — the
+        # old ~2MB cap). deploy#2 deliberately does NOT exist.
         outputs = [
             ("verify", {
                 "stage": "verify", "command": VERIFY_CMD, "exit": 0,
@@ -195,8 +248,13 @@ def seeded(_client: httpx.Client) -> dict:
             }),
             ("deploy#1", {
                 "stage": "deploy", "command": DEPLOY_CMD, "exit": 1,
-                "output": ARCHIVED_FULL, "truncated": True,
+                "output": ARCHIVED_FULL, "truncated": False,
                 "chars": ARCHIVED_CHARS,
+            }),
+            ("deploy#3", {
+                "stage": "deploy", "command": DEPLOY_CMD, "exit": 2,
+                "output": CAPPED_ITEM_FULL, "truncated": True,
+                "chars": CAPPED_ITEM_CHARS,
             }),
         ]
         for key, value in outputs:
@@ -276,6 +334,19 @@ def _toggle_button(page, stage: str):
     # The ShellOutputToggle is the ONLY <button aria-expanded> inside a
     # verify/deploy panel (session links render none without sessions).
     return page.locator(f"#panel-{stage} button[aria-expanded]")
+
+
+def _previous_run_entries(page, stage: str = "deploy"):
+    """Expand the panel's "Previous runs" wrapper and return its <details>
+    entries (in seed order). The wrapper is the panel's ONLY details whose
+    text contains "Previous runs (" — entries never do, so the scope is
+    unambiguous."""
+    wrapper = page.locator(f"#panel-{stage} details", has_text="Previous runs (")
+    wrapper.wait_for(state="visible", timeout=10_000)
+    wrapper.locator("summary").first.click()  # expand the wrapper
+    entries = wrapper.locator("details")
+    entries.first.wait_for(state="visible", timeout=5_000)
+    return entries
 
 
 def test_deploy_panel_command_shown_once_no_label(page, seeded):
@@ -379,31 +450,110 @@ def test_verify_toggle_summary_drops_command_keeps_metadata(page, seeded):
     assert VERIFY_CMD not in text, f"command still repeated in summary: {text}"
 
 
-def test_previous_runs_full_output_keeps_command(page, seeded):
-    """INTENTIONALLY-KEPT anchor: the "Previous runs" per-run "Full output"
-    disclosure is the ONLY place that old run's command can appear — the
-    issue's removal must NOT have reached it (the command is not redundant
-    there)."""
+def test_previous_run_entry_shows_full_output_directly(page, seeded):
+    """THE issue (previous-run cards): expanding an archived run shows that
+    run's FULL output DIRECTLY — lazy-loaded from the per-run store side
+    item on expand, un-truncated, with NO nested "Full output" disclosure.
+    The metadata line above the output keeps the command (DEPLOY_CMD — the
+    ONLY place it appears in this context), the char count and the exit
+    code; the truncated preview is NOT shown once the full text loads, and
+    a current-shape item never carries the "(capped at 2MB)" marker."""
     _open_thread(page, seeded)
     _open_panel(page, "deploy")
-    # The archived run is listed under "Previous runs (1)".
-    prev = page.locator("#panel-deploy >> text=Previous runs (1)")
-    prev.wait_for(state="visible", timeout=10_000)
-    prev.click()  # expand the wrapper
-    # Expand the archived entry, then its "Full output" disclosure (lazy load).
-    page.locator("#panel-deploy details details > summary").first.click()
-    full = page.locator("#panel-deploy details details details").first
-    full.locator("summary").click()
+    entries = _previous_run_entries(page)
+    entry = entries.nth(0)  # run 1 — deploy#1 exists (current shape)
+    entry.locator("summary").click()
+    # The FULL marker renders directly in the entry (lazy load landed) ...
     page.wait_for_function(
         """() => [...document.querySelectorAll("#panel-deploy pre")]
                .some(p => p.textContent.includes("OLD ARCHIVED FULL OUTPUT MARKER"))""",
         timeout=10_000,
     )
-    summary = full.locator("summary").inner_text()
-    assert DEPLOY_CMD in summary, f"previous-run summary lost its command: {summary}"
-    assert _chars_re(ARCHIVED_CHARS).search(summary), summary
-    assert "exit 1" in summary, summary
-    assert "(capped at 2MB)" in summary, summary
+    text = entry.inner_text()
+    # ... with the metadata line (command + chars + exit) ...
+    assert DEPLOY_CMD in text, f"previous-run entry lost its command: {text}"
+    assert _chars_re(ARCHIVED_CHARS).search(text), text
+    assert "exit 1" in text, text
+    # ... NO nested "Full output" disclosure (the entry IS the view) ...
+    assert "Full output" not in text, f"nested Full output disclosure survived: {text}"
+    assert entry.locator("details").count() == 0
+    # ... no truncation marker on a current-shape item ...
+    assert "(capped at 2MB)" not in text, text
+    # ... and the truncated preview is gone once the full text loads.
+    assert "ARCHIVED RUN MARKER" not in text, text
+
+
+def test_previous_run_legacy_entry_falls_back_to_preview(page, seeded):
+    """A LEGACY entry WITHOUT a run pointer (a thread checkpointed before
+    per-run items) never fetches: it keeps the inline preview, with the
+    honest note when the preview was truncated — there is no store item to
+    load for it."""
+    _open_thread(page, seeded)
+    _open_panel(page, "deploy")
+    entries = _previous_run_entries(page)
+    entry = entries.nth(1)  # the legacy entry (no run pointer)
+    entry.locator("summary").click()
+    page.wait_for_function(
+        """() => [...document.querySelectorAll("#panel-deploy details")]
+               .some(d => d.textContent.includes(
+                 "Preview truncated — the full output of this run is not available."))""",
+        timeout=5_000,
+    )
+    text = entry.inner_text()
+    assert "LEGACY RUN PREVIEW MARKER" in text, text
+    assert (
+        "Preview truncated — the full output of this run is not available."
+        in text
+    ), text
+    # No fetch ever runs for it: no loading state, no missing-item note.
+    assert "Loading full output" not in text, text
+    assert "Full output not available for this run." not in text, text
+
+
+def test_previous_run_missing_store_item_falls_back_to_preview(page, seeded):
+    """An entry WITH a run pointer whose store side item never landed (the
+    best-effort write failed): expanding lazy-loads, finds nothing, and
+    falls back to the preview with the "not available" note."""
+    _open_thread(page, seeded)
+    _open_panel(page, "deploy")
+    entries = _previous_run_entries(page)
+    entry = entries.nth(2)  # run 2 — deploy#2 deliberately absent
+    entry.locator("summary").click()
+    # The lazy load runs, misses, and the note appears ...
+    page.wait_for_function(
+        """() => [...document.querySelectorAll("#panel-deploy details")]
+               .some(d => d.textContent.includes(
+                 "Full output not available for this run."))""",
+        timeout=10_000,
+    )
+    text = entry.inner_text()
+    assert "MISSING ITEM RUN PREVIEW MARKER" in text, text
+    assert "Full output not available for this run." in text, text
+    assert "Loading full output" not in text, text  # the load finished
+
+
+def test_previous_run_legacy_truncated_item_keeps_capped_marker(page, seeded):
+    """A LEGACY store item (written under the old ~2MB cap — ``truncated:
+    true``) that still loads keeps the honest "(capped at 2MB)" marker on
+    its metadata line; new items are never truncated, so they never carry
+    it (the run-1 entry asserts its absence)."""
+    _open_thread(page, seeded)
+    _open_panel(page, "deploy")
+    entries = _previous_run_entries(page)
+    entry = entries.nth(3)  # run 3 — deploy#3 is the legacy capped item
+    entry.locator("summary").click()
+    page.wait_for_function(
+        """() => [...document.querySelectorAll("#panel-deploy pre")]
+               .some(p => p.textContent.includes("OLD CAPPED FULL OUTPUT MARKER"))""",
+        timeout=10_000,
+    )
+    text = entry.inner_text()
+    assert "(capped at 2MB)" in text, text
+    assert DEPLOY_CMD in text, text
+    assert _chars_re(CAPPED_ITEM_CHARS).search(text), text
+    assert "exit 2" in text, text
+    # The full text is shown — the preview is gone.
+    assert "CAPPED ITEM RUN PREVIEW MARKER" not in text, text
 
 
 def test_mobile_panels_no_hscroll_touch_targets(page, seeded):

@@ -42,9 +42,9 @@ DEPLOY_STAGE = {
 }
 TEST_STAGE = {"id": "qa", "kind": "test"}
 
-# Above the 2K state cap (the minimized preview), below the 2MB store cap —
-# the common case the old 20K cap let through UNCHANGED, which is exactly the
-# bug the issue reports.
+# Above the 2K state cap (the minimized preview) — the common case the old
+# 20K cap let through UNCHANGED, which is exactly the bug the issue reports.
+# The store side item holds ALL of it (uncapped) for the full-output views.
 LINES = 500  # ~5.5k chars of numbered lines
 
 
@@ -127,7 +127,22 @@ def test_deploy_minimized_output_is_shorter_than_full(stack):
         [{"command_contains": "deploy-demo", "exit": 0, "output": long_output}]
     )
     config = stack.put_config("it-shell-out-deploy", [DEPLOY_STAGE])
-    tid = stack.create_thread()
+    # The deploy node syncs its checkout to the issue's ``target_branch``
+    # (ALWAYS non-empty downstream — a deploy-only issue seeds its own
+    # target; without it the sync fails loudly and escalates). Seed it with a
+    # direct state write — which needs the graph_id association at creation
+    # (the new-issue flow's shape, see test_draft_start.py).
+    r = stack.client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    s = stack.client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={"values": {"target_branch": "main"}},
+    )
+    assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
     stack.start(
         tid,
         "Minimized deploy output",
