@@ -16,8 +16,10 @@ interface EscalationCardProps {
     /** Why this escalated (automatic escalations). */
     reason?: string;
     error?: string;
-    round?: number;
   };
+  /** Per-stage completed execution counts from ``state.attempts``. The card
+   * shows the escalation target's count — never the plan-pass counter. */
+  attempts?: Record<string, number>;
   /** The model currently in use — shown as the picker's default option. */
   currentModel?: string;
   /** Kind of the stage the escalation came from (verify/deploy get the
@@ -39,13 +41,13 @@ interface EscalationCardProps {
 function reasonText(payload: EscalationCardProps["payload"]): string | null {
   switch (payload.reason) {
     case "verify_failed":
-      return "CI kept failing — the implement stage hit the retry cap.";
+      return "CI kept failing — the implement stage exceeded the retry cap.";
     case "review_findings":
-      return "Review findings kept bouncing — the implement stage hit the retry cap.";
+      return "Review findings kept bouncing — the implement stage exceeded the retry cap.";
     case "test_failed":
-      return "Integration tests kept failing — the implement stage hit the retry cap.";
+      return "Integration tests kept failing — the implement stage exceeded the retry cap.";
     case "merge_conflict":
-      return "The merge conflict could not be resolved — the pr stage hit the retry cap.";
+      return "The merge conflict could not be resolved — the pr stage exceeded the retry cap.";
     case "stage_error":
       return payload.error ? `A stage failed: ${payload.error}` : "A stage failed.";
     case "stopped":
@@ -61,13 +63,16 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
  * (CI red / review findings / test failures / merge conflict), a stage failed
  * hard, or the human STOPPED the running node (same decision point, same
  * options).
- * The card names the node the escalation came from. Ways out:
- * - continue: retry the triggering node (or return to the gate for manual
- *   escalations) with a FRESH bounce budget. A SHELL source (verify/deploy)
- *   offers a command override instead of the model + feedback block (the
- *   retried stage is a shell command, not an agent — prefilled with the
- *   command that ran); agent sources offer a model override (applied to the
- *   issue's pinned config) and feedback (written to state.feedback);
+ * The card names the node the escalation came from and shows that node's
+ * actual ``state.attempts`` count. Ways out:
+ * - Retry (wire action ``continue``): retry the triggering node (or return to
+ *   the gate for manual escalations) while preserving its attempt count, so a
+ *   retry beyond the cap re-escalates rather than receiving a fresh budget. A
+ *   SHELL source (verify/deploy) offers a command override instead of the
+ *   model + feedback block (the retried stage is a shell command, not an agent
+ *   — prefilled with the command that ran); agent sources offer a model
+ *   override (applied to the issue's pinned config) and feedback (written to
+ *   state.feedback);
  * - restart: full pipeline restart from the first stage;
  * - edit issue & restart: opens the issue editor (create page, edit mode);
  * - mark done: the pipeline counts the issue COMPLETE (terminal ``done`` —
@@ -81,6 +86,7 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
 export function EscalationCard({
   interruptId,
   payload,
+  attempts,
   currentModel,
   sourceKind,
   sourceCommand,
@@ -94,6 +100,11 @@ export function EscalationCard({
   // Shell-stage sources (verify/deploy) retry with a COMMAND, not an agent:
   // they get the command input instead of the model + feedback block.
   const shellSource = sourceKind === "verify" || sourceKind === "deploy";
+  // The displayed count is the RETRY TARGET's actual execution count. Manual
+  // gate escalations carry the gated stage in ``previous``; internal targets
+  // such as ``merge`` have no state.attempts entry and show no count.
+  const attemptTarget = payload.node ?? payload.previous;
+  const attemptCount = attemptTarget ? attempts?.[attemptTarget] : undefined;
   // Retry settings (agent sources): model override (applies to continue &
   // restart — the dashboard rewrites the thread's pinned config) and feedback
   // (continue only — the retried node consumes state.feedback like a
@@ -146,7 +157,9 @@ export function EscalationCard({
         <span className="font-mono font-medium text-foreground">
           {payload.node ?? payload.gate ?? "the pipeline"}
         </span>
-        {typeof payload.round === "number" ? `, after round ${payload.round}` : ""}.
+        {typeof attemptCount === "number" && attemptCount > 0
+          ? `, after ${attemptCount} ${attemptCount === 1 ? "attempt" : "attempts"}`
+          : ""}.
         The pipeline is paused until you choose.
       </p>
       {reasonText(payload) && (
@@ -162,7 +175,7 @@ export function EscalationCard({
               htmlFor="esc-command"
               className="mb-1 block text-xs font-medium text-muted-foreground"
             >
-              Command for the retry <span className="font-normal">(continue)</span>
+              Command for the retry
             </label>
             <input
               id="esc-command"
@@ -194,7 +207,7 @@ export function EscalationCard({
                 currentModel={currentModel}
               />
               <p className="mt-1 text-xs text-muted-foreground">
-                Applied to the agent stages of this issue&apos;s config (continue &amp;
+                Applied to the agent stages of this issue&apos;s config (retry &amp;
                 restart); the retried session is recreated on it.
               </p>
             </div>
@@ -203,7 +216,7 @@ export function EscalationCard({
                 htmlFor="esc-feedback"
                 className="mb-1 block text-xs font-medium text-muted-foreground"
               >
-                Feedback for the retry <span className="font-normal">(continue)</span>
+                Feedback for the retry
               </label>
               <textarea
                 id="esc-feedback"
@@ -281,7 +294,7 @@ export function EscalationCard({
             title="Retry the stage that triggered this escalation (manual escalations return to the gate)"
             className="rounded border border-border-strong px-4 py-1.5 text-sm font-medium text-muted-foreground hover:text-foreground disabled:opacity-60"
           >
-            Continue
+            Retry
           </button>
           <button
             type="button"

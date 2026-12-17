@@ -327,11 +327,12 @@ with the server password). The stage kind fixes the server role:
   that fails on a dirty PR (the target moved between creation and the merge)
   routes back to the pr stage — its session re-syncs the branch and pushes the
   resolution (rebase + merge the target, conflicts resolved there,
-  round-capped), then escalates with reason `merge_conflict` at the cap. A
-  resolved conflict is **not** auto-merged: it returns to the gate and is
+  attempt-capped), then escalates with reason `merge_conflict` beyond the cap.
+  A resolved conflict is **not** auto-merged: it returns to the gate and is
   re-approved there before the merge retries.
 - **Hard failures**: a stage that errors (agent crash, timeout, missing
-  config) escalates with `stage_error`; "continue" retries that node.
+  config) escalates with `stage_error`; the dashboard's **Retry** action retries
+  that node while preserving its attempt count.
 
 The technical detail — the OpenCode client's routes and envelope handling, the
 session model, the git/worktree lifecycle, and the per-session permission

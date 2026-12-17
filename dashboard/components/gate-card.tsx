@@ -8,7 +8,6 @@ interface InterruptPayload {
   kind?: string;
   /** Stage the gate reviews (the node compiled before it), e.g. "plan". */
   after?: string;
-  round?: number;
   /** The gate's next stage is optional (deploy stages ALWAYS are): "skip"
    * jumps past it (and the gate that reviews it) to the next work stage —
    * e.g. skip test -> pr. At the pr gate skip MERGES the PR and skips the
@@ -21,6 +20,9 @@ export type GateAction = "approve" | "reject" | "escalate" | "skip";
 interface GateCardProps {
   interruptId: string;
   payload: InterruptPayload;
+  /** Per-stage completed execution counts from ``state.attempts``. The card
+   * shows the gated subject's count — never a gate-tally or plan-pass counter. */
+  attempts?: Record<string, number>;
   /** The model currently in use — shown as the picker's default option. */
   currentModel?: string;
   /** The gate DIRECTLY FOLLOWS a pr stage (the pr gate): approve merges the
@@ -59,6 +61,7 @@ interface GateCardProps {
 export function GateCard({
   interruptId,
   payload,
+  attempts,
   currentModel,
   mergeOnApprove = false,
   skipIsDeploy = false,
@@ -68,6 +71,9 @@ export function GateCard({
   const [model, setModel] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The gate reviews the stage compiled before it; its panel shows that
+  // stage's real execution count from state.attempts.
+  const subjectAttempts = payload.after ? attempts?.[payload.after] : undefined;
 
   async function decide(action: GateAction) {
     if (action === "reject" && !note.trim()) {
@@ -102,8 +108,10 @@ export function GateCard({
       data-interrupt-id={interruptId}
     >
       <h2 className="mb-3 text-sm font-semibold text-warning">
-        Gate: {payload.after ?? payload.kind ?? "approval"} — round{" "}
-        {payload.round ?? "?"}
+        Gate: {payload.after ?? payload.kind ?? "approval"}
+        {typeof subjectAttempts === "number" && subjectAttempts > 0
+          ? ` — attempt ${subjectAttempts}`
+          : ""}
       </h2>
 
       <div className="space-y-2">
@@ -114,7 +122,7 @@ export function GateCard({
           id="gate-note"
           value={note}
           onChange={(e) => setNote(e.target.value)}
-          placeholder="What must the next round address?"
+          placeholder="What must the next attempt address?"
           rows={3}
           aria-describedby={error ? "gate-note-error" : undefined}
           className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent"

@@ -394,7 +394,7 @@ class StageStopped(RuntimeError):
     marker — ``events_ns/<thread_id> -> halt``, status "stopped" — landed
     while this node waited for the report). The node bails into the SAME
     "stopped" escalation work_node's entry check produces: the human gets the
-    decision point as always (continue / restart / cancel)."""
+    decision point as always (retry / restart / cancel)."""
 
 
 class ThreadDeleted(RuntimeError):

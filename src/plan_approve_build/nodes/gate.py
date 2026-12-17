@@ -1,7 +1,7 @@
 """GATE executor factory — the human approval gate.
 
 Pauses the thread with ``interrupt()`` carrying everything a dashboard needs to
-render the gate (stage id, round, plan). The decision arrives as
+render the gate (stage id, gated subject, skip target). The decision arrives as
 ``Command(resume=...)`` and is validated here: when ``note_required`` is set,
 a reject without a note is rejected — "no 'no' without a note".
 
@@ -72,17 +72,13 @@ def make_gate_node(
     )
 
     def gate(state: PipelineState) -> dict:
-        # The payload carries the gate's subject (the stage it follows) and
-        # THIS GATE'S pass number — NOT the previous node's output: the gated
-        # stage's result already renders in its own node panel on the
-        # dashboard, and duplicating it here bloats checkpoints.
-        # The pass number is the per-gate reject tally + 1 (first pause -> 1,
-        # after one reject -> 2); state.round is the PLAN pass counter and
-        # would sit at 1 forever through non-plan reject loops.
-        attempts = state.get("gate_attempts") or {}
+        # The payload carries the gate's subject (the stage it follows), NOT
+        # the previous node's output: the gated stage's result already renders
+        # in its own node panel, and duplicating it here bloats checkpoints.
+        # Attempt counts come from ``state.attempts`` on the page, so this
+        # payload deliberately carries no plan-pass or gate-tally counter.
         payload: dict = {
             "kind": stage_id,
-            "round": attempts.get(stage_id, 0) + 1,
         }
         if previous_stage:
             payload["after"] = previous_stage

@@ -106,7 +106,9 @@ def test_approve_path_reaches_done():
     assert "__interrupt__" in result
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"
-    assert intr.value["round"] == 1
+    # Gate payloads carry no plan-pass / gate-tally counter: the dashboard
+    # reads the subject node's real execution count from state.attempts.
+    assert "round" not in intr.value
     # The payload carries the gate's subject — NOT the previous node's output
     # (the plan renders in its own node panel; checkpoints stay small).
     assert "plan" not in intr.value
@@ -220,13 +222,13 @@ def test_draft_thread_runs_nothing_until_started():
 def test_gate2_reject_loops_to_implement_not_review():
     """README: "disapproving at gate 2 goes back to implementation, not
     review" — the reject bounces to the nearest preceding implement stage,
-    the loop runs implement -> CI -> review -> gate 2 again, and the gate
-    card's round counts THIS GATE's passes (2 after one reject)."""
+    the loop runs implement -> CI -> review -> gate 2 again. The gate payload
+    carries no counter; the dashboard reads the subject's state.attempts."""
     graph, cfg, mock, gh = _full_graph("gate2-reject")
     graph.invoke(_initial(), cfg)  # plan -> gate1
     result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> review -> gate2
     assert result["__interrupt__"][0].value["kind"] == "gate2"
-    assert result["__interrupt__"][0].value["round"] == 1  # gate 2's first pass
+    assert "round" not in result["__interrupt__"][0].value  # no gate/plan tally
 
     result = graph.invoke(
         Command(resume={"action": "reject", "note": "the limiter needs a cleanup pass"}), cfg
@@ -236,9 +238,9 @@ def test_gate2_reject_loops_to_implement_not_review():
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["attempts"]["implement"] == 2
     assert result["attempts"]["review"] == 2
-    # The gate card shows the SECOND pass of gate 2 (the round follows the
-    # gate's own rejects, not the plan counter).
-    assert result["__interrupt__"][0].value["round"] == 2
+    # The gate payload still carries no counter after the reject loop; the
+    # node panel reads implement/review attempts from state.attempts instead.
+    assert "round" not in result["__interrupt__"][0].value
     # The reject note reached the implement session as feedback — a CONTINUE
     # continuation (only what is new), not a re-injection of the template.
     implement_prompts = mock.prompts_for(result["sessions"]["implement"])
@@ -442,7 +444,8 @@ def test_gate_escalate_pauses_at_escalation_decision():
 
 
 def test_escalation_continue_returns_to_the_gate():
-    """Continue resumes the decision: back to the gate itself, nothing re-run."""
+    """Retry (wire action ``continue``) returns to the gate itself; nothing
+    re-runs and the attempt count is preserved."""
     graph, cfg, mock, gh = _new_graph("esc-continue")
     result = graph.invoke(_initial(), cfg)
     assert result["round"] == 1
@@ -452,6 +455,8 @@ def test_escalation_continue_returns_to_the_gate():
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"  # back at the gate
     assert result["round"] == 1  # no re-plan: the round is unchanged
+    # A non-restart decision leaves prior attempt counts intact.
+    assert result["attempts"]["plan"] == 1
     assert result["status"] == "awaiting_gate"
 
 
@@ -507,12 +512,16 @@ def test_escalation_restart_resets_the_pipeline():
     graph, cfg, mock, gh = _new_graph("esc-restart")
     graph.invoke(_initial(), cfg)
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    # Seed a stale count that only a restart may clear; continue would keep it.
+    graph.update_state(cfg, {"attempts": {"plan": 7}})
     result = graph.invoke(Command(resume={"action": "restart"}), cfg)
     assert "__interrupt__" in result
     intr = result["__interrupt__"][0]
     assert intr.value["kind"] == "gate1"
     assert result["round"] == 1
     assert result["gate"] is None
+    # Restart cleared the seeded count; the fresh plan run is attempt 1.
+    assert result["attempts"]["plan"] == 1
 
 
 def test_escalation_restart_with_rewritten_issue():
@@ -1232,38 +1241,41 @@ def test_restart_carries_repo_and_branch_selections():
 
 
 def test_verify_failure_bounces_to_implement_then_caps():
-    """CI red bounces to implement (old session + error); at the round cap it
-    escalates, and Continue retries the triggering node once more."""
+    """CI red bounces through the default cap: failure round 3 still bounces;
+    failure round 4 escalates. Dashboard Retry (wire action ``continue``)
+    preserves the attempt counts, so the retry is attempt 5 and re-escalates
+    immediately rather than receiving a fresh budget."""
     graph, cfg, mock, gh = _full_graph("verify-loop")
     mock.shell_handler = (
         lambda cmd, cwd: (1, "FAIL: tests failed") if "make test" in cmd else None
     )
 
     result = graph.invoke(_initial(), cfg)
-    result = graph.invoke(_approve(), cfg)  # implement -> verify -> ... -> capped
+    result = graph.invoke(_approve(), cfg)  # 4 implement/verify rounds -> cap
 
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["node"] == "implement"
     assert intr["reason"] == "verify_failed"
     assert result["verify_status"] == "fail_capped"
-    # implement ran 3 times (initial + 2 retries), verify matched.
-    assert result["attempts"]["implement"] == 3
-    assert result["attempts"]["verify"] == 3
+    # Round 3 bounced; round 4 (beyond cap 3) escalated.
+    assert result["attempts"]["implement"] == 4
+    assert result["attempts"]["verify"] == 4
 
     # The implement session was resumed every round, with the CI error fed in.
     implement_session = result["sessions"]["implement"]
     prompts = mock.prompts_for(implement_session)
-    assert len(prompts) == 3
+    assert len(prompts) == 4
     assert "CI failed" in prompts[1]
 
-    # Continue gets a FRESH bounce budget: implement retries, the loop
-    # re-caps after max_rounds more rounds, then re-escalates.
+    # Retry preserves the counts: implement runs attempt 5, verify fails, and
+    # the preserved count (> 3) escalates immediately.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["reason"] == "verify_failed"
-    assert result["attempts"]["implement"] == 3  # fresh budget, re-capped
+    assert result["attempts"]["implement"] == 5
+    assert result["attempts"]["verify"] == 5
 
 
 def test_review_findings_bounce_to_implement_then_clean():
@@ -1310,6 +1322,39 @@ def test_review_findings_bounce_to_implement_then_clean():
     assert len(review_prompts) == 2
     assert "READ-ONLY code reviewer" not in review_prompts[1]
     assert "git diff main...HEAD" in review_prompts[1]
+
+
+def test_review_findings_cap_is_beyond_max_rounds():
+    """Always-dirty review pins the fourth cap comparison: findings on review
+    attempt 3 still bounce; attempt 4 (beyond cap 3) escalates. Retry keeps
+    the counts, so attempt 5 re-escalates immediately."""
+    graph, cfg, mock, gh = _full_graph("review-cap")
+    review_failure = (
+        "VERDICT: findings\n\n"
+        "The limiter still has an off-by-one error.\n\n"
+        "# Feedback\n"
+        "- the window check still uses > instead of >= for the last request"
+    )
+    mock.respond = lambda text, sid: (
+        review_failure
+        if "READ-ONLY code reviewer" in _stage_of(mock, sid)
+        else mock.default_respond(text, sid)
+    )
+
+    result = graph.invoke(_initial(), cfg)
+    result = graph.invoke(_approve(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "implement"
+    assert intr["reason"] == "review_findings"
+    assert result["review_status"] == "findings_capped"
+    assert result["attempts"]["implement"] == 4
+    assert result["attempts"]["review"] == 4
+
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "escalation"
+    assert result["attempts"]["implement"] == 5
+    assert result["attempts"]["review"] == 5
 
 
 # --------------------------------------------------------------------------
@@ -1579,10 +1624,10 @@ TEST_FAIL_RESPONSE = (
 
 def test_test_failure_bounces_to_implement_then_caps():
     """A failed test bounces to implement with the failed checks (error codes
-    included) as feedback; at the round cap it escalates (test_failed) — the
-    same loop shape as CI red / review findings. In the base flow NO gate
-    sits between implement and test (test runs BEFORE review), so the whole
-    fail-bounce-fix chain runs inside ONE approve."""
+    included) as feedback; the fourth failure (beyond cap 3) escalates
+    (test_failed) — the same loop shape as CI red / review findings. In the
+    base flow NO gate sits between implement and test (test runs BEFORE
+    review), so the whole fail-bounce-fix chain runs inside ONE approve."""
     graph, cfg, mock, gh = _full_graph("test-loop")
     mock.respond = lambda text, sid: (
         TEST_FAIL_RESPONSE
@@ -1591,9 +1636,8 @@ def test_test_failure_bounces_to_implement_then_caps():
     )
 
     result = graph.invoke(_initial(), cfg)  # plan -> gate1
-    # ONE approve: implement -> verify -> test(fail -> bounce) -> implement ->
-    # verify -> test(fail -> bounce) -> implement -> verify -> test(fail ->
-    # CAP: implement at max_rounds) -> escalation.
+    # ONE approve: implement -> verify -> test(fail -> bounce) through round
+    # 3; round 4 fails beyond the cap -> escalation.
     result = graph.invoke(_approve(), cfg)
 
     intr = result["__interrupt__"][0].value
@@ -1601,23 +1645,30 @@ def test_test_failure_bounces_to_implement_then_caps():
     assert intr["node"] == "implement"
     assert intr["reason"] == "test_failed"
     assert result["test_status"] == "fail_capped"
-    # implement ran 3 times (initial + 2 retries), test matched.
-    assert result["attempts"]["implement"] == 3
-    assert result["attempts"]["test"] == 3
+    # Four implement/test attempts; the fourth failure is beyond cap 3.
+    assert result["attempts"]["implement"] == 4
+    assert result["attempts"]["test"] == 4
 
     # The failed check (WITH its error code) reached the implement session.
     prompts = mock.prompts_for(result["sessions"]["implement"])
-    assert len(prompts) == 3
+    assert len(prompts) == 4
     assert "POST /api/build returned 500" in prompts[1]
     assert "POST /api/build returned 500" in prompts[2]
+    assert "POST /api/build returned 500" in prompts[3]
 
     # The test retries are CONTINUE continuations: no template re-injection,
     # and the previous round's failed checks ride along.
     test_prompts = mock.prompts_for(result["sessions"]["test"])
-    assert len(test_prompts) == 3
+    assert len(test_prompts) == 4
     assert test_prompts[1].startswith("You are being re-run")
     assert "TESTING stage" not in test_prompts[1]
     assert "POST /api/build returned 500" in test_prompts[1]
+
+    # Retry preserves the counts: attempt 5 fails and re-escalates immediately.
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "escalation"
+    assert result["attempts"]["implement"] == 5
+    assert result["attempts"]["test"] == 5
 
 
 def test_test_failure_bounces_once_then_passes():
@@ -1764,41 +1815,43 @@ def test_merge_conflict_loops_pr_session_then_caps():
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
 
-    # approve -> the merge node finds it dirty -> pr re-syncs (REDO_SYNC) and
-    # the session resolves -> BACK TO gate3 (re-approve, NOT auto-merged).
-    # Each resolution re-pauses at the gate.
-    result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["attempts"]["pr"] == 2  # create + 1 resolution
+    # Approvals bounce through cap 3: PR attempts 2, 3, and 4 each re-sync and
+    # return to the gate. Only the next merge (PR attempt count 4 > cap 3)
+    # escalates, so the first escalation shows PR attempt 4.
+    for expected in (2, 3, 4):
+        result = graph.invoke(_approve(), cfg)
+        assert result["__interrupt__"][0].value["kind"] == "gate3"
+        assert result["attempts"]["pr"] == expected
 
-    result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["attempts"]["pr"] == 3  # create + 2 resolutions
-
-    # The next merge hits the round cap -> escalate (no further pr round).
     result = graph.invoke(_approve(), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["node"] == "pr"
     assert intr["reason"] == "merge_conflict"
     assert result["merge_outcome"] == "conflict_capped"
-    assert result["attempts"]["pr"] == 3
+    assert result["attempts"]["pr"] == 4
 
     # The pr session was resumed with the REDO_SYNC prompt (not a fresh PR);
     # the AGENT pushes its resolutions (the pipeline never pushes here).
     pr_session = result["sessions"]["pr"]
     prompts = mock.prompts_for(pr_session)
-    assert len(prompts) == 3  # create + 2 resolutions
+    assert len(prompts) == 4  # create + 3 resolutions
     assert "redo both phases" in prompts[1]
     assert "redo both phases" in prompts[2]
+    assert "redo both phases" in prompts[3]
 
-    # Continue retries the conflict resolution with a FRESH bounce budget:
-    # attempts reset, the pr node re-runs, and it lands back at the gate.
+    # Retry preserves the count: PR attempt 5 re-syncs and returns to the
+    # gate. The next dirty merge sees 5 > 3 and re-escalates immediately.
     result = graph.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["attempts"]["pr"] == 1  # budget reset, one resolution so far
+    assert result["attempts"]["pr"] == 5
     prompts = mock.prompts_for(pr_session)
-    assert "redo both phases" in prompts[3]
+    assert "redo both phases" in prompts[4]
+
+    result = graph.invoke(_approve(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "escalation"
+    assert result["merge_outcome"] == "conflict_capped"
+    assert result["attempts"]["pr"] == 5
 
 
 def test_target_ahead_no_longer_bounces():
@@ -2209,8 +2262,8 @@ def test_permissions_three_tiers_fence_the_push_target():
 
 
 def test_max_rounds_config_caps_the_verify_loop():
-    """Config-level max_rounds replaces the built-in 3-round cap: with 1, the
-    first verify failure escalates (implement ran exactly once)."""
+    """Config-level max_rounds replaces the built-in cap: with 1, the first
+    verify failure bounces and the second (beyond cap 1) escalates."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -2238,8 +2291,9 @@ def test_max_rounds_config_caps_the_verify_loop():
     assert intr["node"] == "implement"
     assert intr["reason"] == "verify_failed"
     assert result["verify_status"] == "fail_capped"
-    assert result["attempts"]["implement"] == 1  # default cap would be 3
-    assert result["attempts"]["verify"] == 1
+    # Failure 1 bounced; failure 2 is beyond max_rounds=1.
+    assert result["attempts"]["implement"] == 2
+    assert result["attempts"]["verify"] == 2
 
 
 # --------------------------------------------------------------------------
@@ -2448,8 +2502,8 @@ def test_stop_request_bails_node_to_escalation_and_continue_retries():
     """The stop flow end-to-end: a work node that runs with
     ``stop_request: <its own id>`` bails BEFORE any work — a "stopped"
     escalation at the same decision point as every other escalation —
-    consumes the flag, and "continue" retries the node (fresh budget) to
-    completion."""
+    consumes the flag, and the dashboard's Retry action (wire action
+    "continue") retries the node with its attempt count preserved."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
@@ -2475,7 +2529,7 @@ def test_stop_request_bails_node_to_escalation_and_continue_retries():
     assert result["stop_request"] is None  # flag consumed
     assert result["stage_error"]["error"] == "stopped by user"
 
-    # Continue retries the stopped node (fresh budget); it runs to done.
+    # Retry preserves the attempt count; the stopped node runs to done.
     result = g.invoke(Command(resume={"action": "continue"}), cfg)
     assert result["status"] == "done"
     assert result["attempts"].get("implement") == 1
