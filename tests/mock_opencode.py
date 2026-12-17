@@ -631,6 +631,7 @@ class MockGitHub:
     def __init__(self):
         self.pulls: dict[int, dict] = {}
         self.merged: list[int] = []
+        self.closed: list[int] = []  # PATCH state=closed (the cancel cleanup)
         self.merge_state_script = None  # callable(n, check_index) -> state | None
         self.merge_check_counts: dict[int, int] = {}
         self.repo_calls: list[str] = []  # repos hit by requests (per-call repo)
@@ -720,6 +721,21 @@ class MockGitHub:
                 return self._json({"message": "Not found"}, 404)
             state = self._state(number, check=True)
             return self._json({**pull, "mergeable": state == "clean", "mergeable_state": state})
+        if m and method == "PATCH":
+            # Body edit (the pr stage's fix round resubmits the body) and
+            # state=closed (the escalation's cancel cleanup — GitHub has no
+            # PR delete; closing is the terminal state).
+            number = int(m.group(3))
+            pull = self.pulls.get(number)
+            if pull is None:
+                return self._json({"message": "Not found"}, 404)
+            req_body = json.loads(request.content) if request.content else {}
+            if "body" in req_body:
+                pull["body"] = req_body["body"]
+            if req_body.get("state") == "closed":
+                pull["state"] = "closed"
+                self.closed.append(number)
+            return self._json(pull)
         if method == "GET" and re.fullmatch(r"/repos/([^/]+)/([^/]+)/pulls", path):
             head = request.url.params.get("head", "")
             # ``state`` filters like GitHub's (unset on a pull = "open").
