@@ -328,7 +328,7 @@ or the target moved while you were working.
    rebase --continue`` until the rebase completes).
 2. Merge {target_ref} into the branch: resolve every conflict and commit the
    merge.
-3. If any code changed, run the FULL test suite (make test) and fix failures —
+3. If any code changed, run the FULL test suite and fix failures —
    commit the fixes.
 4. Do NOT push — the pipeline pushes.
 5. Resubmit the pull request body as markdown (a summary of the plan, a
