@@ -23,6 +23,15 @@ shared contract on BOTH panels:
   unset — the escaping is the FIRST line; DOMPurify remains defense in depth.
 - **Mobile rule.** At 360 px the thread page keeps no horizontal page scroll
   with the tag-laden output rendered (AGENTS.md mobile rule).
+- **HTML inside headings and table cells** (testing-stage coverage additions):
+  the hook fires for inline HTML nested in a heading and in GFM table cells —
+  both render as literal text — and a table whose cells carry raw HTML still
+  gets the post-sanitize ``div.markdown-table`` wrap (the escaping hook and
+  the table-wrap step meet exactly there).
+- **The issue-text render site** (``#panel-issue`` -> the shared component):
+  a bare tag in the ISSUE text — not just node output — renders as literal
+  text. The component has 7+ call sites; pinning one non-node-panel site
+  proves the contract is component-level, not panel-level.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from the checkout under test, pointed
@@ -89,11 +98,29 @@ _IMPLEMENT = (
 )
 
 # The plan panel carries the SAME bare-tag shape in prose (parity — the
-# issue's plan-vs-implement difference was content, not code path).
+# issue's plan-vs-implement difference was content, not code path), PLUS the
+# two nested-HTML shapes the testing stage audits: inline HTML inside a
+# HEADING, and raw HTML inside a GFM TABLE cell (where the escaping hook and
+# the post-sanitize table-wrap step meet — the wrap must survive the escaped
+# cell text).
 _PLAN = (
     "## Plan\n"
     "\n"
     "PLAN-BARE-MARKER a bare tag <button>Plan click</button> in prose.\n"
+    "\n"
+    "### HEADING-HTML-MARKER a heading carrying <b>bold</b> inline HTML.\n"
+    "\n"
+    "| Col A | Col B |\n"
+    "| --- | --- |\n"
+    "| <button>Cell click</button> | TABLECELL-MARKER |\n"
+)
+
+# The ISSUE text render site (the thread page's first panel) goes through the
+# SAME shared component — a bare tag there must render as literal text too.
+_ISSUE = (
+    f"{TITLE} — seeded to audit raw-HTML escaping.\n"
+    "\n"
+    "ISSUE-BARE-MARKER the issue text renders <button>Issue click</button> as text."
 )
 
 
@@ -116,7 +143,7 @@ def seeded(_client: httpx.Client) -> dict:
             json={
                 "values": {
                     "title": TITLE,
-                    "issue": f"{TITLE} — seeded to audit raw-HTML escaping.",
+                    "issue": _ISSUE,
                     "repo": "demo",
                     "plan": _PLAN,
                     "implement_summary": _IMPLEMENT,
@@ -214,8 +241,11 @@ _AUDIT_JS = """(selector) => {
     if (!md) return null;
     return {
         realButtons: md.querySelectorAll('button').length,
+        bolds: md.querySelectorAll('b').length,
         scripts: md.querySelectorAll('script').length,
         onerror: md.querySelectorAll('[onerror]').length,
+        tables: md.querySelectorAll('table').length,
+        wrappedTables: md.querySelectorAll('.markdown-table > table').length,
         pwned: window.__PAB_PWNED__ !== undefined,
         text: md.textContent,
         html: md.innerHTML,
@@ -316,3 +346,72 @@ def test_thread_page_no_horizontal_scroll_at_360(page, seeded):
         assert scroll["w"] <= scroll["c"] + 1, f"horizontal page scroll: {scroll}"
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
+
+
+def test_plan_panel_heading_html_renders_as_text(page, seeded):
+    """The hook covers inline HTML nested in a HEADING (testing-stage coverage
+    addition): ``<b>`` inside a heading renders as LITERAL TEXT — no real
+    ``b`` element in the container — while the heading itself still renders
+    as a heading carrying the marker."""
+    _open_thread(page, seeded)
+    # Open+audit FIRST (the panel is a collapsed <details> — its content is
+    # hidden until opened, so no inner-element wait may precede _audit_markdown).
+    audit = _audit_markdown(page, "plan")
+
+    assert audit["bolds"] == 0, (
+        f"real <b> elements in the markdown container: {audit}"
+    )
+    assert "HEADING-HTML-MARKER" in audit["text"]
+    assert "<b>bold</b>" in audit["text"], (
+        f"literal heading tag text missing: {audit['text']!r}"
+    )
+    # The heading renders AS a heading (the hook escapes its inline HTML
+    # without demoting the heading token itself).
+    heading_text = page.evaluate(
+        "() => document.querySelector('#panel-plan .markdown h3')?.textContent"
+    )
+    assert heading_text is not None and "HEADING-HTML-MARKER" in heading_text, (
+        f"heading lost its marker: {heading_text!r}"
+    )
+
+
+def test_plan_panel_table_cell_html_renders_as_text_and_stays_wrapped(
+    page, seeded
+):
+    """HTML inside GFM TABLE CELLS goes through the same hook — AND the
+    post-sanitize table-wrap step must still wrap the table (testing-stage
+    coverage addition: the escaping hook and the wrap loop meet exactly here;
+    escaped cell text must not break ``div.markdown-table > table``)."""
+    _open_thread(page, seeded)
+    # Open+audit FIRST (the panel is a collapsed <details> — its content is
+    # hidden until opened, so no inner-element wait may precede _audit_markdown).
+    audit = _audit_markdown(page, "plan")
+
+    assert audit["realButtons"] == 0, (
+        f"real <button> elements in the markdown container: {audit}"
+    )
+    assert "<button>Cell click</button>" in audit["text"], (
+        f"literal cell tag text missing: {audit['text']!r}"
+    )
+    assert "TABLECELL-MARKER" in audit["text"], "table cell content lost"
+    assert audit["tables"] >= 1, f"no table rendered: {audit}"
+    assert audit["wrappedTables"] == audit["tables"], (
+        f"table with HTML cells not wrapped in div.markdown-table: {audit}"
+    )
+
+
+def test_issue_panel_bare_tag_renders_as_literal_text(page, seeded):
+    """The ISSUE-text render site (``#panel-issue`` -> the shared Markdown):
+    a bare tag in the issue description — not just node output — renders as
+    LITERAL TEXT. Pins that the contract is COMPONENT-level (every one of the
+    shared component's call sites), not panel-level."""
+    _open_thread(page, seeded)
+    audit = _audit_markdown(page, "issue")
+
+    assert audit["realButtons"] == 0, (
+        f"real <button> elements in the issue markdown: {audit}"
+    )
+    assert "<button>Issue click</button>" in audit["text"], (
+        f"literal tag text missing from the issue panel: {audit['text']!r}"
+    )
+    assert "ISSUE-BARE-MARKER" in audit["text"]
