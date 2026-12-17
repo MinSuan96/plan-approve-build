@@ -97,8 +97,11 @@ def _create_thread(stack, *, with_graph_id: bool) -> str:
 
 def _seed_draft(stack, name: str = CONFIG_NAME, *, with_graph_id: bool = True) -> str:
     """Create a thread and write the draft state exactly like the
-    new-issue flow (pin the config first — a name+snapshot pin, what the
-    dashboard writes with no model override). Returns the thread id."""
+    new-issue flow (pin the config first — a name+snapshot pin, the shape
+    ``pinIssueConfig`` writes WITH a model override; with NO model override
+    the dashboard writes a NAME-only pin, which
+    ``tests/live/test_draft_queued_pipeline_display.py`` covers). Returns
+    the thread id."""
     config = stack.put_config(name, _minimal(name))
     tid = _create_thread(stack, with_graph_id=with_graph_id)
     stack.store_put(["pipeline", "pins"], tid, {"name": name, "config": config})
