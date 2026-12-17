@@ -39,7 +39,7 @@ Read the repository and produce a concrete implementation plan for this issue.
 ## Git — read-only tier
 At the start of your turn: ``git fetch origin``; if the base branch (main/master)
 has new commits, rebase the issue branch onto its head
-(``git rebase origin/main``, resolving conflicts). You may inspect and rebase
+(``git rebase origin/main``). You may inspect and rebase
 ONLY — you never commit, push, or merge.
 
 ## Reporting
