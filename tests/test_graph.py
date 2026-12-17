@@ -66,11 +66,20 @@ def _new_graph(thread_id: str, config=None):
 
 def _full_graph(thread_id: str, github: bool = True):
     services, mock, gh = mock_services(github=github)
-    # No seeded pull: the pr NODE creates the PR via the GitHub API (the
-    # agent only drafts the body) — the mock's POST /pulls route handles it.
+    _seed_agent_pr(gh, thread_id)
     graph = build_graph(checkpointer=MemorySaver(), services=services)
     cfg = {"configurable": {"thread_id": thread_id}}
     return graph, cfg, mock, gh
+
+
+def _seed_agent_pr(gh, thread_id: str, number: int = 1) -> dict:
+    """Seed the PR the pr AGENT creates in production (``gh pr create``).
+
+    The mock world has no ``gh`` CLI, so the pull the agent "created" simply
+    exists on (mock) GitHub before the pr node runs — the node records it
+    through its find-by-branch lookup (the signal-fallback path). The merge
+    node then merges THAT pull (the API actions the pipeline kept)."""
+    return gh.add_pull(number, f"octo:{_branch(thread_id)}", repo="demo")
 
 
 def _approve(resume={"action": "approve", "note": None}):
@@ -313,6 +322,7 @@ def test_gate_skip_optional_stage_goes_to_pr():
         }
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    _seed_agent_pr(gh, "skip-optional")
     cfg = {"configurable": {"thread_id": "skip-optional"}}
     graph.invoke(_initial(), cfg)  # plan -> gate1
     result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> gate2
@@ -799,9 +809,9 @@ def test_skip_deploy_conflict_then_reskip_merges_without_deploy():
     pr stage, the gate RE-PAUSES — and skipping AGAIN merges without
     deploying (the fresh decision governs where the merge lands)."""
     graph, cfg, mock, gh = _full_graph("skip-conflict")
-    # The pr node's post-creation check (1) is clean; the merge node's first
-    # check (2) is dirty (conflict); the retry (3) is clean.
-    gh.merge_state_script = lambda n, i: "dirty" if i == 2 else "clean"
+    # The merge node's first check (1) is dirty (conflict); the retry (2) is
+    # clean (the pr node no longer checks mergeability).
+    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
@@ -831,9 +841,9 @@ def test_skip_deploy_conflict_then_approve_deploys():
     approving at the re-pause merges AND deploys (the earlier skip intent
     does not carry over)."""
     graph, cfg, mock, gh = _full_graph("skip-conflict-approve")
-    # The pr node's post-creation check (1) is clean; the merge node's first
-    # check (2) is dirty (conflict); the retry (3) is clean.
-    gh.merge_state_script = lambda n, i: "dirty" if i == 2 else "clean"
+    # The merge node's first check (1) is dirty (conflict); the retry (2) is
+    # clean (the pr node no longer checks mergeability).
+    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3
@@ -895,6 +905,7 @@ def test_pr_gate_merges_then_continues_to_its_next_stage():
         }
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    _seed_agent_pr(gh, "pr-gate-last")
     cfg = {"configurable": {"thread_id": "pr-gate-last"}}
     result = graph.invoke(_initial(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "g"
@@ -917,6 +928,7 @@ def test_pr_gate_merges_then_continues_to_its_next_stage():
         }
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    _seed_agent_pr(gh, "pr-gate-then-test")
     cfg = {"configurable": {"thread_id": "pr-gate-then-test"}}
     result = graph.invoke(_initial(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "g"
@@ -955,14 +967,17 @@ def test_github_calls_target_the_issue_repo():
 
 
 # --------------------------------------------------------------------------
-# PAB-only git: agents never hold credentials; the pipeline fetches/pushes/
-# creates PRs; every work node syncs with origin first.
+# Agent-owned git: the agents hold no credentials (the servers' credential
+# helper authenticates); provisioning publishes the branch; the pipeline's
+# only git network ops are provisioning + cleanup + the deploy sync.
 # --------------------------------------------------------------------------
 
 
 def test_agents_never_see_the_github_token():
-    """No agent session receives GITHUB_TOKEN; the pr agent drafts the body
-    and the NODE creates the PR (the drafted body is posted verbatim)."""
+    """No agent session receives the token in its environment, and no prompt
+    carries a tokenized URL — the agents authenticate through the servers'
+    credential helper, and the pr agent creates the PR through ``gh`` (which
+    reads the server's GITHUB_TOKEN env itself)."""
     graph, cfg, mock, gh = _full_graph("no-token")
     graph.invoke(_initial(), cfg)
     for _ in range(2):
@@ -971,43 +986,33 @@ def test_agents_never_see_the_github_token():
     assert mock.sessions[pr_session]["env"] == {}
     prompts = mock.prompts_for(pr_session)
     assert "pipeline_pr_submit" in prompts[0]  # the reporting contract
-    assert "GITHUB_TOKEN" not in prompts[0]
-    # GitHub received exactly what the agent reported (the signal's output —
-    # the bus converts the mocked reply verbatim for the pr kind).
-    assert gh.pulls[result["pr_number"]]["body"] == mock.sessions[pr_session]["responses"][-1]
+    assert "gh pr create" in prompts[0]  # the PR lifecycle runs through gh
+    joined = " ".join(" ".join(prompts).split())
+    assert "x-access-token" not in joined  # no tokenized URLs anywhere
 
 
-def test_implement_node_pushes_and_work_nodes_sync():
-    """The implement node pushes the branch server-side (the agent's prompt
-    says don't push); work nodes fetch origin before running."""
+def test_provisioning_publishes_the_branch_and_agents_push_their_own_work():
+    """The pipeline's ONE git push is the provisioning publish (the fresh
+    issue branch, so a test-before-implement topology finds it on origin);
+    the work nodes never fetch/sync anymore — the implement prompt tells the
+    AGENT to push its own commits."""
     graph, cfg, mock, gh = _full_graph("push-sync")
     branch = _branch("push-sync")
-    graph.invoke(_initial(), cfg)  # plan
-    result = graph.invoke(_approve(), cfg)  # implement -> verify -> test -> review -> gate2
-    assert result["__interrupt__"][0].value["kind"] == "gate2"
+    graph.invoke(_initial(), cfg)  # plan (provisioning: branch + publish)
     commands = [s["command"] for s in mock.shells.values()]
     assert any(
-        c.startswith("git push") and f"HEAD:refs/heads/{branch}" in c for c in commands
+        c.startswith("git push")
+        and f"{branch}:refs/heads/{branch}" in c
+        for c in commands
     )
-    assert any(c.startswith("git fetch") for c in commands)
+    # No fetch: provisioning is local-only, and the agents own the fetching.
+    assert not any(c.startswith("git fetch") for c in commands)
+    result = graph.invoke(_approve(), cfg)  # implement -> ... -> gate2
+    assert result["__interrupt__"][0].value["kind"] == "gate2"
     implement_session = result["sessions"]["implement"]
-    assert "Do NOT push" in mock.prompts_for(implement_session)[0]
-
-
-def test_diverged_worktree_escalates():
-    """A worktree that cannot fast-forward to origin/<branch> fails loudly —
-    no silent merge of human history."""
-    graph, cfg, mock, gh = _full_graph("diverged")
-    mock.shell_handler = (
-        lambda cmd, cwd: (1, "fatal: Not possible to fast-forward")
-        if "merge --ff-only" in cmd
-        else None
-    )
-    result = graph.invoke(_initial(), cfg)
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "plan"
-    assert "diverged" in (intr.get("error") or "")
+    prompt = mock.prompts_for(implement_session)[0]
+    assert "git push origin" in prompt  # the agent pushes its own work
+    assert "Do NOT push" not in prompt
 
 
 def test_detached_worktree_is_repaired():
@@ -1124,9 +1129,11 @@ def test_missing_explicit_base_escalates():
 
 def test_issue_target_branch_drives_review_and_pr():
     """The issue's target: review diffs against origin/<target> (exactly the
-    PR diff) and the PR is created with it as base."""
+    PR diff) and the pr AGENT is briefed to merge/PR against it (the agent
+    creates the PR through gh — the base flows through the prompt)."""
     services, mock, gh = mock_services()
     mock.base_branches.add("release/1.x")
+    _seed_agent_pr(gh, "target")
     graph = build_graph(checkpointer=MemorySaver(), services=services)
     cfg = {"configurable": {"thread_id": "target"}}
     result = graph.invoke({**_initial(), "target_branch": "release/1.x"}, cfg)
@@ -1136,7 +1143,8 @@ def test_issue_target_branch_drives_review_and_pr():
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     review_prompts = mock.prompts_for(result["sessions"]["review:0"])
     assert "git diff origin/release/1.x...HEAD" in review_prompts[0]
-    assert gh.create_calls[-1]["base"] == "release/1.x"
+    pr_prompt = mock.prompts_for(result["sessions"]["pr"])[0]
+    assert "git merge origin/release/1.x" in pr_prompt
     assert result["pr_number"] == 1
 
 
@@ -1162,6 +1170,7 @@ def _branch_selection_config():
 def test_issue_target_beats_pr_work_base():
     services, mock, gh = mock_services()
     mock.base_branches.update({"release/1.x", "cfg-base"})
+    _seed_agent_pr(gh, "prio")
     graph = build_graph(
         checkpointer=MemorySaver(), config=_branch_selection_config(), services=services
     )
@@ -1170,12 +1179,15 @@ def test_issue_target_beats_pr_work_base():
     graph.invoke(_approve(), cfg)  # -> g2
     result = graph.invoke(_approve(), cfg)  # -> pr -> g3
     assert result["__interrupt__"][0].value["kind"] == "g3"
-    assert gh.create_calls[-1]["base"] == "release/1.x"
+    pr_prompt = mock.prompts_for(result["sessions"]["pr"])[0]
+    assert "git merge origin/release/1.x" in pr_prompt
+    assert "cfg-base" not in pr_prompt
 
 
 def test_pr_work_base_applies_without_issue_target():
     services, mock, gh = mock_services()
     mock.base_branches.add("cfg-base")
+    _seed_agent_pr(gh, "prio-fallback")
     graph = build_graph(
         checkpointer=MemorySaver(), config=_branch_selection_config(), services=services
     )
@@ -1184,7 +1196,8 @@ def test_pr_work_base_applies_without_issue_target():
     graph.invoke(_approve(), cfg)  # -> g2
     result = graph.invoke(_approve(), cfg)  # -> pr -> g3
     assert result["__interrupt__"][0].value["kind"] == "g3"
-    assert gh.create_calls[-1]["base"] == "cfg-base"
+    pr_prompt = mock.prompts_for(result["sessions"]["pr"])[0]
+    assert "git merge origin/cfg-base" in pr_prompt
 
 
 def test_restart_carries_repo_and_branch_selections():
@@ -1740,60 +1753,11 @@ def test_ci_evidence_prefers_the_store_full_output():
     assert "ci line 999" in prompt  # ...but the tail's end is there
 
 
-def test_test_stage_pushes_the_tests_it_committed():
-    """The test stage authors live tests and commits them; PAB pushes those
-    commits exactly like the implement stage's (the agent never pushes
-    itself) — the branch is the history the NEXT run's testing stage
-    inherits the live suite from."""
-    services, mock, gh = mock_services()
-    config = PipelineConfig.model_validate(
-        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
-    )
-    g = build_graph(config=config, services=services)
-    branch = "issue/add-rate-limiting"
-    mock.remote_branches.add(branch)  # the dev stage would have pushed it
-    result = g.invoke(
-        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "t-push"}}
-    )
-    assert result["status"] == "done"
-    commands = [s["command"] for s in mock.shells.values()]
-    # The node counted the agent's commits against origin, then pushed them.
-    assert any(
-        "git rev-list --count" in c and f"origin/{branch}..HEAD" in c for c in commands
-    )
-    assert any(
-        c.startswith("git push") and f"HEAD:refs/heads/{branch}" in c for c in commands
-    )
-
-
-def test_test_stage_without_commits_does_not_push():
-    """Zero commits is a valid test outcome (a clean pass needs no new
-    tests): the node skips the push — no pointless origin write (no artifact
-    guard, unlike the implement stage)."""
-    services, mock, gh = mock_services()
-    mock.commit_count = 0  # the agent committed nothing
-    config = PipelineConfig.model_validate(
-        {"name": "c", "stages": [{"id": "t", "kind": "test"}]}
-    )
-    g = build_graph(config=config, services=services)
-    branch = "issue/add-rate-limiting"
-    mock.remote_branches.add(branch)  # the dev stage would have pushed it
-    result = g.invoke(
-        {**_initial(), "branch": branch}, {"configurable": {"thread_id": "t-nopush"}}
-    )
-    assert result["status"] == "done"
-    commands = [s["command"] for s in mock.shells.values()]
-    # No HEAD push (the terminal cleanup's `git push --delete` is unrelated).
-    assert not any(
-        c.startswith("git push") and "HEAD:refs/heads" in c for c in commands
-    )
-
-
 def test_merge_conflict_loops_pr_session_then_caps():
     graph, cfg, mock, gh = _full_graph("conflict")
-    # The PR is born clean (the round-1 mergeability check passes) but every
-    # merge-node check reports dirty — the bounce path.
-    gh.merge_state_script = lambda n, i: "clean" if i == 1 else "dirty"
+    # Every merge-node check reports dirty — the bounce path (the pr node no
+    # longer checks mergeability; the merge node is the only checker).
+    gh.merge_state_script = lambda n, i: "dirty"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2 -> pr -> gate3 (the pr gate)
@@ -1820,14 +1784,13 @@ def test_merge_conflict_loops_pr_session_then_caps():
     assert result["merge_outcome"] == "conflict_capped"
     assert result["attempts"]["pr"] == 3
 
-    # The pr session was resumed with the REDO_SYNC prompt (not a fresh PR),
-    # and every resolution force-pushed the re-synced branch.
+    # The pr session was resumed with the REDO_SYNC prompt (not a fresh PR);
+    # the AGENT pushes its resolutions (the pipeline never pushes here).
     pr_session = result["sessions"]["pr"]
     prompts = mock.prompts_for(pr_session)
     assert len(prompts) == 3  # create + 2 resolutions
     assert "redo both phases" in prompts[1]
     assert "redo both phases" in prompts[2]
-    assert any("--force-with-lease" in c for c in mock.force_pushes)
 
     # Continue retries the conflict resolution with a FRESH bounce budget:
     # attempts reset, the pr node re-runs, and it lands back at the gate.
@@ -1864,80 +1827,6 @@ def test_target_ahead_no_longer_bounces():
     assert not any(c.startswith("git rebase") for c in _commands(mock))
 
 
-def test_pr_dirty_after_create_retries_the_session_in_node():
-    """The PR was created but GitHub reports it dirty: the pr node retries
-    ITSELF — the same session gets the REDO_SYNC prompt, republishes, and
-    re-checks — until clean (bounded by the round cap). No gate pause, no
-    merge bounce: the fix happens INSIDE the pr stage."""
-    graph, cfg, mock, gh = _full_graph("dirty-retry")
-    gh.merge_state_script = lambda n, i: "dirty" if i <= 3 else "clean"
-    # Count the pushes that follow a REDO prompt (one per redo round) — the
-    # pipeline's usual pushes (implement/test/defensive/post-agent) predate
-    # the first redo and are not counted.
-    redo_pushes = {"n": 0}
-    armed = {"on": False}
-    original_respond = mock.respond
-
-    def respond(text, sid):
-        if "redo both phases" in text:
-            armed["on"] = True
-        return (original_respond or mock.default_respond)(text, sid)
-
-    def handler(cmd, cwd):
-        c = (cmd or "").strip()
-        if armed["on"] and c.startswith("git push") and "HEAD:refs/heads/" in c:
-            redo_pushes["n"] += 1
-        return mock.default_shell(c, cwd)
-
-    mock.respond = respond
-    mock.shell_handler = handler
-
-    result = graph.invoke(_initial(), cfg)
-    for _ in range(2):  # gate1, gate2 -> pr -> gate3
-        result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["pr_outcome"] == "created"
-    assert result["pr_number"] == 1
-    assert result["attempts"]["pr"] == 1  # ONE node run (the retries are inside)
-
-    pr_session = result["sessions"]["pr"]
-    prompts = mock.prompts_for(pr_session)
-    assert len(prompts) == 4  # draft + 3 redo rounds
-    assert all("redo both phases" in p for p in prompts[1:])
-    assert redo_pushes["n"] == 3  # one push per redo round
-    # The resubmitted body replaced the PR's body on GitHub.
-    assert gh.pulls[1]["body"] == "Resolved the conflicts, tests pass, pushed."
-    assert result["pr_description"] == gh.pulls[1]["body"]
-
-
-def test_pr_never_mergeable_escalates_with_the_pr_open():
-    """Dirty through the round cap: the pr node escalates (reason
-    pr_not_mergeable) with the PR LEFT OPEN — the pipeline never deletes a
-    PR on retry; only a user cancel closes it."""
-    graph, cfg, mock, gh = _full_graph("not-mergeable")
-    gh.merge_state_script = lambda n, i: "dirty"  # never clean
-
-    result = graph.invoke(_initial(), cfg)
-    for _ in range(2):  # gate1, gate2 -> pr escalates
-        result = graph.invoke(_approve(), cfg)
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "pr"
-    assert intr["reason"] == "pr_not_mergeable"
-    assert result["status"] == "escalated"
-    assert result["pr_number"] == 1  # the PR exists in state ...
-    assert result["pr_url"]  # ... with its url ...
-    assert 1 not in gh.closed  # ... and stays OPEN
-    pr_session = result["sessions"]["pr"]
-    prompts = mock.prompts_for(pr_session)
-    assert len(prompts) == 4  # draft + 3 redo rounds (the cap)
-
-    # Cancel closes the PR (the one path that disposes of it).
-    result = graph.invoke(Command(resume={"action": "cancel"}), cfg)
-    assert result["status"] == "cancelled"
-    assert gh.closed == [1]
-
-
 def test_pr_resumes_a_mid_rebase_worktree():
     """Crash recovery: the run died during the sync turn and the worktree is
     left MID-REBASE — the node skips the ff-only sync (it would fail against
@@ -1967,13 +1856,15 @@ def test_pr_resumes_a_mid_rebase_worktree():
     assert "PULL REQUEST stage" not in prompts[0]
 
 
-def test_pr_prompt_carries_the_two_phase_sync_contract():
-    """The PR template is the sync brief: rebase onto the CUT ref (the base
-    branch), merge the TARGET ref, run the full test suite when code changed,
-    never push — and carry the freshly resolved ref names (the two branches
-    can differ)."""
+def test_pr_prompt_carries_the_sync_and_publish_contract():
+    """The PR template is the sync + publish brief: fetch, rebase onto the
+    CUT ref (the base branch), merge the TARGET ref, run the full test suite
+    when code changed, PUSH (force-with-lease — the agent owns the push),
+    create the PR through gh — and carry the freshly resolved ref names (the
+    two branches can differ)."""
     services, mock, gh = mock_services()
     mock.base_branches.update({"develop", "release/1.x"})
+    _seed_agent_pr(gh, "pr-prompt")
     graph = build_graph(checkpointer=MemorySaver(), services=services)
     cfg = {"configurable": {"thread_id": "pr-prompt"}}
     graph.invoke(
@@ -1983,11 +1874,13 @@ def test_pr_prompt_carries_the_two_phase_sync_contract():
         result = graph.invoke(_approve(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate3"
     prompt = mock.prompts_for(result["sessions"]["pr"])[0]
+    joined = " ".join(prompt.split())
+    assert "git fetch origin" in joined  # the sync block
     assert "git rebase origin/develop" in prompt  # phase 1: the cut ref
     assert "git merge origin/release/1.x" in prompt  # phase 2: the target ref
     assert "FULL test suite" in prompt
-    assert "make test" in prompt
-    assert "never push" in " ".join(prompt.split())  # line-wrapped in the template
+    assert "git push --force-with-lease" in joined  # the agent pushes
+    assert "gh pr create" in joined  # the PR lifecycle runs through gh
     assert "pipeline_pr_submit" in prompt  # the reporting contract
 
 
@@ -1996,10 +1889,9 @@ def test_merge_conflict_recovery_after_resolution():
     for re-approval), then clean: approving at the gate merges the PR and the
     deploy stage ships it — done. The resolution is never auto-merged."""
     graph, cfg, mock, gh = _full_graph("conflict-ok")
-    # Check 1 is the pr node's post-creation check (clean — the PR is born
-    # mergeable); check 2 is the merge node's (dirty -> the bounce); check 3
-    # is the merge retry (clean -> merged).
-    gh.merge_state_script = lambda n, i: "dirty" if i == 2 else "clean"
+    # Check 1 is the merge node's (dirty -> the bounce); check 2 is the merge
+    # retry (clean -> merged). The pr node no longer checks mergeability.
+    gh.merge_state_script = lambda n, i: "dirty" if i == 1 else "clean"
 
     result = graph.invoke(_initial(), cfg)
     for _ in range(2):
@@ -2217,11 +2109,12 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     """The TEST prompt's mission: prove what only a RUNNING system can prove
     (CI's blind spot) while staying free to explore — start from the diff,
     not bound by it; run the ENTIRE inherited live suite; commit every test
-    worth keeping (PAB pushes); route coverage gaps (a gap on a CHANGED
-    surface fails the verdict, advisory gaps elsewhere never fail). The
-    machine-read contract is the structured ``test_submit`` report (verdict +
-    findings) — and the report prose around it is free-form markdown (no
-    taxonomy, no per-line format rules)."""
+    worth keeping AND push it to the issue branch (the agent owns the push);
+    route coverage gaps (a gap on a CHANGED surface fails the verdict,
+    advisory gaps elsewhere never fail). The machine-read contract is the
+    structured ``test_submit`` report (verdict + findings) — and the report
+    prose around it is free-form markdown (no taxonomy, no per-line format
+    rules)."""
     from plan_approve_build.nodes import prompts
 
     text = prompts.render(
@@ -2242,7 +2135,8 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     assert "## CI gaps" in text  # the advisory tier
     assert "pipeline_test_submit" in text  # the reporting contract
     assert '"pass"' in text and '"fail"' in text
-    assert "do NOT push" in text  # the pipeline pushes the agent's commits
+    assert "checkout -B" in text  # the agent checks the issue branch out
+    assert "git push origin" in text  # the agent pushes its own commits
     # No taxonomy, no block contract: the old tag vocabulary is gone.
     assert "[ci-gap]" not in text
     assert "<failed_checks>" not in text
@@ -2254,19 +2148,64 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
     assert "<ci_evidence>" not in text
 
 
-def test_permissions_test_stage_allows_edits_but_denies_env():
-    """The test stage authors live tests and commits them (PAB pushes): its
-    ruleset allows edits — the "test files only, never product code" scope is
-    prompt-enforced — while .env reads stay denied: committed tests must
-    never embed secrets."""
+def test_permissions_three_tiers_fence_the_push_target():
+    """The three-tier fence: plan gets inspect/fetch/rebase ONLY (a catch-all
+    shell deny precedes the specific allows); review stays read-only (the
+    write verbs denied); implement/test/pr push to the ISSUE BRANCH only —
+    the catch-all push deny comes BEFORE the branch-specific allows (last
+    match wins), and pr additionally gets ``gh`` (the PR lifecycle)."""
     from plan_approve_build.nodes.agents import permissions_for
 
-    rules = permissions_for("test")
+    # plan (tier 1): catch-all shell deny + inspect/fetch/rebase allows.
+    plan = permissions_for("plan", "fix-42")
+    plan_pairs = {(r["resource"], r["effect"]) for r in plan}
+    assert ("*", "deny") in plan_pairs  # the catch-all comes first
+    assert ("git fetch *", "allow") in plan_pairs
+    assert ("git rebase *", "allow") in plan_pairs
+    assert ("git commit *", "allow") not in plan_pairs
+    assert ("git push *", "allow") not in plan_pairs
+
+    # review: the write verbs denied, edits denied, questions denied.
+    review = permissions_for("review")
+    review_pairs = {(r["resource"], r["effect"]) for r in review}
+    assert ("git push *", "deny") in review_pairs
+    assert ("git commit *", "deny") in review_pairs
+    assert ("git merge *", "deny") in review_pairs
+    assert any(r["action"] == "edit" and r["effect"] == "deny" for r in review)
+    assert any(r["action"] == "question" and r["effect"] == "deny" for r in review)
+
+    # tier 2 (test): edits allowed, .env denied, pushes fenced to the branch.
+    rules = permissions_for("test", "fix-42")
     pairs = {(r["action"], r["effect"]) for r in rules}
     assert ("edit", "deny") not in pairs
     assert ("read", "deny") in pairs  # *.env / *.env.*
     assert ("question", "deny") in pairs
-    assert ("shell", "deny") not in pairs
+    resources = {(r["resource"], r["effect"]) for r in rules}
+    assert ("git push *", "deny") in resources  # the catch-all ...
+    assert ("git push --force*", "deny") in resources
+    assert ("git push origin main*", "deny") in resources
+    assert ("git push origin fix-42", "allow") in resources  # ... before the
+    assert ("git push origin fix-42 *", "allow") in resources  # branch allows
+    assert ("git push --force-with-lease origin fix-42 *", "allow") in resources
+    # Ordering: the catch-all deny MUST precede the branch allows (last match
+    # wins — the other order would let everything through).
+    order = [r["resource"] for r in rules]
+    assert order.index("git push *") < order.index("git push origin fix-42")
+    # No gh for the non-pr tiers.
+    assert not any(r["resource"] == "gh *" for r in rules)
+
+    # implement: same as test but .env reads allowed.
+    impl = permissions_for("implement", "fix-42")
+    assert not any(
+        r["action"] == "read" and r["resource"].startswith("*.env") and r["effect"] == "deny"
+        for r in impl
+    )
+
+    # tier 3 (pr): + gh (the PR lifecycle).
+    pr_rules = permissions_for("pr", "fix-42")
+    assert any(
+        r["resource"] == "gh *" and r["effect"] == "allow" for r in pr_rules
+    )
 
 
 def test_max_rounds_config_caps_the_verify_loop():
@@ -2392,6 +2331,7 @@ def test_pr_stage_error_continue_retries_in_the_old_session():
     and the retried node gets the CONTINUE continuation carrying the error —
     the full PR template is never re-injected into the resumed session."""
     services, mock, gh = mock_services()
+    _seed_agent_pr(gh, "pr-stage-error")
     store = _FakeStore()
     services.store = store
     services.sessions_ns = SESSIONS_NS
@@ -5202,666 +5142,6 @@ def test_parallel_reviewers_report_independently():
     assert len(impl_prompts) == 2
     assert "[reviewer 2]" in impl_prompts[1]
     assert "off-by-one in the limiter" in impl_prompts[1]
-
-
-# --------------------------------------------------------------------------
-# Pipeline-only retry: transient fetch/push retry + git_resume markers
-# (a pipeline git op failing AFTER the agent's work is done retries ONLY
-# the git step on "continue" — the agent is never re-prompted).
-# --------------------------------------------------------------------------
-
-
-def _zero_backoff(monkeypatch):
-    """Neutralize the retry schedule's sleeps (tests run the real retry
-    logic, just without waiting)."""
-    from plan_approve_build.nodes import agents as agents_mod
-
-    monkeypatch.setattr(agents_mod, "GIT_RETRY_BACKOFF", (0.0, 0.0, 0.0))
-
-
-def test_transient_fetch_failure_retries_then_succeeds(monkeypatch):
-    """A flaky-GitHub fetch ("Empty reply from server") self-heals within
-    the bounded retry schedule: the node completes, no escalation."""
-    _zero_backoff(monkeypatch)
-    services, mock, gh = mock_services()
-    config = PipelineConfig.model_validate(
-        {
-            "name": "retry",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "gate1", "kind": "gate"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "transient-fetch"}}
-    calls = {"fetch": 0, "failed": 0}
-
-    def handler(cmd, cwd):
-        c = (cmd or "").strip()
-        if c.startswith("git fetch"):
-            calls["fetch"] += 1
-            if calls["fetch"] <= 2:
-                calls["failed"] += 1
-                return (
-                    128,
-                    "fatal: unable to access 'https://github.com/o/r.git': "
-                    "Empty reply from server",
-                )
-        return mock.default_shell(c, cwd)
-
-    mock.shell_handler = handler
-    result = g.invoke(_initial(), cfg)
-
-    # The node completed (no escalation): the branch-cut fetch burned the
-    # first two transient failures (3 attempts), the sync fetch succeeded.
-    assert "__interrupt__" in result
-    assert result["__interrupt__"][0].value["kind"] == "gate1"
-    assert calls["failed"] == 2  # two transient failures, both retried
-    assert calls["fetch"] == 4  # 3 attempts for op 1 + the sync fetch
-
-
-def test_persistent_fetch_failure_escalates_after_retries(monkeypatch):
-    """Every attempt fails transiently -> the schedule is burned and the
-    fetch failure escalates with the retry-exhausted suffix (the escalation
-    card stays actionable). The backoff schedule itself: 2s then 5s."""
-    from plan_approve_build.nodes import agents as agents_mod
-
-    services, mock, gh = mock_services()
-    config = PipelineConfig.model_validate(
-        {
-            "name": "retry",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "gate1", "kind": "gate"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "persistent-fetch"}}
-    calls = {"fetch": 0}
-    sleeps: list[float] = []
-    monkeypatch.setattr(agents_mod.time, "sleep", sleeps.append)
-
-    def handler(cmd, cwd):
-        c = (cmd or "").strip()
-        if c.startswith("git fetch"):
-            calls["fetch"] += 1
-            return (
-                128,
-                "fatal: unable to access 'https://github.com/o/r.git': "
-                "Empty reply from server",
-            )
-        return mock.default_shell(c, cwd)
-
-    mock.shell_handler = handler
-    result = g.invoke(_initial(), cfg)
-
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "plan"
-    assert intr["reason"] == "stage_error"
-    assert "git fetch failed" in intr["error"]
-    assert "retries exhausted after 3 attempts" in intr["error"]
-    assert calls["fetch"] == 3  # exactly the bounded schedule, no more
-    assert sleeps == [2.0, 5.0]  # the backoff between the 3 attempts
-
-
-def test_non_transient_fetch_failure_fails_fast(monkeypatch):
-    """A REAL error (403/auth, rejected push) is never retried — retries
-    must not mask real failures: exactly one attempt, immediate escalation."""
-    _zero_backoff(monkeypatch)
-    services, mock, gh = mock_services()
-    config = PipelineConfig.model_validate(
-        {
-            "name": "retry",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "gate1", "kind": "gate"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "auth-fetch"}}
-    calls = {"fetch": 0}
-
-    def handler(cmd, cwd):
-        c = (cmd or "").strip()
-        if c.startswith("git fetch"):
-            calls["fetch"] += 1
-            # The real 403 shape: the "unable to access" wrapper is there, but
-            # the 4xx is permanent — the permanent veto must win.
-            return (
-                128,
-                "fatal: unable to access 'https://github.com/o/r.git': "
-                "The requested URL returned error: 403",
-            )
-        return mock.default_shell(c, cwd)
-
-    mock.shell_handler = handler
-    result = g.invoke(_initial(), cfg)
-
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "plan"
-    assert "git fetch failed" in intr["error"]
-    assert "retries exhausted" not in intr["error"]  # failed fast, not retried
-    assert calls["fetch"] == 1
-
-
-def _push_failure_script(mock, arm_markers=("IMPLEMENTATION stage",)):
-    """Arm/disarm push-failure scripting: the next HEAD push after a prompt
-    carrying one of ``arm_markers`` fails ONCE (real-looking error — fails
-    fast, no retry burn); later pushes succeed. Returns the failed-push
-    counter."""
-    state = {"armed": False, "done": False}
-    pushes = {"n": 0}
-    original_respond = mock.respond
-
-    def respond(text, sid):
-        if any(marker in text for marker in arm_markers):
-            state["armed"] = True
-        return (original_respond or mock.default_respond)(text, sid)
-
-    mock.respond = respond
-
-    def handler(cmd, cwd):
-        c = (cmd or "").strip()
-        if (
-            c.startswith("git push")
-            and "HEAD:refs/heads/" in c
-            and state["armed"]
-            and not state["done"]
-        ):
-            state["done"] = True
-            pushes["n"] += 1
-            return (1, "remote: error: failed to push some refs (mock failure)")
-        return mock.default_shell(c, cwd)
-
-    mock.shell_handler = handler
-    return pushes
-
-
-def test_implement_push_failure_continue_retries_only_the_push():
-    """The pipeline-only retry contract, end to end: the implement agent
-    finishes and commits, PAB's push fails -> the escalation carries the
-    resume point -> "continue" re-runs ONLY the push (no new agent prompt),
-    the summary is the recovered signal's output, the marker is consumed."""
-    services, mock, gh = mock_services()
-    store = _FakeStore()
-    services.store = store
-    services.sessions_ns = SESSIONS_NS
-    config = PipelineConfig.model_validate(
-        {
-            "name": "push-resume",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "gate1", "kind": "gate"},
-                {"id": "implement", "kind": "implement"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "impl-push-resume"}}
-    pushes = _push_failure_script(mock)
-
-    result = g.invoke(_initial(), cfg)  # plan -> gate1
-    result = g.invoke(_approve(), cfg)  # implement: agent ok -> push fails
-
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "implement"
-    assert intr["reason"] == "stage_error"
-    assert "push of" in intr["error"]
-    assert intr["resume"] == {"stage": "implement", "op": "push", "role": "dev"}
-    assert pushes["n"] == 1
-
-    # The implement session lives in the STORE tracking (the failed run's
-    # updates never committed to state.sessions).
-    item = store.items.get((SESSIONS_NS + ("impl-push-resume",), "implement"))
-    assert item is not None
-    implement_session = item["session"]
-    assert len(mock.prompts_for(implement_session)) == 1
-
-    # Continue: the resume path re-pushes WITHOUT re-prompting the agent.
-    result = g.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["status"] == "done"
-    assert len(mock.prompts_for(implement_session)) == 1  # agent NOT re-prompted
-    assert pushes["n"] == 1  # the failed push was the only one scripted to fail
-    # The re-push really happened and landed: three HEAD pushes ran — the
-    # plan stage's best-effort branch push (ok), the scripted failure, and
-    # the successful resume push (the done cleanup's `git push --delete` is
-    # a different command shape).
-    head_pushes = [
-        s
-        for s in mock.shells.values()
-        if s["command"].startswith("git push") and "HEAD:refs/heads/" in s["command"]
-    ]
-    assert len(head_pushes) == 3
-    assert head_pushes[-1]["exit"] == 0  # the resume push landed
-    assert result["implement_summary"] == "Implemented the change and committed."
-    # The resume path records the commit link like the normal path (the push
-    # published HEAD; the timeline event carries it under ``commit``).
-    assert result["implement_commit_url"] == (
-        f"https://github.com/octo/demo/commit/{mock.head_sha}"
-    )
-    assert result["git_resume"] is None  # consumed on use
-    assert result["attempts"]["implement"] == 1  # fresh budget, one resume run
-    assert result["stage_error"] is None
-    # The timeline records the pipeline-only retry.
-    events = [
-        e for e in result["timeline"] if e["node"] == "implement" and e["delta"].get("resumed_push")
-    ]
-    assert events and events[-1]["delta"]["resumed_push"] is True
-    assert events[-1]["delta"]["commit"] == result["implement_commit_url"]
-
-
-def test_implement_commit_url_none_when_github_unconfigured():
-    """The commit link is decorative: with GitHub unconfigured the stage
-    still completes (the push falls back to plain ``origin``) and the URL is
-    None — never a failure."""
-    services, mock, gh = mock_services(github=False)
-    config = PipelineConfig.model_validate(
-        {
-            "name": "no-github",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "gate1", "kind": "gate"},
-                {"id": "implement", "kind": "implement"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "impl-no-github"}}
-
-    g.invoke(_initial(), cfg)  # plan -> gate1
-    result = g.invoke(_approve(), cfg)  # implement pushes to plain origin
-    assert result["status"] == "done"
-    assert result["implement_summary"] == "Implemented the change and committed."
-    assert result["implement_commit_url"] is None
-
-
-def test_test_stage_push_failure_continue_retries_only_the_push():
-    """Same contract on the testing server: the test agent's report is
-    recovered from its signal, the push re-runs, the verdict rides the
-    recovered signal (pass routing unchanged)."""
-    services, mock, gh = mock_services()
-    store = _FakeStore()
-    services.store = store
-    services.sessions_ns = SESSIONS_NS
-    config = PipelineConfig.model_validate({"name": "c", "stages": [{"id": "t", "kind": "test"}]})
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "test-push-resume"}}
-    branch = "issue/add-rate-limiting"
-    mock.remote_branches.add(branch)  # the dev stage would have pushed it
-    pushes = {"n": 0}
-
-    def handler(cmd, cwd):
-        c = (cmd or "").strip()
-        if c.startswith("git push") and "HEAD:refs/heads/" in c:
-            pushes["n"] += 1
-            if pushes["n"] == 1:
-                return (1, "remote: error: failed to push some refs (mock failure)")
-        return mock.default_shell(c, cwd)
-
-    mock.shell_handler = handler
-    result = g.invoke({**_initial(), "branch": branch}, cfg)
-
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "t"
-    assert intr["resume"] == {"stage": "t", "op": "push", "role": "test"}
-    item = store.items.get((SESSIONS_NS + ("test-push-resume",), "t"))
-    assert item is not None
-    t_session = item["session"]
-    assert len(mock.prompts_for(t_session)) == 1
-
-    result = g.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["status"] == "done"
-    assert len(mock.prompts_for(t_session)) == 1  # agent NOT re-prompted
-    assert pushes["n"] == 2  # the failed push + the successful re-push
-    assert result["test_status"] == "pass"
-    assert "VERDICT: pass" in result["test_output"]  # the RECOVERED report
-    assert result["git_resume"] is None
-    assert result["attempts"]["t"] == 1
-
-
-def test_test_stage_push_resume_capped_fail_verdict():
-    """The resume path's verdict routing is UNCHANGED: a recovered FAIL
-    verdict at the round cap returns the full fail_capped result (findings +
-    bounce feedback + the test_failed escalation) — carried by the RECOVERED
-    signal, with no new agent prompt."""
-    services, mock, gh = mock_services()
-    store = _FakeStore()
-    services.store = store
-    services.sessions_ns = SESSIONS_NS
-    config = PipelineConfig.model_validate({"name": "c", "stages": [{"id": "t", "kind": "test"}]})
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "test-resume-capped"}}
-    branch = "issue/add-rate-limiting"
-    mock.remote_branches.add(branch)
-
-    # The agent's (already finished) testing run reported FAIL — its session
-    # is the tracked one, registered (the bus resolves the report through it);
-    # the resume path must recover THIS report.
-    fail_text = (
-        "VERDICT: fail\n\n"
-        "## Checked\n- Boot ok — the health endpoint responds.\n\n"
-        "## Conclusion\n- The changed endpoint is broken.\n\n"
-        "# Feedback\n- POST /api/build returned 500 (exit 1) — expected 200"
-    )
-    mock.respond = lambda text, sid: fail_text
-    client = services.client_for("test")
-    t_session = client.create_session(title="t")
-    store.put(
-        services.mcp_registry_ns,
-        t_session,
-        {
-            "session": t_session,
-            "thread_id": "test-resume-capped",
-            "stage_id": "t",
-            "stage_key": "t",
-            "kind": "test",
-            "role": "test",
-        },
-    )
-    client.send_prompt(t_session, "run the tests")  # seeds the fail report
-    store.put(
-        SESSIONS_NS + ("test-resume-capped",), "t", {"session": t_session, "role": "test"}
-    )
-
-    result = g.invoke(
-        {
-            **_initial(),
-            "branch": branch,
-            "attempts": {"t": 3},  # the bounce budget is spent (cap 3)
-            "git_resume": {"stage": "t", "op": "push", "role": "test"},
-        },
-        cfg,
-    )
-    # The resume path: NO new prompt; the verdict comes from the recovered
-    # SIGNAL; the cap routes exactly as a fresh fail would.
-    assert len(mock.prompts_for(t_session)) == 1  # agent NOT re-prompted
-    assert result["test_status"] == "fail_capped"
-    assert result["test_findings"] == ["POST /api/build returned 500 (exit 1) — expected 200"]
-    assert result["test_output"] == fail_text
-    assert "POST /api/build returned 500" in result["feedback"]
-    assert result["git_resume"] is None  # consumed on use
-    assert result["attempts"]["t"] == 4  # the resume run counted like any run
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "t"
-    assert intr["reason"] == "test_failed"
-
-
-def test_git_resume_marker_naming_another_stage_is_ignored():
-    """Guardrail: the marker is honored ONLY by the stage it names — an
-    unrelated stage runs normally and the stale marker is cleared, so it can
-    never fire on a later run. The stage's OWN tracked session is still
-    adopted (retries always use the old session): the node resumes it with
-    the CONTINUE continuation — the marker's misdirection is ignored, not
-    the tracking."""
-    services, mock, gh = mock_services()
-    store = _FakeStore()
-    services.store = store
-    services.sessions_ns = SESSIONS_NS
-    config = PipelineConfig.model_validate({"name": "c", "stages": [{"id": "t", "kind": "test"}]})
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "test-resume-ignored"}}
-    branch = "issue/add-rate-limiting"
-    mock.remote_branches.add(branch)
-
-    # A tracked session from an EARLIER run (the marker names implement —
-    # this "t" stage must not honor it). Seeded with the real TEST-template
-    # prompt: the mock resolves the verdict from the session's FIRST prompt,
-    # so the adopted session keeps answering with the pass verdict.
-    client = services.client_for("test")
-    t_session = client.create_session(title="t")
-    client.send_prompt(t_session, "TESTING stage: run the tests")
-    store.put(
-        SESSIONS_NS + ("test-resume-ignored",), "t", {"session": t_session, "role": "test"}
-    )
-
-    result = g.invoke(
-        {
-            **_initial(),
-            "branch": branch,
-            "git_resume": {"stage": "implement", "op": "push", "role": "dev"},
-        },
-        cfg,
-    )
-    # The node ignored the marker (no push-only retry) but ADOPTED its own
-    # tracked session: the CONTINUE continuation went there, and the verdict
-    # routing is unchanged (pass -> done).
-    assert result["sessions"]["t"] == t_session
-    prompts = mock.prompts_for(t_session)
-    assert len(prompts) == 2  # the seed prompt + the adoption's continuation
-    assert prompts[1].startswith("You are being re-run")
-    assert "TESTING stage" not in prompts[1]  # the full template never re-injected
-    assert result["test_status"] == "pass"
-    assert result["status"] == "done"
-    # The stale marker is cleared — it can never fire on an unrelated run.
-    assert result["git_resume"] is None
-
-
-def test_pr_conflict_push_failure_continue_retries_only_the_push():
-    """The divergence-resolution push is the third resume site: the merge
-    bounced, the agent re-synced + committed locally, the (force) push fails
-    -> "continue" re-pushes WITHOUT re-running the resolution agent."""
-    graph, cfg, mock, gh = _full_graph("conflict-push-resume")
-    # The PR is born clean; every merge-node check after that is dirty.
-    gh.merge_state_script = lambda n, i: "clean" if i == 1 else "dirty"
-    # Only the REDO_SYNC-resolution push fails (arm on the redo prompt).
-    pushes = _push_failure_script(mock, arm_markers=("redo both phases",))
-
-    result = graph.invoke(_initial(), cfg)
-    for _ in range(2):  # gate1, gate2 -> pr -> gate3
-        result = graph.invoke(_approve(), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-
-    # approve -> merge dirty -> pr round 2 re-syncs (REDO_SYNC) -> its
-    # force-push FAILS.
-    result = graph.invoke(_approve(), cfg)
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "pr"
-    assert intr["reason"] == "stage_error"
-    assert intr["resume"] == {"stage": "pr", "op": "push", "role": "dev"}
-    pr_session = result["sessions"]["pr"]
-    assert len(mock.prompts_for(pr_session)) == 2  # draft + redo prompt
-
-    # Continue: the resume path re-pushes WITHOUT re-running the agent.
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"  # re-approve
-    assert len(mock.prompts_for(pr_session)) == 2  # agent NOT re-prompted
-    assert result["pr_outcome"] == "resolved"
-    assert result["conflict"] is None
-    assert result["git_resume"] is None
-    assert result["attempts"]["pr"] == 1  # fresh budget, one resume run
-
-
-def test_resume_falls_back_to_a_full_run_when_the_report_is_lost():
-    """Fallback contract: recovery is keyed on the agent's SIGNAL — when the
-    report itself is gone (never made / cleared), the resume path recovers
-    nothing and falls back to the FULL node run (the agent session is
-    recreated, the error reaches its prompt), and the timeline records the
-    fallback. Never a crash. (The session's liveness no longer matters: the
-    report lives in the store, readable even when the session is gone.)"""
-    services, mock, gh = mock_services()
-    store = _FakeStore()
-    services.store = store
-    services.sessions_ns = SESSIONS_NS
-    config = PipelineConfig.model_validate(
-        {
-            "name": "push-resume",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "gate1", "kind": "gate"},
-                {"id": "implement", "kind": "implement"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "impl-push-fallback"}}
-    pushes = _push_failure_script(mock)
-
-    result = g.invoke(_initial(), cfg)  # plan -> gate1
-    result = g.invoke(_approve(), cfg)  # implement: push fails
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["resume"] == {"stage": "implement", "op": "push", "role": "dev"}
-    item = store.items.get((SESSIONS_NS + ("impl-push-fallback",), "implement"))
-    implement_session = item["session"]
-
-    # The agent's REPORT is gone (the signal item — the recovery source; the
-    # session itself may or may not exist — it no longer matters).
-    store.items.pop(
-        (tuple(services.signals_ns) + ("impl-push-fallback",), "implement"), None
-    )
-    mock.sessions.pop(implement_session)
-
-    result = g.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["status"] == "done"
-    # Full node run: a NEW session was created and prompted (the old one is
-    # gone), carrying the push failure's error as feedback.
-    new_session = result["sessions"]["implement"]
-    assert new_session != implement_session
-    prompts = mock.prompts_for(new_session)
-    assert len(prompts) == 1
-    assert "mock failure" in prompts[0]  # the error reached the retry
-    assert result["implement_summary"] == "Implemented the change and committed."
-    assert result["git_resume"] is None
-    # Loud via the timeline: the fallback is recorded, never silent.
-    events = [
-        e
-        for e in result["timeline"]
-        if e["node"] == "implement" and e["delta"].get("resumed_push") is False
-    ]
-    assert events and "full node run" in events[-1]["delta"]["note"]
-
-
-def test_restart_clears_the_resume_marker():
-    """A restart is a fresh start: the stale push marker must not fire —
-    ``git_resume`` clears and the first stage runs normally."""
-    services, mock, gh = mock_services()
-    config = PipelineConfig.model_validate(
-        {
-            "name": "push-resume",
-            "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "gate1", "kind": "gate"},
-                {"id": "implement", "kind": "implement"},
-            ],
-        }
-    )
-    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "impl-push-restart"}}
-    _push_failure_script(mock)
-
-    result = g.invoke(_initial(), cfg)  # plan -> gate1
-    branch = result["branch"]
-    result = g.invoke(_approve(), cfg)  # implement: push fails
-    assert result["__interrupt__"][0].value["resume"] == {
-        "stage": "implement",
-        "op": "push",
-        "role": "dev",
-    }
-
-    result = g.invoke(Command(resume={"action": "restart"}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate1"  # restarted at the top
-    assert result["git_resume"] is None  # the stale marker is gone
-    assert result["attempts"] == {"plan": 1}  # fresh budget, plan ran once
-    # The branch SURVIVES the restart (reset in place, never re-cut).
-    assert result["branch"] == branch
-
-
-# --------------------------------------------------------------------------
-# Retry classification (point 7): GitHub-op failures retry ONLY the op,
-# OPENCODE-class failures retry in a NEW session, everything else keeps the
-# OLD session.
-# --------------------------------------------------------------------------
-
-
-def _pr_sessions(mock) -> list[str]:
-    """The mock sessions whose FIRST prompt is the PR template (the pr stage's
-    drafting sessions)."""
-    return [
-        sid
-        for sid, s in mock.sessions.items()
-        if s.get("prompts") and "PULL REQUEST stage" in s["prompts"][0]
-    ]
-
-
-def test_pr_create_failure_continue_retries_only_the_create():
-    """The PR creation (the pipeline's GitHub call) fails AFTER the agent
-    drafted: the escalation carries the create_pull resume point -> "continue"
-    retries ONLY the create — the draft is recovered from the agent's signal,
-    the agent is never re-prompted."""
-    graph, cfg, mock, gh = _full_graph("pr-create-resume")
-    result = graph.invoke(_initial(), cfg)  # gate1
-    result = graph.invoke(_approve(), cfg)  # -> gate2
-    gh.create_fail_remaining = 1  # the PR creation dies (5xx)
-    result = graph.invoke(_approve(), cfg)  # pr stage: draft ok -> create FAILS
-    intr = result["__interrupt__"][0].value
-    assert intr["kind"] == "escalation"
-    assert intr["node"] == "pr"
-    assert intr["reason"] == "stage_error"
-    assert intr["resume"] == {"stage": "pr", "op": "create_pull", "role": "dev"}
-    assert result["escalation"]["error_class"] == "github"
-    drafted = _pr_sessions(mock)
-    assert len(drafted) == 1
-    assert len(mock.prompts_for(drafted[0])) == 1  # the draft ran once
-
-    # Continue: the resume path retries ONLY the create (the draft is
-    # recovered from the signal — no new prompt anywhere).
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["pr_number"] == 1  # the PR was created
-    assert result["git_resume"] is None  # consumed on use
-    assert len(_pr_sessions(mock)) == 1  # no second drafting session
-    assert len(mock.prompts_for(drafted[0])) == 1  # agent NOT re-prompted
-
-
-def test_pr_create_resume_falls_back_when_the_draft_is_lost():
-    """Fallback contract (same as the push resume): the draft's signal is gone
-    (never made / cleared) -> the resume recovers nothing and falls back to a
-    FULL node run (the session is recreated with the full template), loud via
-    the timeline, never a crash."""
-    services, mock, gh = mock_services()
-    store = _FakeStore()
-    services.store = store
-    services.sessions_ns = SESSIONS_NS
-    graph = build_graph(checkpointer=MemorySaver(), services=services)
-    cfg = {"configurable": {"thread_id": "pr-create-fallback"}}
-    result = graph.invoke(_initial(), cfg)  # gate1
-    result = graph.invoke(_approve(), cfg)  # -> gate2
-    gh.create_fail_remaining = 1
-    result = graph.invoke(_approve(), cfg)  # pr: draft ok -> create FAILS
-    assert result["__interrupt__"][0].value["resume"]["op"] == "create_pull"
-    drafted = _pr_sessions(mock)
-    assert len(drafted) == 1
-    # The draft's REPORT is gone (the recovery source) AND the session is
-    # gone server-side — the fallback recreates everything.
-    store.items.pop(
-        (tuple(services.signals_ns) + ("pr-create-fallback",), "pr"), None
-    )
-    mock.sessions.pop(drafted[0])
-    # Continue: the fallback runs the FULL node — a NEW session with the FULL
-    # template, and the PR is created.
-    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
-    assert result["__interrupt__"][0].value["kind"] == "gate3"
-    assert result["pr_number"] == 1
-    sessions = _pr_sessions(mock)
-    assert len(sessions) == 1  # the new one (the old was popped)
-    prompts = mock.prompts_for(sessions[0])
-    assert "PULL REQUEST stage" in prompts[0]  # the FULL template
-    # Loud via the timeline: the fallback is recorded, never silent.
-    events = [
-        e
-        for e in result["timeline"]
-        if e["node"] == "pr" and e["delta"].get("resumed_create") is False
-    ]
-    assert events and "full node run" in events[-1]["delta"]["note"]
 
 
 def test_merge_node_failure_continue_retries_the_merge_node():

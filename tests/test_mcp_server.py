@@ -306,7 +306,11 @@ def test_tool_schemas_hide_the_context_and_expose_the_contract():
         assert "ctx" not in props, f"context leaked into {name}'s schema"
     assert sorted(tools["plan_submit"].input_schema["properties"]) == ["plan"]
     assert sorted(tools["implement_submit"].input_schema["properties"]) == ["summary"]
-    assert sorted(tools["pr_submit"].input_schema["properties"]) == ["body"]
+    assert sorted(tools["pr_submit"].input_schema["properties"]) == [
+        "body",
+        "pr_number",
+        "pr_url",
+    ]
     review = tools["review_submit"].input_schema["properties"]["verdict"]
     assert sorted(review["enum"]) == ["clean", "findings"]
     test = tools["test_submit"].input_schema["properties"]["verdict"]

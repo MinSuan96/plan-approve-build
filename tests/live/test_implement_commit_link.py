@@ -8,13 +8,9 @@ What only a RUNNING system proves (CI's unit suite cannot see any of this):
   URL lands in the thread state (``implement_commit_url``) and rides the
   implement timeline event (``commit`` delta key, the pr node's ``pr``
   analogue);
-- the RESUME-push path (the git_resume marker) records the same link over the
-  real stack — its resume branch computes the URL through the real dev client,
-  and the failed run leaves NO link behind (the link only exists once the push
-  landed);
 - degradation over the real stack: GitHub unconfigured → the stage still
-  completes (the push falls back to plain ``origin``) and the URL is None —
-  never a failure;
+  completes (the provisioning publish uses plain ``origin``) and the URL is
+  None — never a failure;
 - ``git rev-parse HEAD`` failing over the wire → the URL is None and the stage
   is unaffected (a branch the unit mock never reaches — it always answers
   HEAD);
@@ -68,13 +64,6 @@ OWNER = "octo"
 MOCK_HEAD_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
 COMMIT_URL = f"https://github.com/{OWNER}/{REPO}/commit/{MOCK_HEAD_SHA}"
 
-# A PERMANENT push failure (fails fast — no retry burn): the resume contract's
-# trigger (same shape test_git_resume.py scripts).
-PUSH_FAILURE = {
-    "command_contains": "HEAD:refs/heads/",
-    "exit": 1,
-    "output": "remote: error: failed to push some refs (mock failure)",
-}
 # ``git rev-parse HEAD`` dies over the wire — the commit-link helper must
 # swallow it (None, never a failed stage).
 REV_PARSE_FAILURE = {
@@ -233,45 +222,6 @@ def test_implement_commit_url_none_when_rev_parse_fails(stack, github_clean):
     # The failure really happened over the wire (the helper saw it).
     revs = _rev_parse_heads(stack)
     assert revs and all(s["exit"] == 1 for s in revs), revs
-
-
-def test_implement_resume_push_records_commit_url(stack, github_clean):
-    """The resume-push path, live: a failed push escalates with NO commit link
-    (the failed run's updates never commit), and ``continue`` — which re-runs
-    ONLY the push — records the URL in state AND in the resumed timeline
-    event, through the real dev client."""
-    _seed_github(stack.client)
-    stack.mock_shell_script([PUSH_FAILURE])
-    config = stack.put_config(
-        "it-commit-link-resume", [PLAN_STAGE, GATE1, IMPLEMENT_STAGE]
-    )
-    tid = stack.create_thread()
-    stack.start(tid, ISSUE, config_name=config["name"], config=config)
-    stack.resume(tid, {"action": "approve", "note": None})
-
-    # The push failed -> escalation; no link exists yet.
-    values = stack.values(tid)
-    assert values["status"] == "escalated", values.get("status")
-    assert values.get("implement_commit_url") is None
-
-    # Heal the network, then continue: ONLY the push re-runs.
-    stack.mock_shell_script([])
-    stack.resume(tid, {"action": "continue"})
-
-    values = stack.values(tid)
-    assert values["status"] == "done", values.get("status")
-    revs = _rev_parse_heads(stack)
-    assert revs and revs[-1]["exit"] == 0, revs
-    sha = revs[-1]["output"].strip()
-    expected = f"https://github.com/{OWNER}/{REPO}/commit/{sha}"
-    assert values["implement_commit_url"] == expected
-    # The resumed timeline event carries the link under ``commit``.
-    events = [
-        e
-        for e in _timeline_events(values, "implement")
-        if e["delta"].get("resumed_push")
-    ]
-    assert events and events[-1]["delta"]["commit"] == expected
 
 
 # --------------------------------------------------------------------------

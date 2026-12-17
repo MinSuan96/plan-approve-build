@@ -240,8 +240,8 @@ class MockOpenCode:
             return (0, "")
         if cmd.startswith("git push"):
             # record what landed on origin (the test stage fetches it back):
-            # one-shot URL pushes carry HEAD:refs/heads/<branch>; the legacy
-            # `git push -u origin <branch>` form is handled too.
+            # the provisioning publishes carry <branch>:refs/heads/<branch>;
+            # the `git push -u origin <branch>` form is handled too.
             if "--force-with-lease" in cmd:
                 # The rebase/reset paths' history-rewriting push — recorded
                 # for assertions (the refspec scan below still lands it).
@@ -643,11 +643,13 @@ class MockGitHub:
         # merge node's hard-failure escalation + router regression test).
         self.merge_fail_remaining = 0
 
-    def add_pull(self, number: int, head: str, *, state: str = "clean") -> dict:
+    def add_pull(
+        self, number: int, head: str, *, state: str = "clean", repo: str = "repo"
+    ) -> dict:
         pull = {
             "number": number,
             "head": head,
-            "html_url": f"https://github.com/octo/repo/pull/{number}",
+            "html_url": f"https://github.com/octo/{repo}/pull/{number}",
             "body": f"PR {number} description: the plan summary, the diff summary, and the evidence.",
             "mergeable": state == "clean",
             "mergeable_state": state,

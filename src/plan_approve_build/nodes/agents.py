@@ -31,14 +31,19 @@ the first dev stage to run) and reused.
 
 Hard failures are caught by :func:`work_node` and converted into escalation
 state (``stage_error`` + escalation context, tagged with an ``error_class``:
-opencode / github / git / other) so a crashed agent surfaces at the
-escalation decision point instead of killing the run. When the failure is a
-pipeline-owned git op AFTER the agent's work was done
-(:class:`PipelineGitError`), the escalation carries a ``resume`` payload and
-"continue" retries ONLY the git step (``state.git_resume``) — the agent is
-never re-prompted for work it already completed. A stop ("stopped by user")
-interrupts EVERY session the issue owns (:func:`interrupt_all_sessions`), not
-just the stopped stage's.
+opencode / github / other) so a crashed agent surfaces at the escalation
+decision point instead of killing the run. The retry is UNIFORM: "continue"
+re-runs the WHOLE node with the failure's error text as feedback — there are
+no per-failure recovery paths. The agents own every git action (fetch/push/
+merge/PR); the pipeline's only git network ops are provisioning (publishing
+the issue branch) and cleanup (branch deletion, the restart reset). A stop
+("stopped by user") interrupts EVERY session the issue owns
+(:func:`interrupt_all_sessions`), not just the stopped stage's.
+
+Git credentials: the agents authenticate through the OpenCode servers' git
+credential helper (the ``GITHUB_TOKEN`` server env var) — no session ever
+receives a token in a command text, URL, or prompt. The pipeline's own git
+ops push to the plain ``origin`` remote the same way.
 """
 
 from __future__ import annotations
@@ -764,44 +769,43 @@ def _finish_signal(payload: dict) -> tuple[str, dict]:
     return str(payload.get("output") or ""), payload
 
 
-def _recover_signal(
-    services: Any, thread_id: str | None, stage_key: str
-) -> dict | None:
-    """The stage agent's reported result for the ``git_resume`` path — the
-    signal the agent reported through the MCP server (a consumed signal stays
-    on file until the stage's NEXT run clears it, so it survives the outage
-    that orphaned the push). ``None`` when no COMPLETE signal is on file: the
-    caller falls back to a full node run, never crashes.
-
-    Replaces the old session-text recovery (``get_final_text``): the report
-    lives in the store, so it is readable even when the session is gone —
-    the fallback fires only when the REPORT itself is missing."""
-    payload = _read_signal(services, thread_id, stage_key)
-    if payload and payload.get("status") == STATUS_COMPLETE:
-        return payload
-    return None
-
-
 # -- permissions ------------------------------------------------------------------
 
 
-def permissions_for(kind: str) -> list[dict] | None:
+def permissions_for(kind: str, branch: str | None = None) -> list[dict] | None:
     """Per-session permission rulesets (applied on top of the agent's rules).
 
-    Headless pipeline: questions are denied (nobody can answer them). Shell is
-    allowed everywhere except plan, which is pure reading; review keeps shell
-    so the reviewer can run ``git diff`` itself (edits stay denied — the
-    review prompt says read-only). test keeps shell AND its edits are allowed:
-    the test stage authors live tests and commits them (PAB pushes) — the
-    "test files only, never product code" scope is prompt-enforced.
-    ``.env`` reads are allowed for the stages that need them (implement/pr run
-    in the sandbox worktree) and denied for the others (plan/review are pure
-    reading; the test stage's committed tests must never embed secrets).
+    THREE TIERS — the fence is best-effort (patterns match command TEXT: an
+    alias, ``sh -c``, or a full-URL push can dodge them); GitHub branch
+    protection on the target branch is the hard backstop:
 
-    The pr session's shell/edit access serves the merge-conflict resolution
-    path (round 2+: local merge, ``make test``, commit); its drafting round
-    uses neither. No session EVER receives the GitHub token — PAB owns all
-    network git (clone/fetch/push) and creates the PR itself.
+    - **plan** (tier 1): inspect + ``fetch`` + ``rebase`` ONLY (keep the
+      issue branch on the head of the base) — no commit, no push, no merge.
+      A catch-all shell deny comes FIRST; the specific git allows after it
+      win by last-match, everything else stays denied.
+    - **implement / test** (tier 2): the tier-1 git set plus local writes
+      (commit, merge — into the issue branch, the prompt's scope; rebase,
+      reset, stash, cherry-pick) plus pushes to the ISSUE BRANCH only,
+      including ``--force-with-lease`` after the agent's own rebase/amend.
+      Plain force, main/master, and every other push target stay denied.
+    - **pr** (tier 3): tier 2 plus ``gh`` — the PR is created/updated through
+      the GitHub CLI (it reads the server's GITHUB_TOKEN env; the token never
+      appears in a command text).
+
+    **review** keeps the read-only shape as before (shell at the server
+    default — the reviewer runs ``git diff`` itself; edits denied) with the
+    write verbs denied.
+
+    Headless pipeline: questions are denied (nobody can answer them).
+    ``.env`` reads are allowed for the stages that need them (implement/pr
+    run in the sandbox worktree) and denied for the others (plan/review are
+    pure reading; the test stage's committed tests must never embed secrets).
+
+    The agents authenticate git network ops through the OpenCode servers' git
+    credential helper (the GITHUB_TOKEN server env var) — no session ever
+    receives the token in a command text, URL, or prompt. ``branch`` is the
+    issue's branch (``state.branch``): the push rules name it explicitly, so
+    "push to the issue branch only" is enforced at the fence.
     """
     deny_env = [
         {"action": "read", "resource": "*.env", "effect": "deny"},
@@ -813,41 +817,108 @@ def permissions_for(kind: str) -> list[dict] | None:
     ]
     no_questions = [{"action": "question", "resource": "*", "effect": "deny"}]
     deny_edit = {"action": "edit", "resource": "*", "effect": "deny"}
-    deny_shell = {"action": "shell", "resource": "*", "effect": "deny"}
+
+    # Read-only git + fetch — safe for every agent tier.
+    git_inspect = [
+        {"action": "shell", "resource": "git status *", "effect": "allow"},
+        {"action": "shell", "resource": "git diff *", "effect": "allow"},
+        {"action": "shell", "resource": "git log *", "effect": "allow"},
+        {"action": "shell", "resource": "git show *", "effect": "allow"},
+        {"action": "shell", "resource": "git rev-parse *", "effect": "allow"},
+        {"action": "shell", "resource": "git rev-list *", "effect": "allow"},
+        {"action": "shell", "resource": "git branch *", "effect": "allow"},
+        {"action": "shell", "resource": "git remote *", "effect": "allow"},
+        {"action": "shell", "resource": "git worktree list *", "effect": "allow"},
+        {"action": "shell", "resource": "git fetch *", "effect": "allow"},
+    ]
 
     if kind == "plan":
-        return [deny_edit, deny_shell, *deny_env, *no_questions]
+        # Tier 1: inspect + fetch + rebase ONLY.
+        return [
+            {"action": "shell", "resource": "*", "effect": "deny"},
+            *git_inspect,
+            {"action": "shell", "resource": "git rebase *", "effect": "allow"},
+            deny_edit,
+            *deny_env,
+            *no_questions,
+        ]
+
     if kind == "review":
-        # Shell allowed (the reviewer runs git diff itself); edits denied.
-        return [deny_edit, *deny_env, *no_questions]
-    if kind == "test":
-        # Edits ALLOWED — the test stage authors live tests and commits them
-        # (PAB pushes); the "test files only, never product code" scope is
-        # prompt-enforced. Secrets stay out: .env reads remain denied.
-        return [*deny_env, *no_questions]
-    if kind in ("implement", "pr"):
-        return [*allow_env, *no_questions]
-    return None  # default policy
+        # Read-only as before (shell at the server default); writes denied.
+        return [
+            {"action": "shell", "resource": "git push *", "effect": "deny"},
+            {"action": "shell", "resource": "git commit *", "effect": "deny"},
+            {"action": "shell", "resource": "git merge *", "effect": "deny"},
+            {"action": "shell", "resource": "git rebase *", "effect": "deny"},
+            deny_edit,
+            *deny_env,
+            *no_questions,
+        ]
+
+    if kind not in ("implement", "test", "pr"):
+        return None  # default policy
+
+    # Tiers 2/3: local writes + pushes to the issue branch only.
+    rules: list[dict] = [
+        *git_inspect,
+        {"action": "shell", "resource": "git add *", "effect": "allow"},
+        {"action": "shell", "resource": "git commit *", "effect": "allow"},
+        {"action": "shell", "resource": "git checkout *", "effect": "allow"},
+        {"action": "shell", "resource": "git switch *", "effect": "allow"},
+        {"action": "shell", "resource": "git merge *", "effect": "allow"},
+        {"action": "shell", "resource": "git rebase *", "effect": "allow"},
+        {"action": "shell", "resource": "git reset *", "effect": "allow"},
+        {"action": "shell", "resource": "git stash *", "effect": "allow"},
+        {"action": "shell", "resource": "git cherry-pick *", "effect": "allow"},
+        {"action": "shell", "resource": "git cherry *", "effect": "allow"},
+        # Denies FIRST, the branch-specific allows AFTER (last match wins):
+        # every push EXCEPT the issue branch's stays denied.
+        {"action": "shell", "resource": "git push --force*", "effect": "deny"},
+        {"action": "shell", "resource": "git push -f*", "effect": "deny"},
+        {"action": "shell", "resource": "git push origin main*", "effect": "deny"},
+        {"action": "shell", "resource": "git push origin master*", "effect": "deny"},
+        {"action": "shell", "resource": "git push *", "effect": "deny"},
+    ]
+    if branch:
+        rules.extend(
+            [
+                {"action": "shell", "resource": f"git push origin {branch}", "effect": "allow"},
+                {"action": "shell", "resource": f"git push origin {branch} *", "effect": "allow"},
+                {"action": "shell", "resource": f"git push -u origin {branch}", "effect": "allow"},
+                {
+                    "action": "shell",
+                    "resource": f"git push --set-upstream origin {branch}",
+                    "effect": "allow",
+                },
+                {
+                    "action": "shell",
+                    "resource": f"git push --force-with-lease origin {branch}",
+                    "effect": "allow",
+                },
+                {
+                    "action": "shell",
+                    "resource": f"git push --force-with-lease origin {branch} *",
+                    "effect": "allow",
+                },
+            ]
+        )
+    if kind == "pr":
+        # Tier 3: the PR lifecycle runs through the GitHub CLI (the server's
+        # GITHUB_TOKEN env — the token never appears in a command text).
+        rules.append({"action": "shell", "resource": "gh *", "effect": "allow"})
+    rules.extend(deny_env if kind == "test" else allow_env)
+    rules.extend(no_questions)
+    return rules
 
 
-# -- git credentials (PAB-only) --------------------------------------------------
+# -- git credentials ---------------------------------------------------------------
 #
-# Agents NEVER hold git credentials: the token appears only inside one-shot
-# command texts PAB builds (clone/fetch/push), never persisted in .git/config,
-# session env, or prompts. Trade-off (sloppy-agent threat model): the token is
-# visible in the OpenCode server's shell-command log while those commands run.
-
-
-def _github_url(services: Any, state: PipelineState, *, auth: bool) -> str | None:
-    """The issue repo's clone URL — tokenized when ``auth`` and GitHub is
-    configured, neutral otherwise (None when there is no GitHub config)."""
-    gh = getattr(services, "github", None) if services is not None else None
-    if gh is None:
-        return None
-    name = repo_name(state)
-    if auth:
-        return f"https://x-access-token:{gh.token}@github.com/{gh.owner}/{name}.git"
-    return f"https://github.com/{gh.owner}/{name}.git"
+# The AGENTS own the git network ops (fetch/push/merge/PR) and NEVER hold the
+# token in a command text: the OpenCode servers' git credential helper reads
+# GITHUB_TOKEN from the server environment, and ``gh`` reads the same env. No
+# token in .git/config, session env, prompts, or command texts — the trade-off
+# (accepted threat model: accidents, not intent) is that any shell-capable
+# session could READ the env var; the scoped, expiring token bounds a leak.
 
 
 def head_commit_url(services: Any, state: PipelineState, client: Any, directory: str) -> str | None:
@@ -870,159 +941,58 @@ def head_commit_url(services: Any, state: PipelineState, client: Any, directory:
     return f"https://github.com/{gh.owner}/{name}/commit/{sha}"
 
 
-def _scrub(text: str | None, services: Any) -> str:
-    """Strip the token from command output before it reaches state/logs (git
-    error messages echo the URL they were given)."""
-    text = text or ""
-    gh = getattr(services, "github", None)
-    if gh is not None and getattr(gh, "token", None):
-        text = text.replace(gh.token, "***")
-    return text
+# -- the pipeline's git network ops -----------------------------------------------
+#
+# The AGENTS own every git action that moves history (fetch/push/merge/PR):
+# they authenticate through the OpenCode servers' git credential helper (the
+# GITHUB_TOKEN server env var — no token ever appears in a command text, URL,
+# or prompt). What REMAINS pipeline-owned is provisioning and cleanup:
+# publishing the fresh issue branch (:func:`ensure_worktree`), the restart
+# reset (:func:`reset_issue_workspace`), branch deletion (:func:`
+# cleanup_branches`), and the deploy target's sync (:func:`sync_deploy_checkout`).
+# These run on the plain ``origin`` remote — a failure escalates like any
+# other node failure; the uniform retry re-runs the whole node.
 
 
-# -- network git retry (PAB-only ops) -------------------------------------------
-
-# Bounded transient retry for PAB's network git ops (fetch/push): a flaky
-# network/GitHub blip self-heals instead of escalating a node whose work is
-# already done. The pattern list is CONSERVATIVE — anything else (403/auth
-# failures, `rejected ... non-fast-forward`, 404s) fails fast on the first
-# attempt: retries must never mask real errors. The PERMANENT list wins over
-# the transient one: real git wraps BOTH transient and permanent HTTP errors
-# in "fatal: unable to access ...", so a 403 ("... returned error: 403")
-# must not retry just because the wrapper matched.
-GIT_RETRY_ATTEMPTS = 3
-GIT_RETRY_BACKOFF = (2.0, 5.0, 10.0)  # sleeps between attempts (seconds)
-_TRANSIENT_GIT_PATTERNS = (
-    "empty reply from server",
-    "could not resolve host",
-    "connection reset",
-    "connection timed out",
-    "unable to access",
-    "rpc failed",
-    "early eof",
-    "the requested url returned error: 5",
-)
-_PERMANENT_GIT_PATTERNS = (
-    "the requested url returned error: 4",
-    "authentication failed",
-    "access denied",
-    "forbidden",
-    "rejected",  # non-fast-forward / pre-receive hooks: a real decision
-    "not found",  # 404 / missing ref: nothing a retry fixes
-)
-
-
-def _is_transient_git_failure(text: str | None) -> bool:
-    """Whether a failed network git op looks like a transient network/GitHub
-    blip worth retrying (case-insensitive substring match). Permanent
-    indicators (auth failures, 4xx, rejected refs) veto the transient match —
-    retries must never mask real errors."""
-    hay = (text or "").lower()
-    if any(pattern in hay for pattern in _PERMANENT_GIT_PATTERNS):
-        return False
-    return any(pattern in hay for pattern in _TRANSIENT_GIT_PATTERNS)
-
-
-def _run_network_git(
-    client: Any, command: str, cwd: str, services: Any
-) -> tuple[int, str, int]:
-    """Run a network git command with the bounded transient retry.
-
-    Returns ``(exit_code, output, attempts)``. A non-zero exit is retried
-    ONLY when the (token-scrubbed) output matches a transient pattern — any
-    other failure returns after the first attempt: retries must never mask
-    real errors (auth, rejected pushes, missing refs). The caller builds the
-    failure message and appends the retry-exhausted suffix from ``attempts``
-    (> 1 means the schedule was burned)."""
-    attempts = 1
-    code, out = client.run_shell_command(command, cwd=cwd)
-    while (
-        code != 0
-        and attempts < GIT_RETRY_ATTEMPTS
-        and _is_transient_git_failure(_scrub(out, services))
-    ):
-        time.sleep(GIT_RETRY_BACKOFF[min(attempts - 1, len(GIT_RETRY_BACKOFF) - 1)])
-        code, out = client.run_shell_command(command, cwd=cwd)
-        attempts += 1
-    return code, out, attempts
-
-
-def _retries_exhausted_suffix(attempts: int) -> str:
-    """The failure-message suffix noting the retry schedule was burned."""
-    return f" — retries exhausted after {attempts} attempts" if attempts > 1 else ""
-
-
-class PipelineGitError(RuntimeError):
-    """A pipeline-owned git op failed AFTER the node's agent work was already
-    done (committed in the worktree).
-
-    Carries the ``resume`` payload (``{stage, op, role}``) so the escalation
-    decision point can retry ONLY the git step on "continue" — the agent's
-    completed work is kept, never re-prompted. :func:`work_node` lifts
-    ``resume`` into the escalation context; the named stage's resume path
-    (implement/test/pr-conflict) consumes it via ``state.git_resume``. A
-    plain :class:`RuntimeError` stays correct for every other git failure
-    (the agent hasn't run — a full-node retry IS the pipeline-only retry)."""
-
-    def __init__(self, message: str, resume: dict):
-        super().__init__(message)
-        self.resume = resume
-
-
-def _fetch_origin(client: Any, services: Any, state: PipelineState, directory: str) -> None:
+def _fetch_origin(client: Any, directory: str) -> None:
     """Fetch origin's branches into ``refs/remotes/origin/*`` (fresh remote
-    refs for branch creation / sync). One-shot authenticated URL when GitHub
-    is configured; the plain neutral origin otherwise (public repos).
-
-    Transient network/GitHub failures retry within the bounded schedule
-    (:func:`_run_network_git`) before escalating."""
-    url = _github_url(services, state, auth=True)
-    if url:
-        code, out, attempts = _run_network_git(
-            client,
-            f'git fetch "{url}" "+refs/heads/*:refs/remotes/origin/*"',
-            directory,
-            services,
-        )
-    else:
-        code, out, attempts = _run_network_git(client, "git fetch origin", directory, services)
+    refs for the restart reset / deploy sync). Plain origin — the server's
+    credential helper authenticates. Raises on failure (the caller escalates;
+    a transient blip is retried by the node-level retry, never here)."""
+    code, out = client.run_shell_command("git fetch origin", cwd=directory)
     if code != 0:
-        raise RuntimeError(
-            f"git fetch failed (exit {code}): {tail(_scrub(out, services), 400)}"
-            + _retries_exhausted_suffix(attempts)
-        )
+        raise RuntimeError(f"git fetch failed (exit {code}): {tail(out, 400)}")
 
 
-def sync_worktree(
-    services: Any, role: str, state: PipelineState, directory: str, branch: str
+def push_branch(
+    services: Any,
+    role: str,
+    branch: str,
+    directory: str,
+    *,
+    force: bool = False,
+    source: str = "HEAD",
 ) -> None:
-    """Fetch origin and fast-forward the checkout to ``origin/<branch>``.
+    """Push ``<source>`` to ``origin/<branch>`` — pipeline-owned provisioning/
+    cleanup only (publishing the fresh issue branch, the restart reset's
+    re-publish): the stage agents push their OWN work.
 
-    Runs at the START of every work node: between nodes a human may push
-    commits to the issue branch (fixups, web-UI edits) that the worktree has
-    not seen. The fetch is one-shot-authenticated (nothing persisted); the
-    fast-forward is ``--ff-only`` — a diverged or dirty worktree fails loudly
-    (stage escalation) instead of silently merging human history.
-    """
+    Plain origin — the server's credential helper authenticates; no token in
+    the command text. ``force``: ``--force-with-lease`` — the rewritten
+    history replaces ``origin/<branch>``, but a concurrent push still fails
+    loudly (the lease check) instead of being clobbered. ``source``: what to
+    push (default HEAD; the branch-only reset path passes the branch name,
+    where HEAD would be the repo's default branch instead)."""
     client = services.client_for(role)
-    _fetch_origin(client, services, state, directory)
-    if not branch:
-        return
-    # Defense in depth: the worktree must be on the branch here too — this
-    # runs at every work node, covering retries (where ensure_worktree
-    # early-returns) and detachments that happened mid-run.
-    _ensure_checkout_branch(client, directory, branch)
-    if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
-        return  # the branch is not on origin (yet) — nothing to sync
-    code, out = client.run_shell_command(
-        f"git merge --ff-only origin/{branch}", cwd=directory
+    refspec = f"{source}:refs/heads/{branch}"
+    command = (
+        f"git push --force-with-lease origin {refspec}"
+        if force
+        else f"git push origin {refspec}"
     )
+    code, out = client.run_shell_command(command, cwd=directory)
     if code != 0:
-        raise RuntimeError(
-            f"worktree at {directory} is diverged from or dirty against "
-            f"origin/{branch} — resolve it manually (git fetch && git status "
-            f"in the worktree): {tail(_scrub(out, services), 400)}"
-        )
+        raise RuntimeError(f"push of {branch} failed (exit {code}): {tail(out, 400)}")
 
 
 def sync_deploy_checkout(
@@ -1032,13 +1002,12 @@ def sync_deploy_checkout(
 
     The deploy runs its command on the target server's checkout — without
     this sync the checkout may trail the just-merged PR (the deploy would
-    ship stale code). Fetch origin (one-shot authenticated, the same pattern
-    as every other network git op — the token never persists), then
-    fast-forward the target branch: ``git checkout <branch>`` +
-    ``git merge --ff-only origin/<branch>``. A diverged or dirty checkout
-    FAILS LOUDLY (stage escalation) instead of silently merging or resetting
-    — resolving it is a human decision (the same contract as
-    :func:`sync_worktree`).
+    ship stale code). Fetch origin, then fast-forward the target branch:
+    ``git checkout <branch>`` + ``git merge --ff-only origin/<branch>``. A
+    diverged or dirty checkout FAILS LOUDLY (stage escalation) instead of
+    silently merging or resetting — resolving it is a human decision. The
+    deploy stage is a SHELL stage (no agent to sync its own checkout), so
+    this stays pipeline-owned — one of the pipeline's few network git ops.
 
     The target branch resolves like the pr stage's base: the issue's
     ``target_branch`` selection, then auto-detection (main/master). A
@@ -1050,7 +1019,7 @@ def sync_deploy_checkout(
     client = services.client_for(role)
     if _is_git_repo(client, directory) is not True:
         return
-    _fetch_origin(client, services, state, directory)
+    _fetch_origin(client, directory)
     branch = (state.get("target_branch") or "").strip()
     if not branch:
         branch = detect_base_branch(client, directory)
@@ -1064,58 +1033,8 @@ def sync_deploy_checkout(
         raise RuntimeError(
             f"deploy checkout at {directory} is diverged from or dirty against "
             f"origin/{branch} — resolve it manually (git fetch && git status "
-            f"in the checkout): {tail(_scrub(out, services), 400)}"
+            f"in the checkout): {tail(out, 400)}"
         )
-
-
-def push_branch(
-    services: Any,
-    role: str,
-    state: PipelineState,
-    branch: str,
-    directory: str,
-    *,
-    resume: dict | None = None,
-    force: bool = False,
-    source: str = "HEAD",
-) -> None:
-    """Push ``<source>`` to ``origin/<branch>`` — PAB-only credential use
-    (one-shot authenticated URL; the neutral origin when GitHub is
-    unconfigured, which fails loudly for private repos).
-
-    Transient network/GitHub failures retry within the bounded schedule
-    (:func:`_run_network_git`) before escalating.
-
-    ``force`` (the rebase/reset paths only): ``--force-with-lease`` — the
-    rewritten history replaces ``origin/<branch>``, but a human's concurrent
-    push still fails loudly (the lease check) instead of being clobbered.
-    ``source``: what to push (default HEAD — the worktree's own head; the
-    branch-only reset path passes the branch name, where HEAD would be the
-    repo's default branch instead).
-
-    ``resume`` (set by the post-agent push sites — implement, test,
-    pr-divergence): when the push fails, the error is a
-    :class:`PipelineGitError` carrying this payload, so the escalation's
-    "continue" retries ONLY the push (the agent's completed work is kept).
-    Every other caller keeps the plain ``RuntimeError`` — a full-node retry
-    is the correct pipeline-only retry there (the agent hasn't run)."""
-    client = services.client_for(role)
-    url = _github_url(services, state, auth=True) or "origin"
-    refspec = f"{source}:refs/heads/{branch}"
-    command = (
-        f'git push --force-with-lease "{url}" {refspec}'
-        if force
-        else f'git push "{url}" {refspec}'
-    )
-    code, out, attempts = _run_network_git(client, command, directory, services)
-    if code != 0:
-        message = (
-            f"push of {branch} failed (exit {code}): {tail(_scrub(out, services), 400)}"
-            + _retries_exhausted_suffix(attempts)
-        )
-        if resume is not None:
-            raise PipelineGitError(message, resume)
-        raise RuntimeError(message)
 
 
 # -- worktrees -------------------------------------------------------------------
@@ -1263,51 +1182,58 @@ def ensure_checkout(services: Any, role: str, state: PipelineState) -> str:
             f"clone it manually or configure the GitHub settings"
         )
     name = repo_name(state)
-    url = (
-        f"https://x-access-token:{services.github.token}"
-        f"@github.com/{services.github.owner}/{name}.git"
-    )
+    # PLAIN url — the server's git credential helper authenticates (the
+    # GITHUB_TOKEN server env var): no token in the command text, and none
+    # persists in .git/config either (origin is the neutral URL).
+    url = f"https://github.com/{services.github.owner}/{name}.git"
     code, out = client.run_shell_command(f'git clone "{url}" "{directory}"')
     if code != 0:
         raise RuntimeError(
-            f"git clone of {name} failed (exit {code}): {tail(_scrub(out, services), 400)}"
+            f"git clone of {name} failed (exit {code}): {tail(out, 400)}"
         )
     if _is_git_repo(client, directory) is not True:
         raise RuntimeError(
             f"clone of {name} produced no usable git repo at {directory}"
         )
-    # Neutralize origin: the token must NOT persist in .git/config — every
-    # shell-capable stage could read it there. Network git runs through PAB's
-    # one-shot URLs instead (see _fetch_origin / push_branch).
-    client.run_shell_command(
-        f'git remote set-url origin "https://github.com/{services.github.owner}/{name}.git"',
-        cwd=directory,
-    )
     return directory
 
 
-def _shell_worktree(client: Any, repo_dir: str, branch: str, workspace: str) -> str:
+def _shell_worktree(
+    client: Any, repo_dir: str, branch: str, workspace: str, *, start_point: str | None = None
+) -> str:
     """Worktree for a checkout with no OpenCode project registration (a fresh
     clone): plain ``git worktree add`` under ``<workspace>/.worktrees/``.
-    Sessions don't need project registration — only the worktree API does."""
-    # Reuse an existing worktree for this branch, if one is already there.
+    Sessions don't need project registration — only the worktree API does.
+
+    The directory is named after the issue's identity (``<repo>--<slug>``) and
+    REUSED when already listed (by target path, or — dev role — by the branch
+    it holds). ``start_point`` (the test role): the ref the worktree lands on
+    instead of ``branch``, DETACHED — provisioning is local-only, so the
+    issue branch may not exist locally yet; the agent checks it out itself."""
+    name = repo_dir.replace("\\", "/").rstrip("/").split("/")[-1]
+    slug = branch.replace("/", "-")
+    target = _join_path(_join_path(workspace, ".worktrees"), f"{name}--{slug}")
+    # Reuse an existing worktree for this branch / at this identity's path.
     code, out = client.run_shell_command("git worktree list --porcelain", cwd=repo_dir)
     if code == 0:
+        norm_target = target.replace("\\", "/").rstrip("/").lower()
         current: str | None = None
         for line in (out or "").splitlines():
             if line.startswith("worktree "):
                 current = line[len("worktree ") :].strip()
-            elif line.startswith("branch ") and current:
+                if current.replace("\\", "/").rstrip("/").lower() == norm_target:
+                    return current
+            elif line.startswith("branch ") and current and start_point is None:
                 ref = line[len("branch ") :].strip()
                 if ref == f"refs/heads/{branch}":
                     return current
                 current = None
-    name = repo_dir.replace("\\", "/").rstrip("/").split("/")[-1]
-    slug = branch.replace("/", "-")
-    target = _join_path(_join_path(workspace, ".worktrees"), f"{name}--{slug}")
-    code, out = client.run_shell_command(
-        f'git worktree add "{target}" "{branch}"', cwd=repo_dir
+    command = (
+        f'git worktree add --detach "{target}" "{start_point}"'
+        if start_point
+        else f'git worktree add "{target}" "{branch}"'
     )
+    code, out = client.run_shell_command(command, cwd=repo_dir)
     if code != 0:
         raise RuntimeError(
             f"git worktree add failed (exit {code}): {tail(out, 400)}"
@@ -1427,15 +1353,16 @@ def issue_start_ref(
     implement artifact guard, and the test stage's diff base.
 
     Priority (the single resolution order):
-    1. the issue's explicit ``base_branch`` — STRICT: the fresh remote ref
+    1. the issue's explicit ``base_branch`` — STRICT: the remote-tracking ref
        must exist (a typo fails loudly, never a silent fallback);
     2. the ``target_branch`` selection — STRICT vs origin the same way;
     3. auto-detect ``main``/``master``: ``origin/<base>`` when the remote ref
-       is there, else the LOCAL base ref (fetch failed / detached — the branch
-       cut's fallback degrades the same way).
+       is there, else the LOCAL base ref.
 
-    Callers fetch origin first (:func:`_fetch_origin`): a stale local base
-    would diverge and conflict on merge (the README-rewrite bug)."""
+    Provisioning does NOT fetch: the remote-tracking refs may be stale — the
+    stage agents rebase the issue branch onto the head of the base at the
+    start of their turn (the prompt's sync block), so a stale cut converges
+    on fresh code there. The restart reset / deploy sync fetch first."""
     for field, label in (("base_branch", "base branch"), ("target_branch", "target branch")):
         explicit = (state.get(field) or "").strip()
         if not explicit:
@@ -1499,6 +1426,25 @@ def _find_worktree(client: Any, project_id: str, repo_dir: str, branch: str) -> 
     return None
 
 
+def _find_worktree_by_name(client: Any, project_id: str, repo_dir: str, name: str) -> str | None:
+    """A worktree whose DIRECTORY is named ``name`` — regardless of what it
+    has checked out. The test server's worktree is provisioned on the local
+    default branch (the agent fetches + checks out the issue branch itself),
+    so a branch match misses it; the directory name (set via
+    ``create_worktree(name=...)``) is the stable identity."""
+    repo_norm = repo_dir.replace("\\", "/").rstrip("/").lower()
+    target = name.lower()
+    for directory in client.list_worktrees(project_id):
+        if directory.replace("\\", "/").rstrip("/").lower() == repo_norm:
+            continue
+        base = directory.replace("\\", "/").rstrip("/").split("/")[-1].lower()
+        # The API path names the directory after ``name``; the shell fallback
+        # prefixes it with the repo (``<repo>--<slug>``) — match either.
+        if base == target or base.endswith(f"--{target}"):
+            return directory
+    return None
+
+
 def ensure_worktree(
     state: PipelineState,
     services: Any,
@@ -1508,18 +1454,26 @@ def ensure_worktree(
     title: str,
     issue: str,
 ) -> dict:
-    """The issue's branch + worktree on a server role (idempotent).
+    """The issue's branch + worktree on a server role (idempotent) — PROVISIONING
+    only: clone, branch, worktree, and PUBLISHING the branch. Every other git
+    action (fetch/sync/push/merge) belongs to the stage agents.
 
     - ``dev``: branch ``<slug>-<number>`` (``issue_branch_name`` — the issue
-      number makes it unique, so start never collides) created from the start
-      ref (``issue_start_ref``: base → target → auto main/master) and pushed
-      best-effort (so the testing server can fetch it); a leftover of the same
-      name from earlier runs is self-healed — it is RESET to the start ref
-      (``git branch -f``) instead of crashing the run; returns
-      ``{branch, worktree}``.
-    - ``test``: the branch must exist on origin (the dev stage pushed it);
-      fetched, materialized locally, and checked out in its own worktree;
-      returns ``{branch, test_worktree}``.
+      number makes it unique, so start never collides) cut from the start ref
+      (``issue_start_ref``: base → target → auto main/master — the LOCAL
+      remote-tracking ref, possibly stale; the agents rebase onto the head of
+      the base at the start of their turn) and PUBLISHED immediately
+      (``git push origin <branch>``) — REQUIRED: the testing server's stage
+      fetches this branch (a test-before-implement topology depends on it),
+      so a publish failure fails the node loudly. A leftover of the same name
+      from earlier runs is self-healed — RESET to the start ref
+      (``git branch -f``) and force-re-published; returns ``{branch, worktree}``.
+    - ``test``: the worktree is provisioned on the LOCAL default branch (no
+      fetch — provisioning is local-only, and the issue branch may not exist
+      locally yet); the test agent's first action fetches origin and checks
+      the issue branch out (``git fetch origin && git checkout -B <branch>
+      origin/<branch>`` — the worktree is disposable, so a hard reset to
+      origin is always safe); returns ``{branch, test_worktree}``.
 
     Empty when already set up. A missing repo/workspace/registration is an
     actionable error, never a silent wrong-directory run.
@@ -1543,29 +1497,30 @@ def ensure_worktree(
                 client, services, state, directory, title, issue, thread_id
             )
         if not _branch_exists(client, directory, branch):
-            # Fetch first and branch from the FRESH remote ref (a stale local
-            # base would diverge and conflict on merge); the start ref resolves
-            # the same way on the reset path below.
-            _fetch_origin(client, services, state, directory)
+            # Cut from the start ref — the LOCAL remote-tracking ref (no
+            # fetch: provisioning is local-only; a stale cut converges when
+            # the agents rebase onto the head of the base).
             start = issue_start_ref(client, services, state, directory)
             code, _ = client.run_shell_command(
                 f"git branch {branch} {start}", cwd=directory
             )
             if code != 0 and not start.startswith("origin/"):
-                # No remote-tracking ref (fetch failed / detached): fall
-                # back to the local base rather than failing the stage.
+                # No remote-tracking ref (detached): fall back to the local
+                # base rather than failing the stage.
                 base = detect_base_branch(client, directory)
                 client.run_shell_command(f"git branch {branch} {base}", cwd=directory)
-            try:
-                push_branch(services, "dev", state, branch, directory)
-            except RuntimeError:
-                pass  # best-effort (the pr stage fails loudly if it's needed)
+            # PUBLISH immediately — required (the test stage fetches this
+            # branch). A failure fails the node loudly: the only acceptable
+            # failure mode is a network blip, and the uniform retry re-runs
+            # the whole node (the publish is retried with it). Source: the
+            # CUT BRANCH itself (not HEAD — the repo checkout may sit on a
+            # different commit than the branch point).
+            push_branch(services, "dev", branch, directory, source=branch)
         elif reset:
             # Self-heal (the leftover of an earlier run the selection found):
             # RESET the branch to the start ref — a re-run cuts a FRESH
-            # branch position, never carries the previous run's commits. Same
-            # start-ref resolution as the create path.
-            _fetch_origin(client, services, state, directory)
+            # branch position, never carries the previous run's commits — and
+            # force-re-publish so origin converges with the reset.
             start = issue_start_ref(client, services, state, directory)
             code, out = client.run_shell_command(
                 f"git branch -f {branch} {start}", cwd=directory
@@ -1579,54 +1534,55 @@ def ensure_worktree(
                 )
                 raise RuntimeError(
                     f"git branch -f {branch} {start} failed (exit {code}): "
-                    f"{tail(_scrub(out, services), 200)} — the branch is likely "
+                    f"{tail(out, 200)} — the branch is likely "
                     f"held by another worktree:\n{tail(listing, 800)}"
                 )
-            # Converge origin best-effort: drop any stale origin/<branch> from
-            # previous runs, then re-push the reset branch so the testing
-            # server fetches a clean one (same swallow as the create path).
-            try:
-                url = _github_url(services, state, auth=True) or "origin"
-                code, out = client.run_shell_command(
-                    f'git ls-remote --heads "{url}" refs/heads/{branch}', cwd=directory
-                )
-                if code == 0 and (out or "").strip():
-                    client.run_shell_command(
-                        f'git push "{url}" --delete refs/heads/{branch}', cwd=directory
-                    )
-            except Exception:  # noqa: BLE001 - best-effort
-                pass
-            try:
-                push_branch(services, "dev", state, branch, directory)
-            except RuntimeError:
-                pass  # best-effort (the pr stage fails loudly if it's needed)
+            push_branch(services, "dev", branch, directory, force=True, source=branch)
     else:
         if not branch:
             raise RuntimeError(
                 "no issue branch in state — the dev stages create it before testing"
             )
-        _fetch_origin(client, services, state, directory)
-        if not _ref_exists(client, directory, f"remotes/origin/{branch}"):
-            raise RuntimeError(
-                f"origin/{branch} not found on the {role} server — the branch was "
-                f"never pushed (check the dev server's remote)"
-            )
-        if not _branch_exists(client, directory, branch):
-            client.run_shell_command(f"git branch {branch} origin/{branch}", cwd=directory)
 
     if project is not None:
-        worktree = _find_worktree(client, project["id"], directory, branch)
-        if worktree is None:
-            # The worktree is named after the branch (the issue's identity on
-            # the server — `<slug>-<number>`).
-            worktree = client.create_worktree(project["id"], branch=branch, name=branch)
+        if dev:
+            worktree = _find_worktree(client, project["id"], directory, branch)
+            if worktree is None:
+                # The worktree is named after the branch (the issue's identity
+                # on the server — `<slug>-<number>`).
+                worktree = client.create_worktree(project["id"], branch=branch, name=branch)
+            # The dev worktree must actually BE on the branch (the API can
+            # land a detached HEAD when the branch cannot be applied) —
+            # verify/repair before any agent runs in it.
+            _ensure_checkout_branch(client, worktree, branch)
+        else:
+            # The test worktree is provisioned on the LOCAL default branch
+            # (no fetch): the agent checks the issue branch out itself. Reuse
+            # what is already there: a worktree on the issue branch (an
+            # earlier run's agent checked it out) first, then the provisioned
+            # directory by name.
+            base = detect_base_branch(client, directory)
+            worktree = _find_worktree(client, project["id"], directory, branch) or (
+                _find_worktree_by_name(client, project["id"], directory, branch)
+            )
+            if worktree is None:
+                worktree = client.create_worktree(project["id"], branch=base, name=branch)
     else:
         # Fresh clone: no OpenCode project registration — plain git worktree.
-        worktree = _shell_worktree(client, directory, branch, _workspace_of(services, role))
-    # The worktree must actually BE on the branch (the API can land a detached
-    # HEAD when the branch cannot be applied) — verify/repair before any agent
-    # runs in it.
-    _ensure_checkout_branch(client, worktree, branch)
+        if dev:
+            worktree = _shell_worktree(client, directory, branch, _workspace_of(services, role))
+            # The worktree must actually BE on the branch (see above).
+            _ensure_checkout_branch(client, worktree, branch)
+        else:
+            # Detached on the local default branch (the agent checks the
+            # issue branch out itself).
+            worktree = _shell_worktree(
+                client,
+                directory,
+                branch,
+                _workspace_of(services, role),
+                start_point=detect_base_branch(client, directory),
+            )
     return {"branch": branch, ("worktree" if dev else "test_worktree"): worktree}
 
 
@@ -1704,7 +1660,7 @@ def _remove_worktree(
         return True, None
     return False, (
         f"{role} ({directory}): git worktree remove failed (exit {code}): "
-        f"{tail(_scrub(out, services), 200)}"
+        f"{tail(out, 200)}"
     )
 
 
@@ -1764,7 +1720,7 @@ def _delete_local_branch(client: Any, services: Any, repo: str, branch: str) -> 
     if not _branch_exists(client, repo, branch):
         return  # already gone — idempotent success
     raise RuntimeError(
-        f"git branch -D {branch} failed (exit {code}): {tail(_scrub(out, services), 200)}"
+        f"git branch -D {branch} failed (exit {code}): {tail(out, 200)}"
     )
 
 
@@ -1822,25 +1778,24 @@ def cleanup_branches(
             except Exception as exc:  # noqa: BLE001
                 failed.append(f"dev: {exc}")
             try:
-                url = _github_url(services, state, auth=True) or "origin"
                 code, out = client.run_shell_command(
-                    f'git ls-remote --heads "{url}" refs/heads/{target}', cwd=repo
+                    f"git ls-remote --heads origin refs/heads/{target}", cwd=repo
                 )
                 if code != 0:
                     raise RuntimeError(
-                        f"git ls-remote failed (exit {code}): {tail(_scrub(out, services), 200)}"
+                        f"git ls-remote failed (exit {code}): {tail(out, 200)}"
                     )
                 if (out or "").strip():
                     # The remote still lists the branch — delete it there too.
                     # Empty output = already gone (never pushed, or GitHub
                     # auto-deleted after merge): idempotent success.
                     code, out = client.run_shell_command(
-                        f'git push "{url}" --delete refs/heads/{target}', cwd=repo
+                        f"git push origin --delete refs/heads/{target}", cwd=repo
                     )
                     if code != 0:
                         raise RuntimeError(
                             f"origin branch deletion failed (exit {code}): "
-                            f"{tail(_scrub(out, services), 200)}"
+                            f"{tail(out, 200)}"
                         )
                 removed.append("origin")
             except Exception as exc:  # noqa: BLE001
@@ -1890,12 +1845,12 @@ def reset_issue_workspace(
       worktree — uncommitted edits AND the old run's commits go, the branch
       lands exactly on the fetched ref (clean, not behind) — and force-push
       the reset branch (``--force-with-lease``) so ``origin/<branch>`` matches
-      (otherwise the next ``sync_worktree`` ff-only would diverge — and the
-      testing server needs a fetchable branch). When the fetch fails or the
-      ref is missing, the reset is SKIPPED with a timeline note (the run
-      degrades to ``ensure_worktree``'s self-heal). Branch set but worktree
-      missing: the branch is reset with ``git branch -f`` instead (the
-      worktree is re-created on the next run).
+      (otherwise the testing server's fetch would diverge — it needs a
+      fetchable branch). When the fetch fails or the ref is missing, the
+      reset is SKIPPED with a timeline note (the run degrades to
+      ``ensure_worktree``'s self-heal). Branch set but worktree missing: the
+      branch is reset with ``git branch -f`` instead (the worktree is
+      re-created on the next run).
     - test server: the test worktree is removed (forced) and the test-local
       branch deleted — the rebase/reset rewrote the history, and the test
       stage recreates both from the force-pushed ``origin/<branch>``.
@@ -1920,7 +1875,7 @@ def reset_issue_workspace(
             client = services.client_for("dev")
             fetched = True
             try:
-                _fetch_origin(client, services, state, directory)
+                _fetch_origin(client, directory)
             except RuntimeError as exc:
                 fetched = False
                 parts.append(f"fetch failed ({tail(str(exc), 160)}) — reset skipped")
@@ -1940,7 +1895,7 @@ def reset_issue_workspace(
                     if code != 0:
                         raise RuntimeError(
                             f"git reset --hard {start} failed (exit {code}): "
-                            f"{tail(_scrub(out, services), 200)}"
+                            f"{tail(out, 200)}"
                         )
                 else:
                     # Branch set, worktree gone: reset the branch itself
@@ -1951,7 +1906,7 @@ def reset_issue_workspace(
                     if code != 0:
                         raise RuntimeError(
                             f"git branch -f {branch} {start} failed (exit {code}): "
-                            f"{tail(_scrub(out, services), 200)}"
+                            f"{tail(out, 200)}"
                         )
                 # Force-push the reset branch so origin matches (best-effort:
                 # a failed push rides the outcome — the run degrades to
@@ -1960,7 +1915,6 @@ def reset_issue_workspace(
                     push_branch(
                         services,
                         "dev",
-                        state,
                         branch,
                         worktree or directory,
                         force=True,
@@ -2656,7 +2610,7 @@ def run_parallel(
 # The OPENCODE-class failures: the OpenCode server/session/agent runtime is
 # the broken component — an escalated retry of one creates a NEW agent
 # session (the old one may be wedged). Everything else retries in the old
-# session (or, with a ``resume`` marker, skips the agent entirely).
+# session.
 _OPENCODE_ERRORS = (OpenCodeError, OpenCodeTimeout, AgentSignalTimeout, AgentReportedError)
 
 
@@ -2666,26 +2620,21 @@ def _error_class(exc: BaseException) -> str:
 
     - ``"opencode"``: an OpenCode server/session/agent-runtime failure —
       the retry creates a NEW agent session;
-    - ``"github"``: a GitHub API failure (the PR create/merge ops — the
-      retry retries the op, via the resume marker or the merge node's own
-      idempotency);
-    - ``"git"``: a pipeline git op failure (:class:`PipelineGitError` — the
-      resume marker retries ONLY the op);
-    - ``"other"``: everything else (business logic, e.g. the artifact guard —
-      the old session retries with the error as feedback).
+    - ``"github"``: a GitHub API failure (the merge node's ops — the retry
+      retries the op via the merge node's own idempotency);
+    - ``"other"``: everything else (business logic — e.g. the artifact guard,
+      a provisioning publish failure — the old session retries with the
+      error as feedback).
 
-    An exception may tag itself (a class attribute ``error_class`` — e.g. the
-    pr stage's PR-create wrapper, which is a GitHub op failure but not a
-    :class:`GitHubApiError` instance); the tag wins."""
+    An exception may tag itself (a class attribute ``error_class``); the tag
+    wins."""
     explicit = getattr(exc, "error_class", None)
-    if explicit in ("opencode", "github", "git", "other"):
+    if explicit in ("opencode", "github", "other"):
         return str(explicit)
     if isinstance(exc, _OPENCODE_ERRORS):
         return "opencode"
     if isinstance(exc, GitHubApiError):
         return "github"
-    if isinstance(exc, PipelineGitError):
-        return "git"
     return "other"
 
 
@@ -2917,19 +2866,13 @@ def work_node(
             escalation: dict = {"node": stage_id, "reason": "stage_error", "error": error}
             if isinstance(exc, AgentReportedError):
                 escalation["error_kind"] = exc.kind
-            # The failure's class (opencode / github / git / other) — the
+            # The failure's class (opencode / github / other) — the
             # escalation's "continue" policy reads it: an OPENCODE-class
             # failure retries in a NEW agent session; the others keep the
-            # old one (a ``resume`` marker, when present, retries ONLY the
-            # failed pipeline op regardless of class).
+            # old one. The retry is UNIFORM either way: the whole node
+            # re-runs with the error as feedback (there are no per-failure
+            # resume paths — the agents own the git ops).
             escalation["error_class"] = _error_class(exc)
-            resume = getattr(exc, "resume", None)
-            if resume:
-                # A pipeline-owned op failed AFTER the agent's work was done
-                # (a git push — PipelineGitError — or the PR creation): carry
-                # the resume point into the escalation so "continue" retries
-                # ONLY that op (the agent's completed work is kept).
-                escalation["resume"] = resume
             return {
                 "stage_error": {"node": stage_id, "error": error},
                 "escalation": escalation,

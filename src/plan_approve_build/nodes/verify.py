@@ -20,7 +20,6 @@ from plan_approve_build.nodes.agents import (
     repo_command,
     run_stage_shell,
     store_full_output,
-    sync_worktree,
     tail,
     work_node,
 )
@@ -59,14 +58,9 @@ def make_verify_node(
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
-        # CI must run on fresh code (a human may have pushed between nodes).
-        sync_worktree(
-            services,
-            "dev",
-            state,
-            worktree,
-            wt_updates.get("branch") or state.get("branch", ""),
-        )
+        # CI runs on the worktree as it stands: the implement stage pushed
+        # its work (the agents own the git ops), so the worktree IS the
+        # branch's head — there is nothing for the pipeline to sync.
 
         # Command resolution: an escalation retry's explicit command
         # (``retry_command``) -> repo override (Settings) -> work.command ->

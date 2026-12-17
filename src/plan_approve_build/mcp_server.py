@@ -282,8 +282,8 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
     @server.tool()
     async def implement_submit(summary: str, ctx: Context) -> str:
         """Submit the IMPLEMENTATION stage's result: a short summary of what
-        you changed (the work itself is committed in the worktree — the
-        pipeline pushes it). The tool call IS the stage's output."""
+        you changed (the work itself is committed AND pushed to the issue
+        branch by you). The tool call IS the stage's output."""
         return await _submit(
             store,
             _session_id(ctx),
@@ -333,13 +333,23 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
         )
 
     @server.tool()
-    async def pr_submit(body: str, ctx: Context) -> str:
-        """Submit the PULL REQUEST body markdown (the pipeline posts it
-        verbatim and creates the PR itself). Also the report for conflict-
-        resolution runs (a short summary of what you resolved). The tool call
-        IS the stage's output."""
+    async def pr_submit(
+        body: str,
+        pr_number: int | None = None,
+        pr_url: str | None = None,
+        ctx: Context = None,  # type: ignore[assignment]  # SDK-injected by annotation
+    ) -> str:
+        """Submit the PULL REQUEST result: the body markdown you created the
+        PR with, plus the PR's number and URL (you created it through the
+        GitHub CLI). Also the report for conflict-resolution runs (a short
+        summary of what you resolved — no PR fields needed there). The tool
+        call IS the stage's output."""
         return await _submit(
-            store, _session_id(ctx), "pr_submit", complete_payload(body), publisher
+            store,
+            _session_id(ctx),
+            "pr_submit",
+            complete_payload(body, pr_number=pr_number, pr_url=pr_url),
+            publisher,
         )
 
     @server.tool()

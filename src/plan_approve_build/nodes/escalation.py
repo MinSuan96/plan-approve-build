@@ -9,14 +9,13 @@ The decision arrives as ``Command(resume=...)``:
   hard errors); manual gate escalations carry ``gate`` and go back to the
   gate itself. The retry gets a FRESH bounce budget (attempts reset — the cap
   that triggered this escalation must not re-fire immediately), and the
-  escalation's ``error`` (when it carries one — a hard failure) is injected
-  into ``state.feedback`` FIRST, then any user ``feedback`` (like a gate-
-  reject note), so the retried node sees why it is retried. The session the
+  escalation's ``error`` (when it carries one — a hard failure or the agent's
+  MCP error report) is injected into ``state.feedback`` FIRST, then any user
+  ``feedback`` (like a gate-reject note), so the retried node sees why it is
+  retried. The retry is UNIFORM: the WHOLE node re-runs (there are no
+  per-failure resume paths — the agents own the git ops). The session the
   retry runs in follows the failure's ``error_class``:
 
-  - a ``resume`` marker (a pipeline git/GitHub op failed AFTER the node's
-    agent work was done) rides as ``state.git_resume`` — the named stage
-    retries ONLY that op, the agent is never re-prompted;
   - ``"opencode"`` (the OpenCode server/session/agent runtime is the broken
     component) and the target is an AGENT stage: the stage's session key(s)
     are dropped from ``state.sessions`` and their store tracking tombstoned —
@@ -34,9 +33,8 @@ The decision arrives as ``Command(resume=...)``:
 - ``restart`` — full pipeline restart from the first stage: rounds, plan,
   gate, feedback, attempts, **sessions** reset (the store-side session
   tracking is wiped too — ``clear_tracked_sessions``: a retry adopts the old
-  session from it, so the trail must go for a genuinely fresh start;
-  ``git_resume`` clears too — a stale op marker must not fire in the fresh
-  start). The workspace resets IN PLACE (``reset_issue_workspace``): every
+  session from it, so the trail must go for a genuinely fresh start). The
+  workspace resets IN PLACE (``reset_issue_workspace``): every
   OpenCode session is force-stopped first, then origin is fetched and the
   CURRENT branch + worktree are hard-reset to the start ref (base → target →
   auto main/master — discarding every change: uncommitted edits AND the old
@@ -127,12 +125,6 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                 "node": context.get("node"),
                 "reason": context.get("reason"),
                 "error": context.get("error"),
-                # Pipeline-only op retry: set when the escalated failure was
-                # a pipeline git/GitHub op after the node's agent work was
-                # done — the dashboard hints that "continue" retries only
-                # that op (the card renders it; the decision needs no new
-                # action).
-                "resume": context.get("resume"),
                 "issue": state.get("issue", ""),
                 "round": state.get("round", 0),
             }
@@ -247,12 +239,6 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                 combined = "\n\n".join(parts)
                 updates["feedback"] = combined
                 updates["gate_note"] = combined
-            # Pipeline-only op retry: when the escalation carried a resume
-            # point (a pipeline git/GitHub op failed after the agent's work
-            # was done), it rides into ``git_resume`` — the named stage retries
-            # ONLY that op (the agent is never re-prompted). Set
-            # unconditionally: an unrelated continue clears any stale marker.
-            updates["git_resume"] = context.get("resume")
             # A shell-stage escalation may carry a command override (the card's
             # "command for the retry"): it rides into ``retry_command`` for the
             # verify/deploy stage that runs next (consumed on its success).
@@ -265,12 +251,11 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
             # stage's session key(s) go from the state map and their store
             # tracking is tombstoned (the retry's adoption source), so the
             # node creates a fresh session with the full template. Everything
-            # else (a resume marker, a github/git/other failure, a stop, a
-            # loop cap, a SHELL stage) keeps the old session.
+            # else (a github/other failure, a stop, a loop cap, a SHELL
+            # stage) keeps the old session.
             target = context.get("node")
             if (
                 target
-                and not updates.get("git_resume")
                 and context.get("error_class") == "opencode"
                 and kinds.get(target) not in SHELL_STAGE_KINDS
             ):
@@ -301,9 +286,6 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
                     # Full reset: a shell retry's command override must not
                     # leak into the restarted pipeline's verify/deploy.
                     "retry_command": None,
-                    # Full reset: a stale op resume marker must not fire in
-                    # the restarted pipeline (a restart is a fresh start).
-                    "git_resume": None,
                     "gate_attempts": {},
                     # Fresh sessions: with no session ids the restarted
                     # pipeline's stages CREATE new sessions and get the FULL

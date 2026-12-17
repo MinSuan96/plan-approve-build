@@ -3,7 +3,9 @@
 Round 1 creates the stage's OpenCode session; gate rejects resume that SAME
 session with a short continuation prompt carrying the note (the full brief is
 already in the session — a retry never re-injects the template). The session
-is read-only (no edits, no shell): planning reads code, it never changes it.
+is tier-1 (``permissions_for("plan")``): read-only git inspection + fetch +
+rebase (keep the issue branch on the head of the base) — no edits, no
+commits, no pushes.
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ from plan_approve_build.nodes.agents import (
     ensure_worktree,
     permissions_for,
     run_stage_agent,
-    sync_worktree,
     work_node,
 )
 from plan_approve_build.nodes import prompts
@@ -48,20 +49,13 @@ def make_plan_node(
             issue=state.get("issue", ""),
         )
         worktree = wt_updates.get("worktree", state.get("worktree"))
-        # Fresh code first: a human may have pushed to the issue branch
-        # between nodes (PAB fetches; the agent never touches the network).
-        sync_worktree(
-            services,
-            "dev",
-            state,
-            worktree,
-            wt_updates.get("branch") or state.get("branch", ""),
-        )
+        branch = wt_updates.get("branch") or state.get("branch", "")
 
         prompt = prompts.render(
             work.prompt,
             prompts.PLAN,
             issue=state.get("issue", ""),
+            branch=branch,
             feedback_section=prompts.feedback_section(
                 state.get("feedback"), "feedback from the previous round"
             ),
@@ -83,7 +77,7 @@ def make_plan_node(
             retry_prompt=retry_prompt,
             model=work.model,
             directory=worktree,
-            permissions=permissions_for("plan"),
+            permissions=permissions_for("plan", branch),
             thread_id=thread_id,
             run_id=run_id,
             kind="plan",

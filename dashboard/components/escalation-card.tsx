@@ -17,10 +17,6 @@ interface EscalationCardProps {
     reason?: string;
     error?: string;
     round?: number;
-    /** Pipeline-only op retry: the failed op the retried node resumes from
-     * (a pipeline git push or GitHub call failed AFTER the agent&apos;s work
-     * was done) — "continue" retries ONLY that step. */
-    resume?: { stage?: string; op?: string; role?: string };
   };
   /** The model currently in use — shown as the picker's default option. */
   currentModel?: string;
@@ -155,21 +151,6 @@ export function EscalationCard({
       </p>
       {reasonText(payload) && (
         <p className="mb-3 text-xs font-medium text-danger">{reasonText(payload)}</p>
-      )}
-
-      {/* Pipeline-only op retry: the failure was a pipeline git/GitHub action
-          AFTER the agent's work was done — continue retries ONLY that step. */}
-      {payload.resume?.op === "push" && (
-        <p className="mb-3 text-xs text-muted-foreground">
-          Continue retries only the failed git push — the agent&apos;s completed
-          work is kept.
-        </p>
-      )}
-      {payload.resume?.op === "create_pull" && (
-        <p className="mb-3 text-xs text-muted-foreground">
-          Continue retries only the failed GitHub call — the drafted PR body is
-          kept.
-        </p>
       )}
 
       {/* Retry settings: shell sources (verify/deploy) get a command

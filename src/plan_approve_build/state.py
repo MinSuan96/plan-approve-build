@@ -100,16 +100,6 @@ class PipelineState(TypedDict, total=False):
     # runs it. A shell failure leaves it set so a later retry without a new
     # command re-runs the same command.
     retry_command: str | None
-    # Consumed-on-use resume marker for pipeline-only op retries: set by the
-    # escalation's ``continue`` when the escalated failure was a PIPELINE op
-    # (a git push, or the PR creation) AFTER the node's agent work was already
-    # done — the ``{stage, op, role}`` payload of a PipelineGitError /
-    # PrCreateError (``op``: "push" | "create_pull"). The named stage's
-    # resume path retries ONLY that op (no agent rerun, no artifact guard)
-    # and clears it on success; it is honored ONLY by the stage it names
-    # (cleared by an escalation restart — a fresh start — so a stale
-    # marker can never fire on an unrelated later run).
-    git_resume: dict | None
     round: int  # plan-stage pass counter (informational; manual loops are uncapped)
     gate_attempts: dict[str, int]  # per-gate reject tally, keyed by stage id (informational)
     # OpenCode session per stage: created on the stage's first run, resumed on
