@@ -473,6 +473,54 @@ def test_tool_schemas_hide_the_context_and_expose_the_contract():
     assert "kind" in tools["report_error"].input_schema["properties"]
 
 
+def test_tool_descriptions_carry_the_signature_and_the_one_shot_rule():
+    """The description IS the surface that sits next to the tool the agent is
+    about to call: every submit tool's description states its SIGNATURE
+    (the parameter names the schema carries) and the ONE-SHOT rule (only the
+    FIRST submission is recorded; later ones are refused — point at
+    report_error), and report_error's states its signature, its guard
+    exemption (every stage, callable after a recorded submit) and the
+    escalation outcome."""
+    aegra = FakeAegra()
+    store = StoreClient("http://aegra", transport=aegra.transport())
+    server = build_server(store)
+
+    async def go():
+        return {t.name: t for t in await server.list_tools()}
+
+    tools = _run(go())
+    # Descriptions keep the docstring's line breaks — collapse whitespace so
+    # the phrase assertions survive re-wrapping.
+    desc_of = {name: " ".join((t.description or "").split()) for name, t in tools.items()}
+    submits = {
+        "plan_submit": ["plan"],
+        "implement_submit": ["summary"],
+        "review_submit": ["verdict", "findings", "report"],
+        "test_submit": ["verdict", "findings", "report"],
+        "pr_submit": ["body", "pr_number", "pr_url"],
+    }
+    for name, params in submits.items():
+        desc = desc_of[name]
+        # The signature: the tool name followed by its parameter list.
+        assert f"{name}(" in desc, f"{name}'s description lacks its signature"
+        for param in params:
+            assert param in desc, f"{name}'s description lacks '{param}'"
+        # The one-shot rule, in the description next to the tool.
+        assert "ONCE" in desc, f"{name}'s description lacks the one-shot rule"
+        assert "FIRST" in desc
+        assert "refused" in desc
+        assert "NOT RECORDED" in desc
+        assert "report_error" in desc
+
+    err = desc_of["report_error"]
+    assert "report_error(" in err  # the signature
+    assert "message" in err and "kind" in err
+    assert "EVERY stage" in err  # allowed for every stage
+    assert "NEVER subject to the one-shot guard" in err  # the exemption
+    assert "escalation decision point" in err  # the outcome
+    assert "STOP working" in err  # stop after calling
+
+
 def test_call_without_a_request_context_degrades_gracefully():
     """A call that carries no request context (no ``_meta`` session id) gets
     the actionable error string — never a crash."""
