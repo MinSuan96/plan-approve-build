@@ -381,7 +381,8 @@ textarea:user-invalid {
   .table-wrap td.col-pipeline::before {
     content: "Pipeline: ";
   }
-  /* Queue page columns (app/queue/page.tsx). */
+  /* Queue section columns (components/issue-queue.tsx) and the All issues
+     table's Repo column (app/issues/page.tsx). */
   .table-wrap td.col-repo::before {
     content: "Repo: ";
   }

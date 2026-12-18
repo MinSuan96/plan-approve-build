@@ -1,7 +1,7 @@
 // Shared queue types + the client mirror of the queue worker's dispatch
 // order (src/plan_approve_build/queue_worker.py). The worker sorts queue
 // items by enqueued_at (the moment Start was pressed), tie-break thread id;
-// the /queue page's displayed ranks and the thread page's "position N of
+// the consolidated Issues page's displayed queue ranks and the thread page's "position N of
 // M" banner BOTH come from here — the one place the order is defined, so
 // the page's "#1" always matches what the dispatcher starts next.
 //
@@ -42,7 +42,7 @@ export interface QueueRow {
 }
 
 /** An issue currently holding (or having just lost) a concurrency slot —
- * read-only context on the queue page. */
+ * read-only context on the Issues page's queue section. */
 export interface ActiveRow {
   thread_id: string;
   title?: string;
@@ -91,7 +91,7 @@ export function queueLabel(title?: string): string {
 }
 
 /** The meta key holding the queue's pause flag (value
- * {"paused": boolean}) — written by /queue's Stop/Start queue button, read
+ * {"paused": boolean}) — written by the Issues page's Stop/Start queue button, read
  * every tick by the worker (queue_worker.py::_paused). */
 export const PAUSED_KEY = "queue_paused";
 

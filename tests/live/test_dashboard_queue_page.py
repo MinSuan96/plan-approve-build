@@ -1,7 +1,7 @@
-"""LIVE integration tests — issue: "queue page for the dashboard (/queue)".
+"""LIVE integration tests — the queue sections consolidated into /issues.
 
 What only a RUNNING system proves (CI's unit suite cannot see any of this):
-the /queue page renders the seeded queue the way the worker would dispatch
+the Issues page renders the seeded queue the way the worker would dispatch
 it, the pause control writes the store flag the worker reads, and the
 filters narrow the list — all against the REAL stack and the dashboard
 running from the checkout under test:
@@ -17,18 +17,18 @@ running from the checkout under test:
 - the batched ``GET /api/queue`` contract: FIFO ranks with joined display
   fields, the paused/concurrency settings, derived filter options, and
   ``missing`` rows for queue items whose thread was deleted;
-- the queue page's MANAGEMENT actions against the real store: per-row
+- the consolidated page's queue MANAGEMENT actions against the real store: per-row
   Remove (queued -> draft, item gone), bulk remove via select-all +
   confirm dialog, Start now (creates the run immediately, bypassing the
   queue), the status filter's hides-the-waiting hint, and the
   "Started: <issue>" toast when the dispatcher starts an item between
   polls;
-- the thread page's "position N of M" banner agrees with the queue page's
+- the thread page's "position N of M" banner agrees with the Issues page's
   ranks (the shared ``lib/queue.ts`` comparator).
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
-4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the new
-/queue page), pointed at the SAME stack::
+4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the
+consolidated /issues page), pointed at the SAME stack::
 
     cd dashboard
     $env:AEGRA_URL="http://127.0.0.1:2097"; $env:DASHBOARD_PASSWORD="<pw>"
@@ -175,17 +175,18 @@ def page(seeded):
 
 
 def _goto_queue(page) -> None:
-    page.goto(f"{DASHBOARD_URL}/queue")
-    page.wait_for_selector("text=Waiting in queue", timeout=30_000)
-    page.wait_for_selector("tbody tr", timeout=30_000)
+    page.goto(f"{DASHBOARD_URL}/issues")
+    page.wait_for_selector('section[aria-labelledby="waiting-heading"]', timeout=30_000)
+    page.wait_for_selector(
+        'section[aria-labelledby="waiting-heading"] tbody tr', timeout=30_000
+    )
 
 
 def _clear_filters(page) -> None:
-    """Click the TOOLBAR's Clear filters. The bare label is ambiguous on a
-    stack with leftovers: the active section (and the waiting section's hint
-    blocks) render their own "Clear filters" buttons while filtered-empty —
-    scope to the <search> toolbar (the issues-page pattern)."""
-    page.locator('search[aria-label="Filter the queue"]').get_by_role(
+    """Click the single toolbar's Clear filters. The bare label is ambiguous on
+    a stack with leftovers: lifecycle sections render their own "Clear
+    filters" buttons while filtered-empty — scope to the <search> toolbar."""
+    page.locator('search[aria-label="Filter issues"]').get_by_role(
         "button", name="Clear filters"
     ).click()
 
@@ -199,6 +200,38 @@ def _row_rank(page, tid: str) -> int:
         return -1
     m = re.search(r"#(\d+)", row.locator("th").inner_text())
     return int(m.group(1)) if m else -1
+
+
+def test_queue_url_redirects_to_consolidated_issues_page(page):
+    """The old /queue URL remains a compatibility entry point to the Waiting
+    in queue section instead of rendering a second queue implementation."""
+    page.goto(f"{DASHBOARD_URL}/queue")
+    page.wait_for_url(f"{DASHBOARD_URL}/issues#waiting", timeout=30_000)
+    page.wait_for_selector('section[aria-labelledby="waiting-heading"]', timeout=30_000)
+    assert page.locator('section[aria-labelledby="active-heading"]').count() == 1
+    assert page.locator('section[aria-labelledby="draft-heading"]').count() == 1
+    # The fragment must not dangle: the Waiting SECTION carries id="waiting"
+    # (the redirect + the thread page's banner target it), and the browser
+    # actually LANDS ON it — the section's box intersects the viewport after
+    # the redirect (scroll-mt-24 keeps it below the sticky header). A dangling
+    # fragment would leave the page at the top, far above the section.
+    assert page.locator("section#waiting").count() == 1
+    page.wait_for_timeout(500)  # let hydration/layout settle before measuring
+    box = page.locator("section#waiting").bounding_box()
+    vp_height = page.evaluate("() => window.innerHeight")
+    assert box is not None, "the waiting section has no bounding box"
+    assert box["y"] < vp_height and box["y"] + box["height"] > 0, (
+        f"#waiting did not scroll into view after the redirect: "
+        f"box={box}, viewport_height={vp_height}"
+    )
+
+
+def test_issues_page_contains_all_queue_sections(page, seeded):
+    """One page, three lifecycle sections: slot holders, queued work, and
+    current-page drafts (the latter may be empty depending on stack state)."""
+    _goto_queue(page)
+    for heading_id in ("active-heading", "waiting-heading", "draft-heading"):
+        assert page.locator(f'section[aria-labelledby="{heading_id}"]').count() == 1
 
 
 def test_waiting_list_renders_in_fifo_order(page, seeded):
@@ -250,7 +283,7 @@ def test_repo_filter_narrows_the_waiting_list(page, seeded):
     """The repo filter (a store-derived option) keeps the matching issue and
     drops the other; clear-filters restores both."""
     _goto_queue(page)
-    page.select_option("#queue-repo-filter", ALPHA_REPO)
+    page.select_option("#issue-repo-filter", ALPHA_REPO)
     page.wait_for_timeout(300)  # live client-side filter
     assert page.locator(_waiting_row(seeded["alpha"])).count() == 1
     assert page.locator(_waiting_row(seeded["beta"])).count() == 0
@@ -263,8 +296,8 @@ def test_repo_filter_narrows_the_waiting_list(page, seeded):
 
 
 def test_mobile_no_horizontal_scroll(page, seeded):
-    """AGENTS.md mobile rule at 360 px: the queue page never scrolls
-    sideways with a populated queue."""
+    """AGENTS.md mobile rule at 360 px: the consolidated Issues page never
+    scrolls sideways with a populated queue."""
     page.set_viewport_size({"width": 360, "height": 844})
     try:
         _goto_queue(page)
@@ -278,7 +311,7 @@ def test_mobile_no_horizontal_scroll(page, seeded):
 
 
 # --------------------------------------------------------------------------
-# Testing-stage additions: the /api/queue batch contract, the page's
+# Testing-stage additions: the /api/queue batch contract, the Issues page's
 # MANAGEMENT actions (remove / bulk remove / start now / dispatcher toast),
 # the status-filter hint, and the thread page's position banner (the shared
 # comparator). All tolerate leftover stack state from earlier live modules.
@@ -380,7 +413,7 @@ def _wait_paused(client: httpx.Client, tid: str, timeout: float = 90.0) -> dict:
 
 
 def test_api_queue_snapshot_contract(page, seeded):
-    """The batched GET /api/queue the page polls: FIFO ranks (positions
+    """The batched GET /api/queue the Issues page polls: FIFO ranks (positions
     1..N) with the joined display fields, the meta settings, and the
     derived filter options — over the REAL store/threads."""
     resp = page.request.get(f"{DASHBOARD_URL}/api/queue")
@@ -449,7 +482,7 @@ def test_api_queue_flags_deleted_threads(page, _client):
 
 def test_thread_page_banner_agrees_with_queue_ranks(page, seeded):
     """Acceptance criterion: the thread page's "position N of M" banner and
-    the queue page's ranks come from the SAME comparator (lib/queue.ts) —
+    the Issues page's queue ranks come from the SAME comparator (lib/queue.ts) —
     the banner must show the beta's exact rank in the live snapshot."""
     data = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
     rows = data["items"]
@@ -495,7 +528,7 @@ def test_bulk_remove_select_all_and_confirm(page, seeded, _client):
                            "2026-01-01T00:00:05Z")
     try:
         _goto_queue(page)
-        page.fill("#queue-search", "IT queuepage bulk")
+        page.fill("#issue-search", "IT queuepage bulk")
         page.wait_for_timeout(300)  # live client-side filter
         assert page.locator(_waiting_row(delta)).count() == 1
         assert page.locator(_waiting_row(epsilon)).count() == 1
@@ -618,7 +651,7 @@ def test_status_filter_hides_waiting_with_hint(page, seeded):
     hides it WITH an explanatory hint (not an empty table), and clear-filters
     restores the rows."""
     _goto_queue(page)
-    page.select_option("#queue-status-filter", "done")
+    page.select_option("#status-filter", "done")
     page.wait_for_timeout(300)
     page.wait_for_selector(
         "text=The waiting queue is inherently", timeout=10_000
@@ -633,7 +666,7 @@ def test_status_filter_hides_waiting_with_hint(page, seeded):
 # --------------------------------------------------------------------------
 # Testing-stage addition (issue/field-rename): the issues page's stacked card
 # moved to its own col-pipeline hook so it says "Pipeline:" like ITS desktop
-# header. The queue page's desktop headers literally read "Config", so its
+# header. The queue sections' desktop headers literally read "Config", so their
 # stacked card must KEEP the shared col-config rule's "Config:" label — this
 # live test pins that scoping boundary in the rendered DOM (the unit suite's
 # source-level pin in tests/test_dashboard_issue_pipeline_label.py cannot see
@@ -642,7 +675,7 @@ def test_status_filter_hides_waiting_with_hint(page, seeded):
 
 
 def test_mobile_stacked_card_config_label_stays_config(page, seeded):
-    """Desktop/mobile pairing on the QUEUE page: the waiting table's header
+    """Desktop/mobile pairing on the consolidated Issues page: the waiting table's header
     column reads "Config", so the 360 px stacked card's injected label must
     stay "Config:" — never the issues page's "Pipeline:" (the shared
     col-config rule must not be widened)."""

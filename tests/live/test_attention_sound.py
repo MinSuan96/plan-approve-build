@@ -313,13 +313,13 @@ def test_new_attention_item_chimes_once_and_stays_flat(page, _client, seed_threa
     stays SILENT for the same item."""
     page.goto(f"{DASHBOARD_URL}/issues")
     # Wait until the FIRST fetch is provably complete: the header reads
-    # "All threads (…)" WHILE loading and only shows the numeric count once
+    # "All issues (…)" WHILE loading and only shows the numeric count once
     # the response landed — and the silent first-fetch seed runs in the same
     # synchronous refresh pass that sets the rows. Resetting on the bare
-    # "All threads" text raced the seed below INTO that first fetch (the
+    # "All issues" text raced the seed below INTO that first fetch (the
     # item then counted as pre-existing backlog and never chimed — the
     # flake the testing stage's live run caught).
-    page.wait_for_selector("text=/All threads \\(\\d+\\)/", timeout=25_000)
+    page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
     _reset(page)
 
     tid = seed_thread("attention-chime", status="awaiting_gate")
@@ -408,7 +408,7 @@ def test_muted_preference_silences_chime_until_cleared(page, _client, seed_threa
     restores the chime for the next new item (the flag is read per play —
     ``isSoundMuted`` inside ``playAttentionChime``)."""
     page.goto(f"{DASHBOARD_URL}/issues")
-    page.wait_for_selector("text=/All threads \\(\\d+\\)/", timeout=25_000)
+    page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
     _reset(page)
     try:
         page.evaluate("() => localStorage.setItem('pab_sound_muted', '1')")
@@ -434,7 +434,7 @@ def test_batch_of_new_attention_items_chimes_once(page, _client, seed_thread):
     cycle chime ONCE — not once per item (matching the capped toasts) — and
     the poll after the batch stays silent for all of them."""
     page.goto(f"{DASHBOARD_URL}/issues")
-    page.wait_for_selector("text=/All threads \\(\\d+\\)/", timeout=25_000)
+    page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
     _reset(page)
     # Both threads commit before ANY diff runs: the numeric header proves
     # the first fetch (and its silent seed) is done, the seeds take well

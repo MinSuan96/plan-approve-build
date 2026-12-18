@@ -63,7 +63,10 @@ META_NS = ["pipeline", "meta"]
 
 
 def _row(tid: str) -> str:
-    return f'tr:has(a[href="/issues/{tid}"])'
+    return (
+        'section[aria-labelledby="all-issues-heading"] '
+        f'tr:has(a[href="/issues/{tid}"])'
+    )
 
 
 @pytest.fixture(scope="module")
@@ -76,9 +79,9 @@ def seeded(_client: httpx.Client) -> dict:
     config chip). Teardown removes the threads and the pin."""
     ids: dict[str, str] = {}
     try:
-        for key, title, status in (
-            ("pinned", PINNED_TITLE, "awaiting_gate"),
-            ("unpinned", UNPINNED_TITLE, "idle"),
+        for key, title, status, repo in (
+            ("pinned", PINNED_TITLE, "awaiting_gate", "it-pipefilter-pinned"),
+            ("unpinned", UNPINNED_TITLE, "idle", "it-pipefilter-unpinned"),
         ):
             r = _client.post(
                 f"{STACK}/threads",
@@ -92,7 +95,7 @@ def seeded(_client: httpx.Client) -> dict:
                     "values": {
                         "title": title,
                         "issue": f"{title} — seeded for the pipeline-filter suite.",
-                        "repo": "demo",
+                        "repo": repo,
                         "plan": "",
                         "gate": None,
                         "feedback": None,
@@ -174,7 +177,11 @@ def page(seeded):
 
 def _goto_issues(page) -> None:
     page.goto(f"{DASHBOARD_URL}/issues")
-    page.wait_for_selector("table tbody tr", timeout=30_000)
+    page.wait_for_selector('section[aria-labelledby="all-issues-heading"]', timeout=30_000)
+    page.wait_for_selector(
+        'section[aria-labelledby="all-issues-heading"] table tbody tr',
+        timeout=30_000,
+    )
 
 
 def _config_cell(page, tid: str) -> str:
@@ -230,6 +237,22 @@ def test_pipeline_filter_narrows_and_clear_restores(page, seeded):
     assert page.locator(_row(tid)).count() == 1, "Clear filters did not restore the row"
     assert page.locator(_row(other)).count() == 1, "Clear filters did not restore the row"
     assert page.locator("#issue-config-filter").input_value() == "all"
+
+
+def test_repo_filter_narrows_all_issues(page, seeded):
+    """The shared Repo filter uses the API-derived repo options and applies to
+    the exhaustive All issues table."""
+    _goto_issues(page)
+    page.select_option("#issue-repo-filter", "it-pipefilter-pinned")
+    page.wait_for_timeout(300)
+    assert page.locator(_row(seeded["pinned"])).count() == 1
+    assert page.locator(_row(seeded["unpinned"])).count() == 0
+    page.locator(
+        'search[aria-label="Filter issues"] button', has_text="Clear filters"
+    ).click()
+    page.wait_for_timeout(300)
+    assert page.locator(_row(seeded["pinned"])).count() == 1
+    assert page.locator(_row(seeded["unpinned"])).count() == 1
 
 
 def test_mobile_stacked_card_pipeline_label_no_hscroll(page, seeded):

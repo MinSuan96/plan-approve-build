@@ -6,7 +6,7 @@ must agree: on an identical ``enqueued_at``, numeric thread ids sort
 NUMERICALLY ("9" before "10" — not lexicographically), anything else falls
 back to the lexicographic id compare. The PYTHON side is unit-tested in
 ``tests/test_queue.py``; this module pins the TS side over HTTP — the
-``/api/queue`` route ranks items with the comparator, and the queue page's
+``/api/queue`` route ranks items with the comparator, and the Issues page's
 "#N" position badges (and the thread page's "position N of M" banner) come
 from those same ranks.
 
