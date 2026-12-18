@@ -20,6 +20,7 @@ import httpx
 from plan_approve_build.queue_worker import MAX_ATTEMPTS, QueueWorker
 
 QUEUE_NS = ("users", "anonymous", "pipeline", "queue")
+DRAFTS_NS = ("users", "anonymous", "pipeline", "drafts")
 META_NS = ("users", "anonymous", "pipeline", "meta")
 
 START_BODY = {"assistant_id": "pipeline", "input": {"status": "planning"}}
@@ -79,6 +80,9 @@ class FakeAegra:
     def enqueue(self, thread_id: str, enqueued_at: str, **extra) -> None:
         self.store[(QUEUE_NS, thread_id)] = {"enqueued_at": enqueued_at, **extra}
 
+    def draft(self, thread_id: str, draft_since: str = "2026-01-01T00:00:00Z", **extra) -> None:
+        self.store[(DRAFTS_NS, thread_id)] = {"draft_since": draft_since, **extra}
+
     def set_concurrency(self, value) -> None:
         self.store[(META_NS, "queue_concurrency")] = {"concurrency": value}
 
@@ -87,6 +91,9 @@ class FakeAegra:
 
     def queue_keys(self) -> list[str]:
         return sorted(k for (ns, k) in self.store if ns == QUEUE_NS)
+
+    def draft_keys(self) -> list[str]:
+        return sorted(k for (ns, k) in self.store if ns == DRAFTS_NS)
 
     # -- HTTP handling ---------------------------------------------------------
 
@@ -424,6 +431,11 @@ def test_repeated_run_failure_dequeues_and_demotes(caplog):
         assert fake.queue_keys() == []
         assert fake.state_updates == [("poison", {"status": "draft"})]
         assert any("demoted" in r.getMessage() for r in caplog.records)
+        # The demoted thread is re-indexed as a draft (the exhaustive
+        # "Not in queue" list shows it for the manual retry). The sweep ran
+        # BEFORE the demote this tick, so the item survives the tick.
+        assert fake.draft_keys() == ["poison"]
+        assert fake.store[(DRAFTS_NS, "poison")]["draft_since"]
 
 
 # --------------------------------------------------------------------------
@@ -495,11 +507,11 @@ def test_overflow_candidates_count_as_active_conservatively():
 
 
 # --------------------------------------------------------------------------
-# 11. the write surface: queue items + the demote only
+# 11. the write surface: queue items + the demote + the draft index
 # --------------------------------------------------------------------------
 
 
-def test_worker_writes_only_queue_items_and_demotions():
+def test_worker_write_surface_is_bounded():
     fake = FakeAegra()
     fake.set_concurrency(1)
     # A successful start, a stale prune, and a poison pill (demote).
@@ -520,10 +532,79 @@ def test_worker_writes_only_queue_items_and_demotions():
             assert body == {"values": {"status": "draft"}}, body
         elif method in ("PUT", "DELETE"):
             assert path == "/store/items", path
-            # Only queue-namespace items (prunes / attempt bookkeeping).
-            assert tuple(body["namespace"]) == QUEUE_NS, body
+            # Queue-namespace items (prunes / attempt bookkeeping) OR the
+            # draft index (the demote re-indexes the thread as a draft). The
+            # sweep never writes here (no draft items were seeded).
+            assert tuple(body["namespace"]) in (QUEUE_NS, DRAFTS_NS), body
         else:
             raise AssertionError(f"unexpected mutation: {method} {path}")
+
+
+# --------------------------------------------------------------------------
+# 11b. the draft-index reconcile sweep (housekeeping — runs regardless of pause)
+# --------------------------------------------------------------------------
+
+
+def test_sweep_prunes_draft_item_for_deleted_thread():
+    # The thread is gone (state 404) — the index item is an orphan.
+    fake = FakeAegra()
+    fake.draft("gone")
+    tick(fake)
+    assert fake.draft_keys() == []
+
+
+def test_sweep_prunes_draft_item_for_thread_that_left_draft():
+    # Started through a path that missed the index write — no longer a draft.
+    fake = FakeAegra()
+    fake.add_thread("started", thread_status="busy", pipeline_status="running")
+    fake.draft("started")
+    tick(fake)
+    assert fake.draft_keys() == []
+
+
+def test_sweep_keeps_real_drafts():
+    # status == "draft" survives — the sweep never deletes a valid draft.
+    fake = FakeAegra()
+    fake.add_thread("keep", thread_status="idle", pipeline_status="draft")
+    fake.draft("keep")
+    tick(fake)
+    assert fake.draft_keys() == ["keep"]
+
+
+def test_sweep_keeps_item_on_transient_state_error():
+    # A blip (state GET 500) must never delete on doubt — the item stays.
+    fake = FakeAegra()
+    fake.add_thread("flaky", thread_status="idle", pipeline_status="draft")
+    fake.draft("flaky")
+    fake.state_errors.add("flaky")
+    tick(fake)
+    assert fake.draft_keys() == ["flaky"]
+
+
+def test_sweep_runs_while_paused():
+    # Housekeeping, not dispatch: the sweep prunes orphans even while the
+    # queue is paused (the dispatch pass itself stays frozen).
+    fake = FakeAegra()
+    fake.set_paused(True)
+    fake.add_thread("keep", thread_status="idle", pipeline_status="draft")
+    fake.draft("keep")
+    fake.draft("gone")  # orphan — no thread
+    tick(fake)
+    assert fake.draft_keys() == ["keep"]
+    assert fake.runs == []  # dispatch still frozen
+
+
+def test_sweep_fault_never_blocks_dispatch():
+    # A draft item whose state read blows up is skipped; the dispatch pass
+    # still runs (the queued issue starts).
+    fake = FakeAegra()
+    fake.add_thread("ok", pipeline_status="queued")
+    fake.enqueue("ok", "2026-01-01T00:00:01Z")
+    fake.add_thread("flaky", thread_status="idle", pipeline_status="draft")
+    fake.draft("flaky")
+    fake.state_errors.add("flaky")
+    tick(fake)
+    assert started_ids(fake) == ["ok"]
 
 
 # --------------------------------------------------------------------------

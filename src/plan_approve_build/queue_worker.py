@@ -31,6 +31,13 @@ Queue contract:
   started twice (the pre-start state check + Aegra's per-thread run mutex
   — 409 on concurrent run creation — make a raced start a prune, not a
   failure).
+- **Draft index**: ``pipeline/drafts/<thread_id>`` (``{"draft_since": iso}``)
+  is a DERIVED cache of the draft threads, so the dashboard's exhaustive
+  "Not in queue" list needs no full-thread fan-out. Writers keep it current
+  at the transitions (create / start / stop / delete / demote); the reconcile
+  pass (``_reconcile_drafts``, housekeeping — runs every tick regardless of
+  pause) prunes items that disagree with the checkpoint (deleted thread, or
+  no longer ``draft``). The thread state stays the source of truth.
 
 Store namespaces are fully user-scoped here (``("users", <user_id>, …)``):
 the HTTP API auto-scoping the dashboard relies on doesn't apply to direct
@@ -62,9 +69,12 @@ from plan_approve_build.nodes.events import timeline_event
 ASSISTANT = "pipeline"
 
 # Relative namespaces (user-scoped via ``user_scoped``): the queue itself
-# (one item per queued thread) + the settings item that carries the
+# (one item per queued thread), the DRAFT INDEX (one item per draft thread —
+# the dashboard's exhaustive "Not in queue" list, so listing drafts never
+# fans out over every thread), and the settings item that carries the
 # concurrency limit.
 QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> {"enqueued_at": iso}
+DRAFTS_NS = ("pipeline", "drafts")  # key: thread_id -> {"draft_since": iso}
 META_NS = ("pipeline", "meta")  # keys "queue_concurrency" / "queue_paused"
 CONCURRENCY_KEY = "queue_concurrency"
 PAUSED_KEY = "queue_paused"
@@ -117,6 +127,7 @@ class QueueWorker:
     def __init__(self, client: httpx.AsyncClient, user_id: str = DEFAULT_USER):
         self.client = client
         self.queue_ns = list(user_scoped(user_id, QUEUE_NS))
+        self.drafts_ns = list(user_scoped(user_id, DRAFTS_NS))
         self.meta_ns = list(user_scoped(user_id, META_NS))
 
     # -- the dispatch pass ----------------------------------------------------
@@ -130,6 +141,14 @@ class QueueWorker:
             await self._escalate_killed_runs()
         except Exception:  # noqa: BLE001 — a watchdog fault can never wedge dispatch
             log.exception("platform-kill watchdog pass failed — retrying next tick")
+        # The draft-index reconcile is housekeeping too: it runs REGARDLESS
+        # of the pause flag (a paused queue must not accumulate orphan draft
+        # items) and never blocks dispatch. Best-effort — a fault is logged
+        # and retried next tick.
+        try:
+            await self._reconcile_drafts()
+        except Exception:  # noqa: BLE001 — a reconcile fault can never wedge dispatch
+            log.exception("draft reconcile pass failed — retrying next tick")
         # "Stop queue": while paused the DISPATCH pass does nothing at all —
         # items stay put (not even prunes), running issues unaffected.
         if await self._paused():
@@ -219,13 +238,30 @@ class QueueWorker:
         await self._delete_item(item)
         # Best-effort demote: the thread page's Start button (draft state)
         # becomes the manual retry.
+        demoted = False
         try:
             r = await self.client.post(
                 f"/threads/{thread_id}/state", json={"values": {"status": "draft"}}
             )
             r.raise_for_status()
+            demoted = True
         except Exception:  # noqa: BLE001 — the dequeue above is what matters
             log.exception("failed to demote %s to draft after %d attempts", thread_id, attempts)
+        if demoted:
+            # Index the demoted thread as a draft (it IS one now) so the
+            # dashboard's exhaustive "Not in queue" list shows it for the
+            # manual retry. Best effort — the reconcile sweep prunes any
+            # index item that disagrees with the checkpoint.
+            try:
+                await self._put_item(
+                    self.drafts_ns,
+                    thread_id,
+                    {"draft_since": datetime.now(timezone.utc).isoformat(timespec="seconds")},
+                )
+            except Exception:  # noqa: BLE001 — best effort; the sweep is the backstop
+                log.exception(
+                    "failed to index demoted thread %s in the draft store", thread_id
+                )
         log.error(
             "run creation for %s failed %d times (%s) — dequeued and demoted "
             "to draft; press Start on its page to retry",
@@ -359,12 +395,63 @@ class QueueWorker:
             )
         return True
 
+    async def _reconcile_drafts(self) -> None:
+        """Prune the draft index (``pipeline/drafts``) against the checkpoint.
+
+        The index is a derived cache of "which threads are drafts" so the
+        dashboard's "Not in queue" list is exhaustive without a full thread
+        fan-out. The thread state (``status``) is the source of truth, so
+        every item is validated against it and the ones that disagree are
+        removed:
+
+        - thread deleted (state 404) -> orphan item -> delete;
+        - ``status != "draft"`` (started through a path that missed the index
+          write, or otherwise no longer a draft) -> delete;
+        - ``status == "draft"`` -> keep. A transient state-read error SKIPS
+          the item WITHOUT deleting — nothing is mutated on doubt.
+
+        Housekeeping: runs every tick regardless of pause, best-effort, and
+        never blocks dispatch. The writers keep the index current at the
+        transitions (create / start / stop / delete / demote); this is the
+        backstop for the ones that slip (a failed best-effort delete, a
+        raw-API start, a race)."""
+        for item in await self._draft_items():
+            thread_id = str(item.get("key") or "")
+            if not thread_id:
+                continue
+            try:
+                state = await self._thread_state(thread_id)
+            except Exception:  # noqa: BLE001 — a blip must never delete on doubt
+                log.warning(
+                    "draft reconcile: state read failed for %s — keeping the item",
+                    thread_id,
+                )
+                continue
+            if state is None:
+                await self._delete_item_ns(self.drafts_ns, thread_id)
+                log.info("pruned draft item %s — thread no longer exists", thread_id)
+                continue
+            status = (state.get("values") or {}).get("status")
+            if status != "draft":
+                await self._delete_item_ns(self.drafts_ns, thread_id)
+                log.info(
+                    "pruned draft item %s — status is %r, not draft", thread_id, status
+                )
+
     # -- Aegra / store surface -------------------------------------------------
 
     async def _queue_items(self) -> list[dict]:
         r = await self.client.post(
             "/store/items/search",
             json={"namespace_prefix": self.queue_ns, "limit": SEARCH_LIMIT},
+        )
+        r.raise_for_status()
+        return list((r.json() or {}).get("items") or [])
+
+    async def _draft_items(self) -> list[dict]:
+        r = await self.client.post(
+            "/store/items/search",
+            json={"namespace_prefix": self.drafts_ns, "limit": SEARCH_LIMIT},
         )
         r.raise_for_status()
         return list((r.json() or {}).get("items") or [])

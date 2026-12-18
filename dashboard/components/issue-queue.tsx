@@ -28,8 +28,11 @@ import { IconAlertTriangle, IconPause, IconPlus, IconTrash } from "@/components/
 
 // Store namespaces (the server auto-scopes to the user) — the same items the
 // thread page and the queue worker use: the FIFO queue (one item per queued
-// thread) + the meta settings (queue_concurrency / queue_paused).
+// thread), the draft index (one item per draft thread — the exhaustive
+// "Not in queue" list), and the meta settings (queue_concurrency /
+// queue_paused).
 const QUEUE_NS = ["pipeline", "queue"];
+const DRAFTS_NS = ["pipeline", "drafts"];
 const META_NS = ["pipeline", "meta"];
 const PAUSED_KEY = "queue_paused";
 
@@ -296,6 +299,18 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
     //    worker prunes non-queued entries on its next tick.
     try {
       await storeDelete(QUEUE_NS, row.thread_id);
+    } catch {
+      /* best effort */
+    }
+    // Re-index as a draft (it IS one again) so the exhaustive "Not in
+    // queue" list shows it. Best effort: the worker's reconcile sweep only
+    // prunes stale items and never creates missing ones, so a failed write
+    // leaves the issue out of the draft list until it is touched again (it
+    // stays visible in "All issues").
+    try {
+      await storePut(DRAFTS_NS, row.thread_id, {
+        draft_since: new Date().toISOString(),
+      });
     } catch {
       /* best effort */
     }

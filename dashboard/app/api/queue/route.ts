@@ -4,17 +4,23 @@ import {
   compareQueueOrder,
   isPausedMeta,
   type ActiveRow,
+  type DraftRow,
   type QueueRow,
 } from "@/lib/queue";
 import { configNameOf, defaultConfigName } from "@/lib/pins";
 
 // Batched queue snapshot: ONE request from the browser replaces the old
 // fan-out (queue store search + a /state call per queued thread + the active
-// candidates + the meta settings). Same pattern as /api/issues: the server
+// candidates + the draft index + the meta settings). Same pattern as /api/issues: the server
 // does the fan-out (parallel, chunked) and returns only the compact fields
 // the Issues page's queue sections need. Tolerance matches /api/issues: a failed thread-state
 // fetch yields a values-less row (404 marks the thread as deleted) rather
 // than dropping it; a failed SEARCH/store read fails the whole request (502).
+//
+// The DRAFT INDEX (``pipeline/drafts``) backs the exhaustive "Not in queue"
+// list: one store search lists every draft thread (no full-thread fan-out —
+// drafts are a bounded set), and their states are fetched only for the
+// display fields. The worker's reconcile sweep keeps the index honest.
 
 const AEGRA_URL = process.env.AEGRA_URL ?? "http://localhost:2026";
 // How many thread-state fetches to run concurrently per chunk (bounded so a
@@ -127,16 +133,24 @@ function labelOf(values?: StateValues): string | undefined {
 export async function GET() {
   try {
     // 1. Everything the snapshot needs, in parallel: the queue items, the
-    //    config pins, the meta settings, and the active-candidate thread
-    //    searches (busy + interrupted — the worker's candidate sets).
-    const [queueItems, pins, metaItems, busyThreads, interruptedThreads] =
-      await Promise.all([
-        storeSearch(["pipeline", "queue"], SEARCH_LIMIT),
-        storeSearch(["pipeline", "pins"], PINS_LIMIT),
-        storeSearch(["pipeline", "meta"], META_LIMIT),
-        threadSearch("busy"),
-        threadSearch("interrupted"),
-      ]);
+    //    draft index, the config pins, the meta settings, and the
+    //    active-candidate thread searches (busy + interrupted — the worker's
+    //    candidate sets).
+    const [
+      queueItems,
+      draftItems,
+      pins,
+      metaItems,
+      busyThreads,
+      interruptedThreads,
+    ] = await Promise.all([
+      storeSearch(["pipeline", "queue"], SEARCH_LIMIT),
+      storeSearch(["pipeline", "drafts"], SEARCH_LIMIT),
+      storeSearch(["pipeline", "pins"], PINS_LIMIT),
+      storeSearch(["pipeline", "meta"], META_LIMIT),
+      threadSearch("busy"),
+      threadSearch("interrupted"),
+    ]);
 
     // 2. Meta: the concurrency limit (worker's tolerance: missing/malformed
     //    -> 1, clamped >= 1) and the pause flag (shared isPausedMeta — only
@@ -228,11 +242,38 @@ export async function GET() {
       });
     }
 
+    // 4b. Draft rows: the exhaustive "Not in queue" list from the draft index
+    // (pipeline/drafts). Display fields come from the thread state (drafts are
+    // a bounded set, so this fan-out is cheap); a 404 (a deleted thread whose
+    // index item the sweep hasn't pruned yet) marks the row missing rather than
+    // dropping it. Newest first by draft_since (ties fall back to thread id).
+    const draftStates = await fetchStatesChunked(draftItems.map((i) => i.key));
+    const drafts: DraftRow[] = draftItems
+      .map((item) => {
+        const value = (item.value ?? {}) as { draft_since?: string };
+        const state = draftStates.get(item.key) ?? {};
+        const values = state.values;
+        return {
+          thread_id: item.key,
+          title: labelOf(values),
+          repo: values?.repo,
+          status: values?.status,
+          config: configNameOf(item.key, pins, defaultName),
+          draft_since: value.draft_since,
+          missing: state.missing === true ? true : undefined,
+        } satisfies DraftRow;
+      })
+      .sort(
+        (a, b) =>
+          (b.draft_since ?? "").localeCompare(a.draft_since ?? "") ||
+          String(b.thread_id ?? "").localeCompare(String(a.thread_id ?? "")),
+      );
+
     // 5. Filter options derived from the data actually present (no extra
     //    reads).
     const repos = new Set<string>();
     const configs = new Set<string>();
-    for (const row of [...rows, ...active]) {
+    for (const row of [...rows, ...active, ...drafts]) {
       if (row.repo) repos.add(row.repo);
       if (row.config) configs.add(row.config);
     }
@@ -241,6 +282,7 @@ export async function GET() {
       {
         items: rows,
         active,
+        drafts,
         concurrency,
         paused,
         repos: [...repos].sort(),

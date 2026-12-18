@@ -14,6 +14,9 @@ type EditorMode = "write" | "preview";
 const CONFIGS_NS = ["pipeline", "configs"];
 const META_NS = ["pipeline", "meta"];
 const PINS_NS = ["pipeline", "pins"];
+// The draft index (pipeline/drafts) — one item per draft thread, so the
+// Issues page's "Not in queue" list is exhaustive without a thread fan-out.
+const DRAFTS_NS = ["pipeline", "drafts"];
 // The stage kinds an issue's model override applies to (the agent stages).
 const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
 
@@ -381,6 +384,15 @@ export default function NewIssuePage() {
           throw new Error(
             `draft save failed: ${sRes.status} ${(await sRes.text()).slice(0, 200)}`,
           );
+
+        // 4. Index the draft (pipeline/drafts) so the exhaustive "Not in
+        // queue" list shows it. State first, item last — the same ceremony
+        // as enqueue: a failed item write lands in the catch below, which
+        // deletes the orphan thread (and the worker's reconcile sweep prunes
+        // any stray item the rollback misses).
+        await storePut(DRAFTS_NS, thread.thread_id, {
+          draft_since: new Date().toISOString(),
+        });
       } catch (err) {
         try {
           await fetch(`/api/aegra/threads/${thread.thread_id}`, { method: "DELETE" });

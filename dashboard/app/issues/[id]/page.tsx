@@ -102,6 +102,12 @@ const CONFIGS_NS = ["pipeline", "configs"];
 // value {"enqueued_at": ISO-8601} — the moment Start was pressed. The
 // queue worker (src/plan_approve_build/queue_worker.py) dispatches them.
 const QUEUE_NS = ["pipeline", "queue"];
+// The draft index (pipeline/drafts): one item per draft thread, value
+// {"draft_since": ISO-8601}. The Issues page's "Not in queue" list is built
+// from this index (exhaustive, no thread fan-out); the worker's reconcile
+// sweep prunes items that no longer match the checkpoint. Start/Stop keep it
+// in sync (enqueue deletes the item, dequeue re-adds it).
+const DRAFTS_NS = ["pipeline", "drafts"];
 // The pipeline meta settings (pipeline/meta): holds the queue's pause flag
 // (key "queue_paused" — written by the Issues page's Stop queue button) plus the
 // concurrency limit and defaults. The queued banner reads the pause flag so
@@ -424,6 +430,14 @@ export default function ThreadDetailPage() {
           `queue write failed: ${e} — rolled back to draft; press Start to retry`,
         );
       }
+      // The thread is queued now, not a draft — drop it from the draft index.
+      // Best effort: a lost delete self-heals because the worker's reconcile
+      // sweep prunes index items whose thread is no longer "draft".
+      try {
+        await storeDelete(DRAFTS_NS, threadId);
+      } catch {
+        /* best effort — the sweep is the backstop */
+      }
       toast({
         variant: "success",
         title: "Queued",
@@ -488,6 +502,18 @@ export default function ThreadDetailPage() {
         await storeDelete(QUEUE_NS, threadId);
       } catch {
         /* best effort — the worker prunes stale entries anyway */
+      }
+      // Re-index as a draft (it IS one again) so the exhaustive "Not in
+      // queue" list shows it. Best effort: the worker's reconcile sweep only
+      // prunes stale items and never creates missing ones, so a failed write
+      // leaves the issue out of the draft list until it is touched again (it
+      // stays visible in "All issues").
+      try {
+        await storePut(DRAFTS_NS, threadId, {
+          draft_since: new Date().toISOString(),
+        });
+      } catch {
+        /* best effort */
       }
       // 3. Race check: the dispatcher may have slipped past the state guard
       //    in the tick window and started the run. Surface it instead of
@@ -1025,6 +1051,13 @@ export default function ThreadDetailPage() {
         // Queue item (if the issue was queued): keeps the store clean
         // immediately — the worker prunes 404s anyway.
         await storeDelete(QUEUE_NS, threadId);
+      } catch {
+        // best effort
+      }
+      try {
+        // Draft index item (if the issue was a draft): same — the worker's
+        // reconcile sweep prunes the 404 anyway.
+        await storeDelete(DRAFTS_NS, threadId);
       } catch {
         // best effort
       }

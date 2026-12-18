@@ -299,6 +299,13 @@ export default function IssuesPage() {
     } catch {
       /* best effort */
     }
+    try {
+      // Draft index item (if the issue was a draft) — the worker's reconcile
+      // sweep prunes the 404 anyway; this keeps the store clean immediately.
+      await storeDelete(["pipeline", "drafts"], threadId);
+    } catch {
+      /* best effort */
+    }
     // Session/output/signal/halt items live at <ns>/<thread_id> with the
     // stage (or "halt") as the KEY — delete via the item's own (full)
     // namespace, not the bare prefix (the bare prefix + key would delete the
@@ -434,10 +441,19 @@ export default function IssuesPage() {
     // Matches the displayed label: title, else the issue's first line.
     return labelOf(r.values).toLowerCase().includes(q);
   });
-  // "Not in queue" is the current page's draft slice. It is intentionally a
-  // page-scoped operational shortcut; "All issues" below remains the exhaustive,
-  // paginated list where every issue can still be found and deleted.
-  const draftRows = filtered.filter((r) => rowStatus(r) === "draft");
+  // "Not in queue" is the EXHAUSTIVE draft list, sourced from the queue
+  // snapshot's draft index (pipeline/drafts) — not the current page's slice.
+  // Drafts are a bounded set, so /api/queue lists them without a full-thread
+  // fan-out. The shared repo/config/search filters apply; the status filter is
+  // moot here (every row is a draft by construction). "All issues" below
+  // remains the exhaustive list of EVERY issue.
+  const draftRows = (queue.snapshot?.drafts ?? []).filter((d) => {
+    if (repoFilter !== "all" && (d.repo ?? "") !== repoFilter) return false;
+    if (configFilter !== "all" && (d.config ?? "") !== configFilter) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return (d.title ?? "").toLowerCase().includes(q);
+  });
 
   function clearFilters() {
     setSearch("");
@@ -689,9 +705,9 @@ export default function IssuesPage() {
         onClearFilters={clearFilters}
       />
 
-      {/* Not in queue: the current page's draft slice. It is an operational
-          shortcut, not the exhaustive list — All issues below still contains
-          every draft and every other issue on this page. */}
+      {/* Not in queue: the EXHAUSTIVE draft list from the queue snapshot's
+          draft index (pipeline/drafts). All issues below still contains every
+          draft and every other issue. */}
       <section aria-labelledby="draft-heading" className="scroll-mt-24 space-y-3">
         <h2
           id="draft-heading"
@@ -699,15 +715,15 @@ export default function IssuesPage() {
           className="text-sm font-semibold text-muted-foreground"
         >
           Not in queue (
-          {rows === null
+          {queue.snapshot === null
             ? "…"
             : filterActive
-              ? `${draftRows.length} matching on this page`
-              : `${draftRows.length} on this page`}
+              ? `${draftRows.length} matching`
+              : `${draftRows.length} drafts`}
           )
         </h2>
 
-        {rows === null && !error && (
+        {queue.snapshot === null && !queue.error && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
             <Spinner label="Loading drafts" />
             Loading drafts…
@@ -720,7 +736,7 @@ export default function IssuesPage() {
             status filter hides ALL drafts here, so the generic "No drafts
             match your filters." card (gated on statusFilter === "all") cannot
             also fire — no duplicate explanations / Clear-filters buttons. */}
-        {rows !== null && statusFilter !== "all" && statusFilter !== "draft" && (
+        {queue.snapshot !== null && statusFilter !== "all" && statusFilter !== "draft" && (
           <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
             <p className="text-sm text-muted-foreground">
               Not in queue only contains drafts — the status filter
@@ -736,7 +752,7 @@ export default function IssuesPage() {
           </div>
         )}
 
-        {rows !== null &&
+        {queue.snapshot !== null &&
           statusFilter === "all" &&
           filterActive &&
           draftRows.length === 0 && (
@@ -755,12 +771,12 @@ export default function IssuesPage() {
           )}
 
         {/* Truly empty: no filters (or the draft filter itself) and no drafts
-            on this page — the heading must never render without a body. */}
-        {rows !== null &&
+            — the heading must never render without a body. */}
+        {queue.snapshot !== null &&
           draftRows.length === 0 &&
           (statusFilter === "draft" || !filterActive) && (
             <EmptyState
-              title="No drafts on this page"
+              title="No drafts"
               description="Draft issues are not in the queue. Create one when you're ready to start it."
               action={
                 <Link
@@ -776,15 +792,14 @@ export default function IssuesPage() {
 
         {draftRows.length > 0 && (
           <div
-            className={`table-wrap transition-opacity${rowsStale ? " opacity-60" : ""}`}
+            className="table-wrap"
             tabIndex={0}
             role="region"
             aria-label="Draft issues not in the queue"
-            aria-busy={rowsStale || undefined}
           >
             <table>
               <caption className="visually-hidden">
-                Draft issues on the current page that are not in the queue
+                Draft issues that are not in the queue
               </caption>
               <thead>
                 <tr>
@@ -792,7 +807,7 @@ export default function IssuesPage() {
                   <th scope="col">Issue</th>
                   <th scope="col">Repo</th>
                   <th scope="col">Pipeline</th>
-                  <th scope="col">Created</th>
+                  <th scope="col">Draft since</th>
                 </tr>
               </thead>
               <tbody>
@@ -810,11 +825,11 @@ export default function IssuesPage() {
                       </Link>
                     </th>
                     <td className="col-issue max-w-xs truncate">
-                      <IssueLabel values={r.values} />
+                      <IssueLabel values={{ title: r.title }} />
                     </td>
                     <td className="col-repo">
-                      {r.values?.repo ? (
-                        <span className="font-mono text-xs">{r.values.repo}</span>
+                      {r.repo ? (
+                        <span className="font-mono text-xs">{r.repo}</span>
                       ) : (
                         <span className="text-muted-foreground">—</span>
                       )}
@@ -827,7 +842,11 @@ export default function IssuesPage() {
                       )}
                     </td>
                     <td className="col-created text-xs text-muted-foreground">
-                      <RelativeTime iso={r.created_at} />
+                      {r.draft_since ? (
+                        <RelativeTime iso={r.draft_since} />
+                      ) : (
+                        "—"
+                      )}
                     </td>
                   </tr>
                 ))}
