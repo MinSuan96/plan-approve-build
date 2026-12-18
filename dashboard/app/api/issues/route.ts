@@ -11,7 +11,8 @@ import { configNameOf, defaultConfigName } from "@/lib/pins";
 // thread search (run statuses + ordering) and NEVER fans out over thread
 // states: Aegra serves state reads at a bounded, serialized throughput, and
 // the fan-out over every thread is what made the cold list take seconds.
-// The only state reads left are the capped attention refinements below.
+// The only state reads left are the capped attention refinements and the
+// gap fallback below.
 //
 // TWO modes — the Issues page lazy-loads its "All issues" section:
 //
@@ -28,17 +29,25 @@ import { configNameOf, defaultConfigName } from "@/lib/pins";
 //   attention list and the filter options (derived from the whole index,
 //   pre-filter: stable lists, no phantom options).
 //
-// Mirror gaps degrade, never fail: a thread without a mirror item yields a
-// values-less row (the table still lists it — the same degradation a failed
-// state fetch always had; the worker's reconcile fills the gap within a
-// tick). Detection never waits on the mirror (candidates are found by the
-// fresh search payload): a PAUSED candidate is an attention item unless the
-// mirror says the issue is terminal (the zombie class the sweep deletes); a
-// DEAD candidate gets the live refinement the mirror cannot make instantly
-// (an interrupt can outlive its run), with the state reads capped.
+// Mirror gaps FALL BACK, never fail silently: a thread the search knows but
+// the mirror has no item for (a raw-API create between reconcile ticks, a
+// store blip) gets ONE live state read — the degradation this route had
+// before the mirror — instead of a values-less row. On a converged stack
+// the gap set is empty (the worker mirrors every thread within a tick), so
+// this is ~zero reads in steady state; a failed fallback read still yields
+// a values-less row (the table lists it; the reconcile fills the gap).
+// Detection never waits on the mirror (candidates are found by the fresh
+// search payload): a PAUSED candidate is an attention item unless its
+// status says the issue is terminal (the zombie class the sweep deletes);
+// a DEAD candidate gets the live refinement the mirror cannot make
+// instantly (an interrupt can outlive its run), with the state reads
+// capped.
 
 const AEGRA_URL = process.env.AEGRA_URL ?? "http://localhost:2026";
 const MAX_LIMIT = 100;
+// How many FALLBACK state reads to run concurrently per chunk (bounded so
+// a cold-mirror snapshot can't stampede Aegra/Postgres).
+const STATE_CHUNK = 40;
 // The thread search pulls every pipeline thread id (cheap — ids/metadata
 // only) so the endpoint can report `total`, slice any page, and find the
 // attention candidates. Aegra's search cap is 1000.
@@ -174,6 +183,52 @@ function mirrorIndex(
   return m;
 }
 
+interface GapState {
+  values?: MirrorValues;
+  interrupted?: boolean;
+}
+
+/** One thread's state — the GAP FALLBACK only (the mirror is the source
+ * when it has an item). Any failure yields a values-less result: the row
+ * still renders (the pre-mirror degradation), and the reconcile fills the
+ * gap within a tick. */
+async function fetchGapState(
+  threadId: string,
+): Promise<{ thread_id: string } & GapState> {
+  try {
+    const res = await fetch(`${AEGRA_URL}/threads/${threadId}/state`, {
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    const state = (await res.json()) as {
+      values?: MirrorValues;
+      interrupts?: unknown[];
+    };
+    return {
+      thread_id: threadId,
+      values: state.values ?? {},
+      interrupted: (state.interrupts ?? []).length > 0,
+    };
+  } catch {
+    return { thread_id: threadId };
+  }
+}
+
+/** Fetch gap states with bounded parallelism (chunked Promise.all). */
+async function fetchStatesChunked(
+  refs: ThreadRef[],
+): Promise<Map<string, GapState>> {
+  const out = new Map<string, GapState>();
+  for (let i = 0; i < refs.length; i += STATE_CHUNK) {
+    const chunk = refs.slice(i, i + STATE_CHUNK);
+    const results = await Promise.all(
+      chunk.map((t) => fetchGapState(String(t.thread_id))),
+    );
+    for (const r of results) out.set(r.thread_id, r);
+  }
+  return out;
+}
+
 /** One thread's row from the mirror join: the mirror's display fields, or a
  * values-less row while the mirror has no entry for the thread yet (the
  * worker's reconcile fills the gap within a tick — the same degradation a
@@ -191,11 +246,13 @@ function rowFor(t: ThreadRef, mirrors: Map<string, MirrorItem>): IssueRow {
 /** The attention list, shared by BOTH modes. Detection is search-driven and
  * immediate (candidates come from the fresh run statuses — the mirror never
  * gates it): a PAUSED candidate (run "interrupted") is an attention item
- * unless the mirror says the issue is terminal (the zombie class the sweep
+ * unless its status says the issue is terminal (the zombie class the sweep
  * deletes) — the mirror's status can lag the pause by a reconcile tick, the
  * run status cannot; a DEAD candidate (run "error") gets the live refinement
  * the mirror cannot make instantly (an interrupt can outlive its run), with
- * the state reads CAPPED — beyond the cap the mirror's fields decide.
+ * the state reads CAPPED — beyond the cap the mirror's fields decide. A
+ * candidate the mirror has no item for falls back to a live read (the gap
+ * fallback — bounded by the candidate cap; ~never on a converged stack).
  * `threads` must already be sorted newest-first (the candidate order follows
  * it). */
 async function attentionFor(
@@ -210,38 +267,47 @@ async function attentionFor(
   const out: IssueRow[] = [];
   let refinements = 0;
   for (const t of candidates) {
-    const mirrored = rowFor(t, mirrors);
-    if (t.status === "interrupted") {
+    const paused = t.status === "interrupted";
+    const mirrored = mirrors.get(String(t.thread_id));
+    if (!mirrored) {
+      // Gap fallback: no mirror item — judge on a live read.
+      const live = await fetchGapState(String(t.thread_id));
+      const row: IssueRow = {
+        thread_id: t.thread_id,
+        created_at: t.created_at,
+        values: live.values,
+        interrupted: live.interrupted,
+      };
+      const st = row.values?.status;
+      const keep = paused
+        ? st !== "done" && st !== "cancelled"
+        : needsAttention(row);
+      if (keep) out.push(row);
+      continue;
+    }
+    if (paused) {
       const st = mirrored.values?.status;
-      if (st !== "done" && st !== "cancelled") out.push(mirrored);
+      if (st !== "done" && st !== "cancelled") out.push(rowFor(t, mirrors));
       continue;
     }
     // An error-run candidate: the stranded refinement needs the LIVE state.
     if (refinements < ERROR_REFINE_CAP) {
       refinements += 1;
-      try {
-        const sres = await fetch(`${AEGRA_URL}/threads/${t.thread_id}/state`, {
-          cache: "no-store",
-        });
-        if (sres.ok) {
-          const state = (await sres.json()) as {
-            values?: MirrorValues;
-            interrupts?: unknown[];
-          };
-          const live: IssueRow = {
-            thread_id: t.thread_id,
-            created_at: t.created_at,
-            values: state.values ?? {},
-            interrupted: (state.interrupts ?? []).length > 0,
-          };
-          if (needsAttention(live)) out.push(live);
-          continue;
-        }
-      } catch {
-        // A failed refinement degrades to the mirror's judgment below.
+      const live = await fetchGapState(String(t.thread_id));
+      if (live.values) {
+        const row: IssueRow = {
+          thread_id: t.thread_id,
+          created_at: t.created_at,
+          values: live.values,
+          interrupted: live.interrupted,
+        };
+        if (needsAttention(row)) out.push(row);
+        continue;
       }
+      // A failed read degrades to the mirror's judgment below.
     }
-    if (needsAttention(mirrored)) out.push(mirrored);
+    const mirroredRow = rowFor(t, mirrors);
+    if (needsAttention(mirroredRow)) out.push(mirroredRow);
   }
   return out.map((r) => ({
     ...r,
@@ -280,14 +346,25 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // 4. Full mode: the mirror-joined rows over EVERY thread (no state
-    //    fan-out — the mirror IS the row source), config names resolved per
-    //    request, filter options derived from the whole index (pre-filter —
-    //    stable lists, no phantom options).
-    const indexed = threads.map((t) => ({
-      ...rowFor(t, mirrors),
-      config: configNameOf(t.thread_id, pins, defaultName),
-    }));
+    // 4. Full mode: the mirror-joined rows over EVERY thread — threads the
+    //    mirror has no item for (the gap) get ONE chunked batch of fallback
+    //    state reads (~empty on a converged stack), config names resolved
+    //    per request, filter options derived from the whole index
+    //    (pre-filter — stable lists, no phantom options).
+    const gaps = threads.filter((t) => !mirrors.has(String(t.thread_id)));
+    const gapStates =
+      gaps.length > 0
+        ? await fetchStatesChunked(gaps)
+        : new Map<string, GapState>();
+    const indexed = threads.map((t) => {
+      const base = rowFor(t, mirrors);
+      const g = gapStates.get(String(t.thread_id));
+      const filled =
+        base.values === undefined && g?.values
+          ? { ...base, values: g.values, interrupted: g.interrupted }
+          : base;
+      return { ...filled, config: configNameOf(t.thread_id, pins, defaultName) };
+    });
     const repos = new Set<string>();
     const configs = new Set<string>();
     for (const r of indexed) {
