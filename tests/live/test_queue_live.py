@@ -343,7 +343,7 @@ def test_pause_flag_blocks_dispatch_and_resume_starts_oldest(stack):
     _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
     _enqueue(stack.client, b, "2026-01-01T00:00:02Z")
     try:
-        # The queue page's write shape: pipeline/meta -> queue_paused.
+        # The Issues page queue controls' write shape: pipeline/meta -> queue_paused.
         stack.store_put(META_NS, "queue_paused", {"paused": True})
 
         # Paused: a tick dispatches NOTHING — both items stay put.

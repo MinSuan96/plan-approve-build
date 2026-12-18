@@ -12,7 +12,7 @@ import { configNameOf, defaultConfigName } from "@/lib/pins";
 // fan-out (queue store search + a /state call per queued thread + the active
 // candidates + the meta settings). Same pattern as /api/issues: the server
 // does the fan-out (parallel, chunked) and returns only the compact fields
-// the queue page needs. Tolerance matches /api/issues: a failed thread-state
+// the Issues page's queue sections need. Tolerance matches /api/issues: a failed thread-state
 // fetch yields a values-less row (404 marks the thread as deleted) rather
 // than dropping it; a failed SEARCH/store read fails the whole request (502).
 
@@ -48,7 +48,7 @@ interface ThreadStateResult {
 }
 
 /** One thread's state, or a values-less result on failure. 404 is distinct
- * (`missing: true` — the queue page offers a plain remove for those); any
+ * (`missing: true` — the Issues page's waiting section offers a plain remove for those); any
  * other failure leaves both unset (the row renders with unknown fields). */
 async function fetchThreadState(
   threadId: string,

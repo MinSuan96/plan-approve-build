@@ -1020,7 +1020,10 @@ def test_provisioning_publishes_the_branch_and_agents_push_their_own_work():
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     implement_session = result["sessions"]["implement"]
     prompt = mock.prompts_for(implement_session)[0]
-    assert "git push origin" in prompt  # the agent pushes its own work
+    normalized_prompt = " ".join(prompt.split())
+    # The agent pushes its own work, scoped to the issue branch only.
+    assert "PUSH it to the issue branch" in normalized_prompt
+    assert "never the target branch" in normalized_prompt
     assert "Do NOT push" not in prompt
 
 

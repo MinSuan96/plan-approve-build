@@ -393,7 +393,7 @@ class QueueWorker:
         return max(1, int(n))
 
     async def _paused(self) -> bool:
-        """The dispatcher's pause flag (the queue page's "Stop queue"),
+        """The dispatcher's pause flag (the Issues page queue section's "Stop queue"),
         re-read every tick: missing/malformed -> not paused (only a literal
         ``{"paused": true}`` pauses). A store blip logs and resumes
         dispatching — same tolerance as ``_concurrency``: a blip must never

@@ -8,6 +8,8 @@ test can only see indirectly:
 - every row carries ``config`` and the response carries ``configs`` —
   distinct and SORTED, derived from the rows actually returned (the filter
   dropdown's option source; no phantom options for deleted configs);
+- every row carries its ``repo`` and the response carries ``repos`` —
+  distinct and SORTED, derived from the rows actually returned;
 - an UNPINNED thread resolves to the store's DEFAULT pointer
   (``["pipeline","meta"]`` key ``default``) — the shared resolver's fallback
   branch, untestable from the UI suite on a store without a default pointer;
@@ -76,7 +78,12 @@ def _find(data: dict, tid: str) -> dict | None:
     return None
 
 
-def _seed_thread(client: httpx.Client, title: str, status: str) -> str:
+def _seed_thread(
+    client: httpx.Client,
+    title: str,
+    status: str,
+    repo: str = "demo",
+) -> str:
     """A pipeline thread with a known title, seeded the way the dashboard's
     own new-issue flow does it (same as the sibling UI modules)."""
     r = client.post(
@@ -91,7 +98,7 @@ def _seed_thread(client: httpx.Client, title: str, status: str) -> str:
             "values": {
                 "title": title,
                 "issue": f"{title} — seeded for the /api/issues contract suite.",
-                "repo": "demo",
+                "repo": repo,
                 "plan": "",
                 "gate": None,
                 "feedback": None,
@@ -154,6 +161,26 @@ def test_rows_carry_config_and_configs_is_distinct_sorted(api: httpx.Client) -> 
         for tid in tids:
             _unpin(api, tid)
             _drop_thread(api, tid)
+
+
+def test_rows_carry_repo_and_repos_is_distinct_sorted(api: httpx.Client) -> None:
+    """The consolidated filter toolbar's repo options come from the same batch
+    response: rows expose ``values.repo`` and ``repos`` is distinct, sorted,
+    and derived from the rows actually returned."""
+    repo = "it-issue-api-repo"
+    tid = _seed_thread(api, "IT issue-api repo", "idle", repo)
+    try:
+        data = _issues(api)
+        row = _find(data, tid)
+        assert row is not None, "thread missing from /api/issues"
+        assert (row.get("values") or {}).get("repo") == repo
+        repos = data.get("repos")
+        assert isinstance(repos, list), f"repos missing/not a list: {data.keys()}"
+        assert repos == sorted(set(repos)), f"repos not distinct+sorted: {repos}"
+        assert all(isinstance(r, str) and r for r in repos), f"phantom entry: {repos}"
+        assert repo in repos
+    finally:
+        _drop_thread(api, tid)
 
 
 def test_unpinned_thread_resolves_the_default_pointer(api: httpx.Client) -> None:

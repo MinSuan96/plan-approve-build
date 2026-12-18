@@ -103,7 +103,7 @@ const CONFIGS_NS = ["pipeline", "configs"];
 // queue worker (src/plan_approve_build/queue_worker.py) dispatches them.
 const QUEUE_NS = ["pipeline", "queue"];
 // The pipeline meta settings (pipeline/meta): holds the queue's pause flag
-// (key "queue_paused" — written by /queue's Stop queue button) plus the
+// (key "queue_paused" — written by the Issues page's Stop queue button) plus the
 // concurrency limit and defaults. The queued banner reads the pause flag so
 // it can say the issue won't start until the queue is resumed.
 const META_NS = ["pipeline", "meta"];
@@ -227,7 +227,7 @@ export default function ThreadDetailPage() {
     total: number;
   } | null>(null);
   // Whether the QUEUE is stopped (pipeline/meta -> queue_paused — the same
-  // flag the worker reads and /queue's Stop button writes): the queued banner
+  // flag the worker reads and the Issues page's Stop button writes): the queued banner
   // must say the issue won't start until the queue is resumed, not promise a
   // start. Same fetch cycle as the position — it flips live too.
   const [queuePaused, setQueuePaused] = useState(false);
@@ -306,7 +306,7 @@ export default function ThreadDetailPage() {
   // queues into the same queue), and the queue items ONLY while queued (the
   // position banner). The queue is sorted with the SHARED comparator
   // (lib/queue.ts — the queue worker's dispatch order, so the banner's
-  // "position N of M" always matches the /queue page's ranks) and this
+  // "position N of M" always matches the Issues page's queue ranks) and this
   // thread's spot found. Anything else (stale state from a thread switch, or
   // a status without a queue/draft banner) shows the defaults.
   useEffect(() => {
@@ -2280,7 +2280,7 @@ function ShellOutputToggle({
  * and a "Start now" override that begins the run immediately, bypassing the
  * concurrency limit. When the QUEUE is stopped (queue_paused), both banners
  * say the issue won't start until the queue is resumed — the queued one
- * switches to the warning palette and links to /queue.
+ * switches to the warning palette and links to the Issues page's queue section.
  */
 function StageIndicator({
   values,
@@ -2391,10 +2391,10 @@ function StageIndicator({
               {" "}the queue is stopped, so this issue won&apos;t start until the
               queue is resumed.{" "}
               <Link
-                href="/queue"
+                href="/issues#waiting"
                 className="font-medium underline underline-offset-2 hover:opacity-80"
               >
-                Open the queue
+                View the queue
               </Link>
             </>
           ) : (

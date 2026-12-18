@@ -600,7 +600,7 @@ def test_queued_banner_stop_and_recoloured_start_now(page, seed_thread):
 
 def test_queued_banner_says_queue_stopped_when_paused(page, seed_thread, _client):
     """THE issue: with the queue STOPPED (pipeline/meta -> queue_paused — the
-    real shape /queue's Stop button writes), the queued banner says the issue
+    real shape the Issues page's Stop button writes), the queued banner says the issue
     won't start until the queue is resumed: the old "the pipeline starts when
     a slot frees" promise is gone, the actions stay (Stop unqueues; Start now
     is the explicit override that bypasses the pause), and resuming the queue

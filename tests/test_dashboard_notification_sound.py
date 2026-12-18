@@ -96,7 +96,7 @@ def test_issues_page_chimes_once_per_poll_cycle() -> None:
 def test_chime_scope_is_exactly_the_two_attention_events() -> None:
     """The recommendation the issue rests on: sound ONLY for the two events
     that need a human decision. The other toast producers (toast component,
-    queue page, action-result toasts across the app) must stay silent."""
+    Issues page queue section, action-result toasts across the app) must stay silent."""
     importers = {
         p.relative_to(_DASHBOARD).as_posix()
         for p in (_DASHBOARD / "app").rglob("*.tsx")

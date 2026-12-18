@@ -14,16 +14,27 @@ import { RelativeTime } from "@/components/relative-time";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import {
+  IssueQueueHeader,
+  IssueQueueSections,
+  useIssueQueue,
+} from "@/components/issue-queue";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
-import { IconAlertTriangle, IconPause, IconPlus, IconTrash, IconX } from "@/components/icons";
+import { IconAlertTriangle, IconPlus, IconTrash, IconX } from "@/components/icons";
 
 interface ThreadRow {
   thread_id: string;
   created_at: string;
-  values?: { status?: string; round?: number; issue?: string; title?: string };
+  values?: {
+    status?: string;
+    round?: number;
+    issue?: string;
+    title?: string;
+    repo?: string;
+  };
   interrupted?: boolean;
   /** Pinned pipeline config name (null/undefined = unresolvable). */
   config?: string | null;
@@ -106,13 +117,16 @@ export default function IssuesPage() {
   // never re-toast).
   const seenAttentionRef = useRef<Set<string> | null>(null);
   const dismissedRef = useRef<DismissMap>({});
-  // List filters: free-text title search + status + pipeline config. Live
-  // client-side (the rows are already loaded) — no form submission involved.
+  // Shared list filters: free-text title search + status + repo + pipeline
+  // config. Live client-side (the rows are already loaded) — no form
+  // submission involved. They apply to every lifecycle section below.
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [repoFilter, setRepoFilter] = useState("all");
   const [configFilter, setConfigFilter] = useState("all");
-  // Pipeline filter options — derived server-side from the rows' resolved
-  // config names (no phantom options for deleted configs).
+  // Filter options — derived server-side from the rows' resolved config/repo
+  // names (no phantom options for deleted configs/repos).
+  const [repoOptions, setRepoOptions] = useState<string[]>([]);
   const [configOptions, setConfigOptions] = useState<string[]>([]);
   // Multi-select: thread ids checked in the table (survives filter changes);
   // bulkDeleteOpen drives the confirm dialog for deleting them together.
@@ -152,6 +166,7 @@ export default function IssuesPage() {
         rows: ThreadRow[];
         total: number;
         attention?: ThreadRow[];
+        repos?: string[];
         configs?: string[];
       };
       // Superseded by a newer request (page changed mid-flight) — drop it.
@@ -159,6 +174,7 @@ export default function IssuesPage() {
       setRows(data.rows);
       setRowsPage(page);
       setTotal(data.total);
+      setRepoOptions(data.repos ?? []);
       setConfigOptions(data.configs ?? []);
       const attention = data.attention ?? [];
       setAttentionRows(attention);
@@ -208,6 +224,22 @@ export default function IssuesPage() {
       setError(String(e));
     }
   }, [page, toast]);
+
+  // Queue state/actions live in a colocated hook so queue polling/mutations
+  // stay independent from issue-list polling. A queue mutation changes issue
+  // status (remove/start-now), so refresh the consolidated issue list too.
+  const handleQueueMutation = useCallback(() => {
+    void refresh();
+  }, [refresh]);
+  const queue = useIssueQueue({ onQueueMutation: handleQueueMutation });
+  const queueRepos = queue.snapshot?.repos ?? [];
+  const queueConfigs = queue.snapshot?.configs ?? [];
+  const mergedRepoOptions = Array.from(
+    new Set([...repoOptions, ...queueRepos]),
+  ).sort();
+  const mergedConfigOptions = Array.from(
+    new Set([...configOptions, ...queueConfigs]),
+  ).sort();
 
   useEffect(() => {
     refresh();
@@ -389,19 +421,28 @@ export default function IssuesPage() {
   );
 
   const filterActive =
-    search.trim() !== "" || statusFilter !== "all" || configFilter !== "all";
+    search.trim() !== "" ||
+    statusFilter !== "all" ||
+    repoFilter !== "all" ||
+    configFilter !== "all";
   const filtered = (rows ?? []).filter((r) => {
     if (statusFilter !== "all" && rowStatus(r) !== statusFilter) return false;
+    if (repoFilter !== "all" && (r.values?.repo ?? "") !== repoFilter) return false;
     if (configFilter !== "all" && (r.config ?? "") !== configFilter) return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
     // Matches the displayed label: title, else the issue's first line.
     return labelOf(r.values).toLowerCase().includes(q);
   });
+  // "Not in queue" is the current page's draft slice. It is intentionally a
+  // page-scoped operational shortcut; "All issues" below remains the exhaustive,
+  // paginated list where every issue can still be found and deleted.
+  const draftRows = filtered.filter((r) => rowStatus(r) === "draft");
 
   function clearFilters() {
     setSearch("");
     setStatusFilter("all");
+    setRepoFilter("all");
     setConfigFilter("all");
   }
 
@@ -487,6 +528,104 @@ export default function IssuesPage() {
         </Link>
       </div>
 
+      <IssueQueueHeader queue={queue} />
+
+      {/* One filter toolbar for every lifecycle section. Needs-attention cards
+          stay unfiltered so urgent items are never hidden by a draft/repo
+          choice. */}
+      <search aria-label="Filter issues" className="flex flex-wrap items-end gap-3">
+        <div className="flex min-w-52 flex-1 flex-col gap-1">
+          <label
+            htmlFor="issue-search"
+            className="text-xs font-medium text-muted-foreground"
+          >
+            Search by title
+          </label>
+          <input
+            id="issue-search"
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filter by issue title…"
+            autoComplete="off"
+            spellCheck={false}
+            className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+          />
+        </div>
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor="status-filter"
+            className="text-xs font-medium text-muted-foreground"
+          >
+            Status
+          </label>
+          <select
+            id="status-filter"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value)}
+            className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+          >
+            <option value="all">All statuses</option>
+            {STATUS_FILTER_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor="issue-repo-filter"
+            className="text-xs font-medium text-muted-foreground"
+          >
+            Repo
+          </label>
+          <select
+            id="issue-repo-filter"
+            value={repoFilter}
+            onChange={(e) => setRepoFilter(e.target.value)}
+            className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+          >
+            <option value="all">All repos</option>
+            {mergedRepoOptions.map((r) => (
+              <option key={r} value={r}>
+                {r}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor="issue-config-filter"
+            className="text-xs font-medium text-muted-foreground"
+          >
+            Pipeline
+          </label>
+          <select
+            id="issue-config-filter"
+            value={configFilter}
+            onChange={(e) => setConfigFilter(e.target.value)}
+            className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+          >
+            <option value="all">All pipelines</option>
+            {mergedConfigOptions.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </div>
+        {filterActive && (
+          <button
+            type="button"
+            onClick={clearFilters}
+            className="min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+          >
+            Clear filters
+          </button>
+        )}
+      </search>
+
       {error && (
         <p
           role="alert"
@@ -541,91 +680,166 @@ export default function IssuesPage() {
         </section>
       )}
 
-      <section aria-labelledby="all-threads-heading" className="space-y-3">
+      <IssueQueueSections
+        queue={queue}
+        search={search}
+        statusFilter={statusFilter}
+        repoFilter={repoFilter}
+        configFilter={configFilter}
+        onClearFilters={clearFilters}
+      />
+
+      {/* Not in queue: the current page's draft slice. It is an operational
+          shortcut, not the exhaustive list — All issues below still contains
+          every draft and every other issue on this page. */}
+      <section aria-labelledby="draft-heading" className="scroll-mt-24 space-y-3">
         <h2
-          id="all-threads-heading"
+          id="draft-heading"
+          aria-live="polite"
+          className="text-sm font-semibold text-muted-foreground"
+        >
+          Not in queue (
+          {rows === null
+            ? "…"
+            : filterActive
+              ? `${draftRows.length} matching on this page`
+              : `${draftRows.length} on this page`}
+          )
+        </h2>
+
+        {rows === null && !error && (
+          <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
+            <Spinner label="Loading drafts" />
+            Loading drafts…
+          </div>
+        )}
+
+        {rows !== null && statusFilter !== "all" && statusFilter !== "draft" && (
+          <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
+            <p className="text-sm text-muted-foreground">
+              Not in queue only contains drafts — the status filter
+              &ldquo;{statusFilter}&rdquo; has no matching rows here.
+            </p>
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="mt-2 min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
+        {rows !== null &&
+          statusFilter !== "draft" &&
+          draftRows.length === 0 &&
+          filterActive && (
+            <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
+              <p className="text-sm text-muted-foreground">
+                No drafts match your filters.
+              </p>
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="mt-2 min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
+              >
+                Clear filters
+              </button>
+            </div>
+          )}
+
+        {rows !== null &&
+          statusFilter !== "draft" &&
+          !filterActive &&
+          draftRows.length === 0 && (
+            <EmptyState
+              title="No drafts on this page"
+              description="Draft issues are not in the queue. Create one when you're ready to start it."
+              action={
+                <Link
+                  href="/issues/new"
+                  className="flex min-h-10 items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground"
+                >
+                  <IconPlus size={14} />
+                  New issue
+                </Link>
+              }
+            />
+          )}
+
+        {draftRows.length > 0 && (
+          <div
+            className={`table-wrap transition-opacity${rowsStale ? " opacity-60" : ""}`}
+            tabIndex={0}
+            role="region"
+            aria-label="Draft issues not in the queue"
+            aria-busy={rowsStale || undefined}
+          >
+            <table>
+              <caption className="visually-hidden">
+                Draft issues on the current page that are not in the queue
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">Thread</th>
+                  <th scope="col">Issue</th>
+                  <th scope="col">Repo</th>
+                  <th scope="col">Pipeline</th>
+                  <th scope="col">Created</th>
+                </tr>
+              </thead>
+              <tbody>
+                {draftRows.map((r) => (
+                  <tr
+                    key={r.thread_id}
+                    onClick={(e) => handleRowClick(e, r.thread_id)}
+                  >
+                    <th scope="row">
+                      <Link
+                        href={`/issues/${r.thread_id}`}
+                        className="font-mono text-xs text-accent underline-offset-2 hover:underline"
+                      >
+                        {r.thread_id}
+                      </Link>
+                    </th>
+                    <td className="col-issue max-w-xs truncate">
+                      <IssueLabel values={r.values} />
+                    </td>
+                    <td className="col-repo">
+                      {r.values?.repo ? (
+                        <span className="font-mono text-xs">{r.values.repo}</span>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    <td className="col-pipeline">
+                      {r.config ? (
+                        <span className="font-mono text-xs">{r.config}</span>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    <td className="col-created text-xs text-muted-foreground">
+                      <RelativeTime iso={r.created_at} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section aria-labelledby="all-issues-heading" className="scroll-mt-24 space-y-3">
+        <h2
+          id="all-issues-heading"
           aria-live="polite"
           className="text-sm font-semibold text-muted-foreground"
         >
           {filterActive
-            ? `Issues (${filtered.length} matching on this page)`
-            : `All threads (${rows === null ? "…" : total})`}
+            ? `All issues (${filtered.length} matching on this page)`
+            : `All issues (${rows === null ? "…" : total})`}
         </h2>
-
-        {/* Filter toolbar (live, client-side). <search> wrapper + labeled
-            controls per the forms guide; type="search" gives the native
-            clear affordance. */}
-        <search aria-label="Filter issues" className="flex flex-wrap items-end gap-3">
-          <div className="flex min-w-52 flex-1 flex-col gap-1">
-            <label
-              htmlFor="issue-search"
-              className="text-xs font-medium text-muted-foreground"
-            >
-              Search by title
-            </label>
-            <input
-              id="issue-search"
-              type="search"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter by issue title…"
-              autoComplete="off"
-              spellCheck={false}
-              className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
-            />
-          </div>
-          <div className="flex flex-col gap-1">
-            <label
-              htmlFor="status-filter"
-              className="text-xs font-medium text-muted-foreground"
-            >
-              Status
-            </label>
-            <select
-              id="status-filter"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
-            >
-              <option value="all">All statuses</option>
-              {STATUS_FILTER_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="flex flex-col gap-1">
-            <label
-              htmlFor="issue-config-filter"
-              className="text-xs font-medium text-muted-foreground"
-            >
-              Pipeline
-            </label>
-            <select
-              id="issue-config-filter"
-              value={configFilter}
-              onChange={(e) => setConfigFilter(e.target.value)}
-              className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
-            >
-              <option value="all">All pipelines</option>
-              {configOptions.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-          </div>
-          {filterActive && (
-            <button
-              type="button"
-              onClick={clearFilters}
-              className="rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              Clear filters
-            </button>
-          )}
-        </search>
 
         {rows === null && !error && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
@@ -670,12 +884,12 @@ export default function IssuesPage() {
             className={`table-wrap transition-opacity${rowsStale ? " opacity-60" : ""}`}
             tabIndex={0}
             role="region"
-            aria-label="All pipeline threads"
+            aria-label="All pipeline issues"
             aria-busy={rowsStale || undefined}
           >
             <table>
               <caption className="visually-hidden">
-                Pipeline threads with their status and creation time
+                Pipeline issues with their status and creation time
               </caption>
               <thead>
                 <tr>
@@ -692,6 +906,7 @@ export default function IssuesPage() {
                   </th>
                   <th scope="col">Thread</th>
                   <th scope="col">Issue</th>
+                  <th scope="col">Repo</th>
                   <th scope="col">Status</th>
                   <th scope="col">Pipeline</th>
                   <th scope="col">Created</th>
@@ -725,6 +940,13 @@ export default function IssuesPage() {
                     </th>
                     <td className="col-issue max-w-xs truncate">
                       <IssueLabel values={r.values} />
+                    </td>
+                    <td className="col-repo">
+                      {r.values?.repo ? (
+                        <span className="font-mono text-xs">{r.values.repo}</span>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </td>
                     <td className="col-status">
                       <StatusBadge status={rowStatus(r)} />

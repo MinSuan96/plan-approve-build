@@ -45,7 +45,13 @@ interface ThreadRef {
 interface IssueRow {
   thread_id: string;
   created_at: string;
-  values?: { status?: string; round?: number; issue?: string; title?: string };
+  values?: {
+    status?: string;
+    round?: number;
+    issue?: string;
+    title?: string;
+    repo?: string;
+  };
   interrupted?: boolean;
   /** Pinned pipeline config name (null/undefined = unresolvable). Resolved
    * per request, never stored in the attention cache. */
@@ -204,9 +210,11 @@ export async function GET(req: NextRequest) {
     ];
 
     // Filter options derived from the data actually present (same pattern as
-    // /api/queue — no phantom options for deleted configs).
+    // /api/queue — no phantom options for deleted configs/repos).
+    const repos = new Set<string>();
     const configs = new Set<string>();
     for (const r of [...pageRows, ...attention]) {
+      if (r.values?.repo) repos.add(r.values.repo);
       if (r.config) configs.add(r.config);
     }
 
@@ -217,6 +225,7 @@ export async function GET(req: NextRequest) {
         offset,
         limit,
         attention,
+        repos: [...repos].sort(),
         configs: [...configs].sort(),
       },
       { headers: { "cache-control": "no-store" } },

@@ -1,7 +1,7 @@
 """LIVE integration tests — issue: "the whole issue card opens the thread page".
 
 What only a RUNNING system proves (CI's unit suite cannot see any of this):
-clicking the non-interactive parts of an "All threads" row — and of the
+clicking the non-interactive parts of an "All issues" row — and of the
 stacked card it becomes on narrow viewports — navigates to ``/issues/<id>``,
 while the row's interactive controls keep their own behavior:
 
@@ -61,7 +61,10 @@ GAMMA_TITLE = "IT rowclick gamma"
 
 
 def _row(tid: str) -> str:
-    return f'tr:has(a[href="/issues/{tid}"])'
+    return (
+        'section[aria-labelledby="all-issues-heading"] '
+        f'tr:has(a[href="/issues/{tid}"])'
+    )
 
 
 @pytest.fixture(scope="module")
@@ -137,7 +140,11 @@ def page(seeded):
 
 def _goto_issues(page) -> None:
     page.goto(f"{DASHBOARD_URL}/issues")
-    page.wait_for_selector("table tbody tr", timeout=30_000)
+    page.wait_for_selector('section[aria-labelledby="all-issues-heading"]', timeout=30_000)
+    page.wait_for_selector(
+        'section[aria-labelledby="all-issues-heading"] table tbody tr',
+        timeout=30_000,
+    )
 
 
 def test_plain_row_click_opens_thread(page, seeded):

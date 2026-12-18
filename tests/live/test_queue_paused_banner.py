@@ -193,7 +193,7 @@ def seed_thread(seeded_store, _client: httpx.Client):
 
 
 def _set_paused(_client: httpx.Client, paused: bool) -> None:
-    """Write the flag the way /queue's Stop/Start button does: the real store
+    """Write the flag the way the Issues page queue controls do: the real store
     shape ({"paused": bool}) under pipeline/meta."""
     r = _client.put(
         f"{STACK}/store/items",
@@ -262,7 +262,7 @@ def test_api_queue_paused_flag_shapes(page, _client):
     shape as paused, and keep the worker's tolerance: missing/malformed =
     not paused (only a literal ``true`` pauses)."""
     try:
-        # The shape /queue's Stop button writes: paused.
+        # The shape the Issues page's Stop button writes: paused.
         _set_paused(_client, True)
         data = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
         assert data["paused"] is True, f"literal true must pause: {data['paused']!r}"
@@ -311,7 +311,7 @@ def test_queued_banner_paused_without_queue_item(page, seed_thread, _client):
         assert page.get_by_role("link", name="Open the queue").is_visible()
 
         # The warning treatment: the banner container renders the warning
-        # token (same palette as /queue's paused banner), not the default
+        # token (same palette as the Issues page queue's paused banner), not the default
         # card background.
         banner_bg = page.evaluate(
             """() => {
