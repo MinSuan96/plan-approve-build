@@ -723,7 +723,7 @@ export function IssueQueueSections({
           Waiting in queue (
           {snapshot === null
             ? "…"
-            : filterActiveLabel(items.length, filteredItems.length, statusHidesQueue)}
+            : filterActiveLabel(items.length, filteredItems.length, statusHidesQueue)})
         </h2>
 
         {loading && !error && (
