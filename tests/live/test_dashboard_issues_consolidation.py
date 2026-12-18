@@ -49,6 +49,7 @@ DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 
 QUEUE_NS = ["pipeline", "queue"]
+DRAFTS_NS = ["pipeline", "drafts"]
 
 # Unique titles + repos: every assertion lands on the RIGHT thread even with
 # leftover stack state from earlier live modules. enqueued_at dates are
@@ -126,6 +127,20 @@ def _seed_thread(
             },
         )
         assert q.status_code < 300, f"queue item write failed: {q.status_code} {r.text}"
+    elif status == "draft":
+        # Index the draft in pipeline/drafts — the source of the "Not in
+        # queue" list. Every production path that makes a thread a draft
+        # writes this item alongside the state; seeding the state alone
+        # leaves the thread out of the exhaustive draft list.
+        d = client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": DRAFTS_NS,
+                "key": tid,
+                "value": {"draft_since": "2026-01-01T00:00:00Z"},
+            },
+        )
+        assert d.status_code < 300, f"draft index write failed: {d.status_code} {d.text}"
     return tid
 
 
@@ -147,6 +162,16 @@ def _drop_queue_item(client: httpx.Client, tid: str) -> None:
         client.request(
             "DELETE", f"{STACK}/store/items",
             json={"namespace": QUEUE_NS, "key": tid},
+        )
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+
+
+def _drop_draft_item(client: httpx.Client, tid: str) -> None:
+    try:
+        client.request(
+            "DELETE", f"{STACK}/store/items",
+            json={"namespace": DRAFTS_NS, "key": tid},
         )
     except Exception:  # noqa: BLE001 - teardown is best effort
         pass
@@ -174,6 +199,7 @@ def seeded(_client: httpx.Client) -> dict:
     finally:
         for tid in ids.values():
             _drop_queue_item(_client, tid)
+            _drop_draft_item(_client, tid)
             try:
                 _drop_thread(_client, tid)
             except Exception:  # noqa: BLE001 - teardown is best effort
