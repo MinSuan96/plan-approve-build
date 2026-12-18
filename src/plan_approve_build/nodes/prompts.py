@@ -38,7 +38,9 @@ will ultimately merge into the target branch ({target_ref}).
 ## Your task
 Read the repository and produce a concrete implementation plan for this
 issue. Keep the target branch ({target_ref}) in mind — the change lands
-there, so plan against what it carries.
+there, so plan against what it carries. Before every major technical step
+or implementation detail, you must include a high level explanation for
+a human covering: what it is, why it is needed and what problem it solves.
 
 ## Git — read-only tier
 At the start of your turn: ``git fetch origin``; if the base branch
@@ -49,8 +51,8 @@ ONLY — you never commit, push, or merge.
 ## Reporting
 You are NOT done until the pipeline has your result: call the `pipeline` MCP
 server's `plan_submit` tool (`pipeline_plan_submit`) with the plan as `plan`.
-The TOOL CALL is the stage's output — a human approver sees it verbatim; your
-final chat message is NOT read. End your turn after the tool confirms."""
+The TOOL CALL is the stage's output — a human approver sees it verbatim. End
+your turn after the tool confirms."""
 
 # The git-sync + guardrails block shared by the writing stages (implement,
 # pr): the agents OWN the git network ops — the pipeline only provisions.
@@ -96,17 +98,14 @@ Implement the plan in this worktree.
 Rules:
 - Run the repo's test suite before finishing; fix failures.
 - Commit your work with a descriptive message, then PUSH it to the issue
-  branch: ``git push -u origin {branch}`` (the first push), plain
-  ``git push origin {branch}`` afterwards — ``--force-with-lease`` only if
-  you rewrote your own history (rebase/amend). Push to the issue branch
-  ONLY — never the target branch ({target_ref}).
+  branch. Push to the issue branch ONLY — never the target branch ({target_ref}).
 - Do NOT create a pull request.
 
 ## Reporting
 Call the `pipeline` MCP server's `implement_submit` tool
 (`pipeline_implement_submit`) with a short summary of what you changed as
-`summary` — the TOOL CALL is the stage's output (your final chat message is
-NOT read). End your turn after the tool confirms."""
+`summary` — the TOOL CALL is the stage's output (a human approver sees it
+verbatim). End your turn after the tool confirms."""
 
 # The review reporting contract — ONE constant, composed into BOTH review
 # templates (:data:`REVIEW` and :data:`PLAN_REVIEW`): the contract is
@@ -115,8 +114,8 @@ NOT read). End your turn after the tool confirms."""
 # and police the duplication with a comment).
 _REVIEW_CONTRACT = """## Reporting contract
 Your review is delivered through the `pipeline` MCP server's `review_submit`
-tool (`pipeline_review_submit`) — the TOOL CALL is the stage's output; your
-chat messages are NOT read. Call it with:
+tool (`pipeline_review_submit`) — the TOOL CALL is the stage's output. Call
+it with:
 
 - `verdict`: "clean" (nothing genuinely matters) or "findings"
 - `findings`: one entry per issue that genuinely matters — what is wrong,
@@ -293,8 +292,8 @@ FAILURE, never a silent pass.
 
 ## Reporting contract
 Your result is delivered through the `pipeline` MCP server's `test_submit`
-tool (`pipeline_test_submit`) — the TOOL CALL is the stage's output; your
-chat messages are NOT read. Call it with:
+tool (`pipeline_test_submit`) — the TOOL CALL is the stage's output. Call it
+with:
 
 - `verdict`: "pass" or "fail"
 - `findings`: one entry per FAILED check (broken behavior, a red unit suite,
@@ -364,7 +363,7 @@ concurrent human push. Push to the issue branch ONLY — never the target.
 Write the pull request body as markdown. The diffstat above predates your
 rebase/merge: refresh it (``git diff --stat {target_ref}...HEAD``). It must
 contain:
-1. a summary of the plan,
+1. a summary of the plan
 2. a summary of the diff
 3. the evidence above
 
@@ -378,8 +377,8 @@ GitHub REST API with curl using the server's GITHUB_TOKEN.
 ## Reporting
 Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with
 the body as `body`, the PR number as `pr_number`, and the PR URL as
-`pr_url` — the TOOL CALL is the stage's output (your final chat message is
-NOT read). End your turn after the tool confirms."""
+`pr_url` — the TOOL CALL is the stage's output. End your turn after the tool
+confirms."""
 
 # The ONE retry prompt for the conflict bounce (the merge node found the PR
 # dirty / the merge failed): the agent re-resolves and pushes its own fix.
@@ -404,8 +403,7 @@ or the target moved while you were working.
    summary of the diff — refresh it with ``git diff --stat {target_ref}...
    HEAD``, and the evidence) by calling the `pipeline` MCP server's
    `pr_submit` tool (`pipeline_pr_submit`) with the summary as `body` — the
-   TOOL CALL is the stage's output (your final chat message is NOT read). End
-   your turn after the tool confirms."""
+   TOOL CALL is the stage's output. End your turn after the tool confirms."""
 
 # Crash re-entry: the run died DURING the agent's sync turn and the worktree
 # is left mid-rebase / mid-merge. The agent FINISHES the interrupted operation
@@ -430,8 +428,8 @@ diff — refresh it with ``git diff --stat {target_ref}...HEAD``, and the
 evidence), create the PR through the GitHub CLI (``gh pr create`` against
 {target_ref}; gh reads the server's token — never put a token in a command),
 and call `pr_submit` with the body as `body`, the PR number as `pr_number`,
-and the PR URL as `pr_url` — the TOOL CALL is the stage's output (your final
-chat message is NOT read). End your turn after the tool confirms."""
+and the PR URL as `pr_url` — the TOOL CALL is the stage's output. End your
+turn after the tool confirms."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
 
