@@ -266,6 +266,8 @@ def test_issues_page_shows_the_full_numeric_id(page, _client, made_threads):
     try:
         _seed_numeric_thread(_client, tid, title="IT numeric-id display issue")
         page.goto(f"{DASHBOARD_URL}/issues")
+        # The All issues section is lazy-loaded (hidden on every load).
+        page.get_by_role("button", name="Show all issues").click()
         # Scoped to the All issues table: the consolidated page lists a draft
         # in TWO sections ("Not in queue" + "All issues"), so an unscoped
         # id link would be a strict-mode violation.
@@ -293,6 +295,9 @@ def test_issues_page_at_360_shows_full_id_without_page_scroll(page, _client, mad
         page.set_viewport_size({"width": 360, "height": 740})
         try:
             page.goto(f"{DASHBOARD_URL}/issues")
+            # The All issues section is lazy-loaded (hidden on every load):
+            # reveal it, then wait for the heading's numeric count.
+            page.get_by_role("button", name="Show all issues").click()
             page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
             # Scoped to the All issues table (the draft section lists the
             # same thread too — see the desktop test's comment).

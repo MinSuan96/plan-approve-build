@@ -8,8 +8,9 @@ the user filter by it —
   "—" (or the store's default config name) for an unpinned one;
 - the "Needs your attention" card carries the config name beside the status
   badge (attention cards are thread cards too);
-- the Pipeline filter narrows the table to the pinned thread and "Clear
-  filters" restores the full list;
+- the Pipeline filter (SERVER-SIDE now — the match set spans EVERY issue,
+  and the section is lazy-loaded behind the reveal button) narrows the table
+  to the pinned thread and "Clear filters" restores the full list;
 - the mobile stacked card (~360 px, AGENTS.md) shows the injected "Pipeline:"
   label and the page never scrolls horizontally.
 
@@ -43,6 +44,7 @@ silent skip (shared gate: ``dashboard_gate`` in tests/live/conftest.py).
 from __future__ import annotations
 
 import os
+import time
 
 import httpx
 import pytest
@@ -177,10 +179,27 @@ def page(seeded):
 
 def _goto_issues(page) -> None:
     page.goto(f"{DASHBOARD_URL}/issues")
+    # The All issues section is lazy-loaded (hidden on every load): reveal
+    # it, then wait for its first rows.
+    page.get_by_role("button", name="Show all issues").click()
     page.wait_for_selector('section[aria-labelledby="all-issues-heading"]', timeout=30_000)
     page.wait_for_selector(
         'section[aria-labelledby="all-issues-heading"] table tbody tr',
         timeout=30_000,
+    )
+
+
+def _wait_row_count(page, selector: str, expected: int, timeout_s: float = 12.0) -> None:
+    """Poll a row count until it reaches ``expected`` — filter changes cost a
+    SERVER round trip now (server-side filtering + the row cache), so fixed
+    sleeps are flaky."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if page.locator(selector).count() == expected:
+            return
+        page.wait_for_timeout(200)
+    assert page.locator(selector).count() == expected, (
+        f"row count for {selector} never reached {expected}"
     )
 
 
@@ -218,41 +237,53 @@ def test_attention_card_shows_config_chip(page, seeded):
 
 
 def test_pipeline_filter_narrows_and_clear_restores(page, seeded):
-    """The Pipeline filter narrows the table to the pinned thread (same
-    client-side, per-page semantics as the status filter); "Clear filters"
-    restores the full list."""
+    """The Pipeline filter narrows the table to the pinned thread — SERVER-
+    SIDE now (the match set spans EVERY issue, not just the loaded page) —
+    and "Clear filters" restores the full list."""
     tid = seeded["pinned"]
     other = seeded["unpinned"]
     _goto_issues(page)
     page.select_option("#issue-config-filter", PIPE_CONFIG)
-    page.wait_for_timeout(300)
-    assert page.locator(_row(tid)).count() == 1, "pinned row vanished under its own filter"
-    assert page.locator(_row(other)).count() == 0, "unpinned row still shown under the filter"
+    _wait_row_count(page, _row(tid), 1)
+    _wait_row_count(page, _row(other), 0)
     assert PIPE_CONFIG in page.locator("#issue-config-filter").input_value()
 
     page.locator(
         'search[aria-label="Filter issues"] button', has_text="Clear filters"
     ).click()
-    page.wait_for_timeout(300)
-    assert page.locator(_row(tid)).count() == 1, "Clear filters did not restore the row"
-    assert page.locator(_row(other)).count() == 1, "Clear filters did not restore the row"
+    _wait_row_count(page, _row(tid), 1)
+    _wait_row_count(page, _row(other), 1)
     assert page.locator("#issue-config-filter").input_value() == "all"
 
 
 def test_repo_filter_narrows_all_issues(page, seeded):
-    """The shared Repo filter uses the API-derived repo options and applies to
-    the exhaustive All issues table."""
+    """The Repo filter uses the API-derived repo options and applies to the
+    exhaustive All issues table — SERVER-SIDE now (across EVERY issue)."""
     _goto_issues(page)
     page.select_option("#issue-repo-filter", "it-pipefilter-pinned")
-    page.wait_for_timeout(300)
-    assert page.locator(_row(seeded["pinned"])).count() == 1
-    assert page.locator(_row(seeded["unpinned"])).count() == 0
+    _wait_row_count(page, _row(seeded["pinned"]), 1)
+    _wait_row_count(page, _row(seeded["unpinned"]), 0)
     page.locator(
         'search[aria-label="Filter issues"] button', has_text="Clear filters"
     ).click()
-    page.wait_for_timeout(300)
-    assert page.locator(_row(seeded["pinned"])).count() == 1
-    assert page.locator(_row(seeded["unpinned"])).count() == 1
+    _wait_row_count(page, _row(seeded["pinned"]), 1)
+    _wait_row_count(page, _row(seeded["unpinned"]), 1)
+
+
+def test_status_filter_narrows_all_issues(page, seeded):
+    """The status filter is SERVER-SIDE now: it matches across EVERY issue
+    (not just the loaded page). The pinned thread pauses at a gate
+    (``awaiting_gate``); the unpinned one is idle — the filter keeps the
+    former and drops the latter. Clear filters restores."""
+    _goto_issues(page)
+    page.select_option("#status-filter", "awaiting_gate")
+    _wait_row_count(page, _row(seeded["pinned"]), 1)
+    _wait_row_count(page, _row(seeded["unpinned"]), 0)
+    page.locator(
+        'search[aria-label="Filter issues"] button', has_text="Clear filters"
+    ).click()
+    _wait_row_count(page, _row(seeded["pinned"]), 1)
+    _wait_row_count(page, _row(seeded["unpinned"]), 1)
 
 
 def test_mobile_stacked_card_pipeline_label_no_hscroll(page, seeded):

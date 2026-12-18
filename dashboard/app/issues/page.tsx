@@ -72,6 +72,20 @@ function loadDismissed(): DismissMap {
 // that page.
 const PAGE_SIZE = 20;
 
+/** Identity of one /api/issues fetch: mode + page + filters. The displayed
+ * rows are pending while it differs from the key the last successful fetch
+ * stored — covering page changes AND filter changes (server-side now). */
+function listKey(
+  showAll: boolean,
+  page: number,
+  search: string,
+  status: string,
+  repo: string,
+  config: string,
+): string {
+  return `${showAll ? "full" : "att"}|${page}|${search}|${status}|${repo}|${config}`;
+}
+
 function rowStatus(r: ThreadRow): string {
   return r.values?.status ?? (r.interrupted ? "awaiting_gate" : "error");
 }
@@ -89,18 +103,24 @@ export default function IssuesPage() {
   const router = useRouter();
   const [rows, setRows] = useState<ThreadRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Server-side pagination: the current page (0-based) + the total thread count
+  // Server-side pagination: the current page (0-based) + the FILTERED total
   // (from the batch endpoint) driving the page controls.
   const [page, setPage] = useState(0);
   const [total, setTotal] = useState(0);
-  // Global "needs attention" list from the batch endpoint — covers threads on
-  // EVERY page (the endpoint finds paused ones via the search payload's thread
-  // status), not just the current page's rows.
+  // The "All issues" section (toolbar + table) is lazy-loaded: hidden on
+  // every load behind a reveal button at the page bottom. While hidden the
+  // page polls /api/issues in its cheap attention mode; revealing switches
+  // to the full mode (server-side-filtered rows + options) and the list
+  // fetches on demand. NOT persisted — every load starts hidden.
+  const [showAll, setShowAll] = useState(false);
+  // Global "needs attention" list from the batch endpoint — covers threads
+  // on EVERY page (the endpoint finds paused/stranded ones via the search
+  // payload's thread status), not just the current page's rows.
   const [attentionRows, setAttentionRows] = useState<ThreadRow[]>([]);
-  // Which page the displayed rows belong to. While it differs from `page`, a
-  // page-change fetch is in flight and the table shows a pending state instead
-  // of pretending stale rows are current.
-  const [rowsPage, setRowsPage] = useState<number | null>(null);
+  // Identity of the displayed rows (see `listKey`). While it differs from
+  // the key the last successful fetch stored, the table shows a pending
+  // state instead of pretending stale rows are current.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   // Request sequencing: only the MOST RECENT refresh may apply its response.
   // Overlapping fetches (a 10s poll in flight when the user changes page, or
   // rapid page clicks) can resolve out of order — without this guard a stale
@@ -117,13 +137,18 @@ export default function IssuesPage() {
   // never re-toast).
   const seenAttentionRef = useRef<Set<string> | null>(null);
   const dismissedRef = useRef<DismissMap>({});
-  // Shared list filters: free-text title search + status + repo + pipeline
-  // config. Live client-side (the rows are already loaded) — no form
-  // submission involved. They apply to every lifecycle section below.
+  // List filters: free-text title search + status + repo + pipeline config.
+  // SERVER-SIDE now (the /api/issues full mode applies them across EVERY
+  // issue before paginating — not just the loaded page). They apply to the
+  // All issues section ONLY; the lifecycle sections render unfiltered.
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [repoFilter, setRepoFilter] = useState("all");
   const [configFilter, setConfigFilter] = useState("all");
+  // The search input is controlled; the FETCH uses the debounced value (a
+  // server round trip per keystroke would be wasteful). The selects apply
+  // immediately.
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   // Filter options — derived server-side from the rows' resolved config/repo
   // names (no phantom options for deleted configs/repos).
   const [repoOptions, setRepoOptions] = useState<string[]>([]);
@@ -157,25 +182,50 @@ export default function IssuesPage() {
 
   const refresh = useCallback(async () => {
     const seq = ++reqSeq.current;
+    const key = listKey(
+      showAll,
+      page,
+      debouncedSearch,
+      statusFilter,
+      repoFilter,
+      configFilter,
+    );
     try {
-      const res = await fetch(
-        `/api/issues?offset=${page * PAGE_SIZE}&limit=${PAGE_SIZE}`,
-      );
+      // The mode follows the section: hidden → the cheap attention-only
+      // fetch (no rows/options — the load path stays light); revealed → the
+      // full mode (server-side filters + pagination + options).
+      const params = new URLSearchParams();
+      if (showAll) {
+        params.set("mode", "full");
+        params.set("offset", String(page * PAGE_SIZE));
+        params.set("limit", String(PAGE_SIZE));
+        const q = debouncedSearch.trim();
+        if (q) params.set("q", q);
+        if (statusFilter !== "all") params.set("status", statusFilter);
+        if (repoFilter !== "all") params.set("repo", repoFilter);
+        if (configFilter !== "all") params.set("config", configFilter);
+      } else {
+        params.set("mode", "attention");
+      }
+      const res = await fetch(`/api/issues?${params.toString()}`);
       if (!res.ok) throw new Error(`issues fetch failed: ${res.status}`);
       const data = (await res.json()) as {
-        rows: ThreadRow[];
-        total: number;
+        rows?: ThreadRow[];
+        total?: number;
         attention?: ThreadRow[];
         repos?: string[];
         configs?: string[];
       };
-      // Superseded by a newer request (page changed mid-flight) — drop it.
+      // Superseded by a newer request (page/filter/mode changed mid-flight)
+      // — drop it.
       if (seq !== reqSeq.current) return;
-      setRows(data.rows);
-      setRowsPage(page);
-      setTotal(data.total);
-      setRepoOptions(data.repos ?? []);
-      setConfigOptions(data.configs ?? []);
+      if (showAll) {
+        setRows(data.rows ?? []);
+        setTotal(data.total ?? 0);
+        setRepoOptions(data.repos ?? []);
+        setConfigOptions(data.configs ?? []);
+      }
+      setLoadedKey(key);
       const attention = data.attention ?? [];
       setAttentionRows(attention);
       // "New needs-attention" toasts: diff the attention set against the
@@ -223,7 +273,15 @@ export default function IssuesPage() {
       if (seq !== reqSeq.current) return;
       setError(String(e));
     }
-  }, [page, toast]);
+  }, [
+    showAll,
+    page,
+    debouncedSearch,
+    statusFilter,
+    repoFilter,
+    configFilter,
+    toast,
+  ]);
 
   // Queue state/actions live in a colocated hook so queue polling/mutations
   // stay independent from issue-list polling. A queue mutation changes issue
@@ -232,14 +290,6 @@ export default function IssuesPage() {
     void refresh();
   }, [refresh]);
   const queue = useIssueQueue({ onQueueMutation: handleQueueMutation });
-  const queueRepos = queue.snapshot?.repos ?? [];
-  const queueConfigs = queue.snapshot?.configs ?? [];
-  const mergedRepoOptions = Array.from(
-    new Set([...repoOptions, ...queueRepos]),
-  ).sort();
-  const mergedConfigOptions = Array.from(
-    new Set([...configOptions, ...queueConfigs]),
-  ).sort();
 
   useEffect(() => {
     refresh();
@@ -251,6 +301,27 @@ export default function IssuesPage() {
       window.removeEventListener("focus", onFocus);
     };
   }, [refresh]);
+
+  // The search input debounces into the fetch (server-side filtering — a
+  // request per keystroke would be wasteful). A search change that lands in
+  // the fetch identity resets to page 0 (the match set changed underneath
+  // the pagination); the selects reset it directly in their handlers.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      if (search !== debouncedSearch) setPage(0);
+      setDebouncedSearch(search);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [search, debouncedSearch]);
+
+  // Revealing scrolls the section into view (the button sits at the page
+  // bottom; the expanded block renders above it).
+  const allIssuesRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (showAll) {
+      allIssuesRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [showAll]);
 
   // Clamp to the last page when the total shrinks (deletes) so we never sit on
   // a now-empty page. `pageCount` also drives the pagination controls below.
@@ -415,9 +486,18 @@ export default function IssuesPage() {
     await refresh();
   }
 
-  // True while the displayed rows belong to a different page than the controls
-  // show (a page-change fetch is in flight). Same-page polls never trigger it.
-  const rowsStale = rows !== null && rowsPage !== null && rowsPage !== page;
+  // True while the displayed rows don't match the CURRENT fetch identity
+  // (a page/filter/mode-change fetch is in flight). Same-identity polls
+  // never trigger it.
+  const rowsKey = listKey(
+    showAll,
+    page,
+    debouncedSearch,
+    statusFilter,
+    repoFilter,
+    configFilter,
+  );
+  const rowsStale = rows !== null && loadedKey !== rowsKey;
 
   // Needs attention: the batch endpoint computes this globally (every thread
   // paused at a gate/escalation, whatever page it's on); this page only applies
@@ -432,34 +512,33 @@ export default function IssuesPage() {
     statusFilter !== "all" ||
     repoFilter !== "all" ||
     configFilter !== "all";
-  const filtered = (rows ?? []).filter((r) => {
-    if (statusFilter !== "all" && rowStatus(r) !== statusFilter) return false;
-    if (repoFilter !== "all" && (r.values?.repo ?? "") !== repoFilter) return false;
-    if (configFilter !== "all" && (r.config ?? "") !== configFilter) return false;
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    // Matches the displayed label: title, else the issue's first line.
-    return labelOf(r.values).toLowerCase().includes(q);
-  });
+  // The rows ARE the filtered page: filtering is SERVER-SIDE now (the
+  // /api/issues full mode applies q/status/repo/config across EVERY issue
+  // before paginating). `filtered` stays the table/selection's row set.
+  const filtered = rows ?? [];
   // "Not in queue" is the EXHAUSTIVE draft list, sourced from the queue
   // snapshot's draft index (pipeline/drafts) — not the current page's slice.
-  // Drafts are a bounded set, so /api/queue lists them without a full-thread
-  // fan-out. The shared repo/config/search filters apply; the status filter is
-  // moot here (every row is a draft by construction). "All issues" below
-  // remains the exhaustive list of EVERY issue.
-  const draftRows = (queue.snapshot?.drafts ?? []).filter((d) => {
-    if (repoFilter !== "all" && (d.repo ?? "") !== repoFilter) return false;
-    if (configFilter !== "all" && (d.config ?? "") !== configFilter) return false;
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return (d.title ?? "").toLowerCase().includes(q);
-  });
+  // Drafts are a bounded set, so /api/queue lists them without a
+  // full-thread fan-out. The section renders UNFILTERED (the toolbar
+  // belongs to the All issues section); the hidden All issues list still
+  // contains every draft and every other issue.
+  const draftRows = queue.snapshot?.drafts ?? [];
 
   function clearFilters() {
     setSearch("");
     setStatusFilter("all");
     setRepoFilter("all");
     setConfigFilter("all");
+    setPage(0);
+  }
+
+  // Reveal/hide the lazy-loaded All issues section. Revealing clears the
+  // rows: whatever the hidden page last loaded is stale by definition —
+  // the spinner shows until the fresh full-mode fetch lands.
+  function toggleShowAll() {
+    const next = !showAll;
+    if (next) setRows(null);
+    setShowAll(next);
   }
 
   // Whole-row click → thread page. The thread-id <Link> stays the accessible
@@ -546,102 +625,6 @@ export default function IssuesPage() {
 
       <IssueQueueHeader queue={queue} />
 
-      {/* One filter toolbar for every lifecycle section. Needs-attention cards
-          stay unfiltered so urgent items are never hidden by a draft/repo
-          choice. */}
-      <search aria-label="Filter issues" className="flex flex-wrap items-end gap-3">
-        <div className="flex min-w-52 flex-1 flex-col gap-1">
-          <label
-            htmlFor="issue-search"
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Search by title
-          </label>
-          <input
-            id="issue-search"
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter by issue title…"
-            autoComplete="off"
-            spellCheck={false}
-            className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
-          />
-        </div>
-        <div className="flex flex-col gap-1">
-          <label
-            htmlFor="status-filter"
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Status
-          </label>
-          <select
-            id="status-filter"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
-          >
-            <option value="all">All statuses</option>
-            {STATUS_FILTER_OPTIONS.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="flex flex-col gap-1">
-          <label
-            htmlFor="issue-repo-filter"
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Repo
-          </label>
-          <select
-            id="issue-repo-filter"
-            value={repoFilter}
-            onChange={(e) => setRepoFilter(e.target.value)}
-            className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
-          >
-            <option value="all">All repos</option>
-            {mergedRepoOptions.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="flex flex-col gap-1">
-          <label
-            htmlFor="issue-config-filter"
-            className="text-xs font-medium text-muted-foreground"
-          >
-            Pipeline
-          </label>
-          <select
-            id="issue-config-filter"
-            value={configFilter}
-            onChange={(e) => setConfigFilter(e.target.value)}
-            className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
-          >
-            <option value="all">All pipelines</option>
-            {mergedConfigOptions.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
-        </div>
-        {filterActive && (
-          <button
-            type="button"
-            onClick={clearFilters}
-            className="min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-          >
-            Clear filters
-          </button>
-        )}
-      </search>
-
       {error && (
         <p
           role="alert"
@@ -696,31 +679,19 @@ export default function IssuesPage() {
         </section>
       )}
 
-      <IssueQueueSections
-        queue={queue}
-        search={search}
-        statusFilter={statusFilter}
-        repoFilter={repoFilter}
-        configFilter={configFilter}
-        onClearFilters={clearFilters}
-      />
+      <IssueQueueSections queue={queue} />
 
       {/* Not in queue: the EXHAUSTIVE draft list from the queue snapshot's
-          draft index (pipeline/drafts). All issues below still contains every
-          draft and every other issue. */}
+          draft index (pipeline/drafts) — unfiltered (the toolbar belongs to
+          the All issues section). The hidden All issues list still contains
+          every draft and every other issue. */}
       <section aria-labelledby="draft-heading" className="scroll-mt-24 space-y-3">
         <h2
           id="draft-heading"
           aria-live="polite"
           className="text-sm font-semibold text-muted-foreground"
         >
-          Not in queue (
-          {queue.snapshot === null
-            ? "…"
-            : filterActive
-              ? `${draftRows.length} matching`
-              : `${draftRows.length} drafts`}
-          )
+          Not in queue ({queue.snapshot === null ? "…" : `${draftRows.length} drafts`})
         </h2>
 
         {queue.snapshot === null && !queue.error && (
@@ -730,51 +701,10 @@ export default function IssuesPage() {
           </div>
         )}
 
-        {/* Empty-state bodies are mutually exclusive (the waiting section's
-            statusHidesQueue pattern): the status-filter hint, the generic
-            filter hint, and the no-drafts empty state never stack. A non-draft
-            status filter hides ALL drafts here, so the generic "No drafts
-            match your filters." card (gated on statusFilter === "all") cannot
-            also fire — no duplicate explanations / Clear-filters buttons. */}
-        {queue.snapshot !== null && statusFilter !== "all" && statusFilter !== "draft" && (
-          <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              Not in queue only contains drafts — the status filter
-              &ldquo;{statusFilter}&rdquo; has no matching rows here.
-            </p>
-            <button
-              type="button"
-              onClick={clearFilters}
-              className="mt-2 min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
-
-        {queue.snapshot !== null &&
-          statusFilter === "all" &&
-          filterActive &&
-          draftRows.length === 0 && (
-            <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
-              <p className="text-sm text-muted-foreground">
-                No drafts match your filters.
-              </p>
-              <button
-                type="button"
-                onClick={clearFilters}
-                className="mt-2 min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-              >
-                Clear filters
-              </button>
-            </div>
-          )}
-
-        {/* Truly empty: no filters (or the draft filter itself) and no drafts
-            — the heading must never render without a body. */}
-        {queue.snapshot !== null &&
-          draftRows.length === 0 &&
-          (statusFilter === "draft" || !filterActive) && (
+        {/* Truly empty: no drafts — the section is UNFILTERED, so there is
+            exactly ONE empty state (the heading never renders without a
+            body). */}
+        {queue.snapshot !== null && draftRows.length === 0 && (
             <EmptyState
               title="No drafts"
               description="Draft issues are not in the queue. Create one when you're ready to start it."
@@ -856,229 +786,357 @@ export default function IssuesPage() {
         )}
       </section>
 
-      <section aria-labelledby="all-issues-heading" className="scroll-mt-24 space-y-3">
-        <h2
-          id="all-issues-heading"
-          aria-live="polite"
-          className="text-sm font-semibold text-muted-foreground"
+      {/* The "All issues" section + its toolbar: lazy-loaded and hidden on
+          every load behind the reveal button at the page bottom — the load
+          path never fetches or renders it. Revealing switches /api/issues
+          to its full mode: the q/status/repo/config filters are SERVER-SIDE
+          and match across EVERY issue (not just the loaded page). */}
+      {showAll && (
+        <section
+          ref={allIssuesRef}
+          id="all-issues"
+          aria-labelledby="all-issues-heading"
+          className="scroll-mt-24 space-y-3"
         >
-          {filterActive
-            ? `All issues (${filtered.length} matching on this page)`
-            : `All issues (${rows === null ? "…" : total})`}
-        </h2>
-
-        {rows === null && !error && (
-          <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
-            <Spinner label="Loading issues" />
-            Loading issues…
-          </div>
-        )}
-
-        {rows !== null && rows.length === 0 && (
-          <EmptyState
-            title="No issues yet"
-            description="Write an issue and the agent will propose a plan for your approval."
-            action={
-              <Link
-                href="/issues/new"
-                className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground"
-              >
-                <IconPlus size={14} />
-                Create your first issue
-              </Link>
-            }
-          />
-        )}
-
-        {rows !== null && rows.length > 0 && filtered.length === 0 && (
-          <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              No issues match your filters.
-            </p>
-            <button
-              type="button"
-              onClick={clearFilters}
-              className="mt-2 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
-
-        {filtered.length > 0 && (
-          <div
-            className={`table-wrap transition-opacity${rowsStale ? " opacity-60" : ""}`}
-            tabIndex={0}
-            role="region"
-            aria-label="All pipeline issues"
-            aria-busy={rowsStale || undefined}
+          <h2
+            id="all-issues-heading"
+            aria-live="polite"
+            className="text-sm font-semibold text-muted-foreground"
           >
-            <table>
-              <caption className="visually-hidden">
-                Pipeline issues with their status and creation time
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col" className="col-select">
-                    <input
-                      ref={selectAllRef}
-                      type="checkbox"
-                      checked={allFilteredSelected}
-                      onChange={toggleAll}
-                      aria-label="Select all issues"
-                      title="Select all"
-                      className="col-select-box size-3.5 cursor-pointer align-middle"
-                    />
-                  </th>
-                  <th scope="col">Thread</th>
-                  <th scope="col">Issue</th>
-                  <th scope="col">Repo</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Pipeline</th>
-                  <th scope="col">Created</th>
-                  <th scope="col">
-                    <span className="visually-hidden">Actions</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((r) => (
-                  <tr
-                    key={r.thread_id}
-                    onClick={(e) => handleRowClick(e, r.thread_id)}
-                  >
-                    <td className="col-select">
-                      <input
-                        type="checkbox"
-                        checked={selected.has(r.thread_id)}
-                        onChange={() => toggleOne(r.thread_id)}
-                        aria-label={`Select issue: ${labelOf(r.values)}`}
-                        className="col-select-box size-3.5 cursor-pointer align-middle"
-                      />
-                    </td>
-                    <th scope="row">
-                      <Link
-                        href={`/issues/${r.thread_id}`}
-                        className="font-mono text-xs text-accent underline-offset-2 hover:underline"
-                      >
-                        {r.thread_id}
-                      </Link>
-                    </th>
-                    <td className="col-issue max-w-xs truncate">
-                      <IssueLabel values={r.values} />
-                    </td>
-                    <td className="col-repo">
-                      {r.values?.repo ? (
-                        <span className="font-mono text-xs">{r.values.repo}</span>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </td>
-                    <td className="col-status">
-                      <StatusBadge status={rowStatus(r)} />
-                    </td>
-                    <td className="col-pipeline">
-                      {r.config ? (
-                        <span className="font-mono text-xs">{r.config}</span>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </td>
-                    <td className="col-created text-xs text-muted-foreground">
-                      <RelativeTime iso={r.created_at} />
-                    </td>
-                    <td className="col-actions">
-                      <button
-                        type="button"
-                        onClick={() => setDeleteTarget(r)}
-                        aria-label={`Delete issue: ${labelOf(r.values)}`}
-                        title="Delete issue"
-                        className="rounded p-1.5 text-muted-foreground hover:text-danger"
-                      >
-                        <IconTrash size={14} />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+            {filterActive
+              ? `All issues (${rows === null ? "…" : `${total} matching`})`
+              : `All issues (${rows === null ? "…" : total})`}
+          </h2>
 
-        {/* Pagination: server-side pages. Previous/Next fetch the adjacent
-            page (only that page's thread states load — nothing is prefetched). */}
-        {rows !== null && pageCount > 1 && (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-muted-foreground">
-              Showing {page * PAGE_SIZE + 1}–
-              {Math.min((page + 1) * PAGE_SIZE, total)} of {total}
-            </span>
-            <div className="flex items-center gap-2">
+          {/* The filter toolbar — serves THIS section only (server-side). */}
+          <search aria-label="Filter issues" className="flex flex-wrap items-end gap-3">
+            <div className="flex min-w-52 flex-1 flex-col gap-1">
+              <label
+                htmlFor="issue-search"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Search by title
+              </label>
+              <input
+                id="issue-search"
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter by issue title…"
+                autoComplete="off"
+                spellCheck={false}
+                className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="status-filter"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Status
+              </label>
+              <select
+                id="status-filter"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(0);
+                }}
+                className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+              >
+                <option value="all">All statuses</option>
+                {STATUS_FILTER_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="issue-repo-filter"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Repo
+              </label>
+              <select
+                id="issue-repo-filter"
+                value={repoFilter}
+                onChange={(e) => {
+                  setRepoFilter(e.target.value);
+                  setPage(0);
+                }}
+                className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+              >
+                <option value="all">All repos</option>
+                {repoOptions.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="issue-config-filter"
+                className="text-xs font-medium text-muted-foreground"
+              >
+                Pipeline
+              </label>
+              <select
+                id="issue-config-filter"
+                value={configFilter}
+                onChange={(e) => {
+                  setConfigFilter(e.target.value);
+                  setPage(0);
+                }}
+                className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+              >
+                <option value="all">All pipelines</option>
+                {configOptions.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {filterActive && (
               <button
                 type="button"
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-                disabled={page === 0}
-                aria-label="Previous page"
-                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                onClick={clearFilters}
+                className="min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
               >
-                ‹ Previous
+                Clear filters
               </button>
-              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                Page {page + 1} of {pageCount}
-                {/* Reserved-size slot: the spinner appearing/disappearing must
-                    not shift the controls horizontally. */}
-                <span
-                  className="inline-flex h-3 w-3 items-center justify-center"
-                  aria-hidden={!rowsStale}
+            )}
+          </search>
+
+          {rows === null && !error && (
+            <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
+              <Spinner label="Loading issues" />
+              Loading issues…
+            </div>
+          )}
+
+          {rows !== null && rows.length === 0 && !filterActive && (
+            <EmptyState
+              title="No issues yet"
+              description="Write an issue and the agent will propose a plan for your approval."
+              action={
+                <Link
+                  href="/issues/new"
+                  className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground"
                 >
-                  {rowsStale && <Spinner label="Loading page" size="0.75rem" />}
-                </span>
-              </span>
+                  <IconPlus size={14} />
+                  Create your first issue
+                </Link>
+              }
+            />
+          )}
+
+          {rows !== null && rows.length === 0 && filterActive && (
+            <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
+              <p className="text-sm text-muted-foreground">
+                No issues match your filters.
+              </p>
               <button
                 type="button"
-                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-                disabled={page >= pageCount - 1}
-                aria-label="Next page"
-                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                onClick={clearFilters}
+                className="mt-2 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
               >
-                Next ›
+                Clear filters
               </button>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Bulk-action bar: shown while any issue is selected, below the
-            table so the selection stays in view while scrolling it. */}
-        {selected.size > 0 && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2"
-          >
-            <span className="text-sm">
-              <span className="font-medium">{selected.size}</span> issue
-              {selected.size === 1 ? "" : "s"} selected
-            </span>
-            <span className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={clearSelection}
-                className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
-              >
-                Clear
-              </button>
-              <button
-                type="button"
-                onClick={() => setBulkDeleteOpen(true)}
-                className="flex items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90"
-              >
-                <IconTrash size={12} />
-                Delete {selected.size}
-              </button>
-            </span>
-          </div>
-        )}
-      </section>
+          {filtered.length > 0 && (
+            <div
+              className={`table-wrap transition-opacity${rowsStale ? " opacity-60" : ""}`}
+              tabIndex={0}
+              role="region"
+              aria-label="All pipeline issues"
+              aria-busy={rowsStale || undefined}
+            >
+              <table>
+                <caption className="visually-hidden">
+                  Pipeline issues with their status and creation time
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col" className="col-select">
+                      <input
+                        ref={selectAllRef}
+                        type="checkbox"
+                        checked={allFilteredSelected}
+                        onChange={toggleAll}
+                        aria-label="Select all issues"
+                        title="Select all"
+                        className="col-select-box size-3.5 cursor-pointer align-middle"
+                      />
+                    </th>
+                    <th scope="col">Thread</th>
+                    <th scope="col">Issue</th>
+                    <th scope="col">Repo</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Pipeline</th>
+                    <th scope="col">Created</th>
+                    <th scope="col">
+                      <span className="visually-hidden">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((r) => (
+                    <tr
+                      key={r.thread_id}
+                      onClick={(e) => handleRowClick(e, r.thread_id)}
+                    >
+                      <td className="col-select">
+                        <input
+                          type="checkbox"
+                          checked={selected.has(r.thread_id)}
+                          onChange={() => toggleOne(r.thread_id)}
+                          aria-label={`Select issue: ${labelOf(r.values)}`}
+                          className="col-select-box size-3.5 cursor-pointer align-middle"
+                        />
+                      </td>
+                      <th scope="row">
+                        <Link
+                          href={`/issues/${r.thread_id}`}
+                          className="font-mono text-xs text-accent underline-offset-2 hover:underline"
+                        >
+                          {r.thread_id}
+                        </Link>
+                      </th>
+                      <td className="col-issue max-w-xs truncate">
+                        <IssueLabel values={r.values} />
+                      </td>
+                      <td className="col-repo">
+                        {r.values?.repo ? (
+                          <span className="font-mono text-xs">{r.values.repo}</span>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </td>
+                      <td className="col-status">
+                        <StatusBadge status={rowStatus(r)} />
+                      </td>
+                      <td className="col-pipeline">
+                        {r.config ? (
+                          <span className="font-mono text-xs">{r.config}</span>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </td>
+                      <td className="col-created text-xs text-muted-foreground">
+                        <RelativeTime iso={r.created_at} />
+                      </td>
+                      <td className="col-actions">
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(r)}
+                          aria-label={`Delete issue: ${labelOf(r.values)}`}
+                          title="Delete issue"
+                          className="rounded p-1.5 text-muted-foreground hover:text-danger"
+                        >
+                          <IconTrash size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Pagination: server-side pages. Previous/Next fetch the adjacent
+              page (only that page's thread states load — nothing is prefetched). */}
+          {rows !== null && pageCount > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-xs text-muted-foreground">
+                Showing {page * PAGE_SIZE + 1}–
+                {Math.min((page + 1) * PAGE_SIZE, total)} of {total}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  disabled={page === 0}
+                  aria-label="Previous page"
+                  className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                >
+                  ‹ Previous
+                </button>
+                <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  Page {page + 1} of {pageCount}
+                  {/* Reserved-size slot: the spinner appearing/disappearing must
+                      not shift the controls horizontally. */}
+                  <span
+                    className="inline-flex h-3 w-3 items-center justify-center"
+                    aria-hidden={!rowsStale}
+                  >
+                    {rowsStale && <Spinner label="Loading page" size="0.75rem" />}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+                  disabled={page >= pageCount - 1}
+                  aria-label="Next page"
+                  className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                >
+                  Next ›
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Bulk-action bar: shown while any issue is selected, below the
+              table so the selection stays in view while scrolling it. */}
+          {selected.size > 0 && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2"
+            >
+              <span className="text-sm">
+                <span className="font-medium">{selected.size}</span> issue
+                {selected.size === 1 ? "" : "s"} selected
+              </span>
+              <span className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={clearSelection}
+                  className="rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBulkDeleteOpen(true)}
+                  className="flex items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90"
+                >
+                  <IconTrash size={12} />
+                  Delete {selected.size}
+                </button>
+              </span>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* The reveal control for the lazy-loaded All issues section above —
+          hidden on every load; revealing fetches the list on demand. */}
+      <div className="flex justify-center">
+        <button
+          type="button"
+          onClick={toggleShowAll}
+          aria-expanded={showAll}
+          className="min-h-10 rounded-lg border border-border-strong px-4 py-2 text-sm text-muted-foreground hover:text-foreground"
+        >
+          {showAll ? "Hide all issues" : "Show all issues"}
+        </button>
+      </div>
 
       <ConfirmDialog
         open={deleteTarget !== null}
