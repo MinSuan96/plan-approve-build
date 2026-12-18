@@ -374,6 +374,23 @@ class QueueWorker:
                 log.exception(
                     "failed to index demoted thread %s in the draft store", thread_id
                 )
+            # Touch up the thread mirror: the demote is a checkpoint-only
+            # write (no updated_at bump), so the reconcile gate would NOT
+            # notice it — without this, the issues list keeps showing the
+            # pre-demote status for up to a sweep. Best effort: a lost
+            # touch-up converges via the sweep or the thread's next real
+            # change. The empty updated_at forces the next tick's gate to
+            # canonicalize the item.
+            try:
+                state = await self._thread_state(thread_id)
+                if state is not None:
+                    await self._put_item(
+                        self.threads_ns,
+                        thread_id,
+                        self._mirror_value({"updated_at": ""}, state),
+                    )
+            except Exception:  # noqa: BLE001 — best effort; the sweep is the backstop
+                log.exception("failed to touch up the thread mirror for %s", thread_id)
         log.error(
             "run creation for %s failed %d times (%s) — dequeued and demoted "
             "to draft; press Start on its page to retry",
