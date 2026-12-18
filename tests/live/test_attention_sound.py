@@ -312,6 +312,10 @@ def test_new_attention_item_chimes_once_and_stays_flat(page, _client, seed_threa
     silently — the pre-existing backlog never chimes), and the next poll
     stays SILENT for the same item."""
     page.goto(f"{DASHBOARD_URL}/issues")
+    # The "All issues" section is lazy-loaded — hidden on every load behind a
+    # reveal button — so its header (the first-fetch-complete signal below)
+    # only renders once revealed.
+    page.get_by_role("button", name="Show all issues").click()
     # Wait until the FIRST fetch is provably complete: the header reads
     # "All issues (…)" WHILE loading and only shows the numeric count once
     # the response landed — and the silent first-fetch seed runs in the same
@@ -322,7 +326,13 @@ def test_new_attention_item_chimes_once_and_stays_flat(page, _client, seed_threa
     page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
     _reset(page)
 
-    tid = seed_thread("attention-chime", status="awaiting_gate")
+    # A state-only seed is NOT an attention candidate: detection is
+    # SEARCH-DRIVEN off the thread's RUN status (interrupted/error), and a
+    # thread never run reports run status idle. Seed it, then run the real
+    # pipeline to the gate1 pause so the thread GENUINELY enters attention
+    # on a poll AFTER the silent first-fetch seed.
+    tid = seed_thread("attention-chime", status="queued")
+    _start_run_and_wait_interrupt(_client, tid, "gate1")
 
     # The next poll (<= 10s) diffs the attention set: the item is new ->
     # the section appears AND one chime plays.
@@ -386,8 +396,16 @@ def test_existing_backlog_seeds_silently(page, _client, seed_thread):
     ALREADY awaiting a gate before the page loads never chime — neither on
     the load itself nor on the polls after. A backlog must not announce
     itself on page open."""
-    seed_thread("backlog one", status="awaiting_gate")
-    seed_thread("backlog two", status="awaiting_gate")
+    # Both threads must be GENUINE attention candidates (run status
+    # interrupted) BEFORE the page loads, so the first fetch counts them as
+    # pre-existing backlog: a state-only seed reports run status idle and is
+    # never a candidate. Run each to the gate1 pause first.
+    _start_run_and_wait_interrupt(
+        _client, seed_thread("backlog one", status="queued"), "gate1"
+    )
+    _start_run_and_wait_interrupt(
+        _client, seed_thread("backlog two", status="queued"), "gate1"
+    )
     # Reset BEFORE the navigation: sessionStorage survives the reload, so
     # any chime the first fetch (or a later poll) would play lands in the
     # count.
@@ -408,11 +426,18 @@ def test_muted_preference_silences_chime_until_cleared(page, _client, seed_threa
     restores the chime for the next new item (the flag is read per play —
     ``isSoundMuted`` inside ``playAttentionChime``)."""
     page.goto(f"{DASHBOARD_URL}/issues")
+    # The "All issues" section is lazy-loaded (hidden on every load): reveal
+    # it so its header — the first-fetch-complete signal — renders.
+    page.get_by_role("button", name="Show all issues").click()
     page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
     _reset(page)
     try:
         page.evaluate("() => localStorage.setItem('pab_sound_muted', '1')")
-        seed_thread("silenced probe", status="awaiting_gate")
+        # A state-only seed is never an attention candidate (run status
+        # idle); run it to the gate1 pause. Waiting for its title keeps it
+        # out of the unmuted probe's poll cycle (no batch mixing).
+        tid = seed_thread("silenced probe", status="queued")
+        _start_run_and_wait_interrupt(_client, tid, "gate1")
         page.wait_for_selector("text=Attention sound silenced probe", timeout=25_000)
         # Grace for the diff pass that announced it: silence, per the flag.
         page.wait_for_timeout(1_500)
@@ -421,7 +446,8 @@ def test_muted_preference_silences_chime_until_cleared(page, _client, seed_threa
         )
 
         page.evaluate("() => localStorage.removeItem('pab_sound_muted')")
-        seed_thread("unmuted probe", status="awaiting_gate")
+        tid = seed_thread("unmuted probe", status="queued")
+        _start_run_and_wait_interrupt(_client, tid, "gate1")
         assert _wait_for_chime(page) == 1, (
             "clearing the mute did not restore the chime for the next item"
         )
@@ -434,14 +460,20 @@ def test_batch_of_new_attention_items_chimes_once(page, _client, seed_thread):
     cycle chime ONCE — not once per item (matching the capped toasts) — and
     the poll after the batch stays silent for all of them."""
     page.goto(f"{DASHBOARD_URL}/issues")
+    # The "All issues" section is lazy-loaded (hidden on every load): reveal
+    # it so its header — the first-fetch-complete signal — renders.
+    page.get_by_role("button", name="Show all issues").click()
     page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
     _reset(page)
-    # Both threads commit before ANY diff runs: the numeric header proves
-    # the first fetch (and its silent seed) is done, the seeds take well
-    # under a poll interval, and the focus event below forces the next
-    # refresh immediately — the 10s interval poll cannot split the batch.
-    seed_thread("batch alpha", status="awaiting_gate")
-    seed_thread("batch beta", status="awaiting_gate")
+    # Both threads must enter the attention set within ONE poll cycle so the
+    # batch rule fires once. A state-only seed reports run status idle and is
+    # never a candidate, so both are run to the gate1 pause; the two runs land
+    # well inside a single poll interval, and the focus event forces the diff
+    # the moment both are candidates.
+    tid_a = seed_thread("batch alpha", status="queued")
+    tid_b = seed_thread("batch beta", status="queued")
+    _start_run_and_wait_interrupt(_client, tid_a, "gate1")
+    _start_run_and_wait_interrupt(_client, tid_b, "gate1")
     page.evaluate("() => window.dispatchEvent(new Event('focus'))")
     page.wait_for_selector("text=Attention sound batch alpha", timeout=25_000)
     page.wait_for_selector("text=Attention sound batch beta", timeout=25_000)
