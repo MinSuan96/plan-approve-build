@@ -62,6 +62,7 @@ from uuid import uuid4
 from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.mcp_signals import (
+    AGENT_ERROR_KEY,
     CHUNK_SECS,
     FALLBACK_CHUNKS,
     HALT_KEY,
@@ -496,10 +497,13 @@ def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
     that landed before this fresh send is consumed here: "continue" after a
     stop must not immediately re-bail — the escalation already happened and
     the continue IS the human's answer to it; the crash-RECOVERY path never
-    calls this, so a stop that landed during the outage still applies).
-    Deleted when the store exposes ``delete``; otherwise tombstoned (the
-    readers only act on complete/error/stopped statuses, so a falsy one is
-    inert). Best-effort by contract."""
+    calls this, so a stop that landed during the outage still applies). The
+    AGENT-ERROR marker rides the same lifecycle: a "continue" past the
+    escalation IS the human's answer to the late report, so the retried
+    stage must never re-bail on it. Deleted when the store exposes
+    ``delete``; otherwise tombstoned (the readers only act on
+    complete/error/stopped statuses — and on a marker without the consumed
+    flag — so a falsy one is inert). Best-effort by contract."""
     ns = _signal_namespace(services, thread_id)
     store = getattr(services, "store", None)
     if store is None or ns is None:
@@ -515,8 +519,10 @@ def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
             halt_ns = tuple(events_ns) + (str(thread_id),)
             if callable(delete):
                 delete(halt_ns, HALT_KEY)
+                delete(halt_ns, AGENT_ERROR_KEY)
             else:
                 store.put(halt_ns, HALT_KEY, {"status": None})
+                store.put(halt_ns, AGENT_ERROR_KEY, {"consumed": True})
     except Exception:  # noqa: BLE001 — best effort
         pass
 
@@ -576,6 +582,74 @@ def _check_halt(services: Any, thread_id: str | None) -> None:
             "thread deleted by user — the run ends (no escalation: the thread "
             "and its checkpoint are gone)"
         )
+
+
+def _read_agent_error(services: Any, thread_id: str | None) -> dict | None:
+    """The thread's AGENT-ERROR marker (``events_ns/<thread_id> ->
+    agent_error``): the LATE report's carrier — the MCP server writes it when
+    an agent calls ``report_error`` AFTER its stage already reported (the
+    one-shot guard is stamped; the stage's signal can no longer reach a wait).
+    Consumers: the queue worker's escalation pass (a paused thread is resumed
+    with ``escalate``), the gate node (merges the message into the escalation
+    context on the ``escalate`` decision), and the stage wait loops (a late
+    report bails the CURRENT wait — the marker is thread-level, so ANY
+    stage's wait sees it). Same contract as :func:`_read_halt`: ``None`` when
+    absent, unreadable, or consumed (a tombstone reads as "no report")."""
+    ns = getattr(services, "events_ns", None)
+    store = getattr(services, "store", None)
+    if store is None or ns is None or not thread_id:
+        return None
+    try:
+        item = store.get(tuple(ns) + (str(thread_id),), AGENT_ERROR_KEY)
+    except Exception:  # noqa: BLE001 — no report yet; the deadline decides
+        return None
+    value = getattr(item, "value", None) if item is not None else None
+    if not isinstance(value, dict) or value.get("consumed"):
+        return None
+    return value
+
+
+def _check_agent_error(services: Any, thread_id: str | None) -> None:
+    """Raise on the thread's agent-error marker (a LATE ``report_error``
+    whose signal could not reach this wait — the reporting stage already
+    finished). Called on every store-check iteration of both wait loops,
+    right after :func:`_check_halt`: the agent's escalation request outranks
+    a concurrent completion (the same precedence rationale — a stop/delete
+    pressed while the report lands still wins). The marker is thread-level,
+    so ANY stage's wait bails on a late report from an earlier stage's agent
+    (whose signal is keyed to the old stage key and would otherwise never be
+    read). ``work_node`` turns the raise into the standard stage_error
+    escalation — the message rides into the retry feedback, the kind tags the
+    context (the in-wait error-signal path's outcome, exactly)."""
+    reported = _read_agent_error(services, thread_id)
+    if reported is None:
+        return
+    raise AgentReportedError(
+        str(reported.get("message") or "the agent reported an error without a message"),
+        str(reported.get("kind") or "fatal"),
+    )
+
+
+def _clear_agent_error(services: Any, thread_id: str | None) -> None:
+    """Consume the thread's agent-error marker (delete when the store
+    exposes ``delete``; otherwise tombstone — :func:`_read_agent_error`
+    reads a tombstone as "no report", and the queue worker's pass prunes
+    tombstones it finds). Best-effort by contract: a lost consume leaves the
+    marker for its next consumer (the worker prunes it once the thread
+    reaches a decision point or goes terminal)."""
+    ns = getattr(services, "events_ns", None)
+    store = getattr(services, "store", None)
+    if store is None or ns is None or not thread_id:
+        return
+    try:
+        marker_ns = tuple(ns) + (str(thread_id),)
+        delete = getattr(store, "delete", None)
+        if callable(delete):
+            delete(marker_ns, AGENT_ERROR_KEY)
+        else:
+            store.put(marker_ns, AGENT_ERROR_KEY, {"consumed": True})
+    except Exception:  # noqa: BLE001 — best effort
+        pass
 
 
 def _redis_bus_client(services: Any) -> Any | None:
@@ -706,6 +780,7 @@ def _wait_via_events(
                     )
             else:
                 _check_halt(services, thread_id)
+                _check_agent_error(services, thread_id)
                 payload = _read_signal(services, thread_id, stage_key)
                 if payload is not None and payload.get("status") in (
                     STATUS_COMPLETE,
@@ -754,6 +829,7 @@ def _wait_via_polling(
     interval = float(getattr(services, "signal_poll_interval", 2.0) or 2.0)
     while True:
         _check_halt(services, thread_id)
+        _check_agent_error(services, thread_id)
         payload = _read_signal(services, thread_id, stage_key)
         if payload is not None and payload.get("status") in (STATUS_COMPLETE, STATUS_ERROR):
             return payload

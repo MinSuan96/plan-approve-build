@@ -87,6 +87,7 @@ from typing import Any
 import httpx
 
 from plan_approve_build.graph import DEFAULT_USER, user_scoped
+from plan_approve_build.mcp_signals import AGENT_ERROR_KEY, EVENTS_NS
 from plan_approve_build.nodes.events import timeline_event
 
 ASSISTANT = "pipeline"
@@ -122,6 +123,12 @@ MAX_ACTIVE_FETCH = 100
 # item is dequeued and the thread demoted to ``draft`` — the thread page's
 # Start button becomes the manual retry (pressing it re-enqueues).
 MAX_ATTEMPTS = 3
+
+# Agent-error escalation cap: threads with a pending agent-error marker the
+# pass acts on per tick (same style as the kill watchdog / zombie sweep —
+# the backlog drains over consecutive ticks without starving; acted-on
+# threads leave the pending set).
+AGENT_ERROR_SCAN_CAP = 50
 
 # Watchdog cap: errored threads the platform-kill pass ACTS on per tick. The
 # scan examines every errored thread (a state fetch each — error threads are
@@ -224,6 +231,10 @@ class QueueWorker:
         self.threads_ns = list(user_scoped(user_id, THREADS_NS))
         self.pins_ns = list(user_scoped(user_id, PINS_NS))
         self.meta_ns = list(user_scoped(user_id, META_NS))
+        # The events namespace (the halt + agent-error markers' home —
+        # mcp_signals.EVENTS_NS): the agent-error escalation pass searches
+        # it for pending markers (one item per thread that reported late).
+        self.events_ns = list(user_scoped(user_id, EVENTS_NS))
 
     # -- the dispatch pass ----------------------------------------------------
 
@@ -245,6 +256,16 @@ class QueueWorker:
             await self._finalize_zombie_runs()
         except Exception:  # noqa: BLE001 — a sweep fault can never wedge dispatch
             log.exception("zombie-run sweep pass failed — retrying next tick")
+        # The agent-error escalation is housekeeping too: a LATE report_error
+        # (the stage already reported — its signal can no longer reach a wait)
+        # sits as a thread-level marker in the store; this pass brings every
+        # paused thread that carries one to the escalation decision point.
+        # Same contract: runs REGARDLESS of pause, best-effort per thread,
+        # never wedges dispatch.
+        try:
+            await self._escalate_reported_errors()
+        except Exception:  # noqa: BLE001 — a pass fault can never wedge dispatch
+            log.exception("agent-error escalation pass failed — retrying next tick")
         # The draft-index reconcile is housekeeping too: it runs REGARDLESS
         # of the pause flag (a paused queue must not accumulate orphan draft
         # items) and never blocks dispatch. Best-effort — a fault is logged
@@ -602,6 +623,140 @@ class QueueWorker:
             values.get("status"),
         )
         return True
+
+    # -- the agent-error escalation --------------------------------------------
+
+    async def _escalate_reported_errors(self) -> None:
+        """Bring every thread with a PENDING agent-error marker to the
+        escalation decision point.
+
+        The marker (``events/<thread_id>`` -> ``agent_error``,
+        ``mcp_signals.AGENT_ERROR_KEY``) is written by the pipeline MCP
+        server when an agent calls ``report_error`` AFTER its stage already
+        reported (the one-shot guard is stamped): the stage's signal can no
+        longer reach a wait — the thread sits paused at a gate (inert: no
+        pipeline code runs until the interrupt is resumed), or has moved on
+        to a later stage. The worker is the only actor that can move such a
+        thread without teaching the MCP server run-control (the store IS the
+        bus — neither side calls the other), so this pass does it:
+
+        - thread DELETED / pipeline status TERMINAL -> prune the marker;
+        - pending interrupt is the ESCALATION decision (payload ``kind ==
+          "escalation"``) -> a human is already deciding: prune the marker,
+          never fabricate a decision;
+        - any OTHER pending interrupt (a gate) -> resume the thread with the
+          gate's ``escalate`` decision (the gate node merges the agent's
+          message into the escalation context while the resumed run
+          executes);
+        - no interrupt (running/idle) -> leave the marker: a stage's wait
+          loop bails on it, or the next decision point consumes it.
+
+        Marker-driven scan (ONE store search — only threads that actually
+        carry a pending request are touched; no thread fan-out). The marker
+        is NOT deleted after a successful resume: the gate node consumes it
+        while the resumed run executes — deleting at POST time would race
+        the graph. Housekeeping: runs every tick regardless of pause,
+        best-effort per thread (one bad thread never blocks the rest),
+        capped per tick like the kill watchdog."""
+        r = await self.client.post(
+            "/store/items/search",
+            json={"namespace_prefix": self.events_ns, "limit": SEARCH_LIMIT},
+        )
+        r.raise_for_status()
+        items = (r.json() or {}).get("items") or []
+        acted = 0
+        for item in items:
+            if acted >= AGENT_ERROR_SCAN_CAP:
+                break
+            if item.get("key") != AGENT_ERROR_KEY:
+                continue  # a halt marker or another events item — not ours
+            # The thread id is the namespace element past the prefix.
+            ns = item.get("namespace") or []
+            if len(ns) <= len(self.events_ns):
+                continue
+            thread_id = str(ns[len(self.events_ns)])
+            value = item.get("value")
+            if isinstance(value, dict) and value.get("consumed"):
+                # A consumed tombstone (a node-side store without ``delete``
+                # tombstoned the marker): garbage — prune it so no later gate
+                # pause re-escalates on an answered report.
+                await self._delete_item_ns([*self.events_ns, thread_id], AGENT_ERROR_KEY)
+                continue
+            try:
+                if await self._escalate_one_reported_error(thread_id):
+                    acted += 1
+            except Exception:  # noqa: BLE001 — one bad thread never blocks the rest
+                log.exception("agent-error pass: failed on %s", thread_id)
+
+    async def _escalate_one_reported_error(self, thread_id: str) -> bool:
+        """Act on ONE thread's pending agent-error marker. Returns whether
+        the pass acted (a resume created or the marker pruned) — the
+        caller's cap counts actions, not examinations (mirrors
+        ``_escalate_one_killed``)."""
+        marker_ns = [*self.events_ns, thread_id]
+
+        async def _prune(reason: str) -> bool:
+            await self._delete_item_ns(marker_ns, AGENT_ERROR_KEY)
+            log.info("agent-error pass: pruned %s — %s", thread_id, reason)
+            return True
+
+        state = await self._thread_state(thread_id)
+        if state is None:
+            return await _prune("thread no longer exists")  # deleted
+        values = state.get("values") or {}
+        status = values.get("status")
+        if status in ZOMBIE_FINAL_STATUSES:
+            return await _prune(f"pipeline status is {status!r} (terminal)")
+        interrupts = state.get("interrupts") or []
+        if interrupts:
+            payload = (interrupts[0] or {}).get("value") or {}
+            if payload.get("kind") == "escalation":
+                # Already at the decision point — a human is deciding (the
+                # gate's own merge may still be in flight, or the report
+                # landed after a manual escalation). Never fabricate a
+                # decision for a human decision point.
+                return await _prune("thread is already at the escalation decision point")
+            # A gate (any other pending interrupt): resume it with the
+            # escalate decision — the thread lands at the escalation
+            # decision point, where a HUMAN still decides. The gate node
+            # merges the agent's message into the escalation context while
+            # the resumed run executes (it consumes the marker then).
+            r = await self.client.post(
+                f"/threads/{thread_id}/runs",
+                json={
+                    "assistant_id": ASSISTANT,
+                    "command": {"resume": {"action": "escalate"}},
+                },
+            )
+            if r.is_success:
+                log.warning(
+                    "agent-error pass: resumed %s at gate %r with escalate — "
+                    "the agent's report brings it to the decision point",
+                    thread_id,
+                    payload.get("kind"),
+                )
+                return True
+            if r.status_code == 409:
+                # A human resumed concurrently (or the thread is busy): the
+                # marker stands; the next tick re-evaluates against the
+                # thread's new position (terminal/running branches).
+                log.info(
+                    "agent-error pass: thread %s already busy — marker stands, "
+                    "retrying next tick",
+                    thread_id,
+                )
+                return False
+            log.error(
+                "agent-error pass: resume creation for %s failed (HTTP %s) — "
+                "marker stands, retrying next tick",
+                thread_id,
+                r.status_code,
+            )
+            return False
+        # No interrupt: the thread is running (a stage's wait loop bails on
+        # the marker) or idle (the next decision point consumes it). Leave
+        # it — nothing to act on here.
+        return False
 
     async def _reconcile_drafts(self) -> None:
         """Prune the draft index (``pipeline/drafts``) against the checkpoint.

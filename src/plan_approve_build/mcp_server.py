@@ -58,11 +58,14 @@ from mcp.server.mcpserver import Context
 from starlette.responses import JSONResponse
 
 from plan_approve_build.mcp_signals import (
+    AGENT_ERROR_KEY,
+    EVENTS_NS,
     REGISTRY_NS,
     SESSION_META_KEY,
     STATUS_ERROR,
     TOOL_KINDS,
     SIGNALS_NS,
+    agent_error_payload,
     event_channel,
     complete_payload,
     error_payload,
@@ -267,6 +270,42 @@ async def _submit(
         await publisher.publish(
             str(reg["thread_id"]), str(payload.get("status") or ""), reg.get("stage_key")
         )
+    # The LATE report's carrier (the escape hatch's second position): the
+    # stage ALREADY reported (the one-shot guard is stamped — its signal was
+    # consumed by the wait that finished), so this error signal can no longer
+    # reach any wait: it would be dead-lettered while the thread sits at a
+    # gate (or moves on to a later stage whose wait reads a DIFFERENT stage
+    # key). Write the thread-level agent-error marker (events/<thread_id> ->
+    # agent_error) next to the signal: the queue worker's escalation pass
+    # finds it and brings a paused thread to the escalation decision point,
+    # the gate merges the message into the escalation context on the
+    # ``escalate`` decision, and any stage's wait loop bails on it. NOT
+    # best-effort: a lost marker silently re-creates the reported bug, so a
+    # write failure answers the retryable error (safe — report_error never
+    # stamps the guard, so the retry never meets it). An UNSTAMPED
+    # report_error keeps the signal-only path: the stage's OWN wait is still
+    # reading its key and raises directly.
+    if payload.get("status") == STATUS_ERROR and reg.get("submitted_at"):
+        try:
+            await store.put_item(
+                [*EVENTS_NS, str(reg["thread_id"])],
+                AGENT_ERROR_KEY,
+                agent_error_payload(
+                    str(payload.get("message") or ""),
+                    str(payload.get("kind") or "fatal"),
+                    session_id=session_id,
+                    stage_id=reg.get("stage_id"),
+                    stage_key=reg.get("stage_key"),
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 — the agent retries the call
+            log.exception(
+                "agent-error marker write failed for session %s (%s)", session_id, tool
+            )
+            return (
+                f"ERROR: the error report could not be escalated (store write "
+                f"failed: {exc}). Retry the same tool call."
+            )
     # Stamp the one-shot guard AFTER the signal write succeeded (stage-submit
     # tools only — report_error never stamps). Ordering matters: a failed
     # signal write above returns "Retry the same tool call" with NO stamp, so

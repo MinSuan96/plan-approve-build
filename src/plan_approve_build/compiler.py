@@ -296,6 +296,7 @@ def _executor_for(
             skip_stage=skip_stage,
             reject_target=reject_target,
             reject_target_kind=target_stage.kind if target_stage else None,
+            services=services,
         )
     if stage.kind == "escalated":
         return make_escalated_node(services)

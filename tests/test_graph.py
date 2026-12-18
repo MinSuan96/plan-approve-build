@@ -3285,6 +3285,159 @@ def test_delete_marker_wins_over_a_concurrent_report():
         )
 
 
+# -- The agent-error marker (the LATE report's carrier) ----------------------
+# ``report_error`` after the stage's RECORDED submit (the one-shot guard is
+# stamped — the signal can no longer reach a wait): the MCP server writes the
+# thread-level marker (events/<thread_id> -> agent_error) next to the
+# dead-lettered signal. The consumers: the queue worker's escalation pass (a
+# paused thread is resumed with escalate), the gate's escalate merge (the
+# message rides into the escalation context), the stage wait loops (a late
+# report bails the CURRENT wait), and the fresh-send clear (a "continue" past
+# the escalation IS the human's answer — a stale request must never re-bail).
+
+
+def test_gate_escalate_carries_a_late_agent_report():
+    """The escape hatch's landing: the agent reported AFTER its stage's
+    recorded submit, so the queue worker's pass resumes the gate with
+    ``escalate``; the gate's escalate branch merges the marker's message into
+    the escalation context — the decision card carries WHY the pipeline
+    stopped — and consumes the marker. The human still decides at the
+    decision point."""
+    services, mock, gh = mock_services()
+    config = _minimal_config()
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "late-report-1"}}
+    result = g.invoke(_initial(), cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    # The LATE report: the marker is on file (what the MCP server writes when
+    # the guard is already stamped — the stage's signal is dead-lettered).
+    services.store.put(
+        tuple(services.events_ns) + ("late-report-1",),
+        "agent_error",
+        {
+            "message": "the recorded result is wrong",
+            "kind": "blocked",
+            "session_id": "ses_1",
+            "stage_id": "plan",
+            "stage_key": "plan",
+            "at": "2026-12-19T00:00:00+00:00",
+        },
+    )
+    result = g.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["error"] == "the recorded result is wrong"
+    assert result["escalation"] == {
+        "gate": "gate1",
+        "previous": "plan",
+        "error": "the recorded result is wrong",
+        "error_kind": "blocked",
+    }
+    assert result["gate"] == {"action": "escalate", "note": None}
+    # The marker was CONSUMED (deleted — the mock store exposes delete).
+    assert any(
+        ns[-1] == "late-report-1" and key == "agent_error"
+        for ns, key in services.store.deleted
+    )
+
+
+def test_gate_escalate_without_a_marker_is_unchanged():
+    """The human-only path: no late report on file — the escalation context
+    stays the bare {gate, previous} shape (the existing behavior)."""
+    services, mock, gh = mock_services()
+    config = _minimal_config()
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "no-marker"}}
+    g.invoke(_initial(), cfg)
+    result = g.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["error"] is None
+    assert result["escalation"] == {"gate": "gate1", "previous": "plan"}
+
+
+def test_gate_escalate_without_services_degrades():
+    """services=None (the gate built without the bus services): the escalate
+    branch reads no marker — the context stays the human-only shape, no
+    crash."""
+    from langgraph.graph import END, START, StateGraph
+
+    from plan_approve_build.nodes.gate import make_gate_node
+    from plan_approve_build.pipeline_schema import GateSettings
+    from plan_approve_build.state import PipelineState
+
+    gate = make_gate_node("gate1", GateSettings(), "plan", services=None)
+    g = StateGraph(PipelineState)
+    g.add_node("gate1", gate)
+    g.add_edge(START, "gate1")
+    g.add_edge("gate1", END)
+    built = g.compile(checkpointer=MemorySaver())
+    cfg = {"configurable": {"thread_id": "no-services"}}
+    result = built.invoke({"issue": "x", "status": "planning"}, cfg)
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    result = built.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    assert result["escalation"] == {"gate": "gate1", "previous": "plan"}
+    assert result["status"] == "escalated"
+
+
+def test_agent_error_marker_bails_a_waiting_stage():
+    """The late report from an EARLIER stage's agent (its signal is keyed to
+    the old stage key and would never be read): the thread-level marker is
+    seen by ANY stage's wait — the current wait bails into the standard
+    stage_error escalation carrying the agent's message (the same outcome as
+    the in-wait error-signal path)."""
+    services, mock, gh = mock_services()
+    config = _minimal_config()
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "err-wait-1"}}
+
+    def error_writer(sid, text):
+        # The late report lands DURING the prompt (the marker is on file
+        # before the wait starts) — and replaces the bus: the agent never
+        # reports through the signal.
+        services.store.put(
+            tuple(services.events_ns) + ("err-wait-1",),
+            "agent_error",
+            {
+                "message": "the recorded result is wrong",
+                "kind": "blocked",
+                "at": "2026-12-19T00:00:00+00:00",
+            },
+        )
+
+    mock.on_prompt = error_writer
+    result = g.invoke(_initial(), cfg)
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "plan"
+    assert intr["reason"] == "stage_error"
+    assert intr["error"] == "the recorded result is wrong"
+    assert result["status"] == "escalated"
+
+
+def test_stale_agent_error_cleared_by_a_fresh_send():
+    """The marker lifecycle: a late report that landed BEFORE the stage's
+    fresh send is consumed by the clear — "continue" past the escalation IS
+    the human's answer to the report, so the re-run must NOT re-bail. The
+    agent's normal report completes the stage (gate1, not escalated)."""
+    services, mock, gh = mock_services()
+    services.store.put(
+        tuple(services.events_ns) + ("stale-err",),
+        "agent_error",
+        {"message": "stale", "kind": "fatal", "at": "2026-12-19T00:00:00+00:00"},
+    )
+    config = _minimal_config()
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    result = g.invoke(_initial(), {"configurable": {"thread_id": "stale-err"}})
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
+    assert result["status"] == "awaiting_gate"
+    # The marker was consumed by the fresh send (deleted, not tombstoned).
+    assert any(
+        ns[-1] == "stale-err" and key == "agent_error"
+        for ns, key in services.store.deleted
+    )
+
+
 # -- Shell stages: the halt watchdog (Stop/Delete on verify/deploy) --------------
 # The session shell route BLOCKS on one POST (no client-side poll loop), so
 # `run_stage_shell` watches the thread's halt marker with a daemon thread: on

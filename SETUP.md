@@ -361,7 +361,11 @@ signal item and pokes the thread's Redis event channel so the waiting node
 wakes in milliseconds (no `REDIS_URL` → the node falls back to store
 polling). No component calls the pipeline API directly. Stop and Delete ride
 the same bus: the dashboard writes the thread's halt marker and a blocked
-node bails/ends at once instead of spinning to its stage timeout.
+node bails/ends at once instead of spinning to its stage timeout. A late
+`report_error` (after the stage's recorded submit — the signal can no longer
+reach a wait) rides the same bus as the thread-level agent-error marker: the
+queue worker's housekeeping pass escalates the paused thread to the decision
+point (carrying the agent's message) instead of the report being dropped.
 
 ### Register it on every OpenCode server (one-time, required)
 
