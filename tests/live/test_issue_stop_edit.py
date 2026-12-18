@@ -627,7 +627,11 @@ def test_queued_banner_says_queue_stopped_when_paused(page, seed_thread, _client
         now = page.get_by_role("button", name="Start now")
         stop.wait_for(state="visible")
         assert now.is_visible()
-        assert page.get_by_role("link", name="Open the queue").is_visible()
+        # The queue now lives ON the issues page: the banner links to its
+        # Waiting in queue section (the consolidated /queue redirect target).
+        queue_link = page.get_by_role("link", name="View the queue")
+        assert queue_link.is_visible()
+        assert queue_link.get_attribute("href") == "/issues#waiting"
 
         # Resume: the poller re-fetches and the original promise returns.
         _set_paused(False)

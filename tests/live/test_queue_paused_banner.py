@@ -308,7 +308,11 @@ def test_queued_banner_paused_without_queue_item(page, seed_thread, _client):
         assert page.get_by_text("the pipeline starts when a slot frees").count() == 0, (
             "the paused banner still promises the pipeline will start"
         )
-        assert page.get_by_role("link", name="Open the queue").is_visible()
+        # The consolidated issues page owns the queue sections now — the
+        # banner links to the Waiting in queue section, not a /queue page.
+        queue_link = page.get_by_role("link", name="View the queue")
+        assert queue_link.is_visible()
+        assert queue_link.get_attribute("href") == "/issues#waiting"
 
         # The warning treatment: the banner container renders the warning
         # token (same palette as the Issues page queue's paused banner), not the default

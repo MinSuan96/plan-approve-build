@@ -266,7 +266,12 @@ def test_issues_page_shows_the_full_numeric_id(page, _client, made_threads):
     try:
         _seed_numeric_thread(_client, tid, title="IT numeric-id display issue")
         page.goto(f"{DASHBOARD_URL}/issues")
-        link = page.locator(f"a[href='/issues/{tid}']")
+        # Scoped to the All issues table: the consolidated page lists a draft
+        # in TWO sections ("Not in queue" + "All issues"), so an unscoped
+        # id link would be a strict-mode violation.
+        link = page.locator(
+            f'section[aria-labelledby="all-issues-heading"] a[href=\'/issues/{tid}\']'
+        )
         link.wait_for(timeout=25_000)
         text = link.inner_text().strip()
         assert text == tid, f"id cell shows {text!r}, expected the full {tid!r}"
@@ -289,7 +294,11 @@ def test_issues_page_at_360_shows_full_id_without_page_scroll(page, _client, mad
         try:
             page.goto(f"{DASHBOARD_URL}/issues")
             page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
-            link = page.locator(f"a[href='/issues/{tid}']")
+            # Scoped to the All issues table (the draft section lists the
+            # same thread too — see the desktop test's comment).
+            link = page.locator(
+                f'section[aria-labelledby="all-issues-heading"] a[href=\'/issues/{tid}\']'
+            )
             link.wait_for(timeout=25_000)
             text = link.inner_text().strip()
             assert text == tid, f"id cell shows {text!r}, expected the full {tid!r}"
