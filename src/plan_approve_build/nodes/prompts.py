@@ -368,11 +368,7 @@ contain:
 3. the evidence above
 
 Then create the PR through the GitHub CLI: ``gh pr create`` against the
-target branch ({target_ref}), with the issue's title and your body. ``gh``
-reads the server's token automatically — never put a token in a command. If
-``gh`` is unavailable on this server, decide yourself: report through the
-pipeline MCP server's ``report_error`` tool, or create the PR through the
-GitHub REST API with curl using the server's GITHUB_TOKEN.
+target branch ({target_ref}), with the issue's title and your body.
 
 ## Reporting
 Call the `pipeline` MCP server's `pr_submit` tool (`pipeline_pr_submit`) with
@@ -426,10 +422,9 @@ resolved through the `pipeline` MCP server's `pr_submit` tool
 request body as briefed (markdown: a summary of the plan, a summary of the
 diff — refresh it with ``git diff --stat {target_ref}...HEAD``, and the
 evidence), create the PR through the GitHub CLI (``gh pr create`` against
-{target_ref}; gh reads the server's token — never put a token in a command),
-and call `pr_submit` with the body as `body`, the PR number as `pr_number`,
-and the PR URL as `pr_url` — the TOOL CALL is the stage's output. End your
-turn after the tool confirms."""
+{target_ref}), and call `pr_submit` with the body as `body`, the PR number
+as `pr_number`, and the PR URL as `pr_url` — the TOOL CALL is the stage's
+output. End your turn after the tool confirms."""
 
 DEPLOY_PLACEHOLDER = "echo 'no deploy command configured'"
 
