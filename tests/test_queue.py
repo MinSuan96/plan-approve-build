@@ -14,13 +14,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime, timezone
 
 import httpx
 
-from plan_approve_build.queue_worker import MAX_ATTEMPTS, QueueWorker
+from plan_approve_build.queue_worker import MAX_ATTEMPTS, QueueWorker, ZOMBIE_SCAN_CAP
 
 QUEUE_NS = ("users", "anonymous", "pipeline", "queue")
 DRAFTS_NS = ("users", "anonymous", "pipeline", "drafts")
+PINS_NS = ("users", "anonymous", "pipeline", "pins")
 META_NS = ("users", "anonymous", "pipeline", "meta")
 
 START_BODY = {"assistant_id": "pipeline", "input": {"status": "planning"}}
@@ -48,8 +50,10 @@ class FakeAegra:
         self.state_errors: set[str] = set()
         # Recorded thread state updates: (thread_id, values).
         self.state_updates: list[tuple[str, dict]] = []
-        # Every MUTATION (store write / thread state write) as
-        # (method, path, body) — the write-surface assertions read this.
+        # Threads DELETED via the API (the zombie sweep's finalization).
+        self.deleted_threads: list[str] = []
+        # Every MUTATION (store write / thread state write / thread delete)
+        # as (method, path, body) — the write-surface assertions read this.
         self.mutations: list[tuple[str, str, dict]] = []
 
     # -- seeding helpers --------------------------------------------------------
@@ -63,6 +67,7 @@ class FakeAegra:
         updated_at: str = "2026-01-01T00:00:00Z",
         extra_values: dict | None = None,
         next_nodes: list[str] | None = None,
+        interrupts: list | None = None,
     ) -> None:
         values = {} if pipeline_status is None else {"status": pipeline_status}
         if extra_values:
@@ -75,6 +80,7 @@ class FakeAegra:
             "updated_at": updated_at,
             "values": values,
             "next": list(next_nodes or []),
+            "interrupts": list(interrupts or []),
         }
 
     def enqueue(self, thread_id: str, enqueued_at: str, **extra) -> None:
@@ -82,6 +88,9 @@ class FakeAegra:
 
     def draft(self, thread_id: str, draft_since: str = "2026-01-01T00:00:00Z", **extra) -> None:
         self.store[(DRAFTS_NS, thread_id)] = {"draft_since": draft_since, **extra}
+
+    def pin(self, thread_id: str, **extra) -> None:
+        self.store[(PINS_NS, thread_id)] = {"name": "default", **extra}
 
     def set_concurrency(self, value) -> None:
         self.store[(META_NS, "queue_concurrency")] = {"concurrency": value}
@@ -94,6 +103,9 @@ class FakeAegra:
 
     def draft_keys(self) -> list[str]:
         return sorted(k for (ns, k) in self.store if ns == DRAFTS_NS)
+
+    def pin_keys(self) -> list[str]:
+        return sorted(k for (ns, k) in self.store if ns == PINS_NS)
 
     # -- HTTP handling ---------------------------------------------------------
 
@@ -151,7 +163,11 @@ class FakeAegra:
                 if t is None:
                     return _json({"detail": "not found"}, 404)
                 return _json(
-                    {"values": t["values"], "next": t.get("next") or [], "interrupts": []}
+                    {
+                        "values": t["values"],
+                        "next": t.get("next") or [],
+                        "interrupts": t.get("interrupts") or [],
+                    }
                 )
             if method == "POST":
                 self.mutations.append(("POST", path, body))
@@ -160,6 +176,14 @@ class FakeAegra:
                 if t is not None:
                     t["values"].update(body.get("values") or {})
                 return _json({"values": body.get("values") or {}})
+
+        if method == "DELETE" and path.startswith("/threads/"):
+            # Thread deletion (the zombie sweep's finalization). No body.
+            thread_id = path[len("/threads/") :]
+            self.mutations.append(("DELETE", path, {}))
+            self.deleted_threads.append(thread_id)
+            self.threads.pop(thread_id, None)
+            return _json(None, 204)
 
         if method == "GET" and path.endswith("/runs") and path.startswith("/threads/"):
             thread_id = path[len("/threads/") : -len("/runs")]
@@ -443,9 +467,18 @@ def test_repeated_run_failure_dequeues_and_demotes(caplog):
 # --------------------------------------------------------------------------
 
 
-def _single_candidate(thread_status: str, pipeline_status: str) -> FakeAegra:
+def _single_candidate(
+    thread_status: str,
+    pipeline_status: str,
+    updated_at: str = "2026-01-01T00:00:00Z",
+) -> FakeAegra:
     fake = FakeAegra()
-    fake.add_thread("candidate", thread_status=thread_status, pipeline_status=pipeline_status)
+    fake.add_thread(
+        "candidate",
+        thread_status=thread_status,
+        pipeline_status=pipeline_status,
+        updated_at=updated_at,
+    )
     fake.add_thread("waiting", pipeline_status="queued")
     fake.enqueue("waiting", "2026-01-01T00:00:01Z")
     return fake
@@ -466,8 +499,11 @@ def test_interrupted_gate_and_escalation_hold_the_slot():
 
 def test_done_candidate_does_not_hold_the_slot():
     # A just-finished run still reports "interrupted"/busy for a moment, but
-    # its pipeline status is done — the slot is free.
-    fake = _single_candidate("interrupted", "done")
+    # its pipeline status is done — the slot is free. The FRESH timestamp is
+    # the point: the zombie sweep skips it (a just-finished run is not a
+    # frozen zombie), so the slot count is what this test exercises.
+    fresh = datetime.now(timezone.utc).isoformat()
+    fake = _single_candidate("interrupted", "done", updated_at=fresh)
     tick(fake)
     assert started_ids(fake) == ["waiting"]
 
@@ -493,12 +529,15 @@ def test_overflow_candidates_count_as_active_conservatively():
     # worker under-starts rather than over-starts). 105 interrupted
     # candidates, all done — the 5 unfetched overflow still block the queue.
     fake = FakeAegra()
+    fresh = datetime.now(timezone.utc).isoformat()
     for i in range(105):
         fake.add_thread(
             f"cand-{i:03d}",
             thread_status="interrupted",
             pipeline_status="done",
-            updated_at=f"2026-01-01T00:00:{i:02d}",
+            # FRESH: the just-finished shape the zombie sweep must skip —
+            # the overflow counting is what this test exercises.
+            updated_at=fresh,
         )
     fake.add_thread("waiting", pipeline_status="queued")
     fake.enqueue("waiting", "2026-01-01T00:00:01Z")
@@ -514,13 +553,16 @@ def test_overflow_candidates_count_as_active_conservatively():
 def test_worker_write_surface_is_bounded():
     fake = FakeAegra()
     fake.set_concurrency(1)
-    # A successful start, a stale prune, and a poison pill (demote).
+    # A successful start, a stale prune, a poison pill (demote), and a
+    # zombie (frozen interrupted run over a terminal status).
     fake.add_thread("ok", pipeline_status="queued")
     fake.enqueue("ok", "2026-01-01T00:00:01Z")
     fake.enqueue("ghost", "2026-01-01T00:00:02Z")  # 404 -> prune
     fake.add_thread("poison", pipeline_status="queued")
     fake.run_status["poison"] = 500
     fake.enqueue("poison", "2026-01-01T00:00:03Z")
+    _frozen_zombie(fake, "zombie")
+    fake.pin("zombie")  # the pin goes with the deleted thread
     for _ in range(MAX_ATTEMPTS):
         tick(fake)
     assert started_ids(fake) == ["ok"]
@@ -530,12 +572,15 @@ def test_worker_write_surface_is_bounded():
             # Only the demote-to-draft state update.
             assert path.endswith("/state"), path
             assert body == {"values": {"status": "draft"}}, body
+        elif method == "DELETE" and path.startswith("/threads/"):
+            # The zombie sweep's thread deletion (no body).
+            assert path == "/threads/zombie", path
         elif method in ("PUT", "DELETE"):
             assert path == "/store/items", path
-            # Queue-namespace items (prunes / attempt bookkeeping) OR the
-            # draft index (the demote re-indexes the thread as a draft). The
-            # sweep never writes here (no draft items were seeded).
-            assert tuple(body["namespace"]) in (QUEUE_NS, DRAFTS_NS), body
+            # Queue-namespace items (prunes / attempt bookkeeping), the
+            # draft index (the demote re-indexes), or a deleted zombie's
+            # pin. No other namespace is ever written.
+            assert tuple(body["namespace"]) in (QUEUE_NS, DRAFTS_NS, PINS_NS), body
         else:
             raise AssertionError(f"unexpected mutation: {method} {path}")
 
@@ -605,6 +650,145 @@ def test_sweep_fault_never_blocks_dispatch():
     fake.state_errors.add("flaky")
     tick(fake)
     assert started_ids(fake) == ["ok"]
+
+
+# --------------------------------------------------------------------------
+# 11c. the zombie-run sweep (housekeeping — runs regardless of pause)
+# --------------------------------------------------------------------------
+
+
+def _frozen_zombie(
+    fake: FakeAegra,
+    thread_id: str = "z1",
+    *,
+    pipeline_status: str = "cancelled",
+    updated_at: str = "2020-01-01T00:00:00Z",
+    interrupts: list | None = None,
+) -> None:
+    """One thread whose run is frozen at "interrupted" while the pipeline
+    state is terminal — the shape a cancel path leaves behind when it writes
+    a terminal status over a paused run without finalizing it."""
+    fake.add_thread(
+        thread_id,
+        thread_status="interrupted",
+        pipeline_status=pipeline_status,
+        updated_at=updated_at,
+        interrupts=list(interrupts or []),
+    )
+
+
+def test_sweep_deletes_terminal_thread_with_frozen_run():
+    # The signature: terminal status + frozen run + old timestamp. The
+    # thread is deleted (out of the candidate sets) with its store items.
+    fake = FakeAegra()
+    _frozen_zombie(fake)
+    fake.pin("z1")
+    fake.enqueue("z1", "2020-01-01T00:00:01Z")
+    fake.draft("z1")
+    tick(fake)
+    assert fake.deleted_threads == ["z1"]
+    assert "z1" not in fake.threads
+    assert fake.pin_keys() == []
+    assert fake.queue_keys() == []
+    assert fake.draft_keys() == []
+
+
+def test_sweep_deletes_done_threads_with_frozen_runs_too():
+    fake = FakeAegra()
+    _frozen_zombie(fake, pipeline_status="done")
+    tick(fake)
+    assert fake.deleted_threads == ["z1"]
+
+
+def test_sweep_keeps_legitimately_interrupted_threads():
+    # A decision point (gate/escalation) or live work is NOT a zombie — the
+    # frozen-run shape only counts over a TERMINAL status.
+    fake = FakeAegra()
+    for status in ("awaiting_gate", "escalated", "planning", "running", "draft", "queued"):
+        _frozen_zombie(fake, f"keep-{status}", pipeline_status=status)
+    tick(fake)
+    assert fake.deleted_threads == []
+
+
+def test_sweep_keeps_fresh_timestamps():
+    # A cancel in flight: the terminal status was written moments ago — the
+    # run may still finalize on its own (the just-finished shape).
+    fake = FakeAegra()
+    _frozen_zombie(fake, updated_at=datetime.now(timezone.utc).isoformat())
+    tick(fake)
+    assert fake.deleted_threads == []
+
+
+def test_sweep_keeps_pending_interrupts():
+    # Terminal status BUT a pending interrupt: ambiguous — leave it (a human
+    # may still need the decision point).
+    fake = FakeAegra()
+    _frozen_zombie(fake, interrupts=[{"id": "int-1", "value": {}}])
+    tick(fake)
+    assert fake.deleted_threads == []
+
+
+def test_sweep_never_touches_busy_threads():
+    # The sweep searches "interrupted" only — a busy thread with a terminal
+    # status (its run is still live) is left to finalize itself.
+    fake = FakeAegra()
+    fake.add_thread("busy-z", thread_status="busy", pipeline_status="cancelled")
+    tick(fake)
+    assert fake.deleted_threads == []
+
+
+def test_sweep_runs_while_paused():
+    # Housekeeping, not dispatch: the sweep deletes zombies even while the
+    # queue is paused (the dispatch pass itself stays frozen).
+    fake = FakeAegra()
+    fake.set_paused(True)
+    _frozen_zombie(fake)
+    fake.add_thread("waiting", pipeline_status="queued")
+    fake.enqueue("waiting", "2026-01-01T00:00:01Z")
+    tick(fake)
+    assert fake.deleted_threads == ["z1"]
+    assert fake.runs == []  # dispatch still frozen
+    assert fake.queue_keys() == ["waiting"]
+
+
+def test_sweep_one_bad_thread_never_blocks_the_others():
+    # A state read that 500s is logged and skipped — the sweep continues
+    # (the bad thread is FIRST: it must never block what follows). No queue
+    # items here: the dispatch pass returns before the slot count, which
+    # reads candidate states itself (a flaky candidate tripping the tick is
+    # the pre-existing retry design, not the sweep's concern).
+    fake = FakeAegra()
+    fake.state_errors.add("bad")
+    _frozen_zombie(fake, "bad")
+    _frozen_zombie(fake, "good1")
+    _frozen_zombie(fake, "good2")
+    tick(fake)
+    assert fake.deleted_threads == ["good1", "good2"]
+
+
+def test_sweep_zombie_gone_before_the_slot_count():
+    # The sweep runs BEFORE the dispatch pass in the same tick: the zombie
+    # is deleted before the candidate sets are searched for the slot count,
+    # and the queued issue starts.
+    fake = FakeAegra()
+    _frozen_zombie(fake)
+    fake.add_thread("ok", pipeline_status="queued")
+    fake.enqueue("ok", "2026-01-01T00:00:01Z")
+    tick(fake)
+    assert fake.deleted_threads == ["z1"]
+    assert started_ids(fake) == ["ok"]
+
+
+def test_sweep_scan_cap_backlog_drains_without_starving():
+    # The cap counts ACTED-ON threads: a 60-zombie backlog deletes 50 on the
+    # first tick and the remaining 10 on the next — none is stranded.
+    fake = FakeAegra()
+    for i in range(60):
+        _frozen_zombie(fake, f"z{i:02d}")
+    tick(fake)
+    assert len(fake.deleted_threads) == ZOMBIE_SCAN_CAP
+    tick(fake)
+    assert len(fake.deleted_threads) == 60
 
 
 # --------------------------------------------------------------------------

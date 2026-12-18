@@ -779,7 +779,13 @@ export default function ThreadDetailPage() {
           return;
         }
       }
-      // 1. Stop any active run so nothing keeps writing to the thread.
+      // 1. Stop any active run so nothing keeps writing to the thread. A run
+      //    paused at an interrupt is included: the terminal state write below
+      //    must not leave it frozen at "interrupted" (that would keep the
+      //    thread in Aegra's busy/interrupted candidate sets forever, making
+      //    every state-fetch pass pay for it). The cancel is best-effort —
+      //    if Aegra refuses an interrupted run, the worker's zombie sweep is
+      //    the backstop.
       try {
         const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
         if (runsRes.ok) {
@@ -787,8 +793,8 @@ export default function ThreadDetailPage() {
             run_id: string;
             status: string;
           }[];
-          const active = runs.find(
-            (r) => r.status === "running" || r.status === "pending",
+          const active = runs.find((r) =>
+            ["running", "pending", "interrupted"].includes(r.status),
           );
           if (active) {
             await fetch(

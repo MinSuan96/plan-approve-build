@@ -38,6 +38,14 @@ Queue contract:
   pass (``_reconcile_drafts``, housekeeping — runs every tick regardless of
   pause) prunes items that disagree with the checkpoint (deleted thread, or
   no longer ``draft``). The thread state stays the source of truth.
+- **Zombie runs**: a cancel path that writes a terminal status over a paused
+  run leaves the run frozen at ``interrupted`` forever — the thread sits in
+  Aegra's busy/interrupted candidate sets and EVERY state-fetch pass keeps
+  paying for it (the slot count, ``/api/queue``'s active section, the
+  attention list). The sweep (``_finalize_zombie_runs``, housekeeping — runs
+  every tick regardless of pause) deletes such threads (terminal status +
+  frozen run + stale timestamp) together with their directly-keyed store
+  items.
 
 Store namespaces are fully user-scoped here (``("users", <user_id>, …)``):
 the HTTP API auto-scoping the dashboard relies on doesn't apply to direct
@@ -75,6 +83,7 @@ ASSISTANT = "pipeline"
 # concurrency limit.
 QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> {"enqueued_at": iso}
 DRAFTS_NS = ("pipeline", "drafts")  # key: thread_id -> {"draft_since": iso}
+PINS_NS = ("pipeline", "pins")  # key: thread_id -> the pinned config snapshot
 META_NS = ("pipeline", "meta")  # keys "queue_concurrency" / "queue_paused"
 CONCURRENCY_KEY = "queue_concurrency"
 PAUSED_KEY = "queue_paused"
@@ -104,7 +113,45 @@ MAX_ATTEMPTS = 3
 # consecutive ticks WITHOUT starving (acting threads leave the zombie set).
 KILL_SCAN_CAP = 50
 
+# Zombie-run sweep (the interrupt-side twin of the kill watchdog above):
+# threads whose RUN is frozen at "interrupted" while the pipeline state is
+# terminal — a cancel path wrote the terminal status over a paused run
+# without finalizing it. They sit in the busy/interrupted candidate sets
+# forever, inflating EVERY state-fetch pass (/api/queue's active section,
+# the slot count, /api/issues' attention extras); under load that queue of
+# dead reads is what makes /api/queue take seconds. The sweep DELETES them
+# (a closed issue with a dead run has no reason to persist). Same cap style
+# as the kill watchdog: the backlog drains over consecutive ticks without
+# starving (deleted threads leave the zombie set).
+ZOMBIE_SCAN_CAP = 50
+ZOMBIE_FINAL_STATUSES = frozenset({"cancelled", "done"})
+# A zombie's timestamp is frozen at the moment its terminal status was
+# written over the paused run. A FRESH timestamp means a cancel may still be
+# in flight (the graph writes the status, then its cleanup runs and the run
+# finalizes on its own — a just-finished run briefly reports the same
+# thread-status shape) — skip it. ``draft``/``queued`` are never terminal
+# HERE: a frozen run over unsent issue content must not be deleted.
+ZOMBIE_STALE_SECS = 120.0
+
 log = logging.getLogger("plan_approve_build.queue_worker")
+
+
+def _timestamp_is_old(value: Any, max_age_secs: float = ZOMBIE_STALE_SECS) -> bool:
+    """The zombie guard's "frozen" test: an ISO-8601 timestamp that is
+    missing, unparseable, or older than ``max_age_secs``. A thread written
+    moments ago reads as fresh (a cancel may still be in flight); a frozen
+    zombie's timestamp never moves. Unparseable/missing counts as OLD — the
+    status + interrupt guards carry the decision, and a platform format
+    change must not strand the sweep forever."""
+    if not isinstance(value, str) or not value.strip():
+        return True
+    try:
+        ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - ts).total_seconds() >= max_age_secs
 
 
 def _queue_sort_key(enqueued_at: str, thread_id: str) -> tuple:
@@ -128,6 +175,7 @@ class QueueWorker:
         self.client = client
         self.queue_ns = list(user_scoped(user_id, QUEUE_NS))
         self.drafts_ns = list(user_scoped(user_id, DRAFTS_NS))
+        self.pins_ns = list(user_scoped(user_id, PINS_NS))
         self.meta_ns = list(user_scoped(user_id, META_NS))
 
     # -- the dispatch pass ----------------------------------------------------
@@ -141,6 +189,15 @@ class QueueWorker:
             await self._escalate_killed_runs()
         except Exception:  # noqa: BLE001 — a watchdog fault can never wedge dispatch
             log.exception("platform-kill watchdog pass failed — retrying next tick")
+        # The zombie-run sweep is housekeeping too — the interrupt-side twin
+        # of the kill watchdog (a terminal status written over a paused run
+        # freezes the thread in the candidate sets forever, inflating every
+        # state-fetch pass). Same contract: runs REGARDLESS of pause,
+        # best-effort, never wedges dispatch.
+        try:
+            await self._finalize_zombie_runs()
+        except Exception:  # noqa: BLE001 — a sweep fault can never wedge dispatch
+            log.exception("zombie-run sweep pass failed — retrying next tick")
         # The draft-index reconcile is housekeeping too: it runs REGARDLESS
         # of the pause flag (a paused queue must not accumulate orphan draft
         # items) and never blocks dispatch. Best-effort — a fault is logged
@@ -393,6 +450,85 @@ class QueueWorker:
                 thread_id,
                 r.status_code,
             )
+        return True
+
+    # -- the zombie-run sweep ---------------------------------------------------
+
+    async def _finalize_zombie_runs(self) -> None:
+        """Delete threads whose run is frozen at ``interrupted`` while the
+        pipeline state is terminal (``cancelled``/``done``).
+
+        The signature is unambiguous: a terminal status + NO pending
+        interrupt + a frozen (old) timestamp. Such a thread is a closed
+        issue with a dead run — it sits in Aegra's interrupted candidate set
+        forever, and EVERY state-fetch pass keeps paying for it: the slot
+        count, ``/api/queue``'s active section, ``/api/issues``' attention
+        extras. Deleting the thread (and its directly-keyed store items:
+        pin / queue / draft) is the only way out of the candidate sets. The
+        guards keep it conservative: a fresh timestamp means a cancel may
+        still be in flight; a pending interrupt is left for a human;
+        ``draft``/``queued`` are never deleted (unsent issue content).
+
+        Housekeeping: runs every tick regardless of pause, best-effort (one
+        bad thread never blocks the rest), capped per tick like the kill
+        watchdog — the backlog drains over consecutive ticks without
+        starving (deleted threads leave the zombie set)."""
+        r = await self.client.post(
+            "/threads/search",
+            json={
+                "metadata": {"graph": ASSISTANT},
+                "status": "interrupted",
+                "limit": SEARCH_LIMIT,
+            },
+        )
+        r.raise_for_status()
+        threads = [t for t in (r.json() or []) if t.get("thread_id")]
+        deleted = 0
+        for t in threads:
+            if deleted >= ZOMBIE_SCAN_CAP:
+                break
+            thread_id = str(t["thread_id"])
+            try:
+                if await self._delete_one_zombie(thread_id, t.get("updated_at")):
+                    deleted += 1
+            except Exception:  # noqa: BLE001 — one bad thread never blocks the rest
+                log.exception("zombie sweep: failed on %s", thread_id)
+
+    async def _delete_one_zombie(self, thread_id: str, updated_at: Any) -> bool:
+        """Delete ONE thread if it matches the zombie signature. Returns
+        whether the pass acted (the caller's cap counts actions, not
+        examinations — mirrors ``_escalate_one_killed``)."""
+        state = await self._thread_state(thread_id)
+        if state is None:
+            return False  # deleted between search and fetch — nothing to do
+        values = state.get("values") or {}
+        if values.get("status") not in ZOMBIE_FINAL_STATUSES:
+            return False  # a live decision point or work — not a zombie
+        if state.get("interrupts"):
+            return False  # a pending interrupt — leave it for a human
+        if not _timestamp_is_old(updated_at):
+            return False  # fresh writes — a cancel may still be in flight
+        r = await self.client.delete(f"/threads/{thread_id}")
+        if not r.is_success and r.status_code != 404:
+            log.error(
+                "zombie sweep: thread delete for %s failed (HTTP %s) — "
+                "retrying next tick",
+                thread_id,
+                r.status_code,
+            )
+            return False
+        # The directly-keyed store items go with the thread (best effort —
+        # _delete_item_ns swallows; a lost delete leaves an inert item that
+        # nothing re-resolves).
+        for ns in (self.pins_ns, self.queue_ns, self.drafts_ns):
+            await self._delete_item_ns(ns, thread_id)
+        log.warning(
+            "zombie sweep: deleted thread %s — pipeline status %r with the "
+            "run frozen at interrupted (closed issue, dead run: it is out "
+            "of the candidate sets)",
+            thread_id,
+            values.get("status"),
+        )
         return True
 
     async def _reconcile_drafts(self) -> None:
