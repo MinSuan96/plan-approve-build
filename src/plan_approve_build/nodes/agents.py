@@ -500,7 +500,13 @@ def _clear_signal(services: Any, thread_id: str | None, stage_key: str) -> None:
     calls this, so a stop that landed during the outage still applies). The
     AGENT-ERROR marker rides the same lifecycle: a "continue" past the
     escalation IS the human's answer to the late report, so the retried
-    stage must never re-bail on it. Deleted when the store exposes
+    stage must never re-bail on it. The clear cannot tell that intended
+    case from a marker that landed BEFORE this fresh send in a gate-less
+    chain (implement→verify→...): such a late report is consumed here and
+    reaches no wait — the documented coverage limit (ARCHITECTURE.md §6);
+    an entry check that would close the gap was rejected on precedence (it
+    would let a pending marker override a human gate APPROVE that raced the
+    worker's tick). Deleted when the store exposes
     ``delete``; otherwise tombstoned (the readers only act on
     complete/error/stopped statuses — and on a marker without the consumed
     flag — so a falsy one is inert). Best-effort by contract."""
@@ -592,8 +598,11 @@ def _read_agent_error(services: Any, thread_id: str | None) -> dict | None:
     Consumers: the queue worker's escalation pass (a paused thread is resumed
     with ``escalate``), the gate node (merges the message into the escalation
     context on the ``escalate`` decision), and the stage wait loops (a late
-    report bails the CURRENT wait — the marker is thread-level, so ANY
-    stage's wait sees it). Same contract as :func:`_read_halt`: ``None`` when
+    report bails the CURRENT wait — the marker is thread-level, so EVERY
+    wait active when it lands sees it; a marker landing BEFORE the next
+    stage's fresh-send clear is consumed by that clear and reaches no wait
+    — the gate-less chain's coverage limit, ARCHITECTURE.md §6). Same
+    contract as :func:`_read_halt`: ``None`` when
     absent, unreadable, or consumed (a tombstone reads as "no report")."""
     ns = getattr(services, "events_ns", None)
     store = getattr(services, "store", None)
@@ -616,9 +625,12 @@ def _check_agent_error(services: Any, thread_id: str | None) -> None:
     right after :func:`_check_halt`: the agent's escalation request outranks
     a concurrent completion (the same precedence rationale — a stop/delete
     pressed while the report lands still wins). The marker is thread-level,
-    so ANY stage's wait bails on a late report from an earlier stage's agent
-    (whose signal is keyed to the old stage key and would otherwise never be
-    read). ``work_node`` turns the raise into the standard stage_error
+    so EVERY wait active when a report lands bails on it — including an
+    earlier stage's agent's late report (whose signal is keyed to the old
+    stage key and would otherwise never be read). Coverage limit: a marker
+    that landed BEFORE this stage's fresh send was already consumed by that
+    clear — a gate-less chain drops such reports (ARCHITECTURE.md §6).
+    ``work_node`` turns the raise into the standard stage_error
     escalation — the message rides into the retry feedback, the kind tags the
     context (the in-wait error-signal path's outcome, exactly)."""
     reported = _read_agent_error(services, thread_id)

@@ -3388,9 +3388,11 @@ def test_gate_escalate_without_services_degrades():
 def test_agent_error_marker_bails_a_waiting_stage():
     """The late report from an EARLIER stage's agent (its signal is keyed to
     the old stage key and would never be read): the thread-level marker is
-    seen by ANY stage's wait — the current wait bails into the standard
-    stage_error escalation carrying the agent's message (the same outcome as
-    the in-wait error-signal path)."""
+    seen by the stage's ACTIVE wait — the current wait bails into the
+    standard stage_error escalation carrying the agent's message (the same
+    outcome as the in-wait error-signal path). Coverage limit: a marker
+    landing BEFORE the stage's fresh send is consumed by that clear instead
+    (test_stale_agent_error_cleared_by_a_fresh_send; ARCHITECTURE.md §6)."""
     services, mock, gh = mock_services()
     config = _minimal_config()
     g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
@@ -3466,7 +3468,14 @@ def test_stale_agent_error_cleared_by_a_fresh_send():
     """The marker lifecycle: a late report that landed BEFORE the stage's
     fresh send is consumed by the clear — "continue" past the escalation IS
     the human's answer to the report, so the re-run must NOT re-bail. The
-    agent's normal report completes the stage (gate1, not escalated)."""
+    agent's normal report completes the stage (gate1, not escalated).
+
+    The clear cannot tell this human-answered case apart from a marker that
+    landed before the fresh send in a gate-less chain (a late report from
+    the previous stage): the SAME mechanism consumes it there and it
+    reaches no wait — the coverage limit ARCHITECTURE.md §6 documents
+    (an entry check that would close the gap was rejected on precedence:
+    it would override a human gate APPROVE that raced the worker's tick)."""
     services, mock, gh = mock_services()
     services.store.put(
         tuple(services.events_ns) + ("stale-err",),

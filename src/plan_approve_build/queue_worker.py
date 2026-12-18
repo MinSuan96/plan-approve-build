@@ -648,8 +648,12 @@ class QueueWorker:
           gate's ``escalate`` decision (the gate node merges the agent's
           message into the escalation context while the resumed run
           executes);
-        - no interrupt (running/idle) -> leave the marker: a stage's wait
-          loop bails on it, or the next decision point consumes it.
+        - no interrupt (running/idle) -> leave the marker: an ACTIVE wait
+          of the running stage may still bail on it, or the thread may
+          pause at a gate with the marker pending (a later tick's gate
+          branch picks it up) — otherwise the next stage's fresh send
+          clears it before its wait runs, the gate-less chain's coverage
+          limit (ARCHITECTURE.md §6).
 
         Marker-driven scan (ONE store search — only threads that actually
         carry a pending request are touched; no thread fan-out). The marker
@@ -753,8 +757,11 @@ class QueueWorker:
                 r.status_code,
             )
             return False
-        # No interrupt: the thread is running (a stage's wait loop bails on
-        # the marker) or idle (the next decision point consumes it). Leave
+        # No interrupt: the thread is running (an ACTIVE wait may still
+        # bail on the marker — otherwise the next stage's fresh send
+        # clears it before its wait runs: the gate-less chain's coverage
+        # limit, ARCHITECTURE.md §6) or idle (a later tick picks it up if
+        # the thread pauses at a gate). Leave
         # it — nothing to act on here.
         return False
 

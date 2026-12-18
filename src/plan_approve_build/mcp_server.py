@@ -279,7 +279,10 @@ async def _submit(
     # agent_error) next to the signal: the queue worker's escalation pass
     # finds it and brings a paused thread to the escalation decision point,
     # the gate merges the message into the escalation context on the
-    # ``escalate`` decision, and any stage's wait loop bails on it. NOT
+    # ``escalate`` decision, and any stage's wait loop bails on it while
+    # active (a marker landing BEFORE the next stage's fresh-send clear is
+    # consumed by that clear — the gate-less chain's coverage limit,
+    # ARCHITECTURE.md §6). NOT
     # best-effort: a lost marker silently re-creates the reported bug, so a
     # write failure answers the retryable error (safe — report_error never
     # stamps the guard, so the retry never meets it). An UNSTAMPED

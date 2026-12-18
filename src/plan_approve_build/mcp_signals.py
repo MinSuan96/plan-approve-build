@@ -76,9 +76,12 @@ HALT_KEY = "halt"
 # the gate node (merges the message into the escalation context on the
 # ``escalate`` decision), and the stage wait loops (a late report from an
 # earlier stage's agent bails the CURRENT wait — the marker is thread-level,
-# so ANY stage's wait sees it). Cleared by the fresh-send clear like the
-# halt marker: a "continue" past the escalation IS the human's answer to
-# the report, so a stale request must never re-bail the retried stage.
+# so EVERY wait active when it lands sees it). Cleared by the fresh-send
+# clear like the halt marker: a "continue" past the escalation IS the
+# human's answer to the report, so a stale request must never re-bail the
+# retried stage. LIMIT: the clear cannot tell that case from a marker
+# landing BEFORE the next stage's fresh send in a gate-less chain — such a
+# report is consumed there and reaches no wait (ARCHITECTURE.md §6).
 AGENT_ERROR_KEY = "agent_error"
 
 
