@@ -10,52 +10,82 @@ import {
 import { configNameOf, defaultConfigName } from "@/lib/pins";
 
 // Batched queue snapshot: ONE request from the browser replaces the old
-// fan-out (queue store search + a /state call per queued thread + the active
-// candidates + the draft index + the meta settings). Same pattern as /api/issues: the server
-// does the fan-out (parallel, chunked) and returns only the compact fields
-// the Issues page's queue sections need. Tolerance matches /api/issues: a failed thread-state
-// fetch yields a values-less row (404 marks the thread as deleted) rather
-// than dropping it; a failed SEARCH/store read fails the whole request (502).
+// fan-out. Display fields come from the THREAD MIRROR (pipeline/threads —
+// the derived index the worker's reconcile pass converges to the
+// checkpoints every tick, and the dashboard upserts at its own transitions),
+// so a snapshot costs a handful of parallel searches instead of a state read
+// per queued thread, active candidate AND draft. Aegra serves state reads at
+// a bounded, serialized throughput — the per-thread fan-out is what made
+// this route take hundreds of ms on a small queue and seconds on a backlog.
 //
-// The DRAFT INDEX (``pipeline/drafts``) backs the exhaustive "Not in queue"
-// list: one store search lists every draft thread (no full-thread fan-out —
-// drafts are a bounded set), and their states are fetched only for the
-// display fields. The worker's reconcile sweep keeps the index honest.
+// Two degradations, both bounded and honest:
+//
+// - GAP FALLBACK: a thread the search knows but the mirror has no item for
+//   yet (a raw-API create between reconcile ticks, a store blip) falls back
+//   to ONE live state read — the degradation this route had before the
+//   mirror — instead of showing a values-less row. On a converged stack the
+//   gap set is empty (the worker mirrors every thread within a tick), so
+//   this is ~zero reads in steady state.
+// - MEMBERSHIP IS THE 404: a queue/draft item whose thread is absent from
+//   the thread search marks the row `missing` (deleted while queued — the
+//   page offers a plain remove; the worker prunes the item on its next
+//   tick). A failed gap read leaves the row values-less but NOT missing —
+//   the same tolerance as before.
+//
+// Tolerance matches /api/issues: a failed SEARCH/store read fails the whole
+// request (502) — a snapshot with silently title-less rows and an empty
+// active section is worse than a retryable error.
+//
+// The DRAFT INDEX (``pipeline/drafts``) still backs the exhaustive "Not in
+// queue" list: one store search lists every draft thread; their display
+// fields now come from the mirror like everything else.
 
 const AEGRA_URL = process.env.AEGRA_URL ?? "http://localhost:2026";
-// How many thread-state fetches to run concurrently per chunk (bounded so a
-// big queue doesn't stampede Aegra/Postgres).
+// How many FALLBACK state reads to run concurrently per chunk (bounded so a
+// cold-mirror snapshot can't stampede Aegra/Postgres).
 const STATE_CHUNK = 40;
 const SEARCH_LIMIT = 1000;
 const PINS_LIMIT = 500;
 const META_LIMIT = 100;
-// Mirror of the worker's caps (queue_worker.py): the active-candidate search
-// cap and how many candidate states one snapshot fetches — beyond the cap
-// the rest are skipped (display-only; the worker's own counting is its
-// business).
+// The thread mirror namespace (worker: queue_worker.py's THREADS_NS — the
+// server auto-scopes store namespaces to the requesting user). One item per
+// thread — the same horizon as the search cap.
+const THREADS_NS = ["pipeline", "threads"];
+const MIRROR_LIMIT = 1000;
+// Mirror of the worker's caps (queue_worker.py): the active-candidate count
+// one snapshot displays — beyond the cap the rest are skipped (display-only;
+// the worker's own counting is its business).
 const MAX_ACTIVE_FETCH = 100;
 
 interface ThreadRef {
   thread_id: string;
   updated_at?: string;
+  // Thread-level run status ("idle" | "busy" | "interrupted" | "error") —
+  // the active-candidate filter reads it. Not the pipeline's own state
+  // status (that lives in the mirror / the fallback state read).
+  status?: string;
 }
 
-interface StateValues {
+// The display fields every section needs — the mirror's `values` shape and
+// the fallback state read's shape, narrowed to what the rows use.
+interface DisplayValues {
   status?: string;
   title?: string;
   issue?: string;
   repo?: string;
 }
 
-interface ThreadStateResult {
-  values?: StateValues;
-  /** The thread 404s — deleted (while queued, or between search and fetch). */
-  missing?: boolean;
+interface MirrorItem {
+  values?: DisplayValues;
 }
 
-/** One thread's state, or a values-less result on failure. 404 is distinct
- * (`missing: true` — the Issues page's waiting section offers a plain remove for those); any
- * other failure leaves both unset (the row renders with unknown fields). */
+interface ThreadStateResult {
+  values?: DisplayValues;
+}
+
+/** One thread's state, for the GAP FALLBACK only (the mirror is the source
+ * when it has an item). Any failure leaves the row values-less — `missing`
+ * comes from the search membership, never from this read. */
 async function fetchThreadState(
   threadId: string,
 ): Promise<{ thread_id: string } & ThreadStateResult> {
@@ -63,9 +93,8 @@ async function fetchThreadState(
     const res = await fetch(`${AEGRA_URL}/threads/${threadId}/state`, {
       cache: "no-store",
     });
-    if (res.status === 404) return { thread_id: threadId, missing: true };
     if (!res.ok) throw new Error(String(res.status));
-    const state = (await res.json()) as { values?: StateValues };
+    const state = (await res.json()) as { values?: DisplayValues };
     return { thread_id: threadId, values: state.values ?? {} };
   } catch {
     return { thread_id: threadId };
@@ -73,9 +102,7 @@ async function fetchThreadState(
 }
 
 /** Fetch states with bounded parallelism (chunked Promise.all). */
-async function fetchStatesChunked(
-  ids: string[],
-): Promise<Map<string, ThreadStateResult>> {
+async function fetchStatesChunked(ids: string[]): Promise<Map<string, ThreadStateResult>> {
   const out = new Map<string, ThreadStateResult>();
   for (let i = 0; i < ids.length; i += STATE_CHUNK) {
     const chunk = ids.slice(i, i + STATE_CHUNK);
@@ -104,18 +131,14 @@ async function storeSearch(
   return data.items ?? [];
 }
 
-/** Thread search helper (metadata graph=pipeline, optional thread status). */
-async function threadSearch(
-  status?: string,
-): Promise<ThreadRef[]> {
+/** Thread search helper (metadata graph=pipeline): EVERY pipeline thread —
+ * the active-candidate filter AND the queue/draft membership check (the
+ * `missing` 404 replacement) both read it. */
+async function threadSearch(): Promise<ThreadRef[]> {
   const res = await fetch(`${AEGRA_URL}/threads/search`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      metadata: { graph: "pipeline" },
-      ...(status ? { status } : {}),
-      limit: SEARCH_LIMIT,
-    }),
+    body: JSON.stringify({ metadata: { graph: "pipeline" }, limit: SEARCH_LIMIT }),
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`thread search failed: ${res.status}`);
@@ -123,42 +146,56 @@ async function threadSearch(
 }
 
 /** Display label: title, else the issue's first line (undefined if neither). */
-function labelOf(values?: StateValues): string | undefined {
+function labelOf(values?: DisplayValues): string | undefined {
   const title = values?.title?.trim();
   if (title) return title;
   const firstLine = values?.issue?.split("\n")[0]?.trim();
   return firstLine || undefined;
 }
 
+/** The mirror lookup: key (thread_id) -> item. */
+function mirrorIndex(
+  items: { key: string; value: unknown }[],
+): Map<string, MirrorItem> {
+  const m = new Map<string, MirrorItem>();
+  for (const item of items) {
+    const key = String(item.key ?? "");
+    if (key && item.value && typeof item.value === "object") {
+      m.set(key, item.value as MirrorItem);
+    }
+  }
+  return m;
+}
+
 export async function GET() {
   try {
     // 1. Everything the snapshot needs, in parallel: the queue items, the
-    //    draft index, the config pins, the meta settings, and the
-    //    active-candidate thread searches (busy + interrupted — the worker's
-    //    candidate sets).
+    //    draft index, the thread mirror, the config pins, the meta settings,
+    //    and the FULL thread search (run statuses for the active-candidate
+    //    filter + membership for the missing check).
     const [
       queueItems,
       draftItems,
+      mirrorItems,
       pins,
       metaItems,
-      busyThreads,
-      interruptedThreads,
+      allThreads,
     ] = await Promise.all([
       storeSearch(["pipeline", "queue"], SEARCH_LIMIT),
       storeSearch(["pipeline", "drafts"], SEARCH_LIMIT),
+      storeSearch(THREADS_NS, MIRROR_LIMIT),
       storeSearch(["pipeline", "pins"], PINS_LIMIT),
       storeSearch(["pipeline", "meta"], META_LIMIT),
-      threadSearch("busy"),
-      threadSearch("interrupted"),
+      threadSearch(),
     ]);
 
     // 2. Meta: the concurrency limit (worker's tolerance: missing/malformed
-    //    -> 1, clamped >= 1) and the pause flag (shared isPausedMeta — only
-    //    a literal {"paused": true} pauses).
-    const concVal = (
-      metaItems.find((i) => i.key === "queue_concurrency")?.value ?? {}
-    ) as { concurrency?: unknown };
-    const rawConc = concVal.concurrency;
+    //    -> 1, clamped >= 1) and the pause flag.
+    const rawConc = (
+      (metaItems.find((i) => i.key === "queue_concurrency")?.value ?? {}) as {
+        concurrency?: unknown;
+      }
+    ).concurrency;
     const concurrency =
       typeof rawConc === "number" && Number.isFinite(rawConc)
         ? Math.max(1, Math.floor(rawConc))
@@ -166,11 +203,46 @@ export async function GET() {
     const paused = isPausedMeta(metaItems);
     const defaultName = defaultConfigName(metaItems);
 
-    // 3. Queue rows: fetch every queued thread's state (chunked, tolerant),
-    //    join, then rank in the worker's dispatch order — FIFO by
-    //    enqueued_at, tie-break thread id (the shared comparator; the page's
-    //    ranks and the thread page's position banner come from it).
-    const states = await fetchStatesChunked(queueItems.map((i) => i.key));
+    const mirrors = mirrorIndex(mirrorItems);
+    const known = new Set(allThreads.map((t) => String(t.thread_id)));
+
+    // 3. Active candidates FIRST (they decide part of the fallback set):
+    //    the worker's candidate sets (busy/interrupted run statuses), most
+    //    recently updated first, capped like the worker.
+    const candidates = new Map<string, ThreadRef>();
+    for (const t of allThreads) {
+      if (t.thread_id && (t.status === "busy" || t.status === "interrupted")) {
+        candidates.set(String(t.thread_id), t);
+      }
+    }
+    const ordered = [...candidates.values()].sort((a, b) =>
+      // Most recently updated first (ties fall back to id — the worker's
+      // candidate order, which decides what the cap keeps).
+      (b.updated_at ?? "").localeCompare(a.updated_at ?? "") ||
+      String(b.thread_id ?? "").localeCompare(String(a.thread_id ?? "")),
+    );
+    const capped = ordered.slice(0, MAX_ACTIVE_FETCH).map((t) => String(t.thread_id));
+
+    // 4. The GAP FALLBACK set: queue items, capped active candidates and
+    //    draft items the search knows but the mirror has no item for — ONE
+    //    chunked batch. Absent-from-search ids are not read (a ghost is
+    //    missing by membership; a 404 read would say nothing new).
+    const gapIds = [
+      ...new Set(
+        [...queueItems.map((i) => String(i.key ?? "")), ...capped, ...draftItems.map((i) => String(i.key ?? ""))]
+          .filter((id) => id && known.has(id) && !mirrors.has(id)),
+      ),
+    ];
+    const gapStates = gapIds.length > 0 ? await fetchStatesChunked(gapIds) : new Map<string, ThreadStateResult>();
+
+    /** The display values for one thread: the mirror first, the fallback
+     * read next, undefined when neither has anything (values-less row). */
+    const valuesFor = (id: string): DisplayValues | undefined =>
+      mirrors.get(id)?.values ?? gapStates.get(id)?.values;
+
+    // 5. Queue rows: join, then rank in the worker's dispatch order — FIFO
+    //    by enqueued_at, tie-break thread id (the shared comparator; the
+    //    page's ranks and the thread page's position banner come from it).
     const rows: QueueRow[] = queueItems
       .map((item) => {
         const value = (item.value ?? {}) as {
@@ -178,10 +250,10 @@ export async function GET() {
           attempts?: number;
           last_error?: string;
         };
-        const state = states.get(item.key) ?? {};
-        const values = state.values;
+        const id = String(item.key ?? "");
+        const values = valuesFor(id);
         return {
-          thread_id: item.key,
+          thread_id: id,
           position: 0, // assigned below, after the sort
           enqueued_at: String(value.enqueued_at ?? ""),
           attempts:
@@ -193,10 +265,11 @@ export async function GET() {
           title: labelOf(values),
           repo: values?.repo,
           status: values?.status,
-          config: configNameOf(item.key, pins, defaultName),
-          // 404 (thread deleted while queued) only — a failed state fetch
-          // leaves the row values-less but NOT "missing".
-          missing: state.missing === true ? true : undefined,
+          config: configNameOf(id, pins, defaultName),
+          // Deleted while queued — membership says so (the fallback read
+          // never does: a failed read leaves the row values-less, NOT
+          // missing, exactly like the old 404-less fetch failure).
+          missing: known.has(id) ? undefined : true,
         } satisfies QueueRow;
       })
       .sort((a, b) =>
@@ -206,61 +279,48 @@ export async function GET() {
       row.position = idx + 1;
     });
 
-    // 4. Active issues: the worker's candidate sets (busy/interrupted
-    //    pipeline threads), most recently updated first, capped like the
-    //    worker. The fetched status decides the row: ACTIVE_STATUSES hold a
-    //    slot; "error" runs don't but stay visible (their run is dead);
-    //    done/cancelled/draft/queued drop out (a just-finished run).
-    const candidates = new Map<string, ThreadRef>();
-    for (const t of [...busyThreads, ...interruptedThreads]) {
-      if (t.thread_id) candidates.set(String(t.thread_id), t);
-    }
-    const ordered = [...candidates.values()].sort((a, b) =>
-      // Most recently updated first (ties fall back to id — the worker's
-      // candidate order, which decides what the cap keeps).
-      (b.updated_at ?? "").localeCompare(a.updated_at ?? "") ||
-      String(b.thread_id ?? "").localeCompare(String(a.thread_id ?? "")),
-    );
-    const activeStates = await fetchStatesChunked(
-      ordered.slice(0, MAX_ACTIVE_FETCH).map((t) => String(t.thread_id)),
-    );
+    // 6. Active rows: the fetched status decides the row — ACTIVE_STATUSES
+    //    hold a slot; "error" runs don't but stay visible (their run is
+    //    dead); done/cancelled/draft/queued drop out (a just-finished run).
+    //    No values at all (mirror gap + failed fallback read) -> the row is
+    //    skipped, exactly like the old values-less skip.
     const active: ActiveRow[] = [];
     for (const t of ordered.slice(0, MAX_ACTIVE_FETCH)) {
       const tid = String(t.thread_id);
-      const state = activeStates.get(tid);
-      const status = state?.values?.status;
+      const values = valuesFor(tid);
+      const status = values?.status;
       if (!status || !(ACTIVE_STATUSES.has(status) || status === "error")) {
         continue;
       }
       active.push({
         thread_id: tid,
-        title: labelOf(state.values),
-        repo: state.values?.repo,
+        title: labelOf(values),
+        repo: values?.repo,
         status,
         config: configNameOf(tid, pins, defaultName),
         updated_at: t.updated_at,
       });
     }
 
-    // 4b. Draft rows: the exhaustive "Not in queue" list from the draft index
-    // (pipeline/drafts). Display fields come from the thread state (drafts are
-    // a bounded set, so this fan-out is cheap); a 404 (a deleted thread whose
-    // index item the sweep hasn't pruned yet) marks the row missing rather than
-    // dropping it. Newest first by draft_since (ties fall back to thread id).
-    const draftStates = await fetchStatesChunked(draftItems.map((i) => i.key));
+    // 7. Draft rows: the exhaustive "Not in queue" list from the draft
+    //    index (pipeline/drafts), display fields from the mirror like
+    //    everything else. An item whose thread is gone from the search (the
+    //    index sweep hasn't pruned it yet) marks the row missing rather
+    //    than dropping it. Newest first by draft_since (ties fall back to
+    //    thread id).
     const drafts: DraftRow[] = draftItems
       .map((item) => {
         const value = (item.value ?? {}) as { draft_since?: string };
-        const state = draftStates.get(item.key) ?? {};
-        const values = state.values;
+        const id = String(item.key ?? "");
+        const values = valuesFor(id);
         return {
-          thread_id: item.key,
+          thread_id: id,
           title: labelOf(values),
           repo: values?.repo,
           status: values?.status,
-          config: configNameOf(item.key, pins, defaultName),
+          config: configNameOf(id, pins, defaultName),
           draft_since: value.draft_since,
-          missing: state.missing === true ? true : undefined,
+          missing: known.has(id) ? undefined : true,
         } satisfies DraftRow;
       })
       .sort(
@@ -269,7 +329,7 @@ export async function GET() {
           String(b.thread_id ?? "").localeCompare(String(a.thread_id ?? "")),
       );
 
-    // 5. Filter options derived from the data actually present (no extra
+    // 8. Filter options derived from the data actually present (no extra
     //    reads).
     const repos = new Set<string>();
     const configs = new Set<string>();

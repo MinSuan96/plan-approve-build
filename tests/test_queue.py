@@ -509,6 +509,14 @@ def test_repeated_run_failure_dequeues_and_demotes(caplog):
         # BEFORE the demote this tick, so the item survives the tick.
         assert fake.draft_keys() == ["poison"]
         assert fake.store[(DRAFTS_NS, "poison")]["draft_since"]
+        # The mirror touch-up: the demote is a checkpoint-only write (no
+        # updated_at bump — the gate would not notice it), so the demote
+        # path refreshes the mirror itself: the issues list shows "draft"
+        # immediately, not after a sweep. The empty updated_at marks the
+        # item for the next tick's canonical re-read.
+        mirror = fake.store[(THREADS_NS, "poison")]
+        assert mirror["values"]["status"] == "draft"
+        assert mirror["thread_updated_at"] == ""
 
 
 # --------------------------------------------------------------------------
