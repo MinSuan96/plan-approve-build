@@ -185,12 +185,16 @@ def make_gate_node(
             # escalation context so the decision card carries WHY the
             # pipeline stopped, and consume the marker (exactly once per
             # decision — resume replays the node up to the interrupt, like
-            # the timeline append above). Best-effort: no services / no
-            # marker / a read error behaves exactly as the human-only path
-            # (the bare {gate, previous} context).
+            # the timeline append above). The ``reason`` tag is what the
+            # dashboard's escalation card switches on to RENDER the message
+            # (a manual gate escalation carries none — the card's default).
+            # Best-effort: no services / no marker / a read error behaves
+            # exactly as the human-only path (the bare {gate, previous}
+            # context).
             thread_id = ((config or {}).get("configurable") or {}).get("thread_id")
             reported = _read_agent_error(services, thread_id)
             if reported is not None:
+                escalation["reason"] = "agent_report"
                 escalation["error"] = reported.get("message")
                 escalation["error_kind"] = reported.get("kind")
                 _clear_agent_error(services, thread_id)

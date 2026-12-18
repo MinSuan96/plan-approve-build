@@ -50,6 +50,14 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
       return "The merge conflict could not be resolved — the pr stage exceeded the retry cap.";
     case "stage_error":
       return payload.error ? `A stage failed: ${payload.error}` : "A stage failed.";
+    case "agent_report":
+      // The stage did NOT fail: its agent reported (report_error) AFTER the
+      // stage's result was recorded — the queue worker's pass brought the
+      // thread to this decision point. The message IS why the pipeline
+      // stopped; render it (the stage_error case above never applies here).
+      return payload.error
+        ? `The stage's agent reported after recording its result: ${payload.error}`
+        : "The stage's agent reported after recording its result.";
     case "stopped":
       return "You stopped this node — its agent session was interrupted.";
     default:

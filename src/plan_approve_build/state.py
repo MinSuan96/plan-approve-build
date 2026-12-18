@@ -155,6 +155,11 @@ class PipelineState(TypedDict, total=False):
     # Escalation decision point context: {gate, previous} for manual gate
     # escalations, {node, reason} for automatic ones (reason: verify_failed /
     # review_findings / test_failed / merge_conflict / stage_error / stopped).
+    # A gate escalation carrying a late agent report (report_error after the
+    # stage's recorded submit — the queue worker's pass resumed it with
+    # escalate) adds ``reason: "agent_report"`` + the report's ``error`` /
+    # ``error_kind``: the stage did NOT fail, its agent reported after
+    # recording — the dashboard's escalation card renders the message.
     # ``node`` is the stage "continue" retries (or the compiler-internal
     # "merge" node for a failed merge op); ``error_class`` (opencode / github
     # / git / other) tags a hard failure — an OPENCODE-class failure retries

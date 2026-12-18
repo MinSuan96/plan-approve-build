@@ -3327,9 +3327,14 @@ def test_gate_escalate_carries_a_late_agent_report():
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["error"] == "the recorded result is wrong"
+    # The reason tag is what the dashboard's escalation card switches on to
+    # RENDER the message (the card's default case — a manual gate escalation
+    # — renders nothing).
+    assert intr["reason"] == "agent_report"
     assert result["escalation"] == {
         "gate": "gate1",
         "previous": "plan",
+        "reason": "agent_report",
         "error": "the recorded result is wrong",
         "error_kind": "blocked",
     }

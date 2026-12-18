@@ -21,22 +21,31 @@ What only this proves:
 - the gate node's merge reads the marker through the node-side store and the
   escalation interrupt carries the agent's message;
 - the thread lands ESCALATED with the human decision point (continue /
-  restart / cancel / done) — the report only BRINGS it there.
+  restart / cancel / done) — the report only BRINGS it there;
+- the UI junction: the RENDERED escalation card carries the agent's message
+  (the gate merge tags the context ``reason: "agent_report"`` — the card's
+  reason line switches on it; the default case renders nothing, so without
+  the tag the message would appear NOWHERE on the decision card).
 
 Boot the stack per ``tests/live/conftest.py`` (Postgres + Aegra + mock
-OpenCode). The mock OpenCode server reports the plan stage through the real
-signal bus, so the thread pauses at its gate like any run.
+OpenCode + the dashboard from THIS checkout — port 3123 by default, or
+``PAB_DASHBOARD_URL`` / ``PAB_DASHBOARD_PASSWORD`` to point at another
+dev server). The mock OpenCode server reports the plan stage through the
+real signal bus, so the thread pauses at its gate like any run.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 
 import httpx
+import pytest
 
 from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import STACK_URL as STACK
+from tests.live.conftest import dashboard_gate
 
 # The REAL-protocol MCP server fixture + its call helpers (the one-shot-guard
 # module owns them): the combined test below drives the reported scenario
@@ -56,16 +65,38 @@ GATE1 = {"id": "gate1", "kind": "gate"}
 REGISTRY_NS = ["pipeline", "mcp", "registry"]
 SIGNALS_NS = ["pipeline", "mcp", "signals"]
 
+DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
+DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
+
 
 def _tick() -> None:
     """One housekeeping pass of the REAL worker against the REAL server (the
-    ``test_queue_live`` pattern — no worker process needed)."""
+    ``test_queue_live`` pattern — no worker process needed).
+
+    ``asyncio.run`` needs NO loop on the calling thread — and the browser
+    module's Playwright sync API keeps one RUNNING there (its greenlet
+    bridge drives the async side on the thread's loop), so when a loop is
+    already running the pass goes to a fresh loop in a worker thread
+    instead. Both call shapes behave identically."""
 
     async def _run() -> None:
         async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
             await QueueWorker(client, "anonymous").tick()
 
-    asyncio.run(_run())
+    if asyncio.events._get_running_loop() is not None:
+        import concurrent.futures
+
+        def _fresh_loop() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(_run())
+            finally:
+                loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(_fresh_loop).result()
+    else:
+        asyncio.run(_run())
 
 
 def _marker_pending(client: httpx.Client, tid: str) -> bool:
@@ -300,3 +331,95 @@ def test_late_report_via_the_real_protocol_escalates(mcp_url, stack):
         assert not _marker_pending(stack.client, tid)
     finally:
         _sweep_thread(stack, tid, session_id, stage_key)
+
+
+@pytest.fixture(scope="module")
+def page():
+    """One logged-in browser page for the module. FAILS (never skips)
+    without playwright, a password, or a reachable dashboard — same gate as
+    test_retry_cap_boundary."""
+    pw = dashboard_gate(DASHBOARD_URL, DASHBOARD_PASSWORD)
+
+    driver = pw.sync_playwright().start()
+    browser = driver.chromium.launch(headless=True)
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    pg = ctx.new_page()
+    pg.set_default_timeout(15_000)
+    pg.goto(f"{DASHBOARD_URL}/login")
+    pg.fill("#password", DASHBOARD_PASSWORD)
+    pg.click("button[type=submit]")
+    try:
+        pg.wait_for_url("**/issues", timeout=20_000)
+    except Exception as exc:  # noqa: BLE001
+        browser.close()
+        driver.stop()
+        pytest.fail(f"dashboard login failed at {DASHBOARD_URL}: {exc}")
+    yield pg
+    ctx.close()
+    browser.close()
+    driver.stop()
+
+
+def test_escalation_card_shows_the_late_agent_report(page, stack):
+    """The UI junction of the escape hatch: the worker-driven escalation (the
+    agent reported late; the human clicked NOTHING) renders the agent's
+    message on the decision card. The card's reason line switches on the
+    payload's ``reason`` — the gate merge tags the context
+    ``reason: "agent_report"`` — and renders ``error`` for it. The default
+    case (a manual gate escalation) renders nothing, so without the tag the
+    message would appear NOWHERE on the card."""
+    config = stack.put_config("it-agent-error-card", [PLAN_STAGE, GATE1])
+    tid = stack.create_thread()
+    try:
+        stack.start(
+            tid,
+            "Card shows the late report",
+            config_name=config["name"],
+            config=config,
+        )
+        assert stack.interrupt_kind(tid) == "gate1"
+        message = "the recorded plan is wrong — the API contract changed"
+        stack.store_put(
+            ["pipeline", "events", tid],
+            "agent_error",
+            {
+                "message": message,
+                "kind": "blocked",
+                "session_id": "ses_live",
+                "stage_id": "plan",
+                "stage_key": "plan",
+                "at": "2026-12-19T00:00:00+00:00",
+            },
+        )
+        _tick()
+        state = _wait_escalated(stack.client, tid)
+        intr = state["interrupts"][0].get("value") or {}
+        # The payload carries the reason tag + the message...
+        assert intr["reason"] == "agent_report"
+        assert intr["error"] == message
+
+        # ...and the RENDERED card shows them: the reason line (the card's
+        # agent_report case) explains WHY the pipeline stopped, carrying the
+        # agent's message verbatim.
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("text=Escalated — your call", timeout=20_000)
+        body = page.inner_text("body")
+        assert message in body
+        assert "The stage's agent reported after recording its result" in body
+
+        # Mobile rule (dashboard/AGENTS.md): no horizontal page scroll at
+        # 360 px — the reason paragraph wraps.
+        page.set_viewport_size({"width": 360, "height": 844})
+        try:
+            page.wait_for_timeout(250)
+            scroll = page.evaluate(
+                "() => ({w: document.documentElement.scrollWidth, "
+                "c: document.documentElement.clientWidth})"
+            )
+            assert scroll["w"] <= scroll["c"] + 1, (
+                f"horizontal page scroll at 360px: {scroll}"
+            )
+        finally:
+            page.set_viewport_size({"width": 1280, "height": 800})
+    finally:
+        _sweep(stack.client, tid)
