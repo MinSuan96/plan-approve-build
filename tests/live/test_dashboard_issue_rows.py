@@ -138,8 +138,55 @@ def page(seeded):
     driver.stop()
 
 
+@pytest.fixture
+def gated_thread(stack):
+    """A thread ACTUALLY paused at a gate (run status ``interrupted``) — the
+    attention card's subject.
+
+    Attention detection is SEARCH-DRIVEN off the thread's RUN status
+    (interrupted/error), NOT its pipeline state: the state-only ``seeded``
+    threads report run status ``idle`` and are never attention candidates, so
+    this regression runs the real pipeline (the mock OpenCode server serves
+    the plan stage) until it interrupts at gate1. Teardown cancels the run and
+    removes the thread + pin (a leaked interrupted thread would pollute the
+    modules that follow)."""
+    config_name = "it-rowclick-gated"
+    config = stack.put_config(
+        config_name,
+        [{"id": "plan", "kind": "plan"}, {"id": "gate1", "kind": "gate"}],
+    )
+    r = stack.client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    stack.start(
+        tid,
+        "attention card regression probe",
+        title="IT rowclick gated",
+        repo="demo",
+        config_name=config_name,
+        config=config,
+    )
+    yield tid
+    rr = stack.client.get(f"{STACK}/threads/{tid}/runs")
+    if rr.status_code < 300:
+        for run in rr.json():
+            stack.client.post(f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel")
+    stack.client.delete(f"{STACK}/threads/{tid}")
+    stack.client.request(
+        "DELETE",
+        f"{STACK}/store/items",
+        json={"namespace": ["pipeline", "pins"], "key": tid},
+    )
+
+
 def _goto_issues(page) -> None:
     page.goto(f"{DASHBOARD_URL}/issues")
+    # The All issues section is lazy-loaded (hidden on every load behind a
+    # reveal button): reveal it, then wait for its first rows.
+    page.get_by_role("button", name="Show all issues").click()
     page.wait_for_selector('section[aria-labelledby="all-issues-heading"]', timeout=30_000)
     page.wait_for_selector(
         'section[aria-labelledby="all-issues-heading"] table tbody tr',
@@ -251,12 +298,12 @@ def test_keyboard_enter_on_thread_link_opens_thread(page, seeded):
     page.wait_for_url(f"**/issues/{tid}")
 
 
-def test_attention_card_opens_thread_and_dismiss_does_not(page, seeded):
+def test_attention_card_opens_thread_and_dismiss_does_not(page, gated_thread):
     """REGRESSION on the section that shares the page: the needs-attention
     cards were already full-card links — clicking one still navigates, and
     its dismiss button still does NOT (the new row handler must not touch it;
     the dismiss button is not inside a table row anyway)."""
-    tid = seeded["gamma"]
+    tid = gated_thread
     _goto_issues(page)
     # Dismissals are per-browser localStorage — start from a clean slate.
     page.evaluate("() => localStorage.removeItem('pab_attention_dismissed')")
