@@ -28,8 +28,11 @@ import { IconAlertTriangle, IconPause, IconPlus, IconTrash } from "@/components/
 
 // Store namespaces (the server auto-scopes to the user) — the same items the
 // thread page and the queue worker use: the FIFO queue (one item per queued
-// thread) + the meta settings (queue_concurrency / queue_paused).
+// thread), the draft index (one item per draft thread — the exhaustive
+// "Not in queue" list), and the meta settings (queue_concurrency /
+// queue_paused).
 const QUEUE_NS = ["pipeline", "queue"];
+const DRAFTS_NS = ["pipeline", "drafts"];
 const META_NS = ["pipeline", "meta"];
 const PAUSED_KEY = "queue_paused";
 
@@ -299,6 +302,18 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
     } catch {
       /* best effort */
     }
+    // Re-index as a draft (it IS one again) so the exhaustive "Not in
+    // queue" list shows it. Best effort: the worker's reconcile sweep only
+    // prunes stale items and never creates missing ones, so a failed write
+    // leaves the issue out of the draft list until it is touched again (it
+    // stays visible in "All issues").
+    try {
+      await storePut(DRAFTS_NS, row.thread_id, {
+        draft_since: new Date().toISOString(),
+      });
+    } catch {
+      /* best effort */
+    }
     // 3. Race check: the dispatcher may have slipped past the state guard
     //    and started the run. Surface it, never claim a clean stop.
     try {
@@ -492,21 +507,9 @@ export function IssueQueueHeader({ queue }: { queue: IssueQueueController }) {
 
 interface IssueQueueSectionsProps {
   queue: IssueQueueController;
-  search: string;
-  statusFilter: string;
-  repoFilter: string;
-  configFilter: string;
-  onClearFilters: () => void;
 }
 
-export function IssueQueueSections({
-  queue,
-  search,
-  statusFilter,
-  repoFilter,
-  configFilter,
-  onClearFilters,
-}: IssueQueueSectionsProps) {
+export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
   const router = useRouter();
   const {
     snapshot,
@@ -524,35 +527,20 @@ export function IssueQueueSections({
   const active = snapshot?.active ?? [];
   const selectAllRef = useRef<HTMLInputElement>(null);
 
-  const q = search.trim().toLowerCase();
-  function matchesFilters(r: { title?: string; repo?: string; config?: string | null }): boolean {
-    if (repoFilter !== "all" && (r.repo ?? "") !== repoFilter) return false;
-    if (configFilter !== "all" && (r.config ?? "") !== configFilter) return false;
-    if (q && !queueLabel(r.title).toLowerCase().includes(q)) return false;
-    return true;
-  }
-
-  const filteredItems = items.filter(matchesFilters);
-  // The status filter applies to the active section; the waiting section is
-  // inherently "queued" — a non-queued status choice hides it (with a hint
-  // below explaining why).
-  const filteredActive = active.filter(
-    (r) => (statusFilter === "all" || (r.status ?? "") === statusFilter) && matchesFilters(r),
-  );
-  const statusHidesQueue = statusFilter !== "all" && statusFilter !== "queued";
-
-  // --- multi-select over the filtered waiting rows --------------------------
-  const allFilteredSelected =
-    filteredItems.length > 0 && filteredItems.every((r) => selected.has(r.thread_id));
-  const someFilteredSelected = filteredItems.some((r) => selected.has(r.thread_id));
+  // The sections render UNFILTERED — the issues page's toolbar belongs to
+  // its All issues section (server-side now).
+  // --- multi-select over the waiting rows -----------------------------------
+  const allItemsSelected =
+    items.length > 0 && items.every((r) => selected.has(r.thread_id));
+  const someItemsSelected = items.some((r) => selected.has(r.thread_id));
 
   function toggleAll() {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (allFilteredSelected) {
-        for (const r of filteredItems) next.delete(r.thread_id);
+      if (allItemsSelected) {
+        for (const r of items) next.delete(r.thread_id);
       } else {
-        for (const r of filteredItems) next.add(r.thread_id);
+        for (const r of items) next.add(r.thread_id);
       }
       return next;
     });
@@ -568,12 +556,12 @@ export function IssueQueueSections({
   }
 
   // The header checkbox shows the indeterminate (dash) state when only some
-  // filtered rows are selected (set via the DOM property).
+  // rows are selected (set via the DOM property).
   useEffect(() => {
     if (selectAllRef.current) {
-      selectAllRef.current.indeterminate = someFilteredSelected && !allFilteredSelected;
+      selectAllRef.current.indeterminate = someItemsSelected && !allItemsSelected;
     }
-  }, [someFilteredSelected, allFilteredSelected]);
+  }, [someItemsSelected, allItemsSelected]);
 
   // Whole-row click → thread page (the issues page's pattern: the thread-id
   // <Link> stays the accessible path; interactive targets keep theirs).
@@ -598,7 +586,7 @@ export function IssueQueueSections({
           aria-live="polite"
           className="text-sm font-semibold text-muted-foreground"
         >
-          Holding a slot ({filteredActive.length})
+          Holding a slot ({active.length})
         </h2>
         {loading && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
@@ -612,21 +600,7 @@ export function IssueQueueSections({
             free.
           </p>
         )}
-        {snapshot !== null && active.length > 0 && filteredActive.length === 0 && (
-          <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              No running issues match your filters.
-            </p>
-            <button
-              type="button"
-              onClick={onClearFilters}
-              className="min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
-        {filteredActive.length > 0 && (
+        {active.length > 0 && (
           <div
             className="table-wrap"
             tabIndex={0}
@@ -648,7 +622,7 @@ export function IssueQueueSections({
                 </tr>
               </thead>
               <tbody>
-                {filteredActive.map((r) => (
+                {active.map((r) => (
                   <tr
                     key={r.thread_id}
                     onClick={(e) => handleRowClick(e, r.thread_id)}
@@ -720,10 +694,7 @@ export function IssueQueueSections({
           aria-live="polite"
           className="text-sm font-semibold text-muted-foreground"
         >
-          Waiting in queue (
-          {snapshot === null
-            ? "…"
-            : filterActiveLabel(items.length, filteredItems.length, statusHidesQueue)})
+          Waiting in queue ({snapshot === null ? "…" : items.length})
         </h2>
 
         {loading && !error && (
@@ -749,46 +720,7 @@ export function IssueQueueSections({
           />
         )}
 
-        {snapshot !== null && items.length > 0 && statusHidesQueue && (
-          <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              The waiting queue is inherently &ldquo;queued&rdquo; — the status
-              filter &ldquo;{statusFilter}&rdquo; hides it (it applies to the
-              running issues above).
-            </p>
-            <button
-              type="button"
-              onClick={onClearFilters}
-              className="mt-2 min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
-
-        {snapshot !== null &&
-          items.length > 0 &&
-          !statusHidesQueue &&
-          filteredItems.length === 0 && (
-            <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
-              <p className="text-sm text-muted-foreground">
-                No queued issues match your filters.
-              </p>
-              <button
-                type="button"
-                onClick={onClearFilters}
-                className="mt-2 min-h-10 rounded border border-border-strong px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-              >
-                Clear filters
-              </button>
-            </div>
-          )}
-
-        {/* The waiting table honors the status filter like the hint block
-            above: the queue is inherently "queued", so a non-queued status
-            choice hides the rows (the hint explains) — `matchesFilters`
-            intentionally ignores status, so the guard lives here. */}
-        {filteredItems.length > 0 && !statusHidesQueue && (
+        {items.length > 0 && (
           <div
             className="table-wrap"
             tabIndex={0}
@@ -805,7 +737,7 @@ export function IssueQueueSections({
                     <input
                       ref={selectAllRef}
                       type="checkbox"
-                      checked={allFilteredSelected}
+                      checked={allItemsSelected}
                       onChange={toggleAll}
                       aria-label="Select all queued issues"
                       title="Select all"
@@ -824,7 +756,7 @@ export function IssueQueueSections({
                 </tr>
               </thead>
               <tbody>
-                {filteredItems.map((r) => (
+                {items.map((r) => (
                   <tr
                     key={r.thread_id}
                     onClick={(e) => handleRowClick(e, r.thread_id)}
@@ -991,9 +923,4 @@ export function IssueQueueSections({
       </ConfirmDialog>
     </>
   );
-}
-
-function filterActiveLabel(total: number, matching: number, statusHidesQueue: boolean): string {
-  if (statusHidesQueue) return "0 (hidden by status filter)";
-  return matching === total ? String(total) : `${matching} matching`;
 }

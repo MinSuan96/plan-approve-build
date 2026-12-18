@@ -58,9 +58,10 @@ export default function PipelinePage() {
   );
   const [drawerIndex, setDrawerIndex] = useState<number | null>(null);
   // Delete-config dialog: the config to delete + the threads pinned to it.
-  // `live` threads (not done/cancelled) get cancelled on confirm and are
-  // listed in the popup (clickable -> thread page); finished pins are just
-  // unpinned and only counted.
+  // `live` threads (not done/cancelled) are terminated on confirm and listed
+  // in the popup (clickable -> thread page): running/idle ones get CANCELLED,
+  // ones paused at an interrupt get DELETED (their frozen run cannot be
+  // finalized); finished pins are just unpinned and only counted.
   const [deleteDialog, setDeleteDialog] = useState<{
     name: string;
     live: { id: string; title: string }[];
@@ -405,7 +406,7 @@ export default function PipelinePage() {
    * Open the delete-config popup for `name`. Collects the threads pinned to
    * the config (pin value points at it; legacy {version: n} pins match a
    * config named v{n} from the migration) and splits them into LIVE (not
-   * done/cancelled — these get cancelled on confirm and are listed in the
+   * done/cancelled — these are terminated on confirm and listed in the
    * popup) and finished (just unpinned, counted only).
    */
   async function openDeleteDialog(name: string) {
@@ -465,11 +466,16 @@ export default function PipelinePage() {
   }
 
   /**
-   * Confirm the delete: every LIVE thread pinned to the config is cancelled
-   * (active run stopped, status set to "cancelled", its worktrees deleted —
-   * the cancellation bypasses the graph, which only cleans up at ITS terminal
-   * states), ALL pinned threads are unpinned (a finished/cancelled issue
-   * should never stay pinned to a config), then the config is removed.
+   * Confirm the delete: every LIVE thread pinned to the config is terminated
+   * (active run stopped, its worktrees deleted — the cancellation bypasses
+   * the graph, which only cleans up at ITS terminal states): a running/idle
+   * thread gets status "cancelled"; a thread paused at an interrupt is
+   * DELETED instead, because its frozen run cannot be finalized — writing a
+   * terminal state over it would leave the run at "interrupted" forever and
+   * the thread in the busy/interrupted candidate sets, making every
+   * state-fetch pass pay for it. ALL pinned threads are unpinned (a
+   * finished/cancelled issue should never stay pinned to a config), then the
+   * config is removed.
    */
   async function performDelete() {
     const target = deleteDialog;
@@ -478,6 +484,7 @@ export default function PipelinePage() {
     setDeleteDialog(null);
     setBusy(true);
     let cancelled = 0;
+    let deleted = 0;
     let unpinned = 0;
     let cleanupFailed = 0;
     try {
@@ -497,6 +504,7 @@ export default function PipelinePage() {
         try {
           if (liveIds.has(threadId)) {
             const runsRes = await fetch(`/api/aegra/threads/${threadId}/runs`);
+            let frozen = false;
             if (runsRes.ok) {
               const runs = (await runsRes.json()) as { run_id: string; status: string }[];
               const active = runs.find((r) => r.status === "running" || r.status === "pending");
@@ -505,14 +513,20 @@ export default function PipelinePage() {
                   method: "POST",
                 });
               }
+              // A run paused at an interrupt is NOT finalized by the cancel
+              // above (Aegra cancels running/pending runs only): writing the
+              // terminal state over it would leave the run frozen at
+              // "interrupted" forever — the thread would sit in Aegra's
+              // busy/interrupted candidate sets and EVERY state-fetch pass
+              // (/api/queue's active section, the worker's slot count, the
+              // attention list) would keep paying for it. DELETE the thread
+              // instead (the issue is terminated either way; the worker's
+              // zombie sweep is the backstop for any other path).
+              frozen = runs.some((r) => r.status === "interrupted");
             }
-            await fetch(`/api/aegra/threads/${threadId}/state`, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({ values: { status: "cancelled" } }),
-            });
-            // The cancelled issue's worktrees go with it (best effort —
-            // while the thread state still names them).
+            // The issue's worktrees go with it (best effort — while the
+            // thread state still names them; in the frozen branch that means
+            // BEFORE the delete, which removes the state).
             try {
               const cleanup = await cleanupIssueWorktrees(threadId);
               if (cleanup && cleanup.failed.length > 0) {
@@ -521,7 +535,17 @@ export default function PipelinePage() {
             } catch {
               cleanupFailed += 1;
             }
-            cancelled += 1;
+            if (frozen) {
+              await fetch(`/api/aegra/threads/${threadId}`, { method: "DELETE" });
+              deleted += 1;
+            } else {
+              await fetch(`/api/aegra/threads/${threadId}/state`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ values: { status: "cancelled" } }),
+              });
+              cancelled += 1;
+            }
           }
           await storeDelete(PINS_NS, threadId);
           unpinned += 1;
@@ -534,8 +558,12 @@ export default function PipelinePage() {
         variant: "success",
         title: `Deleted "${name}"`,
         description:
-          unpinned > 0
-            ? `${cancelled} thread(s) cancelled, ${unpinned} unpinned.` +
+          unpinned > 0 || deleted > 0
+            ? `${cancelled} thread(s) cancelled` +
+              (deleted > 0
+                ? `, ${deleted} deleted (a paused run cannot be finalized)`
+                : "") +
+              `, ${unpinned} unpinned.` +
               (cleanupFailed > 0
                 ? ` ${cleanupFailed} worktree cleanup failure(s) — remove them manually.`
                 : "")
@@ -1017,8 +1045,9 @@ export default function PipelinePage() {
       )}
 
       {/* Delete-config confirmation: lists the LIVE threads pinned to the
-          config (these get cancelled); click one to open its thread page.
-          Finished/cancelled pins are not listed (nothing to cancel). */}
+          config (these get terminated — the paused ones are DELETED, their
+          frozen run cannot be finalized); click one to open its thread page.
+          Finished/cancelled pins are not listed (nothing to terminate). */}
       <ConfirmDialog
         open={deleteDialog !== null}
         destructive
@@ -1026,7 +1055,7 @@ export default function PipelinePage() {
         description={
           deleteDialog
             ? deleteDialog.live.length > 0
-              ? `Deleting this pipeline cancels the ${deleteDialog.live.length} thread(s) below (they are unpinned too).`
+              ? `Deleting this pipeline cancels the ${deleteDialog.live.length} thread(s) below (they are unpinned too). Threads paused at a gate or escalation are deleted instead — their frozen run cannot be cancelled.`
               : deleteDialog.finishedCount > 0
                 ? `No active threads will be cancelled — ${deleteDialog.finishedCount} finished thread(s) pinned to it will just be unpinned.`
                 : "This config is not pinned by any threads."

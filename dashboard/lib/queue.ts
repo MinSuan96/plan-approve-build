@@ -52,6 +52,27 @@ export interface ActiveRow {
   updated_at?: string;
 }
 
+/** One row of the DRAFT INDEX (``pipeline/drafts``): a draft thread joined
+ * with its display fields. This backs the Issues page's exhaustive "Not in
+ * queue" list — drafts are a bounded set, so /api/queue reads them from the
+ * index instead of fanning out over every thread. The checkpoint (thread
+ * state) is the source of truth; the index is a derived cache the worker's
+ * reconcile sweep prunes against it. */
+export interface DraftRow {
+  thread_id: string;
+  /** Title, else the issue's first line (resolved server-side). */
+  title?: string;
+  repo?: string;
+  status?: string;
+  /** Pinned pipeline config name (null/undefined = unresolvable). */
+  config?: string | null;
+  /** The moment it became a draft (the index item's ``draft_since``). */
+  draft_since?: string;
+  /** The thread 404s (deleted while the index item lingers) — the worker's
+   * reconcile sweep prunes it on its next tick; the row renders best-effort. */
+  missing?: boolean;
+}
+
 /** The /api/queue batch response. */
 export interface QueueSnapshot {
   /** Waiting items, in dispatch order (ranks 1..N). */
@@ -59,6 +80,9 @@ export interface QueueSnapshot {
   /** Slot-holding issues (statuses ACTIVE_STATUSES, plus dead "error" runs
    * for visibility — those hold no slot). */
   active: ActiveRow[];
+  /** Draft threads (the ``pipeline/drafts`` index), newest first — the
+   * exhaustive "Not in queue" list. */
+  drafts: DraftRow[];
   concurrency: number;
   paused: boolean;
   /** Filter options derived from the data actually present. */

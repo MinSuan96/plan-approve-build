@@ -11,13 +11,8 @@ the moved queue controls and the issue list around them:
   consolidation added: the queue hook and the issues list are independent
   pollers that must still agree);
 - the header's "Start next now" (moved with the queue header): it targets the
-  QUEUE HEAD regardless of the toolbar filters — the oldest enqueued_at starts,
-  the queue item goes, the run is created immediately;
-- the "Not in queue" empty-state bodies are mutually exclusive in BOTH
-  filtered-empty shapes: the generic "No drafts match your filters." card
-  (status all + non-matching search) and the "No drafts on this page"
-  EmptyState (status draft + non-matching search) — each renders ALONE, never
-  stacked with the status hint or each other;
+  QUEUE HEAD — the oldest enqueued_at starts, the queue item goes, the run is
+  created immediately;
 - the consolidated page at 360 px with a draft AND a queued row: no horizontal
   page scroll (AGENTS.md mobile rule — the draft table is a NEW stacked table,
   untested at phone width by the per-section modules);
@@ -69,8 +64,6 @@ QUEUED_ENQUEUED_AT = "2021-01-01T00:00:00Z"
 HEAD_TITLE = "IT consolidation zeta"
 HEAD_REPO = "it-cons-zeta"
 HEAD_ENQUEUED_AT = "2020-01-01T00:00:00Z"
-
-NO_MATCH_SEARCH = "zzz-no-match-xyz"
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
@@ -218,17 +211,6 @@ def page(seeded):
 def _goto_issues(page) -> None:
     page.goto(f"{DASHBOARD_URL}/issues")
     page.wait_for_selector('section[aria-labelledby="draft-heading"]', timeout=30_000)
-    page.wait_for_selector(
-        "text=/All issues \\(\\d+\\)/", timeout=30_000
-    )
-
-
-def _clear_filters(page) -> None:
-    """Click the single toolbar's Clear filters (scoped — lifecycle sections
-    render their own "Clear filters" buttons while filtered-empty)."""
-    page.locator('search[aria-label="Filter issues"]').get_by_role(
-        "button", name="Clear filters"
-    ).click()
 
 
 # --------------------------------------------------------------------------
@@ -282,12 +264,11 @@ def test_remove_refreshes_draft_section_without_reload(page, seeded, _client):
 def test_start_next_now_header_button_starts_queue_head(
     page, seeded, stack, _client
 ):
-    """The header button targets ``items[0]`` — the head of the unfiltered
-    snapshot, regardless of the toolbar filters. The seed's 2020 enqueued_at
-    is older than anything the other modules leave behind, so the head is
-    deterministically the seeded row: clicking starts IT (run created
-    immediately with the Start-button body, queue item gone) and the real
-    pipeline pauses at its gate — the slot-holding state."""
+    """The header button targets ``items[0]`` — the head of the snapshot. The
+    seed's 2020 enqueued_at is older than anything the other modules leave
+    behind, so the head is deterministically the seeded row: clicking starts
+    IT (run created immediately with the Start-button body, queue item gone)
+    and the real pipeline pauses at its gate — the slot-holding state."""
     config = stack.put_config("it-cons-startnow", [PLAN_STAGE, GATE1])
     tid = _seed_thread(
         _client, HEAD_TITLE, HEAD_REPO, "queued", queued=True,
@@ -301,7 +282,7 @@ def test_start_next_now_header_button_starts_queue_head(
         row = page.locator(_waiting_row(tid))
         row.wait_for(timeout=20_000)
         # The seed is the head: position 1 in the live snapshot (the button
-        # targets items[0], not the filtered/visible rows).
+        # targets items[0], the snapshot head).
         snapshot = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
         head = snapshot["items"][0]
         assert head["thread_id"] == tid, (
@@ -363,74 +344,6 @@ def test_start_next_now_header_button_starts_queue_head(
             "DELETE", f"{STACK}/store/items",
             json={"namespace": ["pipeline", "pins"], "key": tid},
         )
-
-
-# --------------------------------------------------------------------------
-# Probe 3: the "Not in queue" empty-state bodies are mutually exclusive in
-# BOTH filtered-empty shapes (the implement stage's dedupe fix).
-# --------------------------------------------------------------------------
-
-
-def test_draft_empty_states_render_exactly_one_body(page, seeded):
-    """Three shapes, one body each — never stacked:
-
-    - status all + non-matching search -> the generic "No drafts match your
-      filters." card (with its Clear filters);
-    - status draft + non-matching search -> the "No drafts on this page"
-      EmptyState (the search, not the status, empties the slice);
-    - status non-draft (done) -> the "Not in queue only contains drafts"
-      hint (pinned by the draft-section module; re-asserted here as the third
-      exclusive body).
-
-    The generic card must NOT fire under the status hint and vice versa —
-    two explanations / two Clear-filters buttons was the bug the fix closed."""
-    draft_tid = seeded["draft"]
-    section = 'section[aria-labelledby="draft-heading"]'
-    _goto_issues(page)
-    # Baseline: the draft row is listed (the section is populated).
-    page.locator(_draft_row(draft_tid)).wait_for(timeout=20_000)
-
-    # Shape 1: status all + non-matching search -> ONLY the generic card.
-    page.fill("#issue-search", NO_MATCH_SEARCH)
-    page.wait_for_timeout(300)  # live client-side filter
-    generic = page.locator(f'{section} >> text=No drafts match your filters.')
-    generic.wait_for(timeout=10_000)
-    assert page.locator(f'{section} >> text=Not in queue only contains drafts').count() == 0, (
-        "the status hint stacked under the generic filter card"
-    )
-    assert page.locator(f'{section} >> text=No drafts on this page').count() == 0, (
-        "the no-drafts EmptyState stacked under the generic filter card"
-    )
-
-    # Shape 2: status draft + non-matching search -> ONLY the EmptyState
-    # (the search empties the slice; the status filter itself matches).
-    page.select_option("#status-filter", "draft")
-    page.wait_for_timeout(300)
-    empty = page.locator(f'{section} >> text=No drafts on this page')
-    empty.wait_for(timeout=10_000)
-    assert page.locator(f'{section} >> text=No drafts match your filters.').count() == 0, (
-        "the generic filter card stacked under the draft-status EmptyState"
-    )
-    assert page.locator(f'{section} >> text=Not in queue only contains drafts').count() == 0, (
-        "the status hint fired under the draft filter (it IS the draft filter)"
-    )
-    # The EmptyState points at the creation path.
-    assert page.locator(f'{section} a[href="/issues/new"]').count() == 1
-
-    # Shape 3: status done -> ONLY the status hint (the third exclusive body).
-    page.fill("#issue-search", "")
-    page.select_option("#status-filter", "done")
-    page.wait_for_timeout(300)
-    page.wait_for_selector(
-        f'{section} >> text=Not in queue only contains drafts', timeout=10_000
-    )
-    assert page.locator(f'{section} >> text=No drafts match your filters.').count() == 0
-    assert page.locator(f'{section} >> text=No drafts on this page').count() == 0
-
-    # Clear restores the populated section.
-    _clear_filters(page)
-    page.wait_for_timeout(300)
-    assert page.locator(_draft_row(draft_tid)).count() == 1
 
 
 # --------------------------------------------------------------------------

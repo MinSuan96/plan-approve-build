@@ -182,15 +182,6 @@ def _goto_queue(page) -> None:
     )
 
 
-def _clear_filters(page) -> None:
-    """Click the single toolbar's Clear filters. The bare label is ambiguous on
-    a stack with leftovers: lifecycle sections render their own "Clear
-    filters" buttons while filtered-empty — scope to the <search> toolbar."""
-    page.locator('search[aria-label="Filter issues"]').get_by_role(
-        "button", name="Clear filters"
-    ).click()
-
-
 def _row_rank(page, tid: str) -> int:
     """The rank label (#N) rendered on a waiting row, or -1. The rank span
     comes first in the row header, so the FIRST ``#N`` in its text is the
@@ -279,22 +270,6 @@ def test_stop_all_and_start_queue_write_the_pause_flag(page, seeded, stack):
     assert meta.get("queue_paused") in (None, {"paused": False}), meta.get("queue_paused")
 
 
-def test_repo_filter_narrows_the_waiting_list(page, seeded):
-    """The repo filter (a store-derived option) keeps the matching issue and
-    drops the other; clear-filters restores both."""
-    _goto_queue(page)
-    page.select_option("#issue-repo-filter", ALPHA_REPO)
-    page.wait_for_timeout(300)  # live client-side filter
-    assert page.locator(_waiting_row(seeded["alpha"])).count() == 1
-    assert page.locator(_waiting_row(seeded["beta"])).count() == 0
-    # Clear filters -> both rows are back (toolbar-scoped — the active
-    # section can render its own Clear filters while filtered-empty).
-    _clear_filters(page)
-    page.wait_for_timeout(300)
-    assert page.locator(_waiting_row(seeded["alpha"])).count() == 1
-    assert page.locator(_waiting_row(seeded["beta"])).count() == 1
-
-
 def test_mobile_no_horizontal_scroll(page, seeded):
     """AGENTS.md mobile rule at 360 px: the consolidated Issues page never
     scrolls sideways with a populated queue."""
@@ -313,8 +288,8 @@ def test_mobile_no_horizontal_scroll(page, seeded):
 # --------------------------------------------------------------------------
 # Testing-stage additions: the /api/queue batch contract, the Issues page's
 # MANAGEMENT actions (remove / bulk remove / start now / dispatcher toast),
-# the status-filter hint, and the thread page's position banner (the shared
-# comparator). All tolerate leftover stack state from earlier live modules.
+# and the thread page's position banner (the shared comparator). All
+# tolerate leftover stack state from earlier live modules.
 # --------------------------------------------------------------------------
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
@@ -518,23 +493,25 @@ def test_remove_row_unqueues_back_to_draft(page, seeded, _client):
         _drop_thread(_client, tid)
 
 
-def test_bulk_remove_select_all_and_confirm(page, seeded, _client):
-    """Bulk remove: filter to isolate the seeded rows, select all, confirm
-    through the dialog — both issues go back to draft, reported in one
-    toast (the issues-page bulk pattern)."""
+def test_bulk_remove_select_rows_and_confirm(page, seeded, _client):
+    """Bulk remove: CHECK the two seeded rows (per-row checkboxes — the
+    toolbar no longer filters the waiting list, and leftover stack rows must
+    NOT be swept by a select-all), confirm through the dialog — both issues
+    go back to draft, reported in one toast (the issues-page bulk pattern)."""
     delta = _seed_queued(_client, "IT queuepage bulk delta", "it-qp-delta",
                          "2026-01-01T00:00:04Z")
     epsilon = _seed_queued(_client, "IT queuepage bulk epsilon", "it-qp-epsilon",
                            "2026-01-01T00:00:05Z")
     try:
         _goto_queue(page)
-        page.fill("#issue-search", "IT queuepage bulk")
-        page.wait_for_timeout(300)  # live client-side filter
-        assert page.locator(_waiting_row(delta)).count() == 1
-        assert page.locator(_waiting_row(epsilon)).count() == 1
-        assert page.locator(_waiting_row(seeded["alpha"])).count() == 0
-        # Select all (filtered rows only) -> bulk bar -> confirm dialog.
-        page.get_by_role("checkbox", name="Select all queued issues").check()
+        page.locator(_waiting_row(delta)).wait_for(timeout=20_000)
+        page.locator(_waiting_row(epsilon)).wait_for(timeout=20_000)
+        page.get_by_role(
+            "checkbox", name="Select queued issue: IT queuepage bulk delta"
+        ).check()
+        page.get_by_role(
+            "checkbox", name="Select queued issue: IT queuepage bulk epsilon"
+        ).check()
         page.get_by_role("button", name="Remove 2 from queue").click()
         dialog = page.locator("dialog[open]")
         dialog.wait_for(state="visible", timeout=10_000)
@@ -644,23 +621,6 @@ def test_dispatcher_started_toast_when_item_leaves_queue(page, seeded, stack, _c
             "DELETE", f"{STACK}/store/items",
             json={"namespace": ["pipeline", "pins"], "key": tid},
         )
-
-
-def test_status_filter_hides_waiting_with_hint(page, seeded):
-    """The waiting queue is inherently "queued" — a non-queued status filter
-    hides it WITH an explanatory hint (not an empty table), and clear-filters
-    restores the rows."""
-    _goto_queue(page)
-    page.select_option("#status-filter", "done")
-    page.wait_for_timeout(300)
-    page.wait_for_selector(
-        "text=The waiting queue is inherently", timeout=10_000
-    )
-    assert page.locator(_waiting_row(seeded["alpha"])).count() == 0
-    _clear_filters(page)
-    page.wait_for_timeout(300)
-    assert page.locator(_waiting_row(seeded["alpha"])).count() == 1
-    assert page.locator(_waiting_row(seeded["beta"])).count() == 1
 
 
 # --------------------------------------------------------------------------

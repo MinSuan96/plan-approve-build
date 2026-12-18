@@ -15,12 +15,12 @@ stack and the dashboard running from the checkout under test:
   draft;
 - the exhaustive All issues table still lists BOTH rows (a draft that also
   lives in "Not in queue" is never dropped from the complete list);
-- the status filter's section interaction: ``draft`` keeps the section and
-  hides the waiting list with its explanatory hint while narrowing All
-  issues to drafts; a non-draft status (``done``) shows the "Not in queue
-  only contains drafts" hint instead of an empty table;
-- the shared title search filters the draft section and clear-filters
-  restores it.
+- the toolbar's status filter is SERVER-SIDE and applies to the All issues
+  section ONLY (lazy-loaded, hidden behind the reveal button): ``draft``
+  narrows the exhaustive table to the draft — the lifecycle sections are
+  never filtered by the toolbar anymore;
+- the toolbar's title search narrows the All issues table (server-side,
+  across EVERY issue) and clear-filters restores it.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout, pointed at the
@@ -45,6 +45,7 @@ in tests/live/conftest.py).
 from __future__ import annotations
 
 import os
+import time
 
 import httpx
 import pytest
@@ -178,16 +179,39 @@ def page(seeded):
 def _goto_issues(page) -> None:
     page.goto(f"{DASHBOARD_URL}/issues")
     page.wait_for_selector('section[aria-labelledby="draft-heading"]', timeout=30_000)
-    # The first fetch landed: the All issues heading shows its numeric count.
-    page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=30_000)
+
+
+def _reveal_all_issues(page) -> None:
+    """Open the lazy-loaded All issues section (hidden on every load) and
+    wait for its first rows."""
+    page.get_by_role("button", name="Show all issues").click()
+    page.wait_for_selector('section[aria-labelledby="all-issues-heading"]', timeout=30_000)
+    page.wait_for_selector(
+        'section[aria-labelledby="all-issues-heading"] table tbody tr',
+        timeout=30_000,
+    )
 
 
 def _clear_filters(page) -> None:
-    """Click the single toolbar's Clear filters (scoped — lifecycle sections
-    render their own "Clear filters" buttons while filtered-empty)."""
+    """Click the toolbar's Clear filters (scoped — the toolbar lives inside
+    the revealed All issues section)."""
     page.locator('search[aria-label="Filter issues"]').get_by_role(
         "button", name="Clear filters"
     ).click()
+
+
+def _wait_row_count(page, selector: str, expected: int, timeout_s: float = 12.0) -> None:
+    """Poll a row count until it reaches ``expected`` — filter changes cost a
+    SERVER round trip now (server-side filtering + the row cache), so fixed
+    sleeps are flaky."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if page.locator(selector).count() == expected:
+            return
+        page.wait_for_timeout(200)
+    assert page.locator(selector).count() == expected, (
+        f"row count for {selector} never reached {expected}"
+    )
 
 
 def test_draft_lists_under_not_in_queue_not_waiting(page, seeded):
@@ -218,60 +242,42 @@ def test_all_issues_table_keeps_draft_and_queued_rows(page, seeded):
     shortcuts — the exhaustive All issues table still lists BOTH the draft
     and the queued thread (nothing is dropped from the complete list)."""
     _goto_issues(page)
+    _reveal_all_issues(page)
     assert page.locator(_all_issues_row(seeded["draft"])).count() == 1
     assert page.locator(_all_issues_row(seeded["queued"])).count() == 1
 
 
-def test_status_filter_draft_hides_waiting_and_keeps_drafts(page, seeded):
-    """Status ``draft``: the draft section keeps its rows, the waiting list
-    is replaced by its explanatory hint, and All issues narrows to the draft
-    (the queued thread's row drops out of the exhaustive table)."""
+def test_status_filter_draft_narrows_all_issues_only(page, seeded):
+    """Status ``draft`` (SERVER-SIDE, All issues section only): the
+    exhaustive table narrows to the draft thread — and the lifecycle
+    sections are NOT filtered by the toolbar anymore (both rows stay
+    visible there). Clear filters restores the exhaustive table."""
     _goto_issues(page)
+    _reveal_all_issues(page)
     page.select_option("#status-filter", "draft")
-    page.wait_for_timeout(300)  # live client-side filter
-    assert page.locator(_draft_row(seeded["draft"])).count() == 1
-    page.wait_for_selector("text=The waiting queue is inherently", timeout=10_000)
-    assert page.locator(_waiting_row(seeded["queued"])).count() == 0
-    assert page.locator(_all_issues_row(seeded["draft"])).count() == 1
-    assert page.locator(_all_issues_row(seeded["queued"])).count() == 0
-    _clear_filters(page)
-    page.wait_for_timeout(300)
-    assert page.locator(_all_issues_row(seeded["queued"])).count() == 1
-
-
-def test_status_filter_non_draft_shows_draft_section_hint(page, seeded):
-    """A non-draft status choice (``done``) shows the "Not in queue only
-    contains drafts" hint in the draft section instead of an empty table,
-    with a working Clear filters. The hint is the ONLY empty state — the
-    generic "No drafts match your filters." card must NOT stack under it
-    (a non-draft status filter hides all drafts, so both conditions used to
-    fire together: two explanations, two Clear-filters buttons)."""
-    _goto_issues(page)
-    page.select_option("#status-filter", "done")
-    page.wait_for_timeout(300)
-    page.wait_for_selector("text=Not in queue only contains drafts", timeout=10_000)
-    assert page.locator(_draft_row(seeded["draft"])).count() == 0
-    section = page.locator('section[aria-labelledby="draft-heading"]')
-    assert section.get_by_text("No drafts match your filters.").count() == 0, (
-        "the generic filter hint must not stack under the status-filter hint"
-    )
-    _clear_filters(page)
-    page.wait_for_timeout(300)
-    assert page.locator(_draft_row(seeded["draft"])).count() == 1
-
-
-def test_title_search_filters_draft_section_and_clear_restores(page, seeded):
-    """The shared toolbar's title search applies to the draft section (the
-    unique seeded title keeps the assertions deterministic against leftover
-    stack state); Clear filters restores the unfiltered view."""
-    _goto_issues(page)
-    page.fill("#issue-search", DRAFT_TITLE)
-    page.wait_for_timeout(300)
-    assert page.locator(_draft_row(seeded["draft"])).count() == 1
-    # The search hides the queued thread everywhere it lists rows.
-    assert page.locator(_waiting_row(seeded["queued"])).count() == 0
-    assert page.locator(_all_issues_row(seeded["queued"])).count() == 0
-    _clear_filters(page)
-    page.wait_for_timeout(300)
+    _wait_row_count(page, _all_issues_row(seeded["draft"]), 1)
+    _wait_row_count(page, _all_issues_row(seeded["queued"]), 0)
+    # The lifecycle sections render unfiltered.
     assert page.locator(_draft_row(seeded["draft"])).count() == 1
     assert page.locator(_waiting_row(seeded["queued"])).count() == 1
+    _clear_filters(page)
+    _wait_row_count(page, _all_issues_row(seeded["queued"]), 1)
+    assert page.locator("#status-filter").input_value() == "all"
+
+
+def test_title_search_narrows_all_issues_only(page, seeded):
+    """The toolbar's title search is SERVER-SIDE now and applies to the
+    All issues section only (the unique seeded title keeps the assertions
+    deterministic against leftover stack state); the lifecycle sections
+    render unfiltered. Clear filters restores the exhaustive table."""
+    _goto_issues(page)
+    _reveal_all_issues(page)
+    page.fill("#issue-search", DRAFT_TITLE)
+    _wait_row_count(page, _all_issues_row(seeded["draft"]), 1)
+    _wait_row_count(page, _all_issues_row(seeded["queued"]), 0)
+    # The lifecycle sections render unfiltered.
+    assert page.locator(_draft_row(seeded["draft"])).count() == 1
+    assert page.locator(_waiting_row(seeded["queued"])).count() == 1
+    _clear_filters(page)
+    _wait_row_count(page, _all_issues_row(seeded["queued"]), 1)
+    assert page.locator("#issue-search").input_value() == ""
