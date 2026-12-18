@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import { IconAlertTriangle } from "@/components/icons";
 import { CuratedModelSelect } from "@/components/model-select";
-import { storePut, storeSearch } from "@/lib/store";
+import { storeGet, storePut, storeSearch } from "@/lib/store";
 import { syncBaseConfig } from "@/lib/base-sync";
 import { createThreadWithNumericId } from "@/lib/thread-id";
 
@@ -17,6 +17,16 @@ const PINS_NS = ["pipeline", "pins"];
 // The draft index (pipeline/drafts) — one item per draft thread, so the
 // Issues page's "Not in queue" list is exhaustive without a thread fan-out.
 const DRAFTS_NS = ["pipeline", "drafts"];
+// The thread mirror (pipeline/threads) — one item per thread carrying the
+// display fields the Issues page's "All issues" list reads (title/issue/
+// repo/status/round + the interrupt flag), so listing EVERY issue never
+// fans out over thread states. The worker's reconcile pass keeps the items
+// converged to the checkpoints; this page upserts its own at create/edit so
+// a new issue shows with its title immediately.
+const THREADS_NS = ["pipeline", "threads"];
+// Mirrors the worker's MIRROR_ISSUE_CAP (queue_worker.py): the list only
+// ever displays the issue's first line, and the mirror rides every poll.
+const MIRROR_ISSUE_CAP = 2000;
 // The stage kinds an issue's model override applies to (the agent stages).
 const AGENT_STAGE_KINDS = new Set(["plan", "implement", "review", "test", "pr"]);
 
@@ -326,6 +336,31 @@ export default function NewIssuePage() {
             throw new Error(
               `update failed: ${uRes.status} ${(await uRes.text()).slice(0, 200)}`,
             );
+          // Mirror the edit (best effort): patch the EXISTING item so the
+          // list shows the new title/issue/repo without waiting for the
+          // reconcile; `thread_updated_at: ""` forces its next-tick refresh.
+          // No item yet — leave it to the reconcile's backfill (a partial
+          // item would show fallback fields until the refresh lands).
+          try {
+            const cur = (await storeGet(THREADS_NS, editId)) as
+              | { values?: Record<string, unknown> }
+              | null;
+            if (cur && typeof cur === "object") {
+              await storePut(THREADS_NS, editId, {
+                ...cur,
+                values: {
+                  ...(cur.values ?? {}),
+                  issue: issue.trim().slice(0, MIRROR_ISSUE_CAP),
+                  ...(title.trim() ? { title: title.trim() } : {}),
+                  ...(repo ? { repo } : {}),
+                },
+                thread_updated_at: "",
+                mirrored_at: new Date().toISOString(),
+              });
+            }
+          } catch {
+            /* best effort — the reconcile converges */
+          }
         } else {
           throw new Error(
             `this issue is no longer a draft (status "${threadStatus || "unknown"}") — stop it from the queue first, or reload the page`,
@@ -393,6 +428,29 @@ export default function NewIssuePage() {
         await storePut(DRAFTS_NS, thread.thread_id, {
           draft_since: new Date().toISOString(),
         });
+
+        // 5. Mirror the display fields (pipeline/threads) so the issue shows
+        // in "All issues" WITH its title immediately — no waiting for the
+        // worker's reconcile. `thread_updated_at: ""` marks it "re-read me":
+        // the reconcile's gate sees the mismatch and replaces the item with
+        // the canonical values on its next tick. Best effort — a lost write
+        // leaves a values-less row until the backfill fills it.
+        try {
+          await storePut(THREADS_NS, thread.thread_id, {
+            values: {
+              title: title.trim(),
+              issue: issue.trim().slice(0, MIRROR_ISSUE_CAP),
+              repo: repo || "",
+              status: "draft",
+              round: 0,
+            },
+            interrupted: false,
+            thread_updated_at: "",
+            mirrored_at: new Date().toISOString(),
+          });
+        } catch {
+          /* best effort — the reconcile backfills the gap */
+        }
       } catch (err) {
         try {
           await fetch(`/api/aegra/threads/${thread.thread_id}`, { method: "DELETE" });

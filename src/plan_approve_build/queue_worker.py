@@ -38,6 +38,21 @@ Queue contract:
   pass (``_reconcile_drafts``, housekeeping — runs every tick regardless of
   pause) prunes items that disagree with the checkpoint (deleted thread, or
   no longer ``draft``). The thread state stays the source of truth.
+- **Thread mirror**: ``pipeline/threads/<thread_id>`` is a DERIVED index of
+  the per-thread display fields the dashboard's issues list reads (title /
+  issue head / repo / status / round / interrupts), so listing EVERY issue
+  costs ONE store search instead of a state read per thread — Aegra serves
+  state reads at a bounded, serialized throughput, and the fan-out over the
+  whole thread list is what made the cold ``/api/issues`` take seconds. The
+  reconcile pass (``_reconcile_thread_mirrors``, housekeeping — every tick,
+  regardless of pause) converges it to the checkpoint state: a thread is
+  re-read when its mirror is missing, when the thread row moved (the search
+  ``updated_at`` differs), or while its run is busy (intermediate checkpoint
+  writes do NOT bump ``updated_at``); everything else is re-read once the
+  mirror ages past ``MIRROR_SWEEP_SECS`` (the backstop for writes that touch
+  neither). Writers upsert their own items synchronously at the transitions
+  (create / enqueue / demote / delete); the thread state stays the source of
+  truth.
 - **Zombie runs**: a cancel path that writes a terminal status over a paused
   run leaves the run frozen at ``interrupted`` forever — the thread sits in
   Aegra's busy/interrupted candidate sets and EVERY state-fetch pass keeps
@@ -79,10 +94,12 @@ ASSISTANT = "pipeline"
 # Relative namespaces (user-scoped via ``user_scoped``): the queue itself
 # (one item per queued thread), the DRAFT INDEX (one item per draft thread —
 # the dashboard's exhaustive "Not in queue" list, so listing drafts never
-# fans out over every thread), and the settings item that carries the
-# concurrency limit.
+# fans out over every thread), the THREAD MIRROR (one item per thread — the
+# issues list's display fields, so listing every issue never fans out over
+# thread states), and the settings item that carries the concurrency limit.
 QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> {"enqueued_at": iso}
 DRAFTS_NS = ("pipeline", "drafts")  # key: thread_id -> {"draft_since": iso}
+THREADS_NS = ("pipeline", "threads")  # key: thread_id -> the display mirror
 PINS_NS = ("pipeline", "pins")  # key: thread_id -> the pinned config snapshot
 META_NS = ("pipeline", "meta")  # keys "queue_concurrency" / "queue_paused"
 CONCURRENCY_KEY = "queue_concurrency"
@@ -133,6 +150,18 @@ ZOMBIE_FINAL_STATUSES = frozenset({"cancelled", "done"})
 # HERE: a frozen run over unsent issue content must not be deleted.
 ZOMBIE_STALE_SECS = 120.0
 
+# Thread-mirror refresh (the derived display index the issues list reads —
+# see the module docstring). State reads per tick are CAPPED so the one-time
+# backfill and any backlog drain over consecutive ticks without stalling
+# dispatch; a mirror older than the sweep age is re-read regardless of the
+# gate (the convergence backstop for writes that touch neither the thread
+# row nor a writer's synchronous mirror upsert). The issue text is capped —
+# the list only ever displays its first line, and the mirror rides every
+# issues poll.
+MIRROR_SCAN_CAP = 40
+MIRROR_SWEEP_SECS = 300.0
+MIRROR_ISSUE_CAP = 2000
+
 log = logging.getLogger("plan_approve_build.queue_worker")
 
 
@@ -165,6 +194,23 @@ def _queue_sort_key(enqueued_at: str, thread_id: str) -> tuple:
     return (enqueued_at, 1, 0, thread_id)
 
 
+def _mirror_aged(mirrored_at: Any, cutoff: float) -> bool:
+    """The mirror sweep's age test: ``mirrored_at`` missing, unparseable, or
+    older than the ``cutoff`` (a UNIX timestamp). A mirror written moments
+    ago reads as fresh; an old one is due for the convergence re-read. Same
+    tolerance as :func:`_timestamp_is_old`: a platform format change must
+    never strand the sweep."""
+    if not isinstance(mirrored_at, str) or not mirrored_at.strip():
+        return True
+    try:
+        ts = datetime.fromisoformat(mirrored_at.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.timestamp() < cutoff
+
+
 class QueueWorker:
     """One ``tick()`` = one dispatch pass. Stateless by design: every call
     re-derives the queue, the limit, and the slot count from Aegra, so a
@@ -175,6 +221,7 @@ class QueueWorker:
         self.client = client
         self.queue_ns = list(user_scoped(user_id, QUEUE_NS))
         self.drafts_ns = list(user_scoped(user_id, DRAFTS_NS))
+        self.threads_ns = list(user_scoped(user_id, THREADS_NS))
         self.pins_ns = list(user_scoped(user_id, PINS_NS))
         self.meta_ns = list(user_scoped(user_id, META_NS))
 
@@ -206,6 +253,14 @@ class QueueWorker:
             await self._reconcile_drafts()
         except Exception:  # noqa: BLE001 — a reconcile fault can never wedge dispatch
             log.exception("draft reconcile pass failed — retrying next tick")
+        # The thread-mirror refresh is housekeeping too: it runs EVERY tick
+        # regardless of pause (a paused queue must not freeze the mirror —
+        # paused issues are exactly what the issues list shows) and never
+        # blocks dispatch.
+        try:
+            await self._reconcile_thread_mirrors()
+        except Exception:  # noqa: BLE001 — a mirror fault can never wedge dispatch
+            log.exception("thread-mirror pass failed — retrying next tick")
         # "Stop queue": while paused the DISPATCH pass does nothing at all —
         # items stay put (not even prunes), running issues unaffected.
         if await self._paused():
@@ -519,8 +574,8 @@ class QueueWorker:
             return False
         # The directly-keyed store items go with the thread (best effort —
         # _delete_item_ns swallows; a lost delete leaves an inert item that
-        # nothing re-resolves).
-        for ns in (self.pins_ns, self.queue_ns, self.drafts_ns):
+        # nothing re-resolves — the mirror pass prunes it as an orphan).
+        for ns in (self.pins_ns, self.queue_ns, self.drafts_ns, self.threads_ns):
             await self._delete_item_ns(ns, thread_id)
         log.warning(
             "zombie sweep: deleted thread %s — pipeline status %r with the "
@@ -574,6 +629,124 @@ class QueueWorker:
                     "pruned draft item %s — status is %r, not draft", thread_id, status
                 )
 
+    # -- the thread mirror ---------------------------------------------------
+
+    async def _reconcile_thread_mirrors(self) -> None:
+        """Converge the thread mirror (``pipeline/threads``) to the checkpoints.
+
+        The mirror is a derived index of the per-thread display fields the
+        dashboard's issues list reads, so listing every issue costs ONE store
+        search instead of a state read per thread. The thread state stays the
+        source of truth; this pass keeps the mirror converged to it every
+        tick, cheaply:
+
+        - a thread is re-read when its mirror is MISSING (backfill), when the
+          thread row moved (the search's ``updated_at`` differs from the
+          mirror's ``thread_updated_at`` — run start/finalize, status
+          transitions and metadata edits all advance it), or when the run is
+          BUSY (intermediate checkpoint writes inside a run do NOT advance
+          ``updated_at`` — the thread row only moves at run boundaries, so a
+          running thread is re-read every tick and stage transitions stay
+          near-live);
+        - everything else is re-read once its mirror AGES past
+          ``MIRROR_SWEEP_SECS`` — the convergence backstop for writes that
+          touch neither the thread row nor a writer's synchronous mirror
+          upsert (a raw-API state write on an idle thread, a lost
+          best-effort PUT);
+        - a state read that 404s deletes the mirror item (the thread is
+          gone); any other read error SKIPS the thread WITHOUT mutating it;
+        - mirror items whose thread vanished from the search are deleted
+          (orphans).
+
+        Capped per tick (``MIRROR_SCAN_CAP`` state reads): the one-time
+        backfill and any backlog drain over consecutive ticks without
+        stalling dispatch. Housekeeping: runs every tick regardless of
+        pause, best-effort, never wedges dispatch.
+        """
+        r = await self.client.post(
+            "/threads/search",
+            json={"metadata": {"graph": ASSISTANT}, "limit": SEARCH_LIMIT},
+        )
+        r.raise_for_status()
+        threads = [t for t in (r.json() or []) if t.get("thread_id")]
+        mirrors = {
+            str(item.get("key") or ""): item.get("value")
+            for item in await self._mirror_items()
+            if item.get("key")
+        }
+
+        # Orphans: mirror items whose thread is gone (deleted between the
+        # search and this pass, or lost by a best-effort writer-side delete).
+        known = {str(t["thread_id"]) for t in threads}
+        for thread_id in sorted(set(mirrors) - known):
+            await self._delete_item_ns(self.threads_ns, thread_id)
+            log.info("thread mirror: pruned %s — thread no longer exists", thread_id)
+
+        # Candidates, priority-ordered: must-refresh first (missing / moved /
+        # busy), then aged mirrors (the sweep). The sort is stable, so the
+        # search order stands within a priority and the cap slices the head.
+        cutoff = datetime.now(timezone.utc).timestamp() - MIRROR_SWEEP_SECS
+        candidates: list[tuple[int, dict]] = []
+        for t in threads:
+            thread_id = str(t["thread_id"])
+            mirror = mirrors.get(thread_id)
+            if not isinstance(mirror, dict):
+                candidates.append((0, t))  # missing — backfill
+            elif (
+                str(mirror.get("thread_updated_at") or "")
+                != str(t.get("updated_at") or "")
+                or t.get("status") == "busy"
+            ):
+                candidates.append((0, t))  # thread row moved, or run in flight
+            elif _mirror_aged(mirror.get("mirrored_at"), cutoff):
+                candidates.append((1, t))  # aged — the convergence sweep
+        candidates.sort(key=lambda c: c[0])
+
+        refreshed = 0
+        for _priority, t in candidates:
+            if refreshed >= MIRROR_SCAN_CAP:
+                break
+            thread_id = str(t["thread_id"])
+            try:
+                state = await self._thread_state(thread_id)
+                if state is None:
+                    # Deleted between the search and the read — the item goes
+                    # with it.
+                    await self._delete_item_ns(self.threads_ns, thread_id)
+                    log.info("thread mirror: pruned %s — state read 404", thread_id)
+                    continue
+                await self._put_item(self.threads_ns, thread_id, self._mirror_value(t, state))
+                refreshed += 1
+            except Exception:  # noqa: BLE001 — one bad thread never blocks the rest
+                log.exception("thread mirror: failed on %s", thread_id)
+
+    @staticmethod
+    def _mirror_value(thread: dict, state: dict) -> dict:
+        """One thread's mirror item: the display fields the issues list reads
+        (never the full state), the search's ``updated_at`` at read time (the
+        reconcile gate), and ``mirrored_at`` (the sweep's age test). Missing
+        optional fields are OMITTED rather than nulled — the list's fallbacks
+        then see the same shape a values-less row has always had. ``issue``
+        is capped: the list only ever displays its first line, and the mirror
+        rides every issues poll."""
+        values = state.get("values") or {}
+        item: dict[str, Any] = {
+            "values": {
+                "title": values.get("title") or "",
+                "repo": values.get("repo") or "",
+            },
+            "interrupted": bool(state.get("interrupts")),
+            "thread_updated_at": str(thread.get("updated_at") or ""),
+            "mirrored_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        issue = values.get("issue")
+        if isinstance(issue, str):
+            item["values"]["issue"] = issue[:MIRROR_ISSUE_CAP]
+        for key in ("status", "round"):
+            if values.get(key) is not None:
+                item["values"][key] = values[key]
+        return item
+
     # -- Aegra / store surface -------------------------------------------------
 
     async def _queue_items(self) -> list[dict]:
@@ -588,6 +761,14 @@ class QueueWorker:
         r = await self.client.post(
             "/store/items/search",
             json={"namespace_prefix": self.drafts_ns, "limit": SEARCH_LIMIT},
+        )
+        r.raise_for_status()
+        return list((r.json() or {}).get("items") or [])
+
+    async def _mirror_items(self) -> list[dict]:
+        r = await self.client.post(
+            "/store/items/search",
+            json={"namespace_prefix": self.threads_ns, "limit": SEARCH_LIMIT},
         )
         r.raise_for_status()
         return list((r.json() or {}).get("items") or [])

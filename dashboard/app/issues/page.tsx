@@ -377,6 +377,13 @@ export default function IssuesPage() {
     } catch {
       /* best effort */
     }
+    try {
+      // Thread-mirror item (if one existed) — the worker's mirror pass
+      // prunes the orphan anyway; same ceremony as the items above.
+      await storeDelete(["pipeline", "threads"], threadId);
+    } catch {
+      /* best effort */
+    }
     // Session/output/signal/halt items live at <ns>/<thread_id> with the
     // stage (or "halt") as the KEY — delete via the item's own (full)
     // namespace, not the bare prefix (the bare prefix + key would delete the

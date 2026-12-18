@@ -18,14 +18,25 @@ from datetime import datetime, timezone
 
 import httpx
 
-from plan_approve_build.queue_worker import MAX_ATTEMPTS, QueueWorker, ZOMBIE_SCAN_CAP
+from plan_approve_build.queue_worker import (
+    MAX_ATTEMPTS,
+    MIRROR_ISSUE_CAP,
+    MIRROR_SCAN_CAP,
+    QueueWorker,
+    ZOMBIE_SCAN_CAP,
+)
 
 QUEUE_NS = ("users", "anonymous", "pipeline", "queue")
 DRAFTS_NS = ("users", "anonymous", "pipeline", "drafts")
+THREADS_NS = ("users", "anonymous", "pipeline", "threads")
 PINS_NS = ("users", "anonymous", "pipeline", "pins")
 META_NS = ("users", "anonymous", "pipeline", "meta")
 
 START_BODY = {"assistant_id": "pipeline", "input": {"status": "planning"}}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 class FakeAegra:
@@ -52,8 +63,17 @@ class FakeAegra:
         self.state_updates: list[tuple[str, dict]] = []
         # Threads DELETED via the API (the zombie sweep's finalization).
         self.deleted_threads: list[str] = []
+        # Every state GET the fake ANSWERED, in order (thread_id) — the
+        # mirror-gate tests assert on it ("nothing was re-read").
+        self.state_reads: list[str] = []
+        # thread_ids whose state GET answers 404 even though the thread is in
+        # the search results (the deleted-between-search-and-read race).
+        self.missing_states: set[str] = set()
         # Every MUTATION (store write / thread state write / thread delete)
         # as (method, path, body) — the write-surface assertions read this.
+        # Store writes to the DERIVED thread mirror (THREADS_NS) stay out:
+        # they are housekeeping, not the dispatch surface (mirror tests read
+        # `store` directly).
         self.mutations: list[tuple[str, str, dict]] = []
 
     # -- seeding helpers --------------------------------------------------------
@@ -92,6 +112,25 @@ class FakeAegra:
     def pin(self, thread_id: str, **extra) -> None:
         self.store[(PINS_NS, thread_id)] = {"name": "default", **extra}
 
+    def mirror(
+        self,
+        thread_id: str,
+        *,
+        thread_updated_at: str = "2026-01-01T00:00:00Z",
+        mirrored_at: str | None = None,
+        values: dict | None = None,
+        interrupted: bool = False,
+    ) -> None:
+        """Seed a thread-mirror item. The defaults MATCH ``add_thread``'s
+        default ``updated_at`` and stamp ``mirrored_at`` NOW, so a seeded
+        mirror reads as gate-fresh + un-aged unless the test overrides it."""
+        self.store[(THREADS_NS, thread_id)] = {
+            "values": values if values is not None else {"title": "t", "repo": "demo"},
+            "interrupted": interrupted,
+            "thread_updated_at": thread_updated_at,
+            "mirrored_at": mirrored_at if mirrored_at is not None else _now_iso(),
+        }
+
     def set_concurrency(self, value) -> None:
         self.store[(META_NS, "queue_concurrency")] = {"concurrency": value}
 
@@ -106,6 +145,9 @@ class FakeAegra:
 
     def pin_keys(self) -> list[str]:
         return sorted(k for (ns, k) in self.store if ns == PINS_NS)
+
+    def mirror_keys(self) -> list[str]:
+        return sorted(k for (ns, k) in self.store if ns == THREADS_NS)
 
     # -- HTTP handling ---------------------------------------------------------
 
@@ -126,7 +168,11 @@ class FakeAegra:
             ]
             return _json({"items": items, "total": len(items)})
         if method == "PUT" and path == "/store/items":
-            self.mutations.append(("PUT", path, body))
+            # The derived thread mirror is housekeeping, not dispatch
+            # surface: it lands in `store` but stays out of `mutations`
+            # (see the field comment).
+            if tuple(body["namespace"]) != THREADS_NS:
+                self.mutations.append(("PUT", path, body))
             self.store[(tuple(body["namespace"]), body["key"])] = body["value"]
             return _json(None, 204)
         if method == "DELETE" and path == "/store/items":
@@ -157,8 +203,11 @@ class FakeAegra:
         if path.startswith("/threads/") and path.endswith("/state"):
             thread_id = path[len("/threads/") : -len("/state")]
             if method == "GET":
+                self.state_reads.append(thread_id)
                 if thread_id in self.state_errors:
                     return _json({"detail": "boom"}, 500)
+                if thread_id in self.missing_states:
+                    return _json({"detail": "not found"}, 404)
                 t = self.threads.get(thread_id)
                 if t is None:
                     return _json({"detail": "not found"}, 404)
@@ -563,6 +612,7 @@ def test_worker_write_surface_is_bounded():
     fake.enqueue("poison", "2026-01-01T00:00:03Z")
     _frozen_zombie(fake, "zombie")
     fake.pin("zombie")  # the pin goes with the deleted thread
+    fake.mirror("zombie")  # so does its mirror item
     for _ in range(MAX_ATTEMPTS):
         tick(fake)
     assert started_ids(fake) == ["ok"]
@@ -578,9 +628,17 @@ def test_worker_write_surface_is_bounded():
         elif method in ("PUT", "DELETE"):
             assert path == "/store/items", path
             # Queue-namespace items (prunes / attempt bookkeeping), the
-            # draft index (the demote re-indexes), or a deleted zombie's
-            # pin. No other namespace is ever written.
-            assert tuple(body["namespace"]) in (QUEUE_NS, DRAFTS_NS, PINS_NS), body
+            # draft index (the demote re-indexes), a deleted zombie's pin,
+            # or a deleted zombie's thread-mirror item. No other namespace
+            # is ever written. (Mirror BACKFILL writes stay out of
+            # `mutations` by design — the derived cache is not dispatch
+            # surface; the mirror tests read `store` directly.)
+            assert tuple(body["namespace"]) in (
+                QUEUE_NS,
+                DRAFTS_NS,
+                PINS_NS,
+                THREADS_NS,
+            ), body
         else:
             raise AssertionError(f"unexpected mutation: {method} {path}")
 
@@ -679,18 +737,21 @@ def _frozen_zombie(
 
 def test_sweep_deletes_terminal_thread_with_frozen_run():
     # The signature: terminal status + frozen run + old timestamp. The
-    # thread is deleted (out of the candidate sets) with its store items.
+    # thread is deleted (out of the candidate sets) with its store items —
+    # including its thread-mirror item.
     fake = FakeAegra()
     _frozen_zombie(fake)
     fake.pin("z1")
     fake.enqueue("z1", "2020-01-01T00:00:01Z")
     fake.draft("z1")
+    fake.mirror("z1")
     tick(fake)
     assert fake.deleted_threads == ["z1"]
     assert "z1" not in fake.threads
     assert fake.pin_keys() == []
     assert fake.queue_keys() == []
     assert fake.draft_keys() == []
+    assert fake.mirror_keys() == []
 
 
 def test_sweep_deletes_done_threads_with_frozen_runs_too():
@@ -789,6 +850,174 @@ def test_sweep_scan_cap_backlog_drains_without_starving():
     assert len(fake.deleted_threads) == ZOMBIE_SCAN_CAP
     tick(fake)
     assert len(fake.deleted_threads) == 60
+
+
+# --------------------------------------------------------------------------
+# 11d. the thread-mirror reconcile (housekeeping — runs regardless of pause)
+# --------------------------------------------------------------------------
+
+
+def test_mirror_backfills_display_fields():
+    # A thread with no mirror item: one state read, one item with exactly
+    # the display fields the issues list needs — never the full state.
+    fake = FakeAegra()
+    fake.add_thread(
+        "t1",
+        pipeline_status="awaiting_gate",
+        extra_values={"title": "T1", "issue": "first line\nrest", "repo": "demo", "round": 2},
+        interrupts=[{"a": 1}],
+    )
+    tick(fake)
+    m = fake.store[(THREADS_NS, "t1")]
+    assert m["values"] == {
+        "title": "T1",
+        "repo": "demo",
+        "issue": "first line\nrest",
+        "status": "awaiting_gate",
+        "round": 2,
+    }
+    assert m["interrupted"] is True
+    assert m["thread_updated_at"] == "2026-01-01T00:00:00Z"
+    assert m["mirrored_at"]
+
+
+def test_mirror_omits_missing_optional_fields():
+    # status/round absent from the state are OMITTED (not nulled) — the
+    # list's fallbacks see the same shape a values-less row has always had.
+    fake = FakeAegra()
+    fake.add_thread("t1", pipeline_status=None, extra_values={"title": "T1"})
+    tick(fake)
+    values = fake.store[(THREADS_NS, "t1")]["values"]
+    assert "status" not in values
+    assert "round" not in values
+    assert values["title"] == "T1"
+
+
+def test_mirror_gate_skips_unchanged_idle_threads():
+    # Fresh mirror (thread_updated_at matches, mirrored_at now) + idle run:
+    # the gate skips it — NOT ONE state read. This is what makes the pass
+    # cheap in steady state (the 99-idle-threads economy).
+    fake = FakeAegra()
+    fake.add_thread("t1", thread_status="idle", pipeline_status="done",
+                    extra_values={"title": "T1"})
+    fake.mirror("t1", values={"title": "OLD"})
+    before = dict(fake.store[(THREADS_NS, "t1")])
+    tick(fake)
+    assert fake.state_reads == []
+    assert fake.store[(THREADS_NS, "t1")] == before  # untouched, not rewritten
+
+
+def test_mirror_rereads_when_the_thread_row_moves():
+    # The thread's updated_at differs from the mirror's record (a run
+    # started/finalized, a status transition, a metadata edit — anything
+    # that touches the thread row): one read, mirror refreshed.
+    fake = FakeAegra()
+    fake.add_thread("t1", pipeline_status="done", extra_values={"title": "T1", "round": 3})
+    fake.mirror("t1", thread_updated_at="2020-01-01T00:00:00Z", values={"title": "OLD"})
+    tick(fake)
+    assert fake.state_reads == ["t1"]
+    m = fake.store[(THREADS_NS, "t1")]
+    assert m["values"]["title"] == "T1"
+    assert m["values"]["round"] == 3
+    assert m["thread_updated_at"] == "2026-01-01T00:00:00Z"
+
+
+def test_mirror_rereads_busy_threads_every_tick():
+    # A busy run's intermediate checkpoint writes do NOT advance the
+    # thread's updated_at (the row only moves at run boundaries) — the
+    # busy rule re-reads the thread anyway, so stage transitions stay
+    # near-live in the mirror.
+    fake = FakeAegra()
+    fake.add_thread("t1", thread_status="busy", pipeline_status="running",
+                    extra_values={"title": "T1"})
+    fake.mirror("t1", values={"title": "stale"})  # gate-fresh otherwise
+    tick(fake)
+    assert fake.state_reads == ["t1"]
+    assert fake.store[(THREADS_NS, "t1")]["values"]["title"] == "T1"
+
+
+def test_mirror_sweep_rereads_aged_items():
+    # Gate-fresh but AGED (mirrored_at older than MIRROR_SWEEP_SECS): the
+    # convergence sweep re-reads it — the backstop for writes that touch
+    # neither the thread row nor a writer's synchronous mirror upsert.
+    fake = FakeAegra()
+    fake.add_thread("t1", pipeline_status="done", extra_values={"title": "T1"})
+    fake.mirror("t1", mirrored_at="2020-01-01T00:00:00Z", values={"title": "OLD"})
+    tick(fake)
+    assert fake.state_reads == ["t1"]
+    assert fake.store[(THREADS_NS, "t1")]["values"]["title"] == "T1"
+
+
+def test_mirror_scan_cap_drains_a_backlog_over_ticks():
+    # The one-time backfill (and any backlog) is capped per tick so it
+    # drains over consecutive ticks without stalling dispatch.
+    fake = FakeAegra()
+    for i in range(MIRROR_SCAN_CAP + 5):
+        fake.add_thread(f"t{i}", pipeline_status="done")
+    tick(fake)
+    assert len(fake.mirror_keys()) == MIRROR_SCAN_CAP
+    assert len(fake.state_reads) == MIRROR_SCAN_CAP
+    tick(fake)
+    assert len(fake.mirror_keys()) == MIRROR_SCAN_CAP + 5
+    assert len(fake.state_reads) == MIRROR_SCAN_CAP + 5
+
+
+def test_mirror_prunes_items_for_deleted_threads():
+    # Orphan: a mirror item whose thread is gone from the search.
+    fake = FakeAegra()
+    fake.mirror("ghost")
+    fake.add_thread("t1", pipeline_status="done")
+    tick(fake)
+    assert fake.mirror_keys() == ["t1"]
+
+
+def test_mirror_prunes_item_when_the_state_read_404s():
+    # The race: the thread was in the search but gone by the read — the
+    # item goes with it.
+    fake = FakeAegra()
+    fake.add_thread("t1", thread_status="busy", pipeline_status="running")
+    fake.mirror("t1")
+    fake.missing_states.add("t1")
+    tick(fake)
+    assert fake.mirror_keys() == []
+
+
+def test_mirror_read_error_keeps_the_item():
+    # "Nothing is mutated on doubt": a state-read fault SKIPS the thread —
+    # the mirror item stays exactly as it was (the next tick retries).
+    fake = FakeAegra()
+    fake.add_thread("t1", thread_status="busy", pipeline_status="running",
+                    extra_values={"title": "T1"})
+    fake.mirror("t1", values={"title": "OLD"})
+    fake.state_errors.add("t1")
+    tick(fake)
+    assert fake.store[(THREADS_NS, "t1")]["values"]["title"] == "OLD"
+    assert fake.mirror_keys() == ["t1"]
+
+
+def test_mirror_caps_the_issue_text():
+    # The list only ever displays the issue's first line, and the mirror
+    # rides every issues poll — the text is capped.
+    fake = FakeAegra()
+    fake.add_thread(
+        "t1",
+        pipeline_status="draft",
+        extra_values={"title": "", "issue": "x" * (MIRROR_ISSUE_CAP + 500)},
+    )
+    tick(fake)
+    assert len(fake.store[(THREADS_NS, "t1")]["values"]["issue"]) == MIRROR_ISSUE_CAP
+
+
+def test_mirror_reconciles_while_the_queue_is_paused():
+    # Housekeeping runs REGARDLESS of pause: a paused queue must not freeze
+    # the mirror (paused issues are exactly what the list shows) — while
+    # dispatch still does nothing.
+    fake = FakeAegra()
+    fake.set_paused(True)
+    fake.add_thread("t1", pipeline_status="queued", extra_values={"title": "T1"})
+    tick(fake)
+    assert fake.store[(THREADS_NS, "t1")]["values"]["title"] == "T1"
+    assert fake.runs == []
 
 
 # --------------------------------------------------------------------------
