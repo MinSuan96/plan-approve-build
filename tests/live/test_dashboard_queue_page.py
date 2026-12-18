@@ -210,6 +210,20 @@ def test_queue_url_redirects_to_consolidated_issues_page(page):
     page.wait_for_selector('section[aria-labelledby="waiting-heading"]', timeout=30_000)
     assert page.locator('section[aria-labelledby="active-heading"]').count() == 1
     assert page.locator('section[aria-labelledby="draft-heading"]').count() == 1
+    # The fragment must not dangle: the Waiting SECTION carries id="waiting"
+    # (the redirect + the thread page's banner target it), and the browser
+    # actually LANDS ON it — the section's box intersects the viewport after
+    # the redirect (scroll-mt-24 keeps it below the sticky header). A dangling
+    # fragment would leave the page at the top, far above the section.
+    assert page.locator("section#waiting").count() == 1
+    page.wait_for_timeout(500)  # let hydration/layout settle before measuring
+    box = page.locator("section#waiting").bounding_box()
+    vp_height = page.evaluate("() => window.innerHeight")
+    assert box is not None, "the waiting section has no bounding box"
+    assert box["y"] < vp_height and box["y"] + box["height"] > 0, (
+        f"#waiting did not scroll into view after the redirect: "
+        f"box={box}, viewport_height={vp_height}"
+    )
 
 
 def test_issues_page_contains_all_queue_sections(page, seeded):

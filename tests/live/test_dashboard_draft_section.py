@@ -242,12 +242,19 @@ def test_status_filter_draft_hides_waiting_and_keeps_drafts(page, seeded):
 def test_status_filter_non_draft_shows_draft_section_hint(page, seeded):
     """A non-draft status choice (``done``) shows the "Not in queue only
     contains drafts" hint in the draft section instead of an empty table,
-    with a working Clear filters."""
+    with a working Clear filters. The hint is the ONLY empty state — the
+    generic "No drafts match your filters." card must NOT stack under it
+    (a non-draft status filter hides all drafts, so both conditions used to
+    fire together: two explanations, two Clear-filters buttons)."""
     _goto_issues(page)
     page.select_option("#status-filter", "done")
     page.wait_for_timeout(300)
     page.wait_for_selector("text=Not in queue only contains drafts", timeout=10_000)
     assert page.locator(_draft_row(seeded["draft"])).count() == 0
+    section = page.locator('section[aria-labelledby="draft-heading"]')
+    assert section.get_by_text("No drafts match your filters.").count() == 0, (
+        "the generic filter hint must not stack under the status-filter hint"
+    )
     _clear_filters(page)
     page.wait_for_timeout(300)
     assert page.locator(_draft_row(seeded["draft"])).count() == 1

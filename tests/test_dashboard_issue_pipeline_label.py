@@ -61,6 +61,11 @@ def test_queue_is_consolidated_into_issues_page() -> None:
     queue = _QUEUE_COMPONENT.read_text(encoding="utf-8")
     for heading in ("active-heading", "waiting-heading"):
         assert f'id="{heading}"' in queue
+    # The /queue redirect and the thread page's "View the queue" banner both
+    # target the fragment #waiting — the Waiting SECTION must carry the id
+    # itself (the h2's waiting-heading is for aria-labelledby only). A dangling
+    # fragment loads /issues at the top and never scrolls to the section.
+    assert 'id="waiting"' in queue
     shell = (_DASHBOARD / "components" / "shell.tsx").read_text(encoding="utf-8")
     assert '{ href: "/queue", label: "Queue" }' not in shell
 

@@ -704,8 +704,17 @@ export function IssueQueueSections({
         )}
       </section>
 
-      {/* Waiting in queue: the dispatcher's order (FIFO by enqueued_at). */}
-      <section aria-labelledby="waiting-heading" className="scroll-mt-24 space-y-3">
+      {/* Waiting in queue: the dispatcher's order (FIFO by enqueued_at).
+          The SECTION carries id="waiting" — the fragment target of the /queue
+          compatibility redirect and the thread page's "View the queue" banner
+          (the h2's waiting-heading stays for aria-labelledby). Without the id
+          the fragment dangles: the browser lands at the top of /issues and
+          scroll-mt-24 below never applies. */}
+      <section
+        id="waiting"
+        aria-labelledby="waiting-heading"
+        className="scroll-mt-24 space-y-3"
+      >
         <h2
           id="waiting-heading"
           aria-live="polite"

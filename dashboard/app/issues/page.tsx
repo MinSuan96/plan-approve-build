@@ -714,6 +714,12 @@ export default function IssuesPage() {
           </div>
         )}
 
+        {/* Empty-state bodies are mutually exclusive (the waiting section's
+            statusHidesQueue pattern): the status-filter hint, the generic
+            filter hint, and the no-drafts empty state never stack. A non-draft
+            status filter hides ALL drafts here, so the generic "No drafts
+            match your filters." card (gated on statusFilter === "all") cannot
+            also fire — no duplicate explanations / Clear-filters buttons. */}
         {rows !== null && statusFilter !== "all" && statusFilter !== "draft" && (
           <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
             <p className="text-sm text-muted-foreground">
@@ -731,9 +737,9 @@ export default function IssuesPage() {
         )}
 
         {rows !== null &&
-          statusFilter !== "draft" &&
-          draftRows.length === 0 &&
-          filterActive && (
+          statusFilter === "all" &&
+          filterActive &&
+          draftRows.length === 0 && (
             <div className="rounded-lg border border-border bg-card px-4 py-8 text-center">
               <p className="text-sm text-muted-foreground">
                 No drafts match your filters.
@@ -748,10 +754,11 @@ export default function IssuesPage() {
             </div>
           )}
 
+        {/* Truly empty: no filters (or the draft filter itself) and no drafts
+            on this page — the heading must never render without a body. */}
         {rows !== null &&
-          statusFilter !== "draft" &&
-          !filterActive &&
-          draftRows.length === 0 && (
+          draftRows.length === 0 &&
+          (statusFilter === "draft" || !filterActive) && (
             <EmptyState
               title="No drafts on this page"
               description="Draft issues are not in the queue. Create one when you're ready to start it."
