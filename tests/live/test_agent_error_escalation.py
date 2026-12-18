@@ -38,8 +38,23 @@ import httpx
 from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import STACK_URL as STACK
 
+# The REAL-protocol MCP server fixture + its call helpers (the one-shot-guard
+# module owns them): the combined test below drives the reported scenario
+# through the same served server the agent talks to — session resolution
+# from the request ``_meta``, the guard stamp, and the marker write all run
+# for real. Importing the fixture registers it for this module's tests.
+from tests.live.test_mcp_one_shot_guard import (  # noqa: F401
+    _agent_error_item,
+    _call_tools,
+    _run,
+    mcp_url,
+)
+
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
+
+REGISTRY_NS = ["pipeline", "mcp", "registry"]
+SIGNALS_NS = ["pipeline", "mcp", "signals"]
 
 
 def _tick() -> None:
@@ -103,6 +118,45 @@ def _sweep(client: httpx.Client, tid: str) -> None:
         pass
 
 
+def _plan_registry_entry(stack, tid: str) -> tuple[str, dict]:
+    """The registry entry the NODE wrote for this thread's plan stage (the
+    ``_register_stage_session`` entry written BEFORE the prompt — the same
+    entry the real MCP server resolves a tool call against). Returns
+    ``(session_id, value)``."""
+    r = stack.client.post(
+        f"{STACK}/store/items/search",
+        json={"namespace_prefix": REGISTRY_NS, "limit": 200},
+    )
+    assert r.status_code < 300, r.text
+    for item in r.json().get("items", []):
+        value = item.get("value") or {}
+        if (
+            str(value.get("thread_id")) == str(tid)
+            and value.get("stage_id") == "plan"
+        ):
+            return item["key"], value
+    raise AssertionError(f"no plan-stage registry entry for thread {tid}")
+
+
+def _sweep_thread(stack, tid: str, session_id: str | None, stage_key: str | None) -> None:
+    """The combined test's teardown: the thread's registry entry, its signal
+    item, the agent-error marker, and the thread itself (best effort)."""
+    client = stack.client
+    if session_id:
+        client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": REGISTRY_NS, "key": session_id},
+        )
+    if stage_key:
+        client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": [*SIGNALS_NS, str(tid)], "key": stage_key},
+        )
+    _sweep(client, tid)
+
+
 def test_late_report_escalates_a_gate_paused_thread(stack):
     """The reported bug, fixed end to end over the real stack: the agent
     submitted its result (recorded, consumed — the gate paused), then
@@ -156,3 +210,93 @@ def test_late_report_escalates_a_gate_paused_thread(stack):
         assert not _marker_pending(stack.client, tid)
     finally:
         _sweep(stack.client, tid)
+
+
+def test_late_report_via_the_real_protocol_escalates(mcp_url, stack):
+    """The reported scenario END TO END over the real surfaces in ONE chain:
+    the agent's stage submit was recorded (the registry entry the NODE wrote
+    during the run), the thread paused at its gate (inert — the reported
+    symptom), and the agent escalated with ``report_error`` through the REAL
+    MCP protocol (the served server this checkout boots: session resolved
+    from the request ``_meta``, the kind check against the node's registry
+    entry, the one-shot guard stamped by the real server, the marker written
+    to the real user-scoped store). The worker's tick then brings the inert
+    thread to the escalation decision point carrying the agent's message.
+
+    What only this proves: the two halves the sibling modules pin separately
+    MEET — the marker the real protocol writes (test_mcp_one_shot_guard's
+    writer side) is found by the real worker's prefix scan and consumed by
+    the real gate's merge (this module's seeded-marker test) — and the
+    node-written registry entry (not a synthetic one) is what the real
+    server resolves the late report against."""
+    config = stack.put_config("it-agent-error-e2e", [PLAN_STAGE, GATE1])
+    tid = stack.create_thread()
+    session_id: str | None = None
+    stage_key: str | None = None
+    try:
+        # The pipeline runs to its first gate pause — the thread is inert
+        # (awaiting_gate), exactly the reported starting position.
+        stack.start(
+            tid,
+            "Escalate the late report via the real protocol",
+            config_name=config["name"],
+            config=config,
+        )
+        assert stack.interrupt_kind(tid) == "gate1"
+
+        # The session the NODE registered for the plan stage — the real
+        # server's tool calls resolve against this entry (the same lookup
+        # the agent's calls make).
+        session_id, reg = _plan_registry_entry(stack, tid)
+        stage_key = reg.get("stage_key")
+
+        message = "the recorded plan is wrong — the API contract changed"
+
+        def go():
+            return _run(
+                _call_tools(
+                    mcp_url,
+                    [
+                        # The recorded submit (the real server stamps the
+                        # one-shot guard — the state the bug starts from;
+                        # the original report was consumed by the finished
+                        # wait, this replay re-records it).
+                        (session_id, "plan_submit", {"plan": "the plan"}),
+                        # The LATE report: the guard is stamped, so the real
+                        # server writes the thread-level agent-error marker.
+                        (session_id, "report_error", {"message": message, "kind": "blocked"}),
+                    ],
+                )
+            )
+
+        _, (submit_ack, err_ack) = go()
+        assert submit_ack.startswith("Recorded"), submit_ack
+        assert err_ack.startswith("Recorded"), err_ack
+        assert "failing and escalating" in err_ack
+
+        # The marker is on file in the REAL store — the carrier the worker
+        # and the gate consume (message + kind + the reporting stage's
+        # identity, all from the node-written registry entry).
+        marker = _agent_error_item(stack, tid)
+        assert marker is not None
+        assert marker["message"] == message
+        assert marker["kind"] == "blocked"
+        assert marker["session_id"] == session_id
+        assert marker["stage_id"] == "plan"
+        assert marker["stage_key"] == stage_key
+
+        # The worker's housekeeping pass: the inert thread resumes at its
+        # gate with the escalate decision.
+        _tick()
+
+        # The resumed run lands the thread at the escalation decision point:
+        # the gate's merge carried the agent's message and consumed the
+        # marker — the reported bug, fixed end to end.
+        state = _wait_escalated(stack.client, tid)
+        assert state["values"]["status"] == "escalated"
+        intr = state["interrupts"][0].get("value") or {}
+        assert intr["kind"] == "escalation"
+        assert intr["error"] == message
+        assert not _marker_pending(stack.client, tid)
+    finally:
+        _sweep_thread(stack, tid, session_id, stage_key)

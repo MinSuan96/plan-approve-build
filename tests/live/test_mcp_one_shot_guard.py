@@ -234,6 +234,62 @@ def test_initialize_advertises_the_one_report_rule(mcp_url):
     }
 
 
+def test_tool_descriptions_carry_the_contract_over_the_wire(mcp_url):
+    """Issue item 1 over the REAL protocol: the description text the agent
+    reads in ``tools/list`` is the surface that sits next to the tool the
+    agent is about to call — every submit tool's description states its
+    SIGNATURE (the parameter names) and the ONE-SHOT rule (only the FIRST
+    submission is recorded; later ones are refused — point at
+    ``report_error``), and ``report_error``'s states its signature, its
+    guard exemption, and the escalation outcome. The unit suite pins the
+    same contract in-process; this pins it over the wire (the descriptions
+    survive the protocol unchanged)."""
+
+    async def go():
+        http = httpx2.AsyncClient(
+            headers={"Authorization": f"Bearer {TOKEN}"}, timeout=httpx2.Timeout(30.0)
+        )
+        try:
+            async with streamable_http_client(
+                f"{mcp_url}/mcp", http_client=http
+            ) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    return {t.name: t.description or "" for t in tools.tools}
+        finally:
+            await http.aclose()
+
+    descs = {name: " ".join(desc.split()) for name, desc in _run(go()).items()}
+    submits = {
+        "plan_submit": ["plan"],
+        "implement_submit": ["summary"],
+        "review_submit": ["verdict", "findings", "report"],
+        "test_submit": ["verdict", "findings", "report"],
+        "pr_submit": ["body", "pr_number", "pr_url"],
+    }
+    for name, params in submits.items():
+        desc = descs[name]
+        # The signature: the tool name followed by its parameter list.
+        assert f"{name}(" in desc, f"{name}'s wire description lacks its signature"
+        for param in params:
+            assert param in desc, f"{name}'s wire description lacks '{param}'"
+        # The one-shot rule, in the description next to the tool.
+        assert "ONCE" in desc, f"{name}'s wire description lacks the one-shot rule"
+        assert "FIRST" in desc
+        assert "refused" in desc
+        assert "NOT RECORDED" in desc
+        assert "report_error" in desc
+
+    err = descs["report_error"]
+    assert "report_error(" in err  # the signature
+    assert "message" in err and "kind" in err
+    assert "EVERY stage" in err  # allowed for every stage
+    assert "NEVER subject to the one-shot guard" in err  # the exemption
+    assert "escalation decision point" in err  # the outcome
+    assert "STOP working" in err  # stop after calling
+
+
 def test_first_submit_records_then_second_is_refused(mcp_url, stack):
     """The issue's bug, over the real protocol and the real store: the agent's
     probe submit is the one that lands; the second submit is refused (NOT

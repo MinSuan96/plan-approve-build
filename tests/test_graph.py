@@ -3415,6 +3415,48 @@ def test_agent_error_marker_bails_a_waiting_stage():
     assert result["status"] == "escalated"
 
 
+def test_agent_error_marker_bails_a_polling_wait():
+    """The same bail on the POLLING floor (no event bus configured — the
+    degradation path a Redis-less stack runs on): the marker check is on
+    every poll iteration too, so a late report that landed while the prompt
+    was in flight bails the wait into the standard AgentReportedError —
+    message + kind intact (the event-driven wait's outcome, exactly)."""
+    from plan_approve_build.nodes.agents import AgentReportedError, run_stage_agent
+
+    services, mock, gh = mock_services()
+    services.redis = None
+    services.redis_url = None  # no bus -> the store-polling wait
+    services.signal_poll_interval = 0.05
+
+    def error_writer(sid, text):
+        # The late report lands DURING the prompt (after the fresh-send
+        # clear — the marker is on file before the wait starts) — and
+        # replaces the bus: the agent never reports through the signal.
+        services.store.put(
+            tuple(services.events_ns) + ("err-poll-1",),
+            "agent_error",
+            {
+                "message": "the recorded result is wrong",
+                "kind": "blocked",
+                "at": "2026-12-19T00:00:00+00:00",
+            },
+        )
+
+    mock.on_prompt = error_writer
+    with pytest.raises(AgentReportedError) as ei:
+        run_stage_agent(
+            {"sessions": {}},
+            services,
+            role="dev",
+            stage_id="plan",
+            prompt="PLANNING stage: write the plan",
+            kind="plan",
+            thread_id="err-poll-1",
+        )
+    assert ei.value.message == "the recorded result is wrong"
+    assert ei.value.kind == "blocked"
+
+
 def test_stale_agent_error_cleared_by_a_fresh_send():
     """The marker lifecycle: a late report that landed BEFORE the stage's
     fresh send is consumed by the clear — "continue" past the escalation IS
