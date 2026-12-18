@@ -2,9 +2,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { configNameOf, defaultConfigName } from "@/lib/pins";
 
 // Batched issues list: ONE request from the browser replaces the old N+1
-// pattern (1 thread search + a /state call per thread). The server does the
-// fan-out (parallel, chunked) and returns only the compact fields the issues
-// table needs — plus pagination metadata.
+// pattern.
+//
+// Row data comes from the THREAD MIRROR (pipeline/threads — a derived index
+// of the per-thread display fields the queue worker converges to the
+// checkpoints every tick, and the dashboard upserts synchronously at
+// create / enqueue / demote / delete). This route reads the mirror + the
+// thread search (run statuses + ordering) and NEVER fans out over thread
+// states: Aegra serves state reads at a bounded, serialized throughput, and
+// the fan-out over every thread is what made the cold list take seconds.
+// The only state reads left are the capped attention refinements below.
 //
 // TWO modes — the Issues page lazy-loads its "All issues" section:
 //
@@ -12,52 +19,55 @@ import { configNameOf, defaultConfigName } from "@/lib/pins";
 //   the global "needs attention" list ONLY. Candidates come from the (fresh)
 //   thread search payload — every thread whose run is paused (`interrupted`)
 //   OR dead (`error`: a stranded thread whose interrupt outlived its run) —
-//   capped, resolved through the row cache, needsAttention-filtered. No
-//   rows, no options, no pagination: the load path costs two searches + a
-//   handful of cached reads.
+//   capped. No rows, no options, no pagination: the load path costs the
+//   thread search + the mirror search (+ the pins/meta reads the list needs).
 // - `mode=full` (the default; the revealed section + its polls + post-
 //   mutation refreshes): the FILTERED, paginated list over EVERY issue —
-//   the q/status/repo/config filters are SERVER-SIDE now, so a filter
-//   matches across ALL threads instead of slicing the current page — plus
-//   the attention list and the filter options (derived from the whole
-//   index, pre-filter: stable lists, no phantom options).
+//   the q/status/repo/config filters are SERVER-SIDE, so a filter matches
+//   across ALL threads instead of slicing the current page — plus the
+//   attention list and the filter options (derived from the whole index,
+//   pre-filter: stable lists, no phantom options).
 //
-// Both modes' rows come from ONE short-TTL row cache. Detection never waits
-// on it (candidates are found by the fresh search payload); the cache only
-// ever stores display fields (title/status/repo/interrupts) for the 10s
-// polls. Config names are resolved per request from the pins — never cached
-// (a cached entry can never carry a stale pin).
+// Mirror gaps degrade, never fail: a thread without a mirror item yields a
+// values-less row (the table still lists it — the same degradation a failed
+// state fetch always had; the worker's reconcile fills the gap within a
+// tick). Detection never waits on the mirror (candidates are found by the
+// fresh search payload): a PAUSED candidate is an attention item unless the
+// mirror says the issue is terminal (the zombie class the sweep deletes); a
+// DEAD candidate gets the live refinement the mirror cannot make instantly
+// (an interrupt can outlive its run), with the state reads capped.
 
 const AEGRA_URL = process.env.AEGRA_URL ?? "http://localhost:2026";
-// How many thread-state fetches to run concurrently per chunk (bounded so a
-// big fan-out doesn't stampede Aegra/Postgres).
-const STATE_CHUNK = 40;
 const MAX_LIMIT = 100;
-// The search pulls every pipeline thread id (cheap — ids/metadata only) so
-// the endpoint can report `total`, slice any page, and find the attention
-// candidates. Aegra's search cap is 1000.
+// The thread search pulls every pipeline thread id (cheap — ids/metadata
+// only) so the endpoint can report `total`, slice any page, and find the
+// attention candidates. Aegra's search cap is 1000.
 const ID_SEARCH_LIMIT = 1000;
-// Cap on how many candidate threads get their state fetched for the global
-// "needs attention" list (bounds the fan-out on a large paused-gate backlog).
+// The mirror holds one item per thread — the same horizon.
+const MIRROR_LIMIT = 1000;
+// Cap on how many candidate threads the attention list considers (bounds
+// the refinement reads on a large paused-gate backlog).
 const EXTRA_ATTENTION_CAP = 50;
+// Live state reads per request for the stranded (error-run) attention
+// candidates — the one refinement the mirror cannot make instantly.
+// Newest first; beyond the cap the mirror's own fields decide (degraded by
+// at most one reconcile tick).
+const ERROR_REFINE_CAP = 5;
 // Config pins + meta settings (same caps as /api/queue): the "pipeline type"
 // column and its filter options. A failed read here degrades to no names
-// (rows show "—", filter options empty) — thread data is the primary payload.
+// (rows show "—", filter options empty) instead of failing the list — the
+// thread data is the primary payload, and so is the mirror (a failed mirror
+// search degrades to values-less rows).
 const PINS_LIMIT = 500;
 const META_LIMIT = 100;
-// Row cache TTL. The revealed table polls every 10s; 20s keeps its
-// status/title fields near-live while bounding the rebuild cost (~one index
-// fetch per two polls). Detection is search-driven, so the TTL never delays
-// a NEW attention item — it only ever ages display fields. Aegra serves
-// state reads at a bounded throughput: caching the repeated fan-out (and
-// shrinking it to the candidates in attention mode) is what keeps the
-// 10s polls cheap.
-const ROWS_TTL_MS = 20_000;
+// The thread mirror namespace (worker: queue_worker.py's THREADS_NS — the
+// server auto-scopes store namespaces to the requesting user).
+const THREADS_NS = ["pipeline", "threads"];
 
 interface ThreadRef {
   thread_id: string;
   created_at: string;
-  // Thread-level status ("idle" | "busy" | "interrupted" | "error").
+  // Thread-level run status ("idle" | "busy" | "interrupted" | "error").
   // "interrupted" means the run is paused at an interrupt — for this
   // pipeline, a gate/escalation awaiting a human. "error" means the run
   // died — a stranded thread's interrupt can outlive it. Not the pipeline's
@@ -65,44 +75,31 @@ interface ThreadRef {
   status?: string;
 }
 
+// The mirror's display fields (worker: _mirror_value) — the same shape the
+// rows have always carried, so rowStatus/labelOf/the filters and the page
+// are unchanged. Missing optional fields are OMITTED (never null), exactly
+// like a values-less row.
+interface MirrorValues {
+  title?: string;
+  issue?: string;
+  repo?: string;
+  status?: string;
+  round?: number;
+}
+
+interface MirrorItem {
+  values?: MirrorValues;
+  interrupted?: boolean;
+}
+
 interface IssueRow {
   thread_id: string;
   created_at: string;
-  values?: {
-    status?: string;
-    round?: number;
-    issue?: string;
-    title?: string;
-    repo?: string;
-  };
+  values?: MirrorValues;
   interrupted?: boolean;
   /** Pinned pipeline config name (null/undefined = unresolvable). Resolved
-   * per request, never stored in the row cache. */
+   * per request, never mirrored (a cached pin can go stale). */
   config?: string | null;
-}
-
-/** One thread's compact row: its state's display fields + whether it's paused
- * on an interrupt. A failed state fetch yields a values-less row (the table
- * still lists it) rather than dropping the thread. */
-async function fetchRow(t: ThreadRef): Promise<IssueRow> {
-  try {
-    const sres = await fetch(`${AEGRA_URL}/threads/${t.thread_id}/state`, {
-      cache: "no-store",
-    });
-    if (!sres.ok) throw new Error(String(sres.status));
-    const state = (await sres.json()) as {
-      values?: IssueRow["values"];
-      interrupts?: unknown[];
-    };
-    return {
-      thread_id: t.thread_id,
-      created_at: t.created_at,
-      values: state.values ?? {},
-      interrupted: (state.interrupts ?? []).length > 0,
-    };
-  } catch {
-    return { thread_id: t.thread_id, created_at: t.created_at };
-  }
 }
 
 /** A row needs attention when its pipeline state is paused at a gate,
@@ -123,22 +120,12 @@ function rowStatus(r: IssueRow): string {
 /** The displayed label: title, else the issue's first line, else the
  * placeholder. MIRRORS the issues page's labelOf — the server-side q filter
  * compares against it. */
-function labelOf(values?: IssueRow["values"]): string {
+function labelOf(values?: MirrorValues): string {
   return (
     values?.title?.trim() ||
     values?.issue?.split("\n")[0]?.trim() ||
     "untitled issue"
   );
-}
-
-/** Fetch rows for `refs` with bounded parallelism (chunked Promise.all). */
-async function fetchRowsChunked(refs: ThreadRef[]): Promise<IssueRow[]> {
-  const rows: IssueRow[] = [];
-  for (let i = 0; i < refs.length; i += STATE_CHUNK) {
-    const chunk = refs.slice(i, i + STATE_CHUNK);
-    rows.push(...(await Promise.all(chunk.map(fetchRow))));
-  }
-  return rows;
 }
 
 /** Store search helper: namespace_prefix -> items (throws on failure — the
@@ -173,73 +160,116 @@ async function threadSearch(): Promise<ThreadRef[]> {
   return (await res.json()) as ThreadRef[];
 }
 
-const rowsCache = new Map<string, { row: IssueRow; at: number }>();
-
-/** Resolve rows for `refs` through the cache: fresh hits are free, misses
- * are fetched (chunked) and stored. Result order follows `refs`. */
-async function resolveRows(refs: ThreadRef[]): Promise<IssueRow[]> {
-  const now = Date.now();
-  const missing = refs.filter((t) => {
-    const hit = rowsCache.get(t.thread_id);
-    return !hit || now - hit.at > ROWS_TTL_MS;
-  });
-  if (missing.length > 0) {
-    const fetched = await fetchRowsChunked(missing);
-    for (const r of fetched) {
-      rowsCache.set(r.thread_id, { row: r, at: now });
+/** The mirror lookup: key (thread_id) -> item. */
+function mirrorIndex(
+  items: { key: string; value: unknown }[],
+): Map<string, MirrorItem> {
+  const m = new Map<string, MirrorItem>();
+  for (const item of items) {
+    const key = String(item.key ?? "");
+    if (key && item.value && typeof item.value === "object") {
+      m.set(key, item.value as MirrorItem);
     }
   }
-  // Bound the cache (Map iterates in insertion order — drop the oldest).
-  for (const key of rowsCache.keys()) {
-    if (rowsCache.size <= 1500) break;
-    rowsCache.delete(key);
-  }
-  return refs.map((t) => rowsCache.get(t.thread_id)!.row);
+  return m;
 }
 
-/** The attention list, shared by BOTH modes: the search payload's paused
- * (`interrupted`) and stranded (`error`) threads — capped, so a large
- * backlog can't fan the state reads out without bound — resolved through
- * the row cache and needsAttention-filtered. `threads` must already be
- * sorted newest-first (the candidate order follows it). */
+/** One thread's row from the mirror join: the mirror's display fields, or a
+ * values-less row while the mirror has no entry for the thread yet (the
+ * worker's reconcile fills the gap within a tick — the same degradation a
+ * failed state fetch always had). */
+function rowFor(t: ThreadRef, mirrors: Map<string, MirrorItem>): IssueRow {
+  const m = mirrors.get(String(t.thread_id));
+  return {
+    thread_id: t.thread_id,
+    created_at: t.created_at,
+    values: m?.values,
+    interrupted: m?.interrupted,
+  };
+}
+
+/** The attention list, shared by BOTH modes. Detection is search-driven and
+ * immediate (candidates come from the fresh run statuses — the mirror never
+ * gates it): a PAUSED candidate (run "interrupted") is an attention item
+ * unless the mirror says the issue is terminal (the zombie class the sweep
+ * deletes) — the mirror's status can lag the pause by a reconcile tick, the
+ * run status cannot; a DEAD candidate (run "error") gets the live refinement
+ * the mirror cannot make instantly (an interrupt can outlive its run), with
+ * the state reads CAPPED — beyond the cap the mirror's fields decide.
+ * `threads` must already be sorted newest-first (the candidate order follows
+ * it). */
 async function attentionFor(
   threads: ThreadRef[],
+  mirrors: Map<string, MirrorItem>,
   pins: { key: string; value: unknown }[],
   defaultName: string | null,
 ): Promise<IssueRow[]> {
   const candidates = threads
     .filter((t) => t.status === "interrupted" || t.status === "error")
     .slice(0, EXTRA_ATTENTION_CAP);
-  const rows = await resolveRows(candidates);
-  return rows
-    .map((r) => ({
-      ...r,
-      config: configNameOf(r.thread_id, pins, defaultName),
-    }))
-    .filter(needsAttention);
+  const out: IssueRow[] = [];
+  let refinements = 0;
+  for (const t of candidates) {
+    const mirrored = rowFor(t, mirrors);
+    if (t.status === "interrupted") {
+      const st = mirrored.values?.status;
+      if (st !== "done" && st !== "cancelled") out.push(mirrored);
+      continue;
+    }
+    // An error-run candidate: the stranded refinement needs the LIVE state.
+    if (refinements < ERROR_REFINE_CAP) {
+      refinements += 1;
+      try {
+        const sres = await fetch(`${AEGRA_URL}/threads/${t.thread_id}/state`, {
+          cache: "no-store",
+        });
+        if (sres.ok) {
+          const state = (await sres.json()) as {
+            values?: MirrorValues;
+            interrupts?: unknown[];
+          };
+          const live: IssueRow = {
+            thread_id: t.thread_id,
+            created_at: t.created_at,
+            values: state.values ?? {},
+            interrupted: (state.interrupts ?? []).length > 0,
+          };
+          if (needsAttention(live)) out.push(live);
+          continue;
+        }
+      } catch {
+        // A failed refinement degrades to the mirror's judgment below.
+      }
+    }
+    if (needsAttention(mirrored)) out.push(mirrored);
+  }
+  return out.map((r) => ({
+    ...r,
+    config: configNameOf(r.thread_id, pins, defaultName),
+  }));
 }
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
   const mode = sp.get("mode") === "attention" ? "attention" : "full";
   try {
-    // 1. Every pipeline thread (ids + created_at + run status), newest
-    //    first — plus the config pins and meta settings, read IN PARALLEL
-    //    (the same store reads /api/queue does). Tolerance: a pins/meta
-    //    failure degrades to no config names (rows show "—", filter options
-    //    empty) instead of failing the list — thread data is the primary
-    //    payload here.
-    const [threads, pins, metaItems] = await Promise.all([
+    // 1. Everything at once: the thread search (run statuses + ordering),
+    //    the display mirror, the config pins and the meta settings. The
+    //    pins/meta/mirror reads degrade gracefully (no config names;
+    //    values-less rows) — the thread search is the primary payload.
+    const [threads, mirrorItems, pins, metaItems] = await Promise.all([
       threadSearch(),
+      storeSearch(THREADS_NS, MIRROR_LIMIT).catch(() => []),
       storeSearch(["pipeline", "pins"], PINS_LIMIT).catch(() => []),
       storeSearch(["pipeline", "meta"], META_LIMIT).catch(() => []),
     ]);
     const defaultName = defaultConfigName(metaItems);
     threads.sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+    const mirrors = mirrorIndex(mirrorItems);
 
     // 2. The attention list (BOTH modes — the section is always visible;
     //    detection is search-driven, so it is fresh on every poll).
-    const attention = await attentionFor(threads, pins, defaultName);
+    const attention = await attentionFor(threads, mirrors, pins, defaultName);
 
     // 3. Attention-only mode: the page load / hidden-section poll needs
     //    NOTHING else — no rows, no options, no pagination.
@@ -250,13 +280,13 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // 4. Full mode: the rows index over EVERY thread (through the cache),
-    //    config names resolved per request, filter options derived from the
-    //    whole index (pre-filter — stable lists, no phantom options).
-    const allRows = await resolveRows(threads);
-    const indexed = allRows.map((r) => ({
-      ...r,
-      config: configNameOf(r.thread_id, pins, defaultName),
+    // 4. Full mode: the mirror-joined rows over EVERY thread (no state
+    //    fan-out — the mirror IS the row source), config names resolved per
+    //    request, filter options derived from the whole index (pre-filter —
+    //    stable lists, no phantom options).
+    const indexed = threads.map((t) => ({
+      ...rowFor(t, mirrors),
+      config: configNameOf(t.thread_id, pins, defaultName),
     }));
     const repos = new Set<string>();
     const configs = new Set<string>();

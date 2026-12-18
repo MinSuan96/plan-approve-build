@@ -108,6 +108,13 @@ const QUEUE_NS = ["pipeline", "queue"];
 // sweep prunes items that no longer match the checkpoint. Start/Stop keep it
 // in sync (enqueue deletes the item, dequeue re-adds it).
 const DRAFTS_NS = ["pipeline", "drafts"];
+// The thread mirror (pipeline/threads): one item per thread carrying the
+// display fields the Issues page's "All issues" list reads (title/issue/
+// repo/status/round + the interrupt flag), so listing EVERY issue never
+// fans out over thread states. The worker's reconcile pass keeps the items
+// converged to the checkpoints; this page patches its own at Start/Stop so
+// the list reflects the flip immediately.
+const THREADS_NS = ["pipeline", "threads"];
 // The pipeline meta settings (pipeline/meta): holds the queue's pause flag
 // (key "queue_paused" — written by the Issues page's Stop queue button) plus the
 // concurrency limit and defaults. The queued banner reads the pause flag so
@@ -438,6 +445,26 @@ export default function ThreadDetailPage() {
       } catch {
         /* best effort — the sweep is the backstop */
       }
+      // Mirror the status flip (best effort): patch the EXISTING item so
+      // "All issues" shows the issue as queued without waiting for the
+      // reconcile; `thread_updated_at: ""` forces its next-tick refresh.
+      // No item yet — leave it to the reconcile's backfill (a partial item
+      // would show fallback fields until the refresh lands).
+      try {
+        const cur = (await storeGet(THREADS_NS, threadId)) as
+          | { values?: Record<string, unknown> }
+          | null;
+        if (cur && typeof cur === "object") {
+          await storePut(THREADS_NS, threadId, {
+            ...cur,
+            values: { ...(cur.values ?? {}), status: "queued" },
+            thread_updated_at: "",
+            mirrored_at: new Date().toISOString(),
+          });
+        }
+      } catch {
+        /* best effort — the reconcile converges */
+      }
       toast({
         variant: "success",
         title: "Queued",
@@ -514,6 +541,25 @@ export default function ThreadDetailPage() {
         });
       } catch {
         /* best effort */
+      }
+      // Mirror the demotion (best effort): patch the EXISTING item so "All
+      // issues" shows the issue as a draft again without waiting for the
+      // reconcile; `thread_updated_at: ""` forces its next-tick refresh.
+      // No item yet — leave it to the reconcile's backfill.
+      try {
+        const cur = (await storeGet(THREADS_NS, threadId)) as
+          | { values?: Record<string, unknown> }
+          | null;
+        if (cur && typeof cur === "object") {
+          await storePut(THREADS_NS, threadId, {
+            ...cur,
+            values: { ...(cur.values ?? {}), status: "draft" },
+            thread_updated_at: "",
+            mirrored_at: new Date().toISOString(),
+          });
+        }
+      } catch {
+        /* best effort — the reconcile converges */
       }
       // 3. Race check: the dispatcher may have slipped past the state guard
       //    in the tick window and started the run. Surface it instead of
@@ -1064,6 +1110,13 @@ export default function ThreadDetailPage() {
         // Draft index item (if the issue was a draft): same — the worker's
         // reconcile sweep prunes the 404 anyway.
         await storeDelete(DRAFTS_NS, threadId);
+      } catch {
+        // best effort
+      }
+      try {
+        // Thread-mirror item (if one existed): same — the worker's mirror
+        // pass prunes the orphan anyway.
+        await storeDelete(THREADS_NS, threadId);
       } catch {
         // best effort
       }
