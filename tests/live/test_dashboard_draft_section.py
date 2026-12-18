@@ -56,6 +56,7 @@ DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 
 QUEUE_NS = ["pipeline", "queue"]
+DRAFTS_NS = ["pipeline", "drafts"]
 
 # Seeded rows: unique titles + repos so every assertion lands on the RIGHT
 # thread even with leftover stack state from earlier live modules.
@@ -64,6 +65,9 @@ DRAFT_REPO = "it-ds-alpha"
 QUEUED_TITLE = "IT draftsection beta"
 QUEUED_REPO = "it-ds-beta"
 QUEUED_AT = "2026-01-01T00:00:01Z"
+# Fixed draft_since for the seeded draft — the value is never asserted (the
+# "Not in queue" list sorts by it, but a single draft makes order moot).
+DRAFT_SINCE = "2026-01-01T00:00:00Z"
 
 
 def _draft_row(tid: str) -> str:
@@ -91,7 +95,8 @@ def _all_issues_row(tid: str) -> str:
 def seeded(_client: httpx.Client) -> dict:
     """One DRAFT + one QUEUED pipeline thread, seeded the way the
     dashboard's own flows write them (state values + a queue item for the
-    queued one). Teardown removes the threads and the queue item."""
+    queued one + a draft-index item for the draft). Teardown removes the
+    threads, the queue item, and the draft-index item."""
     ids: dict[str, str] = {}
     try:
         for key, title, repo, status, queued in (
@@ -130,18 +135,36 @@ def seeded(_client: httpx.Client) -> dict:
                     },
                 )
                 assert q.status_code < 300, f"queue item write failed: {q.status_code} {q.text}"
+            elif status == "draft":
+                # A draft is indexed in pipeline/drafts — the source of the
+                # "Not in queue" list. Every production path that makes a
+                # thread a draft (the dashboard's create/demote flows, the
+                # worker's poison-pill demote) writes this item alongside the
+                # state; the reconcile sweep only PRUNES stale items, it never
+                # creates missing ones, so seeding the state alone would leave
+                # the thread out of the exhaustive draft list.
+                d = _client.put(
+                    f"{STACK}/store/items",
+                    json={
+                        "namespace": DRAFTS_NS,
+                        "key": tid,
+                        "value": {"draft_since": DRAFT_SINCE},
+                    },
+                )
+                assert d.status_code < 300, f"draft index write failed: {d.status_code} {d.text}"
             ids[key] = tid
         yield ids
     finally:
         for tid in ids.values():
-            try:
-                _client.request(
-                    "DELETE",
-                    f"{STACK}/store/items",
-                    json={"namespace": QUEUE_NS, "key": tid},
-                )
-            except Exception:  # noqa: BLE001 - teardown is best effort
-                pass
+            for ns in (QUEUE_NS, DRAFTS_NS):
+                try:
+                    _client.request(
+                        "DELETE",
+                        f"{STACK}/store/items",
+                        json={"namespace": ns, "key": tid},
+                    )
+                except Exception:  # noqa: BLE001 - teardown is best effort
+                    pass
             try:
                 _client.delete(f"{STACK}/threads/{tid}")
             except Exception:  # noqa: BLE001 - teardown is best effort
