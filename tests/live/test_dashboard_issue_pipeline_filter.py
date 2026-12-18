@@ -76,9 +76,11 @@ def seeded(_client: httpx.Client) -> dict:
     """Two pipeline threads — one with a store pin at ["pipeline","pins"],
     one without — seeded the way the dashboard's own new-issue flow does it
     (graph_id metadata at creation + a direct state write — see
-    test_dashboard_issue_rows.py). The pinned thread pauses at a gate so it
-    ALSO shows up in the "needs attention" section (its card must carry the
-    config chip). Teardown removes the threads and the pin."""
+    test_dashboard_issue_rows.py). The pinned thread carries the pipeline
+    STATE ``awaiting_gate`` the status/config-column tests read; attention
+    detection is RUN-status-driven, so the attention-card test uses
+    ``gated_pinned`` (a thread genuinely paused at a gate) instead. Teardown
+    removes the threads and the pin."""
     ids: dict[str, str] = {}
     try:
         for key, title, status, repo in (
@@ -177,6 +179,53 @@ def page(seeded):
     driver.stop()
 
 
+@pytest.fixture
+def gated_pinned(stack):
+    """A thread ACTUALLY paused at a gate (run status ``interrupted``) with the
+    pipeline-filter config pinned — the attention card's subject.
+
+    Why a real run: attention detection is SEARCH-DRIVEN off the thread's RUN
+    status (interrupted/error), NOT its pipeline state — a thread seeded with
+    state ``awaiting_gate`` but never run reports run status ``idle`` and is
+    never a candidate, so its card never renders. This fixture runs the real
+    pipeline (the mock OpenCode server serves the plan stage) until it
+    interrupts at gate1, which is what makes the thread a candidate. Teardown
+    cancels the run and removes the thread + pin (a leaked interrupted thread
+    would pollute the modules that follow)."""
+    config = stack.put_config(
+        PIPE_CONFIG,
+        [{"id": "plan", "kind": "plan"}, {"id": "gate1", "kind": "gate"}],
+    )
+    # graph_id like the module's other threads (stack.create_thread only sets
+    # graph); the issues list keys off the pipeline metadata.
+    r = stack.client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    stack.start(
+        tid,
+        "attention config-chip probe",
+        title="IT pipefilter gated",
+        repo="it-pipefilter-gated",
+        config_name=PIPE_CONFIG,
+        config=config,
+    )
+    yield tid
+    # Cancel the interrupted run first (it can block the delete), then the
+    # thread + its pin. The config item + servers registry are idempotent
+    # store fixtures the stack/other modules re-seed; they are left in place.
+    rr = stack.client.get(f"{STACK}/threads/{tid}/runs")
+    if rr.status_code < 300:
+        for run in rr.json():
+            stack.client.post(f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel")
+    stack.client.delete(f"{STACK}/threads/{tid}")
+    stack.client.request(
+        "DELETE", f"{STACK}/store/items", json={"namespace": PINS_NS, "key": tid}
+    )
+
+
 def _goto_issues(page) -> None:
     page.goto(f"{DASHBOARD_URL}/issues")
     # The All issues section is lazy-loaded (hidden on every load): reveal
@@ -220,10 +269,10 @@ def test_pipeline_column_shows_pinned_config(page, seeded):
     )
 
 
-def test_attention_card_shows_config_chip(page, seeded):
-    """The "needs attention" cards are thread cards too: the pinned thread
-    (paused at a gate) carries its config name beside the status badge."""
-    tid = seeded["pinned"]
+def test_attention_card_shows_config_chip(page, gated_pinned):
+    """The "needs attention" cards are thread cards too: a thread genuinely
+    paused at a gate carries its config name beside the status badge."""
+    tid = gated_pinned
     # Dismissals are per-browser localStorage — start from a clean slate.
     page.evaluate("() => localStorage.removeItem('pab_attention_dismissed')")
     _goto_issues(page)
