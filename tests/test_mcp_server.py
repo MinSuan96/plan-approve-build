@@ -48,11 +48,13 @@ def _run(coro):
 class FakeAegra:
     """The store API surface the MCP server uses, in memory: GET/PUT
     /store/items with Aegra's user-scoping (everything lands under
-    ``users/anonymous``)."""
+    ``users/anonymous``). ``fail_puts`` fails EVERY write; ``fail_registry_puts``
+    fails ONLY registry-namespace writes (the guard-stamp path)."""
 
     def __init__(self):
         self.items: dict[tuple[tuple[str, ...], str], dict] = {}
         self.fail_puts = False
+        self.fail_registry_puts = False
 
     def seed_registry(self, session_id: str, **overrides) -> None:
         value = {
@@ -77,10 +79,12 @@ class FakeAegra:
                 return httpx.Response(404, json={"detail": "not found"})
             return httpx.Response(200, json={"key": key, "value": value, "namespace": list(ns)})
         if request.method == "PUT" and path == "/store/items":
-            if self.fail_puts:
-                return httpx.Response(500, json={"detail": "store down"})
             body = json.loads(request.content)
             ns = ("users", "anonymous", *body["namespace"])
+            if self.fail_puts:
+                return httpx.Response(500, json={"detail": "store down"})
+            if self.fail_registry_puts and ns == REGISTRY:
+                return httpx.Response(500, json={"detail": "registry down"})
             self.items[(ns, body["key"])] = body["value"]
             return httpx.Response(204)
         return httpx.Response(404, json={"detail": f"unmocked {request.method} {path}"})
@@ -210,6 +214,157 @@ def test_failed_store_write_tells_the_agent_to_retry():
     assert ack.startswith("ERROR")
     assert "Retry the same tool call" in ack
     assert aegra.signal() is None
+    # No guard stamp on a FAILED signal write — the agent's retry must not
+    # meet the one-shot guard (the stamp is written only after the write
+    # succeeds).
+    assert not aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
+
+
+def test_first_submit_records_then_second_is_refused():
+    """The issue's bug: an agent probes with a throwaway submit, then submits
+    the real result — but the waiting node takes the FIRST signal it sees, so
+    the second submit is refused (NOT RECORDED, pointing at report_error)
+    instead of being silently ignored."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+    redis = FakeAsyncRedis()
+    publisher = SignalPublisher(client=redis)
+
+    async def go():
+        first = await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "real plan"},
+            publisher,
+        )
+        second = await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "throwaway probe"},
+            publisher,
+        )
+        return first, second
+
+    first, second = _run(go())
+    assert first.startswith("Recorded")
+    assert second.startswith("NOT RECORDED")
+    assert "report_error" in second
+    # The overwrite was refused: the signal still holds the FIRST report and
+    # the registry entry now carries the guard stamp.
+    sig = aegra.signal()
+    assert sig is not None
+    assert sig["output"] == "real plan"
+    assert aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
+    # Only the recorded submit published a poke.
+    assert len(redis.published) == 1
+
+
+def test_guard_resets_with_the_next_round():
+    """The node re-registers the session on EVERY run (``_register_stage_session``
+    rewrites the registry entry fresh, without ``submitted_at``) and clears the
+    consumed signal before a fresh send: the next round starts un-guarded."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        first = await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "round 1"},
+        )
+        # Simulate the node's next-run rewrite (fresh entry, no submitted_at)
+        # and the cleared signal item.
+        aegra.seed_registry("ses_1", run_id="run-2")
+        del aegra.items[((*SIGNALS, "7"), "review:0")]
+        second = await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "round 2"},
+        )
+        return first, second
+
+    first, second = _run(go())
+    assert first.startswith("Recorded")
+    assert second.startswith("Recorded")
+    assert aegra.signal()["output"] == "round 2"
+
+
+def test_report_error_is_never_guarded():
+    """report_error is the escape hatch the refusal points at: it is NEVER
+    refused (even after a recorded submit it still lands, overwriting the
+    signal) and it does NOT stamp the guard — a session whose first call was
+    an error report can still submit (the change-of-heart last-write-wins
+    path)."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    aegra.seed_registry("ses_2")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        # (a) the escape hatch lands even after a recorded submit
+        await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "x"},
+        )
+        err = await _submit(
+            store,
+            "ses_1",
+            "report_error",
+            {"status": STATUS_ERROR, "message": "oops"},
+        )
+        err_signal = dict(aegra.signal() or {})
+        # (b) an error report stamps no guard: a later submit is still recorded
+        await _submit(
+            store,
+            "ses_2",
+            "report_error",
+            {"status": STATUS_ERROR, "message": "blocked"},
+        )
+        assert not aegra.items[(REGISTRY, "ses_2")].get("submitted_at")
+        after = await _submit(
+            store,
+            "ses_2",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "changed my mind"},
+        )
+        return err, err_signal, after
+
+    err, err_signal, after = _run(go())
+    assert "failing and escalating" in err
+    assert err_signal["status"] == STATUS_ERROR
+    assert err_signal["message"] == "oops"
+    assert after.startswith("Recorded")
+
+
+def test_guard_stamp_failure_still_acks_recorded():
+    """A store blip on the guard-stamp PUT AFTER the signal write succeeded:
+    the ack stays "Recorded" and the signal is on file — the system degrades
+    to last-write-wins (today's behavior), never losing the first report."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    aegra.fail_registry_puts = True
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        return await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "x"},
+        )
+
+    ack = _run(go())
+    assert ack.startswith("Recorded")
+    assert aegra.signal() is not None
+    assert not aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
 
 
 # -- the event-bus publisher --------------------------------------------------------

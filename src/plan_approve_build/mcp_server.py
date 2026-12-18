@@ -66,6 +66,7 @@ from plan_approve_build.mcp_signals import (
     event_channel,
     complete_payload,
     error_payload,
+    now_iso,
     poke_message,
 )
 
@@ -82,7 +83,10 @@ Every agent connected here runs a pipeline stage. The pipeline does NOT read
 chat messages: a stage's result is the argument of its submit tool
 (`plan_submit`, `implement_submit`, `review_submit`, `test_submit`,
 `pr_submit`). Call the tool for YOUR stage when your work is done, then end
-your turn — an idle turn without a report is NOT a finished stage. If you
+your turn — an idle turn without a report is NOT a finished stage. A stage
+reports ONCE: only its FIRST submit is recorded — a later submission from the
+same session is refused (NOT RECORDED); if the recorded result is wrong, call
+`report_error` to halt the pipeline and resubmit in a later round. If you
 cannot complete the work, call `report_error` with the reason and stop.
 The stage agent itself reports; tools are authorized per OpenCode session."""
 
@@ -218,6 +222,29 @@ async def _submit(
             f"(kind '{reg.get('kind')}'); '{tool}' belongs to '{expected}' sessions. "
             f"Call the tool for YOUR stage — or report_error if you cannot finish it."
         )
+    # The one-shot guard: a stage's FIRST submit is the one that lands — the
+    # waiting node takes the first signal it sees and never re-arms, so a
+    # second submit (a "does the tool work?" probe, then the real report)
+    # would be silently ignored while the agent believes it landed. Refuse it
+    # instead of overwriting, and point at report_error: the pipeline fails /
+    # escalates the stage, and a restarted run (a fresh registration — a
+    # later round) accepts a new submission. report_error itself is exempt
+    # (TOOL_KINDS maps it to None): it is the escape hatch the refusal names.
+    if expected is not None and reg.get("submitted_at"):
+        log.info(
+            "duplicate submit refused: session=%s stage=%s tool=%s",
+            session_id,
+            reg.get("stage_id"),
+            tool,
+        )
+        return (
+            f"NOT RECORDED — stage '{reg.get('stage_id')}' has already reported: "
+            "only a stage's FIRST submission is recorded (the pipeline has "
+            "already taken it). Do NOT retry this tool. If the recorded result "
+            "is wrong, call report_error — the pipeline fails and escalates the "
+            "stage, and a restarted run (a later round) accepts a fresh "
+            "submission."
+        )
     payload = {
         **payload,
         "session_id": session_id,
@@ -240,6 +267,22 @@ async def _submit(
         await publisher.publish(
             str(reg["thread_id"]), str(payload.get("status") or ""), reg.get("stage_key")
         )
+    # Stamp the one-shot guard AFTER the signal write succeeded (stage-submit
+    # tools only — report_error never stamps). Ordering matters: a failed
+    # signal write above returns "Retry the same tool call" with NO stamp, so
+    # the retry never meets the guard; a failed stamp here degrades to
+    # last-write-wins (the first report is never lost). The node's per-run
+    # re-registration rewrites this entry fresh, resetting the guard for the
+    # next round / retry / escalation restart.
+    if TOOL_KINDS.get(tool) is not None:
+        try:
+            await store.put_item(
+                list(REGISTRY_NS), session_id, {**reg, "submitted_at": now_iso()}
+            )
+        except Exception as exc:  # noqa: BLE001 — best effort by design
+            log.warning(
+                "guard stamp failed for session %s (%s): %s", session_id, tool, exc
+            )
     log.info(
         "signal recorded: session=%s stage=%s tool=%s status=%s",
         session_id,

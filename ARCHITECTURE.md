@@ -861,7 +861,11 @@ goes idle:
   kind="fatal")` — allowed for every stage. The unified payload key is
   `output` (the primary text); `verdict`/`findings` are the review/test
   extras. The contract constants live in `mcp_signals.py` (shared by the
-  server and the prompt templates).
+  server and the prompt templates). A stage reports ONCE per round: its
+  FIRST submit is recorded and any later one is refused (`NOT RECORDED`,
+  pointing at `report_error` as the escape hatch) — the guard is a
+  `submitted_at` stamp the server writes onto the registry entry, reset by
+  every `run_stage_agent` re-registration.
 - **The store IS the bus — Redis is the wake-up** — neither side calls the
   other. Before the prompt is sent, `run_stage_agent` registers the session in
   the registry (`pipeline/mcp/registry`, keyed by session id → `{thread_id,

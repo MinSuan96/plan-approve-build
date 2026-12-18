@@ -11,7 +11,12 @@ side ever calls the other directly:
   sends the calling session's id in the request's ``_meta`` under
   :data:`SESSION_META_KEY`), so an unregistered session — a stray agent, a
   subagent's own session — is rejected, and a registered one can only signal
-  for ITS stage.
+  for ITS stage. After a stage's FIRST recorded submit the MCP server stamps
+  ``submitted_at`` onto the entry — the one-shot guard: a later submit from
+  the same session is refused (NOT RECORDED) instead of silently overwriting
+  the signal the waiting node has already taken. The node's per-run
+  re-registration (``_register_stage_session``) rewrites the entry fresh,
+  clearing the guard for the next round.
 - **Signals** (``pipeline/mcp/signals/<thread_id>``, user-scoped): one item
   per stage key, written by the MCP server when the agent calls its submit
   (or error) tool and polled by the node that runs the stage. A signal IS the
