@@ -283,6 +283,18 @@ textarea:user-invalid {
   border-block-start: 1px solid var(--border);
 }
 
+/* Long unbreakable tokens (legacy UUID thread ids, repo/config slugs) break
+   anywhere instead of stretching the table: unlike `break-word`, `anywhere`
+   participates in min-content sizing, so every column's minimum width stays
+   small and the auto-layout table can never grow past its container — the
+   desktop tables never get a horizontal scrollbar. It only ADDS break
+   opportunities, so the stacked (<640px) cards cannot overflow either. */
+.table-wrap thead th,
+.table-wrap tbody th,
+.table-wrap tbody td {
+  overflow-wrap: anywhere;
+}
+
 /* Actions column: narrow, right-aligned on desktop. */
 .table-wrap td.col-actions {
   inline-size: 1%;

@@ -630,12 +630,13 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                     <th scope="row">
                       <Link
                         href={`/issues/${r.thread_id}`}
-                        className="font-mono text-xs text-accent underline-offset-2 hover:underline"
+                        className="inline-block max-w-24 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
+                        title={r.thread_id}
                       >
                         {r.thread_id}
                       </Link>
                     </th>
-                    <td className="col-issue max-w-xs truncate">
+                    <td className="col-issue">
                       {r.title ? (
                         r.title
                       ) : (
@@ -777,19 +778,23 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                         #{r.position}
                       </span>{" "}
                       {r.missing ? (
-                        <span className="font-mono text-xs text-muted-foreground">
+                        <span
+                          className="inline-block max-w-24 truncate font-mono text-xs text-muted-foreground"
+                          title={r.thread_id}
+                        >
                           {r.thread_id}
                         </span>
                       ) : (
                         <Link
                           href={`/issues/${r.thread_id}`}
-                          className="font-mono text-xs text-accent underline-offset-2 hover:underline"
+                          className="inline-block max-w-24 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
+                          title={r.thread_id}
                         >
                           {r.thread_id}
                         </Link>
                       )}
                     </th>
-                    <td className="col-issue max-w-xs truncate">
+                    <td className="col-issue">
                       {r.missing ? (
                         <span className="text-danger">thread deleted</span>
                       ) : r.title ? (

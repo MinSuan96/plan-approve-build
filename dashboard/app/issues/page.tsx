@@ -756,12 +756,13 @@ export default function IssuesPage() {
                     <th scope="row">
                       <Link
                         href={`/issues/${r.thread_id}`}
-                        className="font-mono text-xs text-accent underline-offset-2 hover:underline"
+                        className="inline-block max-w-24 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
+                        title={r.thread_id}
                       >
                         {r.thread_id}
                       </Link>
                     </th>
-                    <td className="col-issue max-w-xs truncate">
+                    <td className="col-issue">
                       <IssueLabel values={{ title: r.title }} />
                     </td>
                     <td className="col-repo">
@@ -835,7 +836,7 @@ export default function IssuesPage() {
                 className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
               />
             </div>
-            <div className="flex flex-col gap-1">
+            <div className="flex min-w-52 flex-1 flex-col gap-1">
               <label
                 htmlFor="status-filter"
                 className="text-xs font-medium text-muted-foreground"
@@ -849,7 +850,7 @@ export default function IssuesPage() {
                   setStatusFilter(e.target.value);
                   setPage(0);
                 }}
-                className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+                className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
               >
                 <option value="all">All statuses</option>
                 {STATUS_FILTER_OPTIONS.map((o) => (
@@ -859,7 +860,7 @@ export default function IssuesPage() {
                 ))}
               </select>
             </div>
-            <div className="flex flex-col gap-1">
+            <div className="flex min-w-52 flex-1 flex-col gap-1">
               <label
                 htmlFor="issue-repo-filter"
                 className="text-xs font-medium text-muted-foreground"
@@ -873,7 +874,7 @@ export default function IssuesPage() {
                   setRepoFilter(e.target.value);
                   setPage(0);
                 }}
-                className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+                className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
               >
                 <option value="all">All repos</option>
                 {repoOptions.map((r) => (
@@ -883,7 +884,7 @@ export default function IssuesPage() {
                 ))}
               </select>
             </div>
-            <div className="flex flex-col gap-1">
+            <div className="flex min-w-52 flex-1 flex-col gap-1">
               <label
                 htmlFor="issue-config-filter"
                 className="text-xs font-medium text-muted-foreground"
@@ -897,7 +898,7 @@ export default function IssuesPage() {
                   setConfigFilter(e.target.value);
                   setPage(0);
                 }}
-                className="rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
+                className="w-full rounded-lg border border-border-strong bg-card px-3 py-1.5 text-sm outline-none focus:border-accent"
               >
                 <option value="all">All pipelines</option>
                 {configOptions.map((c) => (
@@ -1010,12 +1011,13 @@ export default function IssuesPage() {
                       <th scope="row">
                         <Link
                           href={`/issues/${r.thread_id}`}
-                          className="font-mono text-xs text-accent underline-offset-2 hover:underline"
+                          className="inline-block max-w-24 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
+                          title={r.thread_id}
                         >
                           {r.thread_id}
                         </Link>
                       </th>
-                      <td className="col-issue max-w-xs truncate">
+                      <td className="col-issue">
                         <IssueLabel values={r.values} />
                       </td>
                       <td className="col-repo">
