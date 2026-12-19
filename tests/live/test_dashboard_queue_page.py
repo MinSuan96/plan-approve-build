@@ -24,7 +24,13 @@ running from the checkout under test:
   "Started: <issue>" toast when the dispatcher starts an item between
   polls;
 - the thread page's "position N of M" banner agrees with the Issues page's
-  ranks (the shared ``lib/queue.ts`` comparator).
+  ranks (the shared ``lib/queue.ts`` comparator);
+- issue #24: the ↑/↓ reorder controls persist the materialized ``order``
+  through the REAL store and the ranks follow; the In flight section LISTS
+  a human-waiting (gate-paused) issue without counting it as a slot holder;
+  and a DECISION item (a paused issue's queued decision) renders the
+  "resume queued" marker whose "Resume now" resumes the real graph with the
+  decision.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the
@@ -555,7 +561,7 @@ def test_bulk_remove_select_rows_and_confirm(page, seeded, _client):
 def test_start_now_creates_run_and_leaves_queue(page, seeded, stack, _client):
     """Start now (the row + header action): creates the run IMMEDIATELY
     (bypassing concurrency and the pause), removes the queue item, and the
-    real pipeline pauses at its gate — the issue holds its slot."""
+    real pipeline pauses at its gate — which holds NO slot (issue #24)."""
     config = stack.put_config(
         "it-qp-startnow", [PLAN_STAGE, GATE1]
     )
@@ -576,13 +582,13 @@ def test_start_now_creates_run_and_leaves_queue(page, seeded, stack, _client):
         assert run["input"] == {"status": "planning"}, run["input"]
         assert tid not in _queue_keys(_client)
         # The run executes the real pipeline (mock OpenCode) and pauses at
-        # the gate — the slot-holding state.
+        # the gate — the no-slot-holding state (issue #24).
         state = _wait_paused(_client, tid)
         assert state["values"]["status"] == "awaiting_gate"
         interrupts = state.get("interrupts") or []
         assert (interrupts[0].get("value") or {}).get("kind") == "gate1"
     finally:
-        # Free the slot, then tear the thread down (best effort).
+        # Tear the thread down (best effort).
         _client.post(
             f"{STACK}/threads/{tid}/state",
             json={"values": {"status": "cancelled"}},
@@ -687,3 +693,286 @@ def test_mobile_stacked_card_config_label_stays_config(page, seeded):
         )
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
+
+
+# --------------------------------------------------------------------------
+# Issue #24: manual queue ordering (the ↑/↓ controls), the In flight
+# section's slot accounting (a human-waiting issue holds NO slot), and the
+# DECISION rows (a paused issue's queued decision: the marker + the
+# "Resume now" override). All tolerate leftover stack state from earlier
+# live modules — the reorder assertions are relative (the swap is with the
+# NEIGHBOR), never absolute ranks.
+# --------------------------------------------------------------------------
+
+
+def _snapshot_order(page) -> list[str]:
+    """The /api/queue snapshot's displayed order (thread ids, rank 1..N)."""
+    data = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
+    return [r["thread_id"] for r in data["items"]]
+
+
+def _queue_values(client: httpx.Client) -> dict[str, dict]:
+    r = client.post(
+        f"{STACK}/store/items/search",
+        json={"namespace_prefix": QUEUE_NS, "limit": 500},
+    )
+    assert r.status_code < 300, r.text
+    return {i["key"]: i["value"] for i in r.json().get("items", [])}
+
+
+def _wait_snapshot_order(page, tid: str, idx: int, timeout: float = 15.0) -> list[str]:
+    """Poll the snapshot until ``tid`` sits at display index ``idx``."""
+    deadline = time.time() + timeout
+    order = _snapshot_order(page)
+    while time.time() < deadline:
+        order = _snapshot_order(page)
+        if len(order) > idx and order[idx] == tid:
+            return order
+        page.wait_for_timeout(500)
+    raise AssertionError(f"{tid} never reached snapshot index {idx}: {order}")
+
+
+def test_move_buttons_reorder_the_queue(page, seeded, _client):
+    """The ↑/↓ controls (the pipeline config's move pattern): a row's ↑
+    swaps it with the neighbor above and persists the materialized 1..N
+    order — the ranks follow immediately, every other item field rides
+    along untouched, and ↓ swaps back."""
+    _goto_queue(page)
+    alpha_sel = _waiting_row(seeded["alpha"])
+    beta_sel = _waiting_row(seeded["beta"])
+    page.locator(alpha_sel).wait_for(timeout=20_000)
+    page.locator(beta_sel).wait_for(timeout=20_000)
+
+    # FIFO first: alpha (enqueued earlier) above beta — so beta is never
+    # first and its ↑ is enabled; the neighbor above is the swap target.
+    order = _snapshot_order(page)
+    assert order.index(seeded["alpha"]) < order.index(seeded["beta"])
+    beta_idx = order.index(seeded["beta"])
+    neighbor = order[beta_idx - 1]
+
+    # ↑ on beta: swap with the neighbor above.
+    page.get_by_role("button", name="Move IT queuepage beta up").click()
+    # The store: the materialized order — beta takes the neighbor's rank,
+    # the neighbor takes beta's; enqueued_at rides along untouched.
+    deadline = time.time() + 15
+    values: dict[str, dict] = {}
+    while time.time() < deadline:
+        values = _queue_values(_client)
+        if (values.get(seeded["beta"]) or {}).get("order") == beta_idx:
+            break
+        page.wait_for_timeout(500)
+    beta_val = values.get(seeded["beta"]) or {}
+    assert beta_val.get("order") == beta_idx, beta_val
+    assert beta_val.get("enqueued_at") == BETA_AT, beta_val
+    neighbor_val = values.get(neighbor) or {}
+    assert neighbor_val.get("order") == beta_idx + 1, neighbor_val
+    # The ranks follow: beta sits directly above the neighbor.
+    order_after = _wait_snapshot_order(page, seeded["beta"], beta_idx - 1)
+    assert order_after.index(neighbor) == beta_idx
+
+    # ↓ on beta: swap back with the row below (the old neighbor) — the
+    # original relative order returns, the materialized orders flip back.
+    page.get_by_role("button", name="Move IT queuepage beta down").click()
+    order_back = _wait_snapshot_order(page, seeded["beta"], beta_idx)
+    assert order_back.index(neighbor) == beta_idx - 1
+    values = _queue_values(_client)
+    assert (values.get(seeded["beta"]) or {}).get("order") == beta_idx + 1
+    assert (values.get(neighbor) or {}).get("order") == beta_idx
+
+
+def _seed_paused_at_gate(
+    client: httpx.Client, stack, title: str, repo: str, config_name: str, config: dict
+) -> str:
+    """A thread run to its gate1 pause over the REAL pipeline — the state
+    the issue #24 contract is about (paused, holding no slot). No queue
+    item: the decision items are written by the tests themselves."""
+    r = client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, r.text
+    tid = r.json()["thread_id"]
+    s = client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={
+            "values": {
+                "title": title,
+                "issue": f"{title} — seeded for the queue-page suite.",
+                "repo": repo,
+                "plan": "",
+                "gate": None,
+                "feedback": None,
+                "round": 0,
+                "status": "draft",
+            }
+        },
+    )
+    assert s.status_code < 300, s.text
+    stack.store_put(["pipeline", "pins"], tid, {"name": config_name, "config": config})
+    r = client.post(
+        f"{STACK}/threads/{tid}/runs",
+        json={"assistant_id": "pipeline", "input": {"status": "planning"}},
+        timeout=120,
+    )
+    assert r.status_code < 300, r.text
+    state = _wait_paused(client, tid)
+    assert state["values"]["status"] == "awaiting_gate"
+    assert (state.get("interrupts") or [{}])[0].get("value", {}).get("kind") == "gate1"
+    return tid
+
+
+def _teardown_paused(client: httpx.Client, stack, tid: str) -> None:
+    client.post(f"{STACK}/threads/{tid}/state", json={"values": {"status": "cancelled"}})
+    try:
+        _drop_thread(client, tid)
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+    for ns in (QUEUE_NS, ["pipeline", "pins"]):
+        try:
+            client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": ns, "key": tid}
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+def test_in_flight_lists_human_waiting_without_counting_slots(page, seeded, stack, _client):
+    """Issue #24's display contract: a human-waiting issue (gate pause) is
+    LISTED in the In flight section (the issues needing attention stay where
+    the queue page surfaces them) but holds NO slot — the header's
+    slots-used count follows the SLOT_STATUSES set, self-consistently with
+    the live snapshot (the old display-set count would run one higher)."""
+    config = stack.put_config("it-qp-inflight", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage inflight", "it-qp-inflight",
+        "it-qp-inflight", config,
+    )
+    try:
+        _goto_queue(page)
+        # The row is LISTED under the heading...
+        active_link = page.locator(
+            f'section[aria-labelledby="active-heading"] a[href="/issues/{tid}"]'
+        )
+        active_link.first.wait_for(timeout=20_000)
+        # ...with the human-waiting note under it...
+        assert page.get_by_text("waiting for a human decision").count() >= 1
+        # ...and the header's slots-used count does NOT include it.
+        data = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
+        assert any(
+            r["thread_id"] == tid for r in data["active"]
+        ), "the paused issue must stay listed in the snapshot's active rows"
+        slot_rows = [r for r in data["active"] if r["status"] in ("planning", "running")]
+        page.wait_for_selector(
+            f"text={len(slot_rows)}/{data['concurrency']} slots used", timeout=15_000
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_escalation_decision_writes_a_queue_item_not_a_run(page, seeded, stack, _client):
+    """Issue #24's thread-page contract: a NON-TERMINAL decision on a
+    paused issue no longer resumes the run directly — "Retry" on an
+    escalated issue writes a DECISION item to the queue (order 0 + the
+    resume payload; NO new run is created) and the page shows the
+    decision-queued banner. The dispatcher's resume half is pinned by the
+    queue live suite (``test_decision_item_resumes_a_paused_issue_at_the_top``)."""
+    config = stack.put_config("it-qp-esc", [PLAN_STAGE, GATE1])
+    # Arm BEFORE the start: the plan stage's agent prompt dies like a
+    # crashed server -> stage_error escalation -> the run pauses at the
+    # escalation decision point (runs/wait returns on the interrupt).
+    stack.mock_fail(prompts=1)
+    tid = stack.create_thread()
+    stack.start(tid, "Escalation decision queues", config_name=config["name"], config=config)
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert stack.interrupt_kind(tid) == "escalation"
+    try:
+        runs_before = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        # The thread page: the escalation card is up; "Retry" decides.
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.get_by_role("button", name="Retry", exact=True).click()
+        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        # The decision went to the QUEUE — order 0 + the resume payload...
+        values = _queue_values(_client)
+        item = values.get(tid)
+        assert item is not None, "Retry never wrote the decision's queue item"
+        assert item.get("order") == 0, item
+        assert item.get("resume") == {"action": "continue"}, item
+        # ...and NO new run was created directly (the dispatcher resumes).
+        runs_after = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        assert runs_after == runs_before, (
+            "a non-terminal decision must not create a run directly"
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client):
+    """A DECISION item (a paused issue's queued decision — the thread
+    page's decide() write: order 0 + the resume payload) renders as a
+    waiting row with the "resume queued" marker, and its "Resume now"
+    override resumes the thread with the decision (the dispatcher's exact
+    command shape) instead of starting a fresh pipeline — the graph
+    consumes it and the thread leaves its pause."""
+    config = stack.put_config("it-qp-resume", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage resume", "it-qp-resume",
+        "it-qp-resume", config,
+    )
+    try:
+        # The dashboard's decide() write, verbatim: a DECISION item at the
+        # top (the plain item never existed — the thread paused on its own).
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": tid,
+                "value": {
+                    "enqueued_at": "2026-01-01T00:00:09Z",
+                    "order": 0,
+                    "resume": {"action": "approve", "note": None},
+                },
+            },
+        )
+        assert r.status_code < 300, r.text
+        r = _client.get(f"{STACK}/threads/{tid}/runs")
+        runs_before = {run["run_id"] for run in r.json()}
+
+        _goto_queue(page)
+        row = page.locator(_waiting_row(tid))
+        row.wait_for(timeout=20_000)
+        # The marker + the resume-flavored override.
+        assert row.get_by_text("resume queued").count() == 1
+        row.get_by_role("button", name="Resume now").click()
+        page.wait_for_selector("text=Resumed now", timeout=15_000)
+        # The item is gone the moment the resume is made...
+        assert tid not in _queue_keys(_client)
+        # ...and a NEW run appeared carrying the decision — the graph
+        # consumes it: the thread leaves its gate pause.
+        new_run = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            r = _client.get(f"{STACK}/threads/{tid}/runs")
+            assert r.status_code < 300, r.text
+            fresh = [run for run in r.json() if run["run_id"] not in runs_before]
+            if fresh:
+                new_run = fresh[0]
+                break
+            time.sleep(1)
+        assert new_run is not None, "Resume now never created the resume run"
+        status = ""
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            status = _thread_status(_client, tid)
+            if status not in ("awaiting_gate", "escalated"):
+                break
+            time.sleep(1)
+        assert status not in ("awaiting_gate", "escalated"), (
+            f"the resumed run never consumed the decision (status {status!r})"
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)

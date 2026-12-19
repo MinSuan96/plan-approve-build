@@ -240,13 +240,16 @@ export async function GET() {
     const valuesFor = (id: string): DisplayValues | undefined =>
       mirrors.get(id)?.values ?? gapStates.get(id)?.values;
 
-    // 5. Queue rows: join, then rank in the worker's dispatch order — FIFO
-    //    by enqueued_at, tie-break thread id (the shared comparator; the
-    //    page's ranks and the thread page's position banner come from it).
+    // 5. Queue rows: join, then rank in the worker's dispatch order — manual
+    //    ``order`` first, then FIFO by enqueued_at, tie-break thread id (the
+    //    shared comparator; the page's ranks and the thread page's position
+    //    banner come from it).
     const rows: QueueRow[] = queueItems
       .map((item) => {
         const value = (item.value ?? {}) as {
           enqueued_at?: string;
+          order?: number;
+          resume?: Record<string, unknown>;
           attempts?: number;
           last_error?: string;
         };
@@ -256,6 +259,16 @@ export async function GET() {
           thread_id: id,
           position: 0, // assigned below, after the sort
           enqueued_at: String(value.enqueued_at ?? ""),
+          order:
+            typeof value.order === "number" && Number.isFinite(value.order)
+              ? value.order
+              : undefined,
+          resume:
+            value.resume && typeof value.resume === "object"
+              ? value.resume
+              : undefined,
+          resume_queued:
+            !!value.resume && typeof value.resume === "object",
           attempts:
             typeof value.attempts === "number" && value.attempts > 0
               ? value.attempts
@@ -273,17 +286,26 @@ export async function GET() {
         } satisfies QueueRow;
       })
       .sort((a, b) =>
-        compareQueueOrder(a.enqueued_at, a.thread_id, b.enqueued_at, b.thread_id),
+        compareQueueOrder(
+          a.enqueued_at,
+          a.thread_id,
+          b.enqueued_at,
+          b.thread_id,
+          a.order,
+          b.order,
+        ),
       );
     rows.forEach((row, idx) => {
       row.position = idx + 1;
     });
 
     // 6. Active rows: the fetched status decides the row — ACTIVE_STATUSES
-    //    hold a slot; "error" runs don't but stay visible (their run is
-    //    dead); done/cancelled/draft/queued drop out (a just-finished run).
-    //    No values at all (mirror gap + failed fallback read) -> the row is
-    //    skipped, exactly like the old values-less skip.
+    //    (the DISPLAY set: in progress PLUS the human-waiting ones, which
+    //    hold no slot) stay visible; "error" runs don't hold a slot but
+    //    stay visible too (their run is dead); done/cancelled/draft/queued
+    //    drop out (a just-finished run). No values at all (mirror gap +
+    //    failed fallback read) -> the row is skipped, exactly like the old
+    //    values-less skip.
     const active: ActiveRow[] = [];
     for (const t of ordered.slice(0, MAX_ACTIVE_FETCH)) {
       const tid = String(t.thread_id);

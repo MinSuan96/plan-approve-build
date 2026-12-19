@@ -19,7 +19,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useToast } from "@/components/toast";
 import { storeDelete, storePut } from "@/lib/store";
 import {
-  ACTIVE_STATUSES,
+  SLOT_STATUSES,
   queueLabel,
   type QueueRow,
   type QueueSnapshot,
@@ -54,6 +54,9 @@ export interface IssueQueueController {
   startNow: (row: QueueRow) => Promise<void>;
   removeOne: (row: QueueRow) => Promise<void>;
   confirmBulkRemove: () => Promise<void>;
+  /** Manual reorder (the ↑/↓ controls): swap the row with its neighbor and
+   * persist the materialized 1..N order. */
+  moveRow: (threadId: string, dir: -1 | 1) => Promise<void>;
 }
 
 interface UseIssueQueueOptions {
@@ -190,9 +193,10 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
 
   /** Start a queued issue NOW (the thread page's "Start now"): delete the
    * queue item (best effort — a lost delete self-heals because the worker
-   * prunes non-queued entries) and create the run immediately, bypassing
-   * both the concurrency limit and the pause flag (an explicit human
-   * override). */
+   * prunes stale entries) and run it immediately, bypassing both the
+   * concurrency limit and the pause flag (an explicit human override). A
+   * DECISION item (``resume_queued``) RESUMES the paused thread with its
+   * queued decision instead — the same command the dispatcher would send. */
   async function startNow(row: QueueRow) {
     setActing(true);
     selfActedRef.current.add(row.thread_id);
@@ -205,10 +209,11 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
       const res = await fetch(`/api/aegra/threads/${row.thread_id}/runs`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          assistant_id: "pipeline",
-          input: { status: "planning" },
-        }),
+        body: JSON.stringify(
+          row.resume_queued
+            ? { assistant_id: "pipeline", command: { resume: row.resume } }
+            : { assistant_id: "pipeline", input: { status: "planning" } },
+        ),
       });
       if (res.status === 409) {
         // The dispatcher (or another tab) started it just before us — a
@@ -225,7 +230,7 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
       } else {
         toast({
           variant: "success",
-          title: "Started now",
+          title: row.resume_queued ? "Resumed now" : "Started now",
           description: rowLabel(row),
         });
       }
@@ -239,6 +244,49 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
       setActing(false);
       await refresh();
       await onQueueMutation?.();
+    }
+  }
+
+  /** Manual reorder (the ↑/↓ controls — the pipeline config's move pattern):
+   * swap the row with its neighbor and materialize the FULL displayed order
+   * as 1..N, writing ONLY the items whose ``order`` actually changed (a swap
+   * among ordered items is 2 writes; the first move writes the whole queue
+   * once — queues are tens of items). The PUT replaces the item value, so
+   * every other field rides along untouched (enqueued_at / attempts /
+   * last_error / resume). New FIFO items carry no ``order`` and keep landing
+   * behind the ordered block ("manual order wins, new work goes to the
+   * back"). */
+  async function moveRow(threadId: string, dir: -1 | 1) {
+    const rows = snapshot?.items ?? [];
+    const idx = rows.findIndex((r) => r.thread_id === threadId);
+    const swap = idx + dir;
+    if (idx < 0 || swap < 0 || swap >= rows.length) return;
+    const orders = new Map<string, number>();
+    rows.forEach((r, i) => orders.set(r.thread_id, i + 1));
+    orders.set(threadId, swap + 1);
+    orders.set(rows[swap].thread_id, idx + 1);
+    setActing(true);
+    try {
+      for (const r of rows) {
+        const next = orders.get(r.thread_id);
+        if (next === undefined || r.order === next) continue; // unchanged
+        await storePut(QUEUE_NS, r.thread_id, {
+          enqueued_at: r.enqueued_at,
+          order: next,
+          ...(r.resume_queued ? { resume: r.resume } : {}),
+          ...(r.attempts !== undefined ? { attempts: r.attempts } : {}),
+          ...(r.last_error !== undefined ? { last_error: r.last_error } : {}),
+        });
+      }
+    } catch (e) {
+      toast({
+        variant: "error",
+        title: "Could not reorder the queue",
+        description: String(e),
+      });
+    } finally {
+      setActing(false);
+      await refresh();
     }
   }
 
@@ -266,6 +314,27 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
           variant: "success",
           title: "Queue item removed",
           description: "The thread was deleted; the stale queue item is gone.",
+        });
+      }
+      return {};
+    }
+    // A DECISION item (a paused thread's queued decision): removing it is
+    // a PLAIN item drop — no state demote (the thread stays PAUSED at its
+    // decision point; the card on its page is the retry path), no draft
+    // re-index, no race check (nothing can start the thread from the item
+    // alone — the dispatcher only resumes what the item carries).
+    if (row.resume_queued) {
+      try {
+        await storeDelete(QUEUE_NS, row.thread_id);
+      } catch (e) {
+        return { failure: `queue item delete failed: ${e}` };
+      }
+      if (!silent) {
+        toast({
+          variant: "success",
+          title: "Queue item removed",
+          description:
+            "The decision stays pending — the issue's page keeps its decision card.",
         });
       }
       return {};
@@ -401,7 +470,8 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
         : {
             variant: "success",
             title: `Removed ${rows.length} item(s) from the queue`,
-            description: "Back to draft — press Start on any of them to re-queue.",
+            description:
+              "Queued issues are back to draft — press Start on any of them to re-queue. A paused issue's queued decision is dropped — its decision card stays on its page.",
           },
     );
     setActing(false);
@@ -422,6 +492,7 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
     startNow,
     removeOne,
     confirmBulkRemove,
+    moveRow,
   };
 }
 
@@ -431,8 +502,11 @@ export function IssueQueueHeader({ queue }: { queue: IssueQueueController }) {
   const active = snapshot?.active ?? [];
   const concurrency = snapshot?.concurrency ?? 1;
   const paused = snapshot?.paused ?? false;
+  // Slot accounting counts ONLY the actively-working statuses (SLOT_STATUSES):
+  // a human-waiting issue (awaiting_gate / escalated) holds no slot — the
+  // queue keeps flowing while a human decides.
   const slotsUsed = active.filter((r) =>
-    ACTIVE_STATUSES.has(r.status ?? ""),
+    SLOT_STATUSES.has(r.status ?? ""),
   ).length;
   // The head of the queue ("Start next now" targets it — regardless of the
   // filters; it's what the dispatcher would start next).
@@ -522,9 +596,15 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
     startNow,
     removeOne,
     confirmBulkRemove,
+    moveRow,
   } = queue;
   const items = snapshot?.items ?? [];
   const active = snapshot?.active ?? [];
+  // The in-flight rows waiting for a HUMAN decision (gate / escalation):
+  // they hold no concurrency slot — the note under the heading says so.
+  const waitingForHuman = active.filter(
+    (r) => r.status === "awaiting_gate" || r.status === "escalated",
+  ).length;
   const selectAllRef = useRef<HTMLInputElement>(null);
 
   // The sections render UNFILTERED — the issues page's toolbar belongs to
@@ -578,16 +658,23 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
 
   return (
     <>
-      {/* Holding a slot: read-only context — per-issue stop stays on the
-          thread page. */}
+      {/* In flight: read-only context — per-issue stop stays on the thread
+          page. The section SHOWS every in-flight issue (the display set);
+          only the actively-working ones hold a slot (the header's count). */}
       <section aria-labelledby="active-heading" className="scroll-mt-24 space-y-3">
         <h2
           id="active-heading"
           aria-live="polite"
           className="text-sm font-semibold text-muted-foreground"
         >
-          Holding a slot ({active.length})
+          In flight ({active.length})
         </h2>
+        {waitingForHuman > 0 && (
+          <p className="text-xs text-muted-foreground">
+            {waitingForHuman} waiting for a human decision — they hold no
+            concurrency slot; the queue keeps flowing while you decide.
+          </p>
+        )}
         {loading && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
             <Spinner label="Loading queue" />
@@ -605,11 +692,12 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
             className="table-wrap"
             tabIndex={0}
             role="region"
-            aria-label="Issues holding a concurrency slot"
+            aria-label="Issues in flight (working or waiting for a decision)"
           >
             <table>
               <caption className="visually-hidden">
-                Pipeline issues currently holding a concurrency slot
+                Pipeline issues in flight — working or waiting for a human
+                decision (the human-waiting ones hold no concurrency slot)
               </caption>
               <thead>
                 <tr>
@@ -679,7 +767,8 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
         )}
       </section>
 
-      {/* Waiting in queue: the dispatcher's order (FIFO by enqueued_at).
+      {/* Waiting in queue: the dispatcher's order (manual ``order`` first,
+          then FIFO by enqueued_at — the ↑/↓ controls reorder it).
           The SECTION carries id="waiting" — the fragment target of the /queue
           compatibility redirect and the thread page's "View the queue" banner
           (the h2's waiting-heading stays for aria-labelledby). Without the id
@@ -730,7 +819,8 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
           >
             <table>
               <caption className="visually-hidden">
-                Queued issues in dispatch order (first in, first out)
+                Queued issues in dispatch order (manual order first, then
+                first in, first out)
               </caption>
               <thead>
                 <tr>
@@ -804,6 +894,14 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                           untitled issue
                         </span>
                       )}
+                      {r.resume_queued && (
+                        <span
+                          className="ms-2 inline-block shrink-0 rounded-full bg-accent/15 px-2 py-0.5 text-xs text-accent"
+                          title="A human decision is queued — the dispatcher resumes the issue at the top when a slot frees"
+                        >
+                          resume queued
+                        </span>
+                      )}
                     </td>
                     <td className="col-repo">
                       {r.repo ? (
@@ -839,16 +937,43 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                       )}
                     </td>
                     <td className="col-actions">
-                      <div className="flex items-center justify-end gap-1.5">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        {/* Manual reorder (the pipeline config's ↑/↓ pattern):
+                            swaps with the neighbor and persists the
+                            materialized 1..N order. */}
+                        <button
+                          type="button"
+                          onClick={() => void moveRow(r.thread_id, -1)}
+                          disabled={acting || r.position <= 1}
+                          aria-label={`Move ${rowLabel(r)} up`}
+                          title="Move up — manual order beats first-in-first-out"
+                          className="min-h-10 rounded border border-border-strong px-2 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void moveRow(r.thread_id, 1)}
+                          disabled={acting || r.position >= items.length}
+                          aria-label={`Move ${rowLabel(r)} down`}
+                          title="Move down — manual order beats first-in-first-out"
+                          className="min-h-10 rounded border border-border-strong px-2 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                        >
+                          ↓
+                        </button>
                         {!r.missing && (
                           <button
                             type="button"
                             onClick={() => void startNow(r)}
                             disabled={acting}
-                            title="Start this issue immediately, bypassing the queue (and the pause)"
+                            title={
+                              r.resume_queued
+                                ? "Resume the issue now with its queued decision, bypassing the queue (and the pause)"
+                                : "Start this issue immediately, bypassing the queue (and the pause)"
+                            }
                             className="min-h-10 rounded border border-border-strong px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
                           >
-                            Start now
+                            {r.resume_queued ? "Resume now" : "Start now"}
                           </button>
                         )}
                         <button
@@ -856,7 +981,11 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                           onClick={() => void removeOne(r)}
                           disabled={acting}
                           aria-label={`Remove from queue: ${rowLabel(r)}`}
-                          title="Remove from the queue (back to draft — re-queueable via Start on its page)"
+                          title={
+                            r.resume_queued
+                              ? "Remove from the queue — the decision stays pending on the issue's page"
+                              : "Remove from the queue (back to draft — re-queueable via Start on its page)"
+                          }
                           className="min-h-10 rounded p-1.5 text-muted-foreground hover:text-danger disabled:opacity-40"
                         >
                           <IconTrash size={14} />
@@ -907,7 +1036,7 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
       <ConfirmDialog
         open={bulkRemoveOpen}
         title={`Remove ${selected.size} item${selected.size === 1 ? "" : "s"} from the queue?`}
-        description="Nothing is deleted — the selected issues go back to draft. Press Start on any of them on its page to queue it again."
+        description="Nothing is deleted — the queued issues go back to draft (Start on its page re-queues them), and a paused issue's queued decision is dropped — its decision card stays on its page."
         confirmLabel={`Remove ${selected.size}`}
         onConfirm={() => void confirmBulkRemove()}
         onClose={() => setBulkRemoveOpen(false)}

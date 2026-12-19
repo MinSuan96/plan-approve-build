@@ -58,6 +58,10 @@ class FakeAegra:
         self.started: list[str] = []
         # thread_id -> status code the run-creation POST answers (default 200).
         self.run_status: dict[str, int] = {}
+        # thread_id -> the run-creation error body for status >= 400 (the
+        # stranded-resume 400 carries its "Cannot resume" message; the
+        # default body is generic).
+        self.run_error: dict[str, dict] = {}
         # thread_id -> the thread's runs (NEWEST first — Aegra orders them so;
         # the watchdog reads the killed run's error text from the head).
         self.run_history: dict[str, list[dict]] = {}
@@ -249,7 +253,10 @@ class FakeAegra:
             if status == 409:
                 return _json({"detail": "Thread is already busy"}, 409)
             if status >= 400:
-                return _json({"detail": "run creation failed"}, status)
+                return _json(
+                    self.run_error.get(thread_id, {"detail": "run creation failed"}),
+                    status,
+                )
             self.started.append(thread_id)
             return _json({"run_id": f"run_{thread_id}", "status": "pending"}, status)
 
@@ -333,7 +340,7 @@ def test_fifo_by_enqueue_time_and_slot_holding():
     fake.enqueue("early-created", "2026-01-01T00:00:01Z")
     fake.enqueue("middle", "2026-01-01T00:00:02Z")
 
-    # Slot held -> nothing starts (awaiting/running issues hold slots).
+    # Slot held -> nothing starts (a running issue holds the slot).
     tick(fake)
     assert fake.runs == []
     assert fake.queue_keys() == ["early-created", "late-created", "middle"]
@@ -386,6 +393,71 @@ def test_identical_enqueue_time_falls_back_to_lexicographic_for_ids():
     fake.enqueue("alpha", same)
     tick(fake)
     assert started_ids(fake) == ["alpha"]
+
+
+# --------------------------------------------------------------------------
+# 3c. manual order: an explicit ``order`` beats FIFO; the unordered items
+#     follow in the old FIFO order (the queue page's ↑/↓ + the top-of-queue
+#     decision items)
+# --------------------------------------------------------------------------
+
+
+def test_manual_order_sorts_before_fifo_and_orders_among_themselves():
+    """Items WITH an ``order`` sort first (by ``order``); items WITHOUT it
+    follow, FIFO by ``enqueued_at`` — "manual order wins, new work goes to
+    the back"."""
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    for name in ("a", "b", "c"):
+        fake.add_thread(name, pipeline_status="queued")
+    # c ordered FIRST (1), a ordered SECOND (2); b carries no order and was
+    # enqueued EARLIEST of the three — dispatch order: c, a, b.
+    fake.enqueue("a", "2026-01-01T00:00:01Z", order=2)
+    fake.enqueue("b", "2026-01-01T00:00:00Z")
+    fake.enqueue("c", "2026-01-01T00:00:02Z", order=1)
+    tick(fake)
+    assert started_ids(fake) == ["c"]
+    tick(fake)
+    assert started_ids(fake) == ["c", "a"]
+    tick(fake)
+    assert started_ids(fake) == ["c", "a", "b"]
+
+
+def test_equal_orders_tie_break_on_enqueued_at():
+    # Two top-inserts (both order 0 — two decisions queued in the same
+    # second): enqueued_at breaks the tie deterministically.
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    fake.add_thread("x", pipeline_status="queued")
+    fake.add_thread("y", pipeline_status="queued")
+    fake.enqueue("x", "2026-01-01T00:00:02Z", order=0)
+    fake.enqueue("y", "2026-01-01T00:00:01Z", order=0)
+    tick(fake)
+    assert started_ids(fake) == ["y"]
+
+
+def test_malformed_order_is_ignored():
+    # A non-integer ``order`` (string / bool / float) is NOT a rank — the
+    # item falls back to the FIFO block (the worker's malformed-value
+    # tolerance, same as the concurrency/pause settings).
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    fake.add_thread("s", pipeline_status="queued")
+    fake.add_thread("f", pipeline_status="queued")
+    fake.enqueue("s", "2026-01-01T00:00:02Z", order="1")  # string — malformed
+    fake.enqueue("f", "2026-01-01T00:00:01Z")  # FIFO — earlier anyway
+    tick(fake)
+    assert started_ids(fake) == ["f"]
+    fake2 = FakeAegra()
+    fake2.set_concurrency(1)
+    fake2.add_thread("s", pipeline_status="queued")
+    fake2.add_thread("f", pipeline_status="queued")
+    fake2.enqueue("s", "2026-01-01T00:00:09Z", order=True)  # bool — malformed
+    fake2.enqueue("f", "2026-01-01T00:00:01Z")  # FIFO — earlier enqueued_at
+    tick(fake2)
+    # If the bool were mistaken for a rank, "s" (order 1) would sort first;
+    # malformed means BOTH are unordered and FIFO puts "f" first.
+    assert started_ids(fake2) == ["f"]
 
 
 # --------------------------------------------------------------------------
@@ -552,11 +624,32 @@ def test_busy_planning_holds_the_slot():
     assert fake.runs == []  # no slot free
 
 
-def test_interrupted_gate_and_escalation_hold_the_slot():
+def test_interrupted_gate_and_escalation_release_their_slot():
+    # The contract flip (issue #24): a human-waiting thread consumes zero
+    # compute while a human decides — it does NOT hold a slot, and the
+    # queue keeps flowing (its decision re-queues the thread at the top
+    # instead; see the decision-item tests below).
     for pipeline_status in ("awaiting_gate", "escalated"):
         fake = _single_candidate("interrupted", pipeline_status)
         tick(fake)
-        assert fake.runs == [], f"{pipeline_status} must hold its slot"
+        assert started_ids(fake) == ["waiting"], (
+            f"{pipeline_status} must release its slot"
+        )
+
+
+def test_busy_resume_mid_flight_counts_as_active():
+    # A decision resume whose first checkpoint hasn't landed yet: the
+    # thread is BUSY but its pipeline status still reads the decision
+    # point — the run IS the work, so it counts (the tick window between
+    # a resume dispatch and the graph's status write must never
+    # over-start).
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    fake.add_thread("resuming", thread_status="busy", pipeline_status="awaiting_gate")
+    fake.add_thread("waiting", pipeline_status="queued")
+    fake.enqueue("waiting", "2026-01-01T00:00:01Z")
+    tick(fake)
+    assert fake.runs == []  # the mid-flight resume holds the only slot
 
 
 def test_done_candidate_does_not_hold_the_slot():
@@ -1457,3 +1550,159 @@ def test_agent_error_pass_prunes_consumed_tombstones():
     tick(fake)
     assert fake.runs == []  # a consumed report never re-escalates
     assert ((*EVENTS_NS, "g1"), "agent_error") not in fake.store
+
+
+# --------------------------------------------------------------------------
+# 15. decision items: a human decision on a paused thread re-enters the
+#     queue (order 0 + a ``resume`` payload) and the dispatcher RESUMES the
+#     thread with it instead of starting a fresh pipeline (issue #24)
+# --------------------------------------------------------------------------
+
+
+def _decision(
+    fake: FakeAegra,
+    thread_id: str,
+    *,
+    thread_status: str = "interrupted",
+    pipeline_status: str = "escalated",
+) -> None:
+    """One thread parked at a decision point with its decision queued at
+    the top (the dashboard's decide() write shape: order 0 + resume)."""
+    fake.add_thread(
+        thread_id,
+        thread_status=thread_status,
+        pipeline_status=pipeline_status,
+    )
+    fake.enqueue(
+        thread_id,
+        "2026-01-01T00:00:01Z",
+        order=0,
+        resume={"action": "continue"},
+    )
+
+
+def test_decision_item_resumes_an_escalated_thread():
+    fake = FakeAegra()
+    _decision(fake, "e1")
+    tick(fake)
+    # The SAME command shape the thread page's card sends — never the
+    # fresh-start input.
+    assert fake.runs == [
+        ("e1", {"assistant_id": "pipeline", "command": {"resume": {"action": "continue"}}})
+    ]
+    assert fake.started == ["e1"]
+    assert fake.queue_keys() == []  # the dispatch consumed the item
+
+
+def test_decision_item_resumes_an_awaiting_gate_thread():
+    fake = FakeAegra()
+    _decision(
+        fake,
+        "g1",
+        pipeline_status="awaiting_gate",
+    )
+    fake.store[(QUEUE_NS, "g1")]["resume"] = {"action": "approve", "note": None}
+    tick(fake)
+    assert fake.runs == [
+        ("g1", {"assistant_id": "pipeline", "command": {"resume": {"action": "approve", "note": None}}})
+    ]
+    assert fake.queue_keys() == []
+
+
+def test_decision_item_on_a_non_decision_point_is_pruned():
+    # The thread moved on (its status is no longer a decision point —
+    # resumed from another tab, started by hand, terminal): prune, never
+    # resume. The dispatcher never double-resumes.
+    for status in ("queued", "running", "done"):
+        fake = FakeAegra()
+        fake.add_thread("t1", pipeline_status=status)
+        fake.enqueue(
+            "t1", "2026-01-01T00:00:01Z", order=0, resume={"action": "continue"}
+        )
+        tick(fake)
+        assert fake.runs == [], status
+        assert fake.queue_keys() == [], status
+
+
+def test_decision_item_on_a_deleted_thread_is_pruned():
+    fake = FakeAegra()
+    fake.enqueue(
+        "ghost", "2026-01-01T00:00:01Z", order=0, resume={"action": "continue"}
+    )
+    tick(fake)
+    assert fake.runs == []
+    assert fake.queue_keys() == []
+
+
+def test_decision_item_conflict_prunes_without_retry():
+    # Something else already resumed the thread (409): a prune, never a
+    # failure — no demote, no attempt bookkeeping.
+    fake = FakeAegra()
+    _decision(fake, "e1")
+    fake.run_status["e1"] = 409
+    tick(fake)
+    assert len(fake.runs) == 1
+    assert fake.queue_keys() == []
+    assert fake.state_updates == []
+
+
+def test_decision_item_stranded_thread_is_pruned_loudly(caplog):
+    # Aegra refuses EVERY resume on the thread (an earlier run errored
+    # while its interrupt stayed pending — the stranded shape): retrying
+    # can never succeed. Prune with a loud log, never demote — the thread
+    # page's stranded guidance (direct close / delete) is the way out.
+    fake = FakeAegra()
+    fake.add_thread("s1", thread_status="error", pipeline_status="escalated")
+    fake.run_status["s1"] = 400
+    fake.run_error["s1"] = {
+        "message": "Cannot resume: thread is not in interrupted state"
+    }
+    fake.enqueue(
+        "s1", "2026-01-01T00:00:01Z", order=0, resume={"action": "continue"}
+    )
+    with caplog.at_level(logging.ERROR, logger="plan_approve_build.queue_worker"):
+        tick(fake)
+    assert len(fake.runs) == 1
+    assert fake.queue_keys() == []
+    assert fake.state_updates == []  # no demote — the thread is mid-flight
+    assert any("stranded" in r.getMessage() for r in caplog.records)
+
+
+def test_decision_item_attempt_cap_dequeues_without_demote(caplog):
+    # The poison pill on a DECISION item: past the cap the item is
+    # dequeued, but the thread is NOT demoted to draft — it sits at its
+    # decision point; the card on its page is the manual retry (a fresh
+    # decision re-queues).
+    fake = FakeAegra()
+    _decision(fake, "e1")
+    fake.run_status["e1"] = 500
+    with caplog.at_level(logging.ERROR, logger="plan_approve_build.queue_worker"):
+        for _ in range(MAX_ATTEMPTS):
+            tick(fake)
+        # The attempt bookkeeping still rode the item while it waited.
+        assert fake.queue_keys() == []
+    assert fake.state_updates == []  # NO demote
+    assert fake.draft_keys() == []  # no draft index entry either
+    assert any("manual retry" in r.getMessage() for r in caplog.records)
+
+
+def test_decision_item_at_top_dispatches_before_older_fifo_items():
+    """The decision re-queues its thread AT THE TOP (order 0): it resumes
+    before FIFO items enqueued EARLIER — and the concurrency is still
+    respected (one slot -> one dispatch, the older item waits)."""
+    fake = FakeAegra()
+    fake.set_concurrency(1)
+    fake.add_thread("old", pipeline_status="queued")
+    fake.add_thread("decided", thread_status="interrupted", pipeline_status="escalated")
+    fake.enqueue("old", "2026-01-01T00:00:00Z")  # enqueued FIRST
+    fake.enqueue(
+        "decided",
+        "2026-01-01T00:00:09Z",
+        order=0,
+        resume={"action": "continue"},
+    )
+    tick(fake)
+    # The top item wins despite the later enqueued_at...
+    assert started_ids(fake) == ["decided"]
+    # ...and the older FIFO item waits for the freed-then-refilled slot.
+    assert fake.queue_keys() == ["old"]
