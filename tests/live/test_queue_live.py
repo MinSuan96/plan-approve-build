@@ -189,20 +189,25 @@ def _wait_run(client: httpx.Client, tid: str, timeout: float = 30.0) -> dict:
 
 
 def _wait_paused(client: httpx.Client, tid: str, timeout: float = 90.0) -> dict:
-    """Poll like the dashboard's poller until the run pauses at its gate."""
+    """Poll like the dashboard's poller until the run pauses at its gate.
+
+    The plan node commits status=awaiting_gate BEFORE the gate node records
+    its interrupt (a sub-second window; the run only flips to "interrupted"
+    when the interrupt lands) — returning on the status alone races that
+    window and hands callers an empty interrupts list, so wait for the
+    INTERRUPT itself. A terminal status without one (done/cancelled) ends
+    the wait: the caller's assert reports it."""
     deadline = time.time() + timeout
     state: dict = {}
     while time.time() < deadline:
         r = client.get(f"{STACK}/threads/{tid}/state")
         assert r.status_code < 300, r.text
         state = r.json()
-        if state.get("interrupts") or (state.get("values") or {}).get("status") in (
-            "awaiting_gate",
-            "escalated",
-            "done",
-        ):
+        if state.get("interrupts"):
             return state
-        time.sleep(1)
+        if (state.get("values") or {}).get("status") in ("done", "cancelled"):
+            return state
+        time.sleep(0.5)
     raise AssertionError(f"run never paused: last state {state}")
 
 

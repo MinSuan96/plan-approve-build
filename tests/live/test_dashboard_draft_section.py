@@ -20,7 +20,13 @@ stack and the dashboard running from the checkout under test:
   issues to drafts; a non-draft status (``done``) shows the "Not in queue
   only contains drafts" hint instead of an empty table;
 - the shared title search filters the draft section and clear-filters
-  restores it.
+  restores it;
+- the draft row is clickable (the whole row opens the thread page — the
+  row-click contract the All issues table pins, on the NEW table);
+- the shared Repo filter applies to the draft section (and drops the
+  other-repo queued thread from every row list);
+- the draft table stacks into cards at 360 px with its injected labels
+  (Repo:/Pipeline:/Created:) — the new table at phone width.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout, pointed at the
@@ -275,3 +281,68 @@ def test_title_search_filters_draft_section_and_clear_restores(page, seeded):
     page.wait_for_timeout(300)
     assert page.locator(_draft_row(seeded["draft"])).count() == 1
     assert page.locator(_waiting_row(seeded["queued"])).count() == 1
+
+
+def test_draft_row_click_opens_thread_page(page, seeded):
+    """The draft section's rows are clickable like every other table's:
+    clicking a non-interactive cell (the Issue column — IssueLabel renders
+    plain text) opens the thread page; the thread-id link stays the
+    accessible path."""
+    tid = seeded["draft"]
+    _goto_issues(page)
+    row = page.locator(_draft_row(tid))
+    row.wait_for(timeout=20_000)
+    row.locator("td.col-issue").click()
+    page.wait_for_url(f"**/issues/{tid}", timeout=15_000)
+    # The detail page rendered: the thread id under the title.
+    page.get_by_text(tid, exact=True).first.wait_for(timeout=15_000)
+
+
+def test_repo_filter_applies_to_draft_section(page, seeded):
+    """The shared toolbar's Repo filter applies to the draft section too:
+    selecting the draft's repo keeps its row and drops the other-repo
+    queued thread from every list that renders rows."""
+    _goto_issues(page)
+    page.select_option("#issue-repo-filter", DRAFT_REPO)
+    page.wait_for_timeout(300)
+    assert page.locator(_draft_row(seeded["draft"])).count() == 1
+    assert page.locator(_waiting_row(seeded["queued"])).count() == 0
+    assert page.locator(_all_issues_row(seeded["draft"])).count() == 1
+    assert page.locator(_all_issues_row(seeded["queued"])).count() == 0
+    _clear_filters(page)
+    page.wait_for_timeout(300)
+    assert page.locator(_draft_row(seeded["draft"])).count() == 1
+    assert page.locator(_waiting_row(seeded["queued"])).count() == 1
+
+
+def test_mobile_draft_card_labels(page, seeded):
+    """AGENTS.md mobile rule: the NEW draft table stacks into cards at
+    360 px with its injected labels (Repo:/Pipeline:/Created:) — the
+    per-section modules never measure this table at phone width."""
+    tid = seeded["draft"]
+    page.set_viewport_size({"width": 360, "height": 844})
+    try:
+        _goto_issues(page)
+        row = page.locator(_draft_row(tid))
+        row.wait_for(timeout=25_000)
+        display = row.evaluate("el => getComputedStyle(el).display")
+        assert display in ("block", "grid", "flex"), (
+            f"row is not stacked into a card at 360px (display={display})"
+        )
+        for col, label in (
+            ("col-repo", "Repo"),
+            ("col-pipeline", "Pipeline"),
+            ("col-created", "Created"),
+        ):
+            before = row.locator(f"td.{col}").evaluate(
+                "el => getComputedStyle(el, '::before').content"
+            )
+            assert label in before, (
+                f"stacked draft card lacks the {label} label (content={before!r})"
+            )
+        # The repo VALUE renders inside the card (not just the label).
+        assert DRAFT_REPO in row.locator("td.col-repo").evaluate(
+            "el => el.innerText"
+        )
+    finally:
+        page.set_viewport_size({"width": 1280, "height": 800})

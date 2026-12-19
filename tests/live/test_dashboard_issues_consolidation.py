@@ -23,7 +23,22 @@ the moved queue controls and the issue list around them:
   untested at phone width by the per-section modules);
 - the rendered shell nav offers no separate Queue entry (the consolidation's
   navigation change, in the live DOM — the static pin in
-  tests/test_dashboard_issue_pipeline_label.py cannot see the render).
+  tests/test_dashboard_issue_pipeline_label.py cannot see the render);
+- ERROR ISOLATION between the page's two independent pollers: a failed
+  /api/queue fetch must not wipe the issue list (draft + All issues rows),
+  and a failed /api/issues fetch must not wipe the queue sections — each
+  poller's failure shows its OWN error banner while the other side keeps
+  rendering (the consolidation merged two pages' fetchers into one tree);
+- the two SELECTION SETS stay independent: the All issues table's selection
+  drives bulk DELETE, the waiting table's drives bulk REMOVE — checking one
+  never touches the other's rows or bulk bar (two pages' multi-select state
+  merged into one component tree);
+- the moved queue header's summary line ("N waiting · X/Y slots used ·
+  concurrency Z") renders on /issues;
+- the shared toolbar NEVER hides the Needs-attention cards: a status choice
+  plus a non-matching search filters every lifecycle section while the
+  attention card stays (urgent items are never hidden by a filter choice —
+  the plan's contract for the single toolbar).
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout, pointed at the SAME
@@ -43,6 +58,7 @@ Run with the live gate open::
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import httpx
@@ -87,6 +103,13 @@ def _waiting_row(tid: str) -> str:
     return (
         'section[aria-labelledby="waiting-heading"] '
         f'tbody tr:has(a[href="/issues/{tid}"])'
+    )
+
+
+def _all_issues_row(tid: str) -> str:
+    return (
+        'section[aria-labelledby="all-issues-heading"] '
+        f'tr:has(a[href="/issues/{tid}"])'
     )
 
 
@@ -332,22 +355,28 @@ def test_start_next_now_header_button_starts_queue_head(
         }
         assert tid not in keys
         # The run executes the real pipeline (mock OpenCode) and pauses at
-        # the gate — the slot-holding state.
+        # the gate — the slot-holding state. The plan node commits
+        # status=awaiting_gate BEFORE the gate node records its interrupt
+        # (a sub-second window; the run flips to "interrupted" only when the
+        # interrupt lands), so wait for the INTERRUPT itself — breaking on
+        # the status alone races that window and reads an empty interrupts.
         deadline = time.time() + 90
         state: dict = {}
+        interrupts: list = []
         while time.time() < deadline:
             r = _client.get(f"{STACK}/threads/{tid}/state")
             assert r.status_code < 300, r.text
             state = r.json()
-            if state.get("interrupts") or (state.get("values") or {}).get(
-                "status"
-            ) in ("awaiting_gate", "escalated", "done"):
+            interrupts = state.get("interrupts") or []
+            if interrupts:
                 break
-            time.sleep(1)
+            if (state.get("values") or {}).get("status") in ("done", "cancelled"):
+                break  # terminal without an interrupt — the assert reports it
+            time.sleep(0.5)
         else:
             pytest.fail(f"run never paused: last state {state}")
         assert state["values"]["status"] == "awaiting_gate"
-        interrupts = state.get("interrupts") or []
+        assert interrupts, f"the run paused without an interrupt: {state}"
         assert (interrupts[0].get("value") or {}).get("kind") == "gate1"
     finally:
         # Free the slot, then tear the thread down (best effort).
@@ -480,3 +509,233 @@ def test_nav_offers_no_queue_entry(page):
     # And the whole page carries no /queue link (the queue sections link to
     # thread pages, never back to a /queue route).
     assert page.locator('a[href="/queue"]').count() == 0
+
+
+# --------------------------------------------------------------------------
+# Probe 6/7: ERROR ISOLATION — the consolidated page runs TWO independent
+# pollers (the issue list in the page component, the queue hook in
+# issue-queue.tsx). A fetch failure on one side must not wipe the other
+# side's sections: each shows its OWN error banner while the healthy side
+# keeps rendering. The failures are seeded with Playwright route
+# interception (test-side only — no product code changes); the window
+# focus event triggers both pollers' refresh deterministically (both
+# register a focus listener) instead of waiting for the 10 s tick.
+# --------------------------------------------------------------------------
+
+
+def _fail_api(page, glob: str) -> None:
+    """Route every dashboard API call matching ``glob`` to a 500."""
+    page.route(
+        glob,
+        lambda route: route.fulfill(
+            status=500,
+            headers={"content-type": "application/json"},
+            body='{"error": "seeded failure (test)"}',
+        ),
+    )
+
+
+def _unfail_api(page, glob: str) -> None:
+    page.unroute(glob)
+
+
+def _dispatch_focus(page) -> None:
+    page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+
+
+QUEUE_ERR = 'p[role="alert"]'
+QUEUE_ERR_TEXT = "is the Aegra server running?"
+
+
+def test_queue_fetch_failure_keeps_the_issue_list(page, seeded):
+    """A failed /api/queue fetch shows the queue's own error banner but
+    does NOT wipe the issue list: the draft row, the All issues row and
+    the waiting section (last good snapshot) keep rendering. The next
+    successful refresh clears the banner."""
+    tid_q, tid_d = seeded["queued"], seeded["draft"]
+    _goto_issues(page)
+    page.locator(_waiting_row(tid_q)).wait_for(timeout=20_000)
+    page.locator(_draft_row(tid_d)).wait_for(timeout=20_000)
+
+    _fail_api(page, "**/api/queue")
+    try:
+        _dispatch_focus(page)
+        # The queue poller's own error banner appears ...
+        page.locator(QUEUE_ERR, has_text=QUEUE_ERR_TEXT).first.wait_for(timeout=15_000)
+        # ... while the issue list stays intact and the waiting section
+        # keeps its last-good snapshot.
+        assert page.locator(_draft_row(tid_d)).count() == 1
+        assert page.locator(_all_issues_row(tid_q)).count() == 1
+        assert page.locator('section[aria-labelledby="waiting-heading"]').count() == 1
+        assert page.locator(_waiting_row(tid_q)).count() == 1
+    finally:
+        _unfail_api(page, "**/api/queue")
+    # Recovery: the next focus refresh succeeds and clears the banner.
+    _dispatch_focus(page)
+    page.locator(QUEUE_ERR, has_text=QUEUE_ERR_TEXT).first.wait_for(
+        state="detached", timeout=15_000
+    )
+
+
+def test_issues_fetch_failure_keeps_the_queue_sections(page, seeded):
+    """The mirror: a failed /api/issues fetch (seeded BEFORE the page's
+    first fetch, so the mount fetch fails) shows the issues' own error
+    banner but does NOT wipe the queue sections — the queue poller is
+    independent and its waiting row renders from its own healthy
+    snapshot. Recovery: the All issues list comes back on the next
+    successful refresh."""
+    tid_q = seeded["queued"]
+    _fail_api(page, "**/api/issues**")
+    try:
+        page.goto(f"{DASHBOARD_URL}/issues")
+        # The queue poller is healthy: its section renders the waiting row ...
+        page.wait_for_selector(_waiting_row(tid_q), timeout=30_000)
+        # ... while the issues fetch shows its own error banner.
+        page.locator(QUEUE_ERR, has_text=QUEUE_ERR_TEXT).first.wait_for(timeout=15_000)
+        assert page.locator('section[aria-labelledby="waiting-heading"]').count() == 1
+    finally:
+        _unfail_api(page, "**/api/issues**")
+    # Recovery: the next focus refresh succeeds — the All issues list returns.
+    _dispatch_focus(page)
+    page.locator(_all_issues_row(tid_q)).wait_for(timeout=20_000)
+
+
+# --------------------------------------------------------------------------
+# Probe 8: the two SELECTION SETS stay independent — the All issues table's
+# selection drives bulk DELETE, the waiting table's drives bulk REMOVE.
+# Checking one select-all never touches the other's rows or bulk bar.
+# --------------------------------------------------------------------------
+
+
+def test_selection_sets_are_independent(page, seeded):
+    _goto_issues(page)
+    issues_all = page.locator(
+        'section[aria-labelledby="all-issues-heading"] '
+        'input[aria-label="Select all issues"]'
+    )
+    waiting_all = page.locator(
+        'section[aria-labelledby="waiting-heading"] '
+        'input[aria-label="Select all queued issues"]'
+    )
+    issues_all.wait_for(timeout=20_000)
+    waiting_all.wait_for(timeout=20_000)
+
+    delete_btn = page.get_by_role("button", name=re.compile(r"^Delete \d+$"))
+    remove_btn = page.get_by_role(
+        "button", name=re.compile(r"^Remove \d+ from queue$")
+    )
+    issues_bar = page.locator(
+        'section[aria-labelledby="all-issues-heading"] div[role="status"]'
+    ).filter(has=delete_btn)
+    queue_bar = page.locator(
+        'section[aria-labelledby="waiting-heading"] div[role="status"]'
+    ).filter(has=remove_btn)
+
+    # Baseline: no selection, no bulk bars.
+    assert issues_bar.count() == 0
+    assert queue_bar.count() == 0
+
+    # Select ALL ISSUES only -> the DELETE bar, and ONLY the issues rows
+    # are checked.
+    issues_all.check()
+    delete_btn.first.wait_for(timeout=10_000)
+    assert issues_bar.count() == 1
+    assert queue_bar.count() == 0
+    issues_checked = page.locator(
+        'section[aria-labelledby="all-issues-heading"] '
+        'tbody input[type="checkbox"]:checked'
+    )
+    issues_rows = page.locator(
+        'section[aria-labelledby="all-issues-heading"] tbody tr'
+    )
+    assert issues_checked.count() == issues_rows.count()
+    waiting_checked = page.locator(
+        'section[aria-labelledby="waiting-heading"] '
+        'tbody input[type="checkbox"]:checked'
+    )
+    assert (
+        waiting_checked.count() == 0
+    ), "the issues select-all leaked into the queue selection"
+
+    # Select ALL QUEUED too -> BOTH bars are up; each table's rows are
+    # checked within its own table only.
+    waiting_all.check()
+    remove_btn.first.wait_for(timeout=10_000)
+    assert (
+        issues_bar.count() == 1
+    ), "the queue select-all wiped the issues selection"
+    assert queue_bar.count() == 1
+    waiting_rows = page.locator(
+        'section[aria-labelledby="waiting-heading"] tbody tr'
+    )
+    assert waiting_checked.count() == waiting_rows.count()
+
+    # Clearing the DELETE bar leaves the QUEUE selection untouched ...
+    issues_bar.get_by_role("button", name="Clear").click()
+    issues_bar.first.wait_for(state="detached", timeout=10_000)
+    assert issues_bar.count() == 0
+    assert queue_bar.count() == 1
+    assert waiting_checked.count() > 0
+    # ... and clearing the queue bar too returns to the baseline.
+    queue_bar.get_by_role("button", name="Clear").click()
+    queue_bar.first.wait_for(state="detached", timeout=10_000)
+    assert queue_bar.count() == 0
+
+
+# --------------------------------------------------------------------------
+# Probe 9: the queue header moved WITH its controls — its summary line
+# ("N waiting · X/Y slots used · concurrency Z") renders on /issues.
+# --------------------------------------------------------------------------
+
+
+def test_queue_header_summary_renders_on_the_issues_page(page, seeded):
+    _goto_issues(page)
+    summary = page.locator(
+        "p",
+        has_text=re.compile(
+            r"\d+ waiting · \d+/\d+ slots used · concurrency \d+"
+        ),
+    )
+    assert summary.count() == 1
+
+
+# --------------------------------------------------------------------------
+# Probe 10: the shared toolbar NEVER hides the Needs-attention cards — the
+# toolbar applies to the lifecycle sections only, so urgent items are never
+# hidden by a draft/queued/repo/search choice (the plan's contract for the
+# single toolbar).
+# --------------------------------------------------------------------------
+
+
+def test_filters_never_hide_the_attention_cards(page, seeded, _client):
+    tid = _seed_thread(
+        _client,
+        "IT consolidation attention",
+        "it-cons-attention",
+        "awaiting_gate",
+        queued=False,
+    )
+    try:
+        _goto_issues(page)
+        card = page.locator(
+            f'section[aria-labelledby="attention-heading"] a[href="/issues/{tid}"]'
+        )
+        card.wait_for(timeout=25_000)
+        # A status choice that excludes the thread (done) PLUS a
+        # non-matching search: every lifecycle section filters down, the
+        # attention card stays.
+        page.select_option("#status-filter", "done")
+        page.fill("#issue-search", NO_MATCH_SEARCH)
+        page.wait_for_timeout(300)
+        assert (
+            page.locator(_draft_row(seeded["draft"])).count() == 0
+        ), "the draft section did not filter (probe premise broken)"
+        assert card.count() == 1, "the toolbar hid a needs-attention card"
+        _clear_filters(page)
+        page.wait_for_timeout(300)
+        assert card.count() == 1
+    finally:
+        try:
+            _drop_thread(_client, tid)
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
