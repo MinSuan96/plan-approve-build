@@ -25,7 +25,12 @@ from plan_approve_build.mcp_server import (
     _submit,
     build_server,
 )
-from plan_approve_build.mcp_signals import REGISTRY_NS, STATUS_COMPLETE, STATUS_ERROR
+from plan_approve_build.mcp_signals import (
+    AGENT_ERROR_KEY,
+    REGISTRY_NS,
+    STATUS_COMPLETE,
+    STATUS_ERROR,
+)
 
 
 class FakeAsyncRedis:
@@ -39,6 +44,7 @@ class FakeAsyncRedis:
 
 REGISTRY = ("users", "anonymous", *REGISTRY_NS)  # what the HTTP API scopes to
 SIGNALS = ("users", "anonymous", "pipeline", "mcp", "signals")
+EVENTS = ("users", "anonymous", "pipeline", "events")  # the marker namespaces' root
 
 
 def _run(coro):
@@ -49,12 +55,15 @@ class FakeAegra:
     """The store API surface the MCP server uses, in memory: GET/PUT
     /store/items with Aegra's user-scoping (everything lands under
     ``users/anonymous``). ``fail_puts`` fails EVERY write; ``fail_registry_puts``
-    fails ONLY registry-namespace writes (the guard-stamp path)."""
+    fails ONLY registry-namespace writes (the guard-stamp path);
+    ``fail_event_puts`` fails ONLY events-namespace writes (the late-report
+    agent-error marker's path)."""
 
     def __init__(self):
         self.items: dict[tuple[tuple[str, ...], str], dict] = {}
         self.fail_puts = False
         self.fail_registry_puts = False
+        self.fail_event_puts = False
 
     def seed_registry(self, session_id: str, **overrides) -> None:
         value = {
@@ -85,6 +94,8 @@ class FakeAegra:
                 return httpx.Response(500, json={"detail": "store down"})
             if self.fail_registry_puts and ns == REGISTRY:
                 return httpx.Response(500, json={"detail": "registry down"})
+            if self.fail_event_puts and ns[: len(EVENTS)] == EVENTS:
+                return httpx.Response(500, json={"detail": "events down"})
             self.items[(ns, body["key"])] = body["value"]
             return httpx.Response(204)
         return httpx.Response(404, json={"detail": f"unmocked {request.method} {path}"})
@@ -94,6 +105,11 @@ class FakeAegra:
 
     def signal(self, thread_id: str = "7", stage_key: str = "review:0") -> dict | None:
         return self.items.get(((*SIGNALS, thread_id), stage_key))
+
+    def agent_error(self, thread_id: str = "7") -> dict | None:
+        """The thread's late-report agent-error marker (what a stamped
+        session's report_error writes next to the dead-lettered signal)."""
+        return self.items.get(((*EVENTS, thread_id), AGENT_ERROR_KEY))
 
 
 class StubCtx:
@@ -367,6 +383,121 @@ def test_guard_stamp_failure_still_acks_recorded():
     assert not aegra.items[(REGISTRY, "ses_1")].get("submitted_at")
 
 
+# -- the late-report agent-error marker (the escape hatch's second position) --
+
+
+def test_report_error_after_a_recorded_submit_writes_the_marker():
+    """The issue's bug: the agent submitted its result (the guard is stamped
+    — the waiting node already consumed the signal), then escalates with
+    report_error. The signal alone would be dead-lettered (no wait reads it
+    anymore — the thread sits at the gate), so the server ALSO writes the
+    thread-level agent-error marker: the carrier the queue worker's
+    escalation pass, the gate's escalate merge, and the wait loops consume."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        first = await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "the result"},
+        )
+        err = await _submit(
+            store,
+            "ses_1",
+            "report_error",
+            {"status": STATUS_ERROR, "message": "wrong result", "kind": "blocked"},
+        )
+        return first, err
+
+    first, err = _run(go())
+    assert first.startswith("Recorded")
+    assert err.startswith("Recorded")
+    assert "failing and escalating" in err
+    marker = aegra.agent_error()
+    assert marker is not None
+    assert marker["message"] == "wrong result"
+    assert marker["kind"] == "blocked"
+    assert marker["session_id"] == "ses_1"
+    assert marker["stage_id"] == "review"
+    assert marker["stage_key"] == "review:0"
+    # The signal still holds the error payload (the escape hatch overwrites
+    # it — last-write-wins); the marker is the carrier that REACHES anyone.
+    sig = aegra.signal()
+    assert sig is not None
+    assert sig["status"] == STATUS_ERROR
+
+
+def test_report_error_without_a_prior_submit_writes_no_marker():
+    """The normal path is untouched: the stage has NOT reported (the guard
+    is unstamped), so its OWN wait is still reading the signal key and
+    raises directly — a marker there would be a stale request that a later
+    gate or stage would mis-consume."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        return await _submit(
+            store,
+            "ses_1",
+            "report_error",
+            {"status": STATUS_ERROR, "message": "cannot finish", "kind": "blocked"},
+        )
+
+    ack = _run(go())
+    assert ack.startswith("Recorded")
+    assert aegra.signal()["status"] == STATUS_ERROR
+    assert aegra.agent_error() is None
+
+
+def test_marker_write_failure_asks_for_a_retry():
+    """The marker is NOT best-effort: a lost marker silently re-creates the
+    reported bug (the thread sits at the gate forever), so the write failure
+    answers the retryable error. The retry is safe — report_error never
+    stamps the guard, so it never meets the one-shot refusal."""
+    aegra = FakeAegra()
+    aegra.seed_registry("ses_1")
+    store = StoreClient("http://aegra", transport=aegra.transport())
+
+    async def go():
+        # The stage reports first (the guard gets stamped).
+        await _submit(
+            store,
+            "ses_1",
+            "review_submit",
+            {"status": STATUS_COMPLETE, "output": "the result"},
+        )
+        aegra.fail_event_puts = True
+        ack = await _submit(
+            store,
+            "ses_1",
+            "report_error",
+            {"status": STATUS_ERROR, "message": "wrong"},
+        )
+        # The state BETWEEN the attempts: the failed write left no marker.
+        marker_after_failure = aegra.agent_error()
+        aegra.fail_event_puts = False
+        retry = await _submit(
+            store,
+            "ses_1",
+            "report_error",
+            {"status": STATUS_ERROR, "message": "wrong"},
+        )
+        return ack, marker_after_failure, retry
+
+    ack, marker_after_failure, retry = _run(go())
+    assert ack.startswith("ERROR")
+    assert "Retry the same tool call" in ack
+    assert marker_after_failure is None
+    assert retry.startswith("Recorded")
+    marker = aegra.agent_error()
+    assert marker is not None
+    assert marker["message"] == "wrong"
+
+
 # -- the event-bus publisher --------------------------------------------------------
 
 
@@ -471,6 +602,54 @@ def test_tool_schemas_hide_the_context_and_expose_the_contract():
     test = tools["test_submit"].input_schema["properties"]["verdict"]
     assert sorted(test["enum"]) == ["fail", "pass"]
     assert "kind" in tools["report_error"].input_schema["properties"]
+
+
+def test_tool_descriptions_carry_the_signature_and_the_one_shot_rule():
+    """The description IS the surface that sits next to the tool the agent is
+    about to call: every submit tool's description states its SIGNATURE
+    (the parameter names the schema carries) and the ONE-SHOT rule (only the
+    FIRST submission is recorded; later ones are refused — point at
+    report_error), and report_error's states its signature, its guard
+    exemption (every stage, callable after a recorded submit) and the
+    escalation outcome."""
+    aegra = FakeAegra()
+    store = StoreClient("http://aegra", transport=aegra.transport())
+    server = build_server(store)
+
+    async def go():
+        return {t.name: t for t in await server.list_tools()}
+
+    tools = _run(go())
+    # Descriptions keep the docstring's line breaks — collapse whitespace so
+    # the phrase assertions survive re-wrapping.
+    desc_of = {name: " ".join((t.description or "").split()) for name, t in tools.items()}
+    submits = {
+        "plan_submit": ["plan"],
+        "implement_submit": ["summary"],
+        "review_submit": ["verdict", "findings", "report"],
+        "test_submit": ["verdict", "findings", "report"],
+        "pr_submit": ["body", "pr_number", "pr_url"],
+    }
+    for name, params in submits.items():
+        desc = desc_of[name]
+        # The signature: the tool name followed by its parameter list.
+        assert f"{name}(" in desc, f"{name}'s description lacks its signature"
+        for param in params:
+            assert param in desc, f"{name}'s description lacks '{param}'"
+        # The one-shot rule, in the description next to the tool.
+        assert "ONCE" in desc, f"{name}'s description lacks the one-shot rule"
+        assert "FIRST" in desc
+        assert "refused" in desc
+        assert "NOT RECORDED" in desc
+        assert "report_error" in desc
+
+    err = desc_of["report_error"]
+    assert "report_error(" in err  # the signature
+    assert "message" in err and "kind" in err
+    assert "EVERY stage" in err  # allowed for every stage
+    assert "NEVER subject to the one-shot guard" in err  # the exemption
+    assert "escalation decision point" in err  # the outcome
+    assert "STOP working" in err  # stop after calling
 
 
 def test_call_without_a_request_context_degrades_gracefully():

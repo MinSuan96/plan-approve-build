@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import httpx
 
 from plan_approve_build.queue_worker import (
+    AGENT_ERROR_SCAN_CAP,
     MAX_ATTEMPTS,
     MIRROR_ISSUE_CAP,
     MIRROR_SCAN_CAP,
@@ -31,8 +32,12 @@ DRAFTS_NS = ("users", "anonymous", "pipeline", "drafts")
 THREADS_NS = ("users", "anonymous", "pipeline", "threads")
 PINS_NS = ("users", "anonymous", "pipeline", "pins")
 META_NS = ("users", "anonymous", "pipeline", "meta")
+EVENTS_NS = ("users", "anonymous", "pipeline", "events")
 
 START_BODY = {"assistant_id": "pipeline", "input": {"status": "planning"}}
+# The gate's escalate decision — what the agent-error pass resumes a
+# gate-paused thread with (the human still decides at the decision point).
+RESUME_ESCALATE = {"assistant_id": "pipeline", "command": {"resume": {"action": "escalate"}}}
 
 
 def _now_iso() -> str:
@@ -1276,3 +1281,179 @@ def test_watchdog_scan_cap_backlog_does_not_starve():
     assert len(fake.state_updates) == 50
     tick(fake)
     assert len(fake.state_updates) == 60
+
+
+# --------------------------------------------------------------------------
+# 14. the agent-error escalation pass (a LATE report_error — the stage
+#     already recorded its submit; the thread-level marker is the carrier)
+# --------------------------------------------------------------------------
+
+
+def _seed_agent_error(fake: FakeAegra, thread_id: str, **extra) -> None:
+    """Seed a pending agent-error marker (what the MCP server's late-report
+    write lands: ``events/<thread_id>`` -> ``agent_error``)."""
+    value = {
+        "message": "the recorded result is wrong",
+        "kind": "blocked",
+        "session_id": "ses_1",
+        "stage_id": "plan",
+        "stage_key": "plan",
+        "at": "2026-12-19T00:00:00+00:00",
+    }
+    value.update(extra)
+    fake.store[((*EVENTS_NS, thread_id), "agent_error")] = value
+
+
+def _gate_thread(fake: FakeAegra, thread_id: str = "g1") -> None:
+    """A thread paused at a GATE interrupt (the reported scenario: the stage
+    recorded its submit, the graph moved on to the gate, the agent escalated
+    late)."""
+    fake.add_thread(
+        thread_id,
+        thread_status="interrupted",
+        pipeline_status="awaiting_gate",
+        interrupts=[{"id": "int-1", "value": {"kind": "gate1"}}],
+    )
+
+
+def test_agent_error_resumes_a_gate_paused_thread():
+    fake = FakeAegra()
+    _gate_thread(fake)
+    _seed_agent_error(fake, "g1")
+    tick(fake)
+    # ONE resume run with the gate's escalate decision — the thread lands at
+    # the escalation decision point, where a HUMAN still decides.
+    assert fake.runs == [("g1", RESUME_ESCALATE)]
+    assert fake.started == ["g1"]
+    # The marker is NOT deleted by the worker: the gate node merges + consumes
+    # it while the resumed run executes (deleting at POST time would race the
+    # graph).
+    assert ((*EVENTS_NS, "g1"), "agent_error") in fake.store
+
+
+def test_agent_error_at_the_escalation_decision_is_pruned():
+    # The thread is ALREADY at the decision point (a human is deciding — the
+    # gate's own merge may still be in flight, or the report landed after a
+    # manual escalation): the worker never fabricates a decision; the marker
+    # is consumed.
+    fake = FakeAegra()
+    fake.add_thread(
+        "e1",
+        thread_status="interrupted",
+        pipeline_status="escalated",
+        interrupts=[{"id": "int-2", "value": {"kind": "escalation"}}],
+    )
+    _seed_agent_error(fake, "e1")
+    tick(fake)
+    assert fake.runs == []
+    assert ((*EVENTS_NS, "e1"), "agent_error") not in fake.store
+
+
+def test_agent_error_on_a_running_thread_is_left_alone():
+    # No interrupt (running/idle): a stage's wait loop bails on the marker,
+    # or the next decision point consumes it — the worker leaves it.
+    fake = FakeAegra()
+    fake.add_thread("r1", thread_status="busy", pipeline_status="running")
+    _seed_agent_error(fake, "r1")
+    tick(fake)
+    assert fake.runs == []
+    assert ((*EVENTS_NS, "r1"), "agent_error") in fake.store
+
+
+def test_agent_error_pruned_for_terminal_and_missing_threads():
+    fake = FakeAegra()
+    fake.add_thread("d1", thread_status="idle", pipeline_status="done")
+    _seed_agent_error(fake, "d1")
+    fake.add_thread("c1", thread_status="idle", pipeline_status="cancelled")
+    _seed_agent_error(fake, "c1")
+    # The marker-driven scan finds the marker even when the thread is GONE
+    # (state 404) — the item is pruned with it.
+    _seed_agent_error(fake, "gone")
+    tick(fake)
+    assert fake.runs == []
+    assert ((*EVENTS_NS, "d1"), "agent_error") not in fake.store
+    assert ((*EVENTS_NS, "c1"), "agent_error") not in fake.store
+    assert ((*EVENTS_NS, "gone"), "agent_error") not in fake.store
+
+
+def test_agent_error_resume_conflict_keeps_the_marker():
+    # A human resumed concurrently (or the thread is busy): 409 — the marker
+    # stands; the next tick re-evaluates against the thread's new position.
+    fake = FakeAegra()
+    _gate_thread(fake)
+    _seed_agent_error(fake, "g1")
+    fake.run_status["g1"] = 409
+    tick(fake)
+    assert fake.started == []
+    assert ((*EVENTS_NS, "g1"), "agent_error") in fake.store
+    # The thread moved on (the human's resume landed — it is now at the
+    # escalation decision point): the next tick prunes the marker, no second
+    # resume.
+    fake.run_status.pop("g1")
+    fake.threads["g1"]["interrupts"] = [
+        {"id": "int-2", "value": {"kind": "escalation"}}
+    ]
+    fake.threads["g1"]["values"]["status"] = "escalated"
+    tick(fake)
+    assert len(fake.runs) == 1  # exactly the 409 attempt — no second resume
+    assert ((*EVENTS_NS, "g1"), "agent_error") not in fake.store
+
+
+def test_agent_error_scan_cap_drains_a_backlog():
+    # The cap counts ACTED-ON threads (resumes + prunes): a 60-thread backlog
+    # resumes 50 on the first tick; the acted-on threads' markers are consumed
+    # by the resumed runs (the gate's merge — simulated here) and the rest
+    # follow on the next tick — no thread is stranded by the slice.
+    fake = FakeAegra()
+    for i in range(60):
+        _gate_thread(fake, f"t{i:02d}")
+        _seed_agent_error(fake, f"t{i:02d}")
+    tick(fake)
+    assert [tid for tid, _ in fake.runs] == [
+        f"t{i:02d}" for i in range(AGENT_ERROR_SCAN_CAP)
+    ]
+    for i in range(AGENT_ERROR_SCAN_CAP):
+        fake.store.pop(((*EVENTS_NS, f"t{i:02d}"), "agent_error"), None)
+    tick(fake)
+    assert len(fake.runs) == 60
+    assert fake.runs[AGENT_ERROR_SCAN_CAP][0] == f"t{AGENT_ERROR_SCAN_CAP:02d}"
+
+
+def test_agent_error_one_bad_thread_never_blocks_the_others():
+    # A state fetch that 500s is logged and skipped — the scan continues (the
+    # bad thread is FIRST: it must never block what follows).
+    fake = FakeAegra()
+    fake.state_errors.add("bad")
+    _gate_thread(fake, "bad")
+    _seed_agent_error(fake, "bad")
+    _gate_thread(fake, "good")
+    _seed_agent_error(fake, "good")
+    tick(fake)
+    assert fake.runs == [("good", RESUME_ESCALATE)]
+
+
+def test_agent_error_pass_runs_while_paused():
+    # Recovery housekeeping is NOT dispatch: the pause flag holds the queue,
+    # never the agent-error pass — and the pass never touches the dispatch
+    # surface (the queued item stays put).
+    fake = FakeAegra()
+    fake.set_paused(True)
+    _gate_thread(fake)
+    _seed_agent_error(fake, "g1")
+    fake.add_thread("waiting", pipeline_status="queued")
+    fake.enqueue("waiting", "2026-01-01T00:00:01Z")
+    tick(fake)
+    assert fake.runs == [("g1", RESUME_ESCALATE)]  # only the pass's resume
+    assert fake.queue_keys() == ["waiting"]  # the dispatch pass is still paused
+
+
+def test_agent_error_pass_prunes_consumed_tombstones():
+    # A node-side store without ``delete`` tombstones the consumed marker
+    # ({"consumed": true}): garbage — the pass prunes it so no later gate
+    # pause re-escalates on an answered report.
+    fake = FakeAegra()
+    _gate_thread(fake)
+    _seed_agent_error(fake, "g1", consumed=True)
+    tick(fake)
+    assert fake.runs == []  # a consumed report never re-escalates
+    assert ((*EVENTS_NS, "g1"), "agent_error") not in fake.store

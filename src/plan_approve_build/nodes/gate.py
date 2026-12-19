@@ -29,9 +29,15 @@ Side-effect free before the interrupt: resume replays the node from the top.
 
 from __future__ import annotations
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
-from plan_approve_build.nodes.agents import _archive_stage_output, stage_output_fields
+from plan_approve_build.nodes.agents import (
+    _archive_stage_output,
+    _clear_agent_error,
+    _read_agent_error,
+    stage_output_fields,
+)
 from plan_approve_build.nodes.events import timeline_event
 from plan_approve_build.pipeline_schema import GateSettings
 from plan_approve_build.state import PipelineState
@@ -53,6 +59,7 @@ def make_gate_node(
     skip_stage: str | None = None,
     reject_target: str | None = None,
     reject_target_kind: str | None = None,
+    services=None,
 ):
     """Build a gate executor bound to a stage id, its settings, the stage it
     gates (the node before it — dashboards show that as the gate's subject),
@@ -63,7 +70,13 @@ def make_gate_node(
     The reject target matters for two things at the reject: its current output
     is archived (so the node card minimizes it the MOMENT of the reject, before
     the rerun node starts), and the note rides to the review stage on the
-    ``gate_note`` channel (implement consumes/clears ``feedback`` first)."""
+    ``gate_note`` channel (implement consumes/clears ``feedback`` first).
+
+    ``services`` lets the escalate decision carry an agent's LATE report
+    (``report_error`` after the stage's recorded submit — the queue worker's
+    pass resumes the gate with ``escalate`` on its behalf): the marker's
+    message rides into the escalation context so the decision card carries
+    WHY the pipeline stopped."""
     allowed = NORMAL_ACTIONS
     if skip_stage:
         allowed = allowed + (SKIP_ACTION,)
@@ -71,7 +84,7 @@ def make_gate_node(
         stage_output_fields(reject_target_kind) if reject_target_kind else ((), ())
     )
 
-    def gate(state: PipelineState) -> dict:
+    def gate(state: PipelineState, config: RunnableConfig) -> dict:
         # The payload carries the gate's subject (the stage it follows), NOT
         # the previous node's output: the gated stage's result already renders
         # in its own node panel, and duplicating it here bloats checkpoints.
@@ -165,7 +178,27 @@ def make_gate_node(
         if action == "escalate":
             # Hand over to the escalation decision point: record where we
             # came from (its router loops back here for "continue").
-            updates["escalation"] = {"gate": stage_id, "previous": previous_stage}
+            escalation: dict = {"gate": stage_id, "previous": previous_stage}
+            # The agent's LATE report (``report_error`` after the stage's
+            # recorded submit — the queue worker's pass resumes this gate
+            # with ``escalate`` on its behalf): merge the message into the
+            # escalation context so the decision card carries WHY the
+            # pipeline stopped, and consume the marker (exactly once per
+            # decision — resume replays the node up to the interrupt, like
+            # the timeline append above). The ``reason`` tag is what the
+            # dashboard's escalation card switches on to RENDER the message
+            # (a manual gate escalation carries none — the card's default).
+            # Best-effort: no services / no marker / a read error behaves
+            # exactly as the human-only path (the bare {gate, previous}
+            # context).
+            thread_id = ((config or {}).get("configurable") or {}).get("thread_id")
+            reported = _read_agent_error(services, thread_id)
+            if reported is not None:
+                escalation["reason"] = "agent_report"
+                escalation["error"] = reported.get("message")
+                escalation["error_kind"] = reported.get("kind")
+                _clear_agent_error(services, thread_id)
+            updates["escalation"] = escalation
             updates["status"] = "escalated"
         return updates
 

@@ -66,6 +66,23 @@ STATUS_DELETED = "deleted"
 # every ``pipeline/*`` namespace): one item per thread, key ``halt``.
 EVENTS_NS = ("pipeline", "events")
 HALT_KEY = "halt"
+# The AGENT-ERROR marker: the thread-level escape hatch of the report bus
+# (same namespace as the halt marker, key ``agent_error``). Written by the
+# MCP server's ``report_error`` ONLY when the calling session's registry
+# entry ALREADY carries ``submitted_at`` — the stage's signal has been
+# consumed by its (now-finished) wait, so a signal-only report is dead-
+# lettered. Consumers, exactly once per report: the queue worker's
+# escalation pass (a thread paused at a gate is resumed with ``escalate``),
+# the gate node (merges the message into the escalation context on the
+# ``escalate`` decision), and the stage wait loops (a late report from an
+# earlier stage's agent bails the CURRENT wait — the marker is thread-level,
+# so EVERY wait active when it lands sees it). Cleared by the fresh-send
+# clear like the halt marker: a "continue" past the escalation IS the
+# human's answer to the report, so a stale request must never re-bail the
+# retried stage. LIMIT: the clear cannot tell that case from a marker
+# landing BEFORE the next stage's fresh send in a gate-less chain — such a
+# report is consumed there and reaches no wait (ARCHITECTURE.md §6).
+AGENT_ERROR_KEY = "agent_error"
 
 
 # -- the event bus (Redis wake-up pokes) ----------------------------------------
@@ -167,6 +184,33 @@ def error_payload(
     context (informational in Phase 1; the escalation decision stays human)."""
     return {
         "status": STATUS_ERROR,
+        "message": message,
+        "kind": kind,
+        "session_id": session_id,
+        "stage_id": stage_id,
+        "stage_key": stage_key,
+        "at": now_iso(),
+    }
+
+
+def agent_error_payload(
+    message: str,
+    kind: str = "fatal",
+    *,
+    session_id: str | None = None,
+    stage_id: str | None = None,
+    stage_key: str | None = None,
+) -> dict[str, Any]:
+    """The thread-level AGENT-ERROR marker (``events/<thread_id>`` ->
+    :data:`AGENT_ERROR_KEY`): the LATE report's carrier — written by
+    ``report_error`` when the stage ALREADY reported (its one-shot guard is
+    stamped; the signal can no longer reach a wait). Same shape as
+    :func:`error_payload` minus the signal ``status``: ``message`` rides into
+    the escalation context, ``kind`` tags it, the stage identity says WHO
+    reported. Consumed exactly once per report (the queue worker's escalation
+    pass / the gate's escalate merge / the wait loops — see the lifecycle
+    comment at :data:`AGENT_ERROR_KEY`)."""
+    return {
         "message": message,
         "kind": kind,
         "session_id": session_id,

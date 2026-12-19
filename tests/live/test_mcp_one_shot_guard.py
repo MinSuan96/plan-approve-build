@@ -51,6 +51,7 @@ from tests.live.conftest import STACK_URL as STACK
 
 REGISTRY_NS = ["pipeline", "mcp", "registry"]
 SIGNALS_NS = ["pipeline", "mcp", "signals"]
+EVENTS_NS = ["pipeline", "events"]
 
 # The Bearer token the test MCP server authenticates the client with (the
 # production token comes from MCP_AUTH_TOKEN — this is test-only wiring).
@@ -100,6 +101,23 @@ def _signal_item(stack, thread_id: str, stage_key: str = "test:0") -> dict | Non
     r = stack.client.get(
         f"{STACK}/store/items",
         params={"namespace": ".".join([*SIGNALS_NS, str(thread_id)]), "key": stage_key},
+    )
+    if r.status_code == 404:
+        return None
+    assert r.status_code == 200, r.text
+    return r.json().get("value")
+
+
+def _agent_error_item(stack, thread_id: str) -> dict | None:
+    """The thread's late-report agent-error marker in the REAL store (the
+    relative namespace the MCP server writes is auto-scoped under the user,
+    exactly like the registry/signal items)."""
+    r = stack.client.get(
+        f"{STACK}/store/items",
+        params={
+            "namespace": ".".join([*EVENTS_NS, str(thread_id)]),
+            "key": "agent_error",
+        },
     )
     if r.status_code == 404:
         return None
@@ -214,6 +232,62 @@ def test_initialize_advertises_the_one_report_rule(mcp_url):
         "pr_submit",
         "report_error",
     }
+
+
+def test_tool_descriptions_carry_the_contract_over_the_wire(mcp_url):
+    """Issue item 1 over the REAL protocol: the description text the agent
+    reads in ``tools/list`` is the surface that sits next to the tool the
+    agent is about to call — every submit tool's description states its
+    SIGNATURE (the parameter names) and the ONE-SHOT rule (only the FIRST
+    submission is recorded; later ones are refused — point at
+    ``report_error``), and ``report_error``'s states its signature, its
+    guard exemption, and the escalation outcome. The unit suite pins the
+    same contract in-process; this pins it over the wire (the descriptions
+    survive the protocol unchanged)."""
+
+    async def go():
+        http = httpx2.AsyncClient(
+            headers={"Authorization": f"Bearer {TOKEN}"}, timeout=httpx2.Timeout(30.0)
+        )
+        try:
+            async with streamable_http_client(
+                f"{mcp_url}/mcp", http_client=http
+            ) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    return {t.name: t.description or "" for t in tools.tools}
+        finally:
+            await http.aclose()
+
+    descs = {name: " ".join(desc.split()) for name, desc in _run(go()).items()}
+    submits = {
+        "plan_submit": ["plan"],
+        "implement_submit": ["summary"],
+        "review_submit": ["verdict", "findings", "report"],
+        "test_submit": ["verdict", "findings", "report"],
+        "pr_submit": ["body", "pr_number", "pr_url"],
+    }
+    for name, params in submits.items():
+        desc = descs[name]
+        # The signature: the tool name followed by its parameter list.
+        assert f"{name}(" in desc, f"{name}'s wire description lacks its signature"
+        for param in params:
+            assert param in desc, f"{name}'s wire description lacks '{param}'"
+        # The one-shot rule, in the description next to the tool.
+        assert "ONCE" in desc, f"{name}'s wire description lacks the one-shot rule"
+        assert "FIRST" in desc
+        assert "refused" in desc
+        assert "NOT RECORDED" in desc
+        assert "report_error" in desc
+
+    err = descs["report_error"]
+    assert "report_error(" in err  # the signature
+    assert "message" in err and "kind" in err
+    assert "EVERY stage" in err  # allowed for every stage
+    assert "NEVER subject to the one-shot guard" in err  # the exemption
+    assert "escalation decision point" in err  # the outcome
+    assert "STOP working" in err  # stop after calling
 
 
 def test_first_submit_records_then_second_is_refused(mcp_url, stack):
@@ -373,6 +447,64 @@ def test_report_error_escape_hatch_over_the_real_protocol(mcp_url, stack):
         _sweep(stack, thread_id, ["ses_guard_3", "ses_guard_4"])
 
 
+def test_late_report_writes_the_agent_error_marker(mcp_url, stack):
+    """The escape hatch's second position, over the real protocol and the
+    real store: a STAMPED session's report_error (the stage already recorded
+    its submit — the one-shot guard is stamped; the signal can no longer
+    reach a wait) lands the thread-level agent-error marker in the real
+    user-scoped events namespace, carrying the report + the stage identity.
+    An UNSTAMPED session's report writes NO marker (its own wait still reads
+    the signal directly — a marker there would be a stale request)."""
+    thread_id = stack.create_thread()
+    other_id = stack.create_thread()
+    try:
+        _register(stack, "ses_late_1", thread_id)
+        _register(stack, "ses_unstamped", other_id)
+
+        async def go():
+            _, (first, err) = await _call_tools(
+                mcp_url,
+                [
+                    (
+                        "ses_late_1",
+                        "test_submit",
+                        {"verdict": "pass", "report": "x"},
+                    ),
+                    (
+                        "ses_late_1",
+                        "report_error",
+                        {"message": "wrong result", "kind": "blocked"},
+                    ),
+                ],
+            )
+            _, (err2,) = await _call_tools(
+                mcp_url,
+                [("ses_unstamped", "report_error", {"message": "blocked"})],
+            )
+            return first, err, err2
+
+        first, err, err2 = _run(go())
+        assert first.startswith("Recorded")
+        assert "failing and escalating" in err
+        assert err2.startswith("Recorded")
+
+        # The stamped session's late report landed the marker — in the real,
+        # user-scoped events namespace, with the report + stage identity.
+        marker = _agent_error_item(stack, thread_id)
+        assert marker is not None
+        assert marker["message"] == "wrong result"
+        assert marker["kind"] == "blocked"
+        assert marker["session_id"] == "ses_late_1"
+        assert marker["stage_id"] == "test"
+        assert marker["stage_key"] == "test:0"
+        assert marker["at"]  # ISO timestamp
+        # The unstamped session's report wrote NO marker.
+        assert _agent_error_item(stack, other_id) is None
+    finally:
+        _sweep(stack, thread_id, ["ses_late_1"])
+        _sweep(stack, other_id, ["ses_unstamped"])
+
+
 def test_unregistered_session_cannot_submit(mcp_url, stack):
     """The registration check still shadows the guard: an unknown session id
     is refused (no signal, no stamp) — the one-shot guard never becomes the
@@ -403,11 +535,13 @@ def test_unregistered_session_cannot_submit(mcp_url, stack):
 
 
 def _sweep(stack, thread_id, session_ids) -> None:
-    """Best-effort cleanup: the registry items and this thread's signal items."""
+    """Best-effort cleanup: the registry items, this thread's signal items,
+    and the agent-error marker (the late-report carrier)."""
     for sid in session_ids:
         _delete_item(stack, REGISTRY_NS, sid)
     for key in ("test:0",):
         _delete_item(stack, [*SIGNALS_NS, str(thread_id)], key)
+    _delete_item(stack, [*EVENTS_NS, str(thread_id)], "agent_error")
     try:
         stack.client.delete(f"{STACK}/threads/{thread_id}")
     except Exception:  # noqa: BLE001 - teardown is best effort
