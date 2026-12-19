@@ -29,6 +29,9 @@ agent is needed. Script the behavior via the hooks:
 - ``mock.requests`` — every request handled, IN ORDER, as ``"METHOD
   host/path"`` (the host shows which role's server it landed on —
   ``mock-dev`` / ``mock-test`` / ``mock-production``);
+- ``mock.models`` (+ ``mock.set_models(...)``) — the REGISTERED models
+  ``GET /api/model`` lists (the Settings page's checkbox source via the
+  dashboard proxy; empty by default, tests script the curated set);
 - ``gh.merge_state_script(n, check_index) -> state`` — PR mergeability
   scripting (``"dirty"``/``"clean"``/...) for conflict-loop tests.
 
@@ -139,6 +142,13 @@ class MockOpenCode:
         # landed on (mock-dev vs mock-test vs mock-production) and the
         # in-use-before-availability order.
         self.requests: list[str] = []
+        # The REGISTERED models ``GET /api/model`` lists — the Settings page's
+        # checkbox list reads them through the dashboard's proxy (the only
+        # model-API call in the dashboard). Scriptable via the live server's
+        # ``/_mock/models`` control: a list of ``{"providerID", "id",
+        # "name"?}`` dicts. Empty by default (the route answers an empty
+        # list); tests script the set they curate.
+        self.models: list[dict] = []
         self._sid = 0
         self._shid = 0
         # Serializes id allocation: parallel reviewer sessions are created
@@ -159,6 +169,13 @@ class MockOpenCode:
         /api/session/active). Inject its record (``sessions[sid]`` carrying
         a ``model``) first so the resolver can attribute the model."""
         self.running_sessions.add(session_id)
+
+    def set_models(self, *models: dict) -> None:
+        """Script the REGISTERED model list (``GET /api/model``): each dict
+        carries ``providerID`` + ``id`` (and optionally ``name``). The
+        Settings page offers these as checkboxes to curate into the priority
+        list — a curated model the server does not list gets pruned there."""
+        self.models = [dict(m) for m in models]
 
     # -- default scripted behavior ------------------------------------------
 
@@ -661,6 +678,13 @@ class MockOpenCode:
                         msg["status"] = "killed"
                         msg.pop("exit", None)
             return self._json(None, 204)
+
+        # The registered model list (the Settings page's checkbox source, via
+        # the dashboard's /api/servers/models proxy). The real API answers its
+        # registered set; the mock answers the scripted list (empty by
+        # default — ``set_models`` / the live server's ``/_mock/models``).
+        if method == "GET" and path == "/api/model":
+            return self._json({"data": self.models})
 
         # projects
         if method == "GET" and path == "/api/project":

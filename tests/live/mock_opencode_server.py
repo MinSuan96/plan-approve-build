@@ -59,6 +59,10 @@ the OpenCode API) drive the tests:
   ...}}}`` injects sessions the IN-USE probe (``GET /api/session/active``)
   reports as RUNNING: both the session record (carrying the model — the
   resolver attributes it) and the running flag.
+- ``POST /_mock/models`` — ``{"models": [{"providerID": ..., "id": ...,
+  "name"?: ...}, ...]}`` scripts the REGISTERED model list ``GET
+  /api/model`` answers (the Settings page's checkbox source via the
+  dashboard proxy; empty by default).
 - ``POST /_mock/reset``  — clear all recorded state + rules (the
   per-test fixture calls it so tests never see each other's sessions).
 
@@ -248,6 +252,9 @@ class MockServerApp:
             "running_sessions": sorted(m.running_sessions),
             "unusable_models": sorted(m.unusable_models),
             "requests": list(m.requests),
+            # The registered model list GET /api/model answers (the Settings
+            # page's checkbox source):
+            "models": [dict(x) for x in m.models],
         }
 
     def _reset(self) -> None:
@@ -282,6 +289,9 @@ class MockServerApp:
         m.model_probes = []
         m.running_sessions = set()
         m.requests = []
+        # The registered model list (GET /api/model): reset to empty so a
+        # previous test's scripted model set never leaks into the next.
+        m.models = []
         m.respond = None
         m.shell_handler = None
         self.rules = []
@@ -359,6 +369,37 @@ class MockServerApp:
                 }
                 self.mock.mark_running(str(sid))
             await self._send_json(send, 200, {"ok": True, "sessions": sorted(self.mock.running_sessions)})
+            return
+        if path == "/_mock/models" and method == "POST":
+            # Registered-model scripting: GET /api/model answers THIS list (the
+            # Settings page's checkbox source via the dashboard proxy). Body
+            # {"models": [{"providerID": ..., "id": ..., "name"?: ...}, ...]} —
+            # an empty list clears it (the default). Tests script the set they
+            # curate into the priority list.
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            models = payload.get("models") or []
+            if not isinstance(models, list):
+                await self._send_json(send, 400, {"error": "models must be a list"})
+                return
+            cleaned: list[dict] = []
+            for item in models:
+                if not isinstance(item, dict):
+                    continue
+                provider = item.get("providerID")
+                model_id = item.get("id")
+                if not isinstance(provider, str) or not isinstance(model_id, str):
+                    continue
+                entry: dict = {"providerID": provider, "id": model_id}
+                if isinstance(item.get("name"), str):
+                    entry["name"] = item["name"]
+                cleaned.append(entry)
+            self.mock.set_models(*cleaned)
+            await self._send_json(send, 200, {"ok": True, "models": self.mock.models})
             return
         if path == "/_mock/reset" and method == "POST":
             self._reset()
