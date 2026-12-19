@@ -112,12 +112,29 @@ def _seed_draft(stack, name: str = CONFIG_NAME, *, with_graph_id: bool = True) -
 
 def _wait_paused(stack, tid: str, timeout: float = 90.0) -> dict:
     """Poll the thread state like the dashboard's 2 s poller until the run
-    pauses (bounded — a dead run fails the test instead of hanging it)."""
+    pauses (bounded — a dead run fails the test instead of hanging it).
+
+    The status can flip to ``awaiting_gate``/``escalated`` one poll BEFORE
+    the interrupt entry lands in the state read (observed flake under
+    full-suite load) — when the status says paused but the list is still
+    empty, keep re-reading for a few seconds instead of returning the
+    half-landed state. ``done`` is terminal and exits as before."""
     deadline = time.time() + timeout
     state = stack.state(tid)
     while time.time() < deadline:
         status = (state.get("values") or {}).get("status")
-        if state.get("interrupts") or status in ("awaiting_gate", "escalated", "done"):
+        if state.get("interrupts"):
+            return state
+        if status == "done":
+            return state
+        if status in ("awaiting_gate", "escalated"):
+            for _ in range(5):
+                time.sleep(1)
+                state = stack.state(tid)
+                if state.get("interrupts"):
+                    return state
+            # Still empty after the grace: hand the state to the caller —
+            # its own assertion decides (a run that never interrupts fails).
             return state
         time.sleep(1)
         state = stack.state(tid)

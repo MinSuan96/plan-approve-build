@@ -189,18 +189,34 @@ def _wait_run(client: httpx.Client, tid: str, timeout: float = 30.0) -> dict:
 
 
 def _wait_paused(client: httpx.Client, tid: str, timeout: float = 90.0) -> dict:
-    """Poll like the dashboard's poller until the run pauses at its gate."""
+    """Poll like the dashboard's poller until the run pauses at its gate.
+
+    The status can flip to ``awaiting_gate``/``escalated`` one poll BEFORE
+    the interrupt entry lands in the state read (observed flake under
+    full-suite load) — when the status says paused but the list is still
+    empty, keep re-reading for a few seconds instead of returning the
+    half-landed state. ``done`` is terminal and exits as before."""
     deadline = time.time() + timeout
     state: dict = {}
     while time.time() < deadline:
         r = client.get(f"{STACK}/threads/{tid}/state")
         assert r.status_code < 300, r.text
         state = r.json()
-        if state.get("interrupts") or (state.get("values") or {}).get("status") in (
-            "awaiting_gate",
-            "escalated",
-            "done",
-        ):
+        if state.get("interrupts"):
+            return state
+        status = (state.get("values") or {}).get("status")
+        if status == "done":
+            return state
+        if status in ("awaiting_gate", "escalated"):
+            for _ in range(5):
+                time.sleep(1)
+                r = client.get(f"{STACK}/threads/{tid}/state")
+                assert r.status_code < 300, r.text
+                state = r.json()
+                if state.get("interrupts"):
+                    return state
+            # Still empty after the grace: hand the state to the caller —
+            # its own assertion decides (a run that never interrupts fails).
             return state
         time.sleep(1)
     raise AssertionError(f"run never paused: last state {state}")

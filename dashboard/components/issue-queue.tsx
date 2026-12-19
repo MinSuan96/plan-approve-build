@@ -638,7 +638,7 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                     </th>
                     <td className="col-issue">
                       {r.title ? (
-                        r.title
+                        <span className="col-issue-text">{r.title}</span>
                       ) : (
                         <span className="text-muted-foreground">—</span>
                       )}
@@ -798,7 +798,7 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                       {r.missing ? (
                         <span className="text-danger">thread deleted</span>
                       ) : r.title ? (
-                        r.title
+                        <span className="col-issue-text">{r.title}</span>
                       ) : (
                         <span className="text-muted-foreground">
                           untitled issue

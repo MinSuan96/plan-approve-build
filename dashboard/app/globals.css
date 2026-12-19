@@ -347,13 +347,19 @@ textarea:user-invalid {
   }
 
   /* The select checkbox floats to the card's top-right corner (the header
-     row — and its select-all — is hidden in the stacked layout). */
-  .table-wrap td.col-select {
+     row — and its select-all — is hidden in the stacked layout). The end
+     inset keeps a comfortable gap from the card's right border (issue #26:
+     the old 0.75rem inset hugged the rounded corner). The selector matches
+     the desktop column rule's specificity so `inline-size: auto` wins:
+     the desktop rule's 1% would collapse the absolutely positioned cell to
+     its padding (border-box) and let the checkbox overflow it. */
+  .table-wrap tbody td.col-select {
     position: absolute;
     inset-block-start: 0.5rem;
-    inset-inline-end: 0.75rem;
+    inset-inline-end: 1.25rem;
     z-index: 3;
     padding: 0.25rem;
+    inline-size: auto;
   }
 
   .table-wrap tbody th {
@@ -409,6 +415,20 @@ textarea:user-invalid {
   }
   .table-wrap td.col-updated::before {
     content: "Updated: ";
+  }
+
+  /* Long issue titles ellipsize on ONE line inside the card instead of
+     wrapping mid-word across ragged lines (issue #26). Scoped to the
+     stacked layout: the desktop table keeps its overflow-wrap: anywhere
+     wrapping above — nowrap there would re-stretch the auto-layout table
+     (the no-horizontal-scroll fix, PR #47). */
+  .table-wrap td.col-issue > .col-issue-text {
+    /* Flex items default to min-width: auto — without this the nowrap span
+       cannot shrink below its content width and the ellipsis never appears. */
+    min-inline-size: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 

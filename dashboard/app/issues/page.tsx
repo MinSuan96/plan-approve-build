@@ -45,10 +45,13 @@ function labelOf(values?: { title?: string; issue?: string }): string {
   return values?.title?.trim() || values?.issue?.split("\n")[0]?.trim() || "untitled issue";
 }
 
+/** Title if set, else the description's first line, else an em dash. The
+ * text sits in a .col-issue-text span: the stacked-card layout ellipsizes
+ * it on one line (globals.css); elsewhere it is an unstyled inline. */
 function IssueLabel({ values }: { values?: { title?: string; issue?: string } }) {
   const text = values?.title?.trim() || values?.issue?.split("\n")[0]?.trim();
   if (!text) return <span className="text-muted-foreground">—</span>;
-  return <>{text}</>;
+  return <span className="col-issue-text">{text}</span>;
 }
 
 // "Needs your attention" dismissals: per-browser, keyed by thread id. A
