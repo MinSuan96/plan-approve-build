@@ -96,7 +96,8 @@ will merge into the target branch ({target_ref}).
 Implement the plan in this worktree.
 
 Rules:
-- Run the repo's test suite before finishing; fix failures.
+- Before finishing, run the repo's test suite, skipping live integration tests
+  that depend on real servers or external systems. Fix any failures that surface.
 - Commit your work with a descriptive message, then PUSH it to the issue
   branch. Push to the issue branch ONLY — never the target branch ({target_ref}).
 - Do NOT create a pull request.
