@@ -16,7 +16,10 @@ the other dashboard changes are protected (see
   store default is dead — D3);
 - thread page: ``ThreadState.values`` carries ``model_warning`` and the
   warning banner renders from it with the warning palette + both reason
-  strings (D8 — the degraded-load notification).
+  strings (D8 — the degraded-load notification);
+- ``node-drawer.tsx``: the per-node model field's datalist offers the
+  "auto" sentinel and the hint explains it (the system picks from the
+  Settings priority list).
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ _SETTINGS_PAGE = _DASHBOARD / "app" / "settings" / "page.tsx"
 _MODEL_SELECT = _DASHBOARD / "components" / "model-select.tsx"
 _CREATE_PAGE = _DASHBOARD / "app" / "issues" / "new" / "page.tsx"
 _THREAD_PAGE = _DASHBOARD / "app" / "issues" / "[id]" / "page.tsx"
+_NODE_DRAWER = _DASHBOARD / "components" / "node-drawer.tsx"
 
 
 def test_settings_default_model_select_is_gone() -> None:
@@ -107,3 +111,21 @@ def test_thread_page_model_warning_banner() -> None:
     assert "every model on the server is busy" in page
     assert "no idle model is usable right now" in page
     assert "all_in_use" in page
+
+
+def test_node_drawer_offers_auto_in_the_model_datalist() -> None:
+    """The pipeline page's node drawer (the per-node ``work.model`` override)
+    offers the "auto" sentinel: the model datalist carries an ``auto`` option
+    and the hint explains it (the system picks from the Settings priority
+    list). The field is free-text, so "auto" passes schema validation — the
+    datalist is the discoverability affordance."""
+    source = _NODE_DRAWER.read_text(encoding="utf-8")
+    # The datalist is always attached and carries the "auto" option ...
+    assert 'list="nd-models"' in source
+    assert '<option value="auto">' in source
+    assert "system picks from the Settings priority list" in source
+    # ... and the hint + placeholder point at it (empty = server default,
+    # "auto" = the system picks).
+    assert "Empty = the server default." in source
+    assert "auto" in source
+    assert "empty = server default, or auto" in source
