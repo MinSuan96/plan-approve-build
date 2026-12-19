@@ -717,15 +717,26 @@ def test_start_now_still_starts_run_after_recolour(page, seed_thread, _client):
     ).json()["items"]
     assert not any(i["key"] == tid for i in items), "Start now left the queue item behind"
 
-    # The pipeline actually executed: it pauses at the first gate.
+    # The pipeline actually executed: it pauses at the first gate. The status
+    # can flip to awaiting_gate one poll BEFORE the interrupt entry lands in
+    # the state read (observed flake under full-suite load) — when the status
+    # says paused but the list is still empty, keep re-reading for a few
+    # seconds instead of asserting on the half-landed state.
     deadline = time.time() + 90
     state: dict = {}
     while time.time() < deadline:
         state = _client.get(f"{STACK}/threads/{tid}/state").json()
-        if state.get("interrupts") or (state.get("values") or {}).get("status") in (
-            "awaiting_gate",
-            "done",
-        ):
+        if state.get("interrupts"):
+            break
+        status = (state.get("values") or {}).get("status")
+        if status == "done":
+            break
+        if status == "awaiting_gate":
+            for _ in range(5):
+                time.sleep(1)
+                state = _client.get(f"{STACK}/threads/{tid}/state").json()
+                if state.get("interrupts"):
+                    break
             break
         time.sleep(1)
     assert state.get("interrupts"), f"the started run never paused at a gate: {state.get('values', {}).get('status')}"
