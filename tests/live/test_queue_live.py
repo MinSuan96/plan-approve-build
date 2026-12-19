@@ -382,6 +382,73 @@ def test_decision_item_resumes_a_paused_issue_at_the_top(stack):
 
 
 # --------------------------------------------------------------------------
+# 2c. An ESCALATED issue releases its slot too (issue #24's other half —
+#     the gate half is pinned by test_fifo_order_and_gate_pause_releases_the_slot)
+# --------------------------------------------------------------------------
+
+
+def test_escalated_issue_releases_its_slot(stack):
+    """A thread escalated over the REAL graph (its stage's agent prompt
+    dies -> stage_error escalation) holds NO slot: an issue queued AFTER
+    it starts on the next tick while the escalation is still pending —
+    under the old contract (escalated held a slot) the second issue would
+    wait behind the pending human decision."""
+    _drain(stack.client)  # no concurrency item -> default 1
+    # Arm BEFORE the dispatch: the plan stage's agent prompt dies like a
+    # crashed server -> stage_error escalation -> the run pauses at the
+    # escalation decision point (interrupt kind "escalation").
+    stack.mock_fail(prompts=1)
+    a = _seed_draft(stack, "esc-a")
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _tick()
+    _wait_run(stack.client, a)
+    state = _wait_paused(stack.client, a)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert stack.interrupt_kind(a) == "escalation"
+
+    # A second issue queued AFTER the escalation: the paused thread released
+    # its slot, so this one starts now — the queue keeps flowing while a
+    # human decides.
+    b = _seed_draft(stack, "esc-b")
+    _enqueue(stack.client, b, "2026-01-01T00:00:02Z")
+    _tick()
+    _wait_run(stack.client, b)
+    assert b not in _queue_items(stack.client)
+
+    # a is STILL escalated (nothing decided — its decision card is the
+    # retry path) and holds no slot: the second issue's start above is
+    # the proof.
+    r = stack.client.get(f"{STACK}/threads/{a}/state")
+    assert r.status_code < 300, r.text
+    assert ((r.json().get("values") or {}).get("status")) == "escalated"
+
+    # Teardown: cancel any in-flight run first (a run can block the
+    # thread delete), terminal-status both threads, drop their queue/pin
+    # items, delete the threads (a leaked escalated thread would poison
+    # the modules that follow).
+    for tid in (a, b):
+        rr = stack.client.get(f"{STACK}/threads/{tid}/runs")
+        if rr.status_code < 300:
+            for run in rr.json():
+                stack.client.post(
+                    f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel"
+                )
+        time.sleep(1)
+        stack.client.post(
+            f"{STACK}/threads/{tid}/state",
+            json={"values": {"status": "cancelled"}},
+        )
+        for ns in (QUEUE_NS, ["pipeline", "pins"]):
+            stack.client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": ns, "key": tid}
+            )
+        try:
+            stack.client.delete(f"{STACK}/threads/{tid}")
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+# --------------------------------------------------------------------------
 # 3. The concurrency setting is re-read from the REAL store
 # --------------------------------------------------------------------------
 

@@ -911,6 +911,62 @@ def test_escalation_decision_writes_a_queue_item_not_a_run(page, seeded, stack, 
         _teardown_paused(_client, stack, tid)
 
 
+def test_terminal_decision_resumes_immediately_without_queueing(page, seeded, stack, _client):
+    """Issue #24's terminal-decision carve-out: escalation cancel/done keep
+    the IMMEDIATE stream (closing an issue must never wait behind a full
+    queue). "Cancel issue" on an escalated thread creates the resume run
+    right away — NO dispatcher tick happens in this test, so a run appearing
+    at all proves the immediate path — writes NO queue item, and the thread
+    leaves its escalation for the terminal ``cancelled`` status."""
+    config = stack.put_config("it-qp-esc-terminal", [PLAN_STAGE, GATE1])
+    # Arm BEFORE the start: the plan stage's agent prompt dies like a
+    # crashed server -> stage_error escalation -> the run pauses at the
+    # escalation decision point.
+    stack.mock_fail(prompts=1)
+    tid = stack.create_thread()
+    stack.start(
+        tid, "Terminal decision stays immediate",
+        config_name=config["name"], config=config,
+    )
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert stack.interrupt_kind(tid) == "escalation"
+    try:
+        runs_before = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        # The thread page: the escalation card's cancel sequence (confirm
+        # step first — no nested modals).
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.get_by_role("button", name="Cancel issue").click()
+        page.get_by_role("button", name="Yes, cancel").click()
+        # No tick in this test: the resume run MUST appear without one.
+        deadline = time.time() + 90
+        status = ""
+        while time.time() < deadline:
+            status = _thread_status(_client, tid)
+            if status == "cancelled":
+                break
+            time.sleep(1)
+        assert status == "cancelled", (
+            f"the terminal decision never completed (status {status!r}) — "
+            "a queued terminal decision would sit here until a tick"
+        )
+        # ...and the decision never touched the queue at any point (no
+        # dispatcher runs in this test — a written item would still be here).
+        assert tid not in _queue_values(_client), (
+            "a terminal decision must never be queued — closing waits for nothing"
+        )
+        runs_after = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        assert runs_after - runs_before, (
+            "no resume run was created for the terminal decision"
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
 def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client):
     """A DECISION item (a paused issue's queued decision — the thread
     page's decide() write: order 0 + the resume payload) renders as a
@@ -974,5 +1030,52 @@ def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client)
         assert status not in ("awaiting_gate", "escalated"), (
             f"the resumed run never consumed the decision (status {status!r})"
         )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_remove_on_a_decision_row_is_a_plain_drop(page, seeded, stack, _client):
+    """Issue #24's remove contract for DECISION rows: removing a queued
+    decision is a PLAIN item drop — the item leaves the queue, but the
+    thread stays PAUSED at its decision point (no draft demote, no draft
+    index entry): the decision card on its page is the retry path, and a
+    fresh decision simply re-queues."""
+    config = stack.put_config("it-qp-resume-drop", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage resume drop", "it-qp-resume-drop",
+        "it-qp-resume-drop", config,
+    )
+    try:
+        # The dashboard's decide() write, verbatim: a DECISION item at the
+        # top (the thread paused on its own — the plain item never existed).
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": tid,
+                "value": {
+                    "enqueued_at": "2026-01-01T00:00:09Z",
+                    "order": 0,
+                    "resume": {"action": "approve", "note": None},
+                },
+            },
+        )
+        assert r.status_code < 300, r.text
+        _goto_queue(page)
+        row = page.locator(_waiting_row(tid))
+        row.wait_for(timeout=20_000)
+        row.get_by_role(
+            "button", name="Remove from queue: IT queuepage resume drop"
+        ).click()
+        page.wait_for_selector("text=Queue item removed", timeout=15_000)
+        page.wait_for_selector(_waiting_row(tid), state="detached", timeout=15_000)
+        # Store truth: the item is gone, the thread STAYS paused (a demote
+        # would have flipped it to draft), and no draft index entry landed.
+        assert tid not in _queue_keys(_client)
+        assert _thread_status(_client, tid) == "awaiting_gate", (
+            "a decision row's Remove must not demote the paused thread"
+        )
+        drafts = {i["key"] for i in stack.store_search(["pipeline", "drafts"])}
+        assert tid not in drafts, "a decision row's Remove must not index a draft"
     finally:
         _teardown_paused(_client, stack, tid)
