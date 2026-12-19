@@ -24,7 +24,7 @@ import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconInfo } from "@/components/icons";
 
 const CONFIGS_NS = ["pipeline", "configs"]; // key: config name
-const META_NS = ["pipeline", "meta"]; // key "default" -> {name}; "default_model" -> model ref
+const META_NS = ["pipeline", "meta"]; // key "default" -> {name}; "models" -> the ordered auto-model list
 const PINS_NS = ["pipeline", "pins"]; // key: thread_id -> {name, config?}
 const SERVERS_NS = ["pipeline", "servers"]; // key: role -> ServerInfo (for the model list)
 // Legacy (version-number era) namespaces — read for migration + old pins.

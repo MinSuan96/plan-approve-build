@@ -202,10 +202,20 @@ def make_review_node(
         sessions = dict(state.get("sessions") or {})
         all_findings: list[str] = []
         all_summaries: list[str] = []
+        # Each reviewer resolves "auto" independently (truly simultaneous
+        # probes may pick the same model — accepted race); the LAST
+        # resolution's warning is what the state carries (same server, same
+        # load — the notes are identical in practice). A non-auto model
+        # omits the key (the field stays untouched).
+        model_warning = None
+        saw_model_warning = False
         for index, (_key, _fn), (_output, payload, updates) in zip(
             range(count), tasks, results
         ):
             sessions.update(updates.get("sessions") or {})
+            if "model_warning" in updates:
+                saw_model_warning = True
+                model_warning = updates["model_warning"]
             verdict, findings = _review_verdict(payload)
             if verdict != "clean":
                 all_findings.extend(f"[reviewer {index + 1}] {f}" for f in findings)
@@ -256,6 +266,10 @@ def make_review_node(
                 )
             ],
         }
+        if saw_model_warning:
+            # An auto resolution ran (the key is only ever set there): carry
+            # the last reviewer's warning (None = healthy -> clears stale).
+            updates_out["model_warning"] = model_warning
         if capped:
             updates_out["escalation"] = {
                 "node": bounce_target,

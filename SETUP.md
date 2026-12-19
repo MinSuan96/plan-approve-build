@@ -258,9 +258,11 @@ with the server password). The stage kind fixes the server role:
   and so the session links — from other machines requires the OpenCode server
   to listen beyond loopback (`opencode serve --hostname 0.0.0.0`) with its
   port allowed through the firewall.
-- **Default model & timeouts**: agent stages resolve their model as
-  `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
-  Settings page) → the server's own default. Timeouts are global per stage
+- **Auto model & timeouts**: agent stages resolve their model as
+  `work.model` → (the `"auto"` sentinel: the system picks from the ORDERED
+  priority list in `pipeline/meta` / `models` — set on the dashboard's
+  Settings page; in-use + availability probes on the stage's server) → the
+  server's own default. Timeouts are global per stage
   kind (Settings page): agent stages wait for the MCP report up to
   `pipeline/meta` / `agent_timeout` (unset → 7200s = 2h); shell stages
   (verify/deploy) cap their command at `pipeline/meta` / `shell_timeout`

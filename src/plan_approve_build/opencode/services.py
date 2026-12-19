@@ -10,8 +10,10 @@ Store layout (relative namespaces; ``user_scoped`` adds ``users/<id>``):
 - ``pipeline/github``   — key ``config`` -> {owner, token} for the release
                           flow (PR merge, conflict checks); the repo is an
                           issue property (state.repo), passed per call
-- ``pipeline/meta``     — key ``default_model`` -> {"model": "provider/model-id"}
-                          used when a stage's ``work.model`` is unset
+- ``pipeline/meta``     — key ``models`` -> {"models": [...]}: the ORDERED
+                          auto-model priority list (first = most priority)
+                          the system picks from when a stage's ``work.model``
+                          is the ``"auto"`` sentinel (opencode/auto_model.py)
 - ``pipeline/meta``     — key ``agent_timeout`` -> {"seconds": n}: the default
                           wait cap for AGENT stages (unset -> 7200s = 2h). The
                           LEGACY key ``default_timeout`` is still read as a
@@ -73,7 +75,7 @@ class RepoCommands:
 
     Overrides are NOT pinned (config pins protect topology/``WorkSettings``
     only) — an edit takes effect from the next run of the node, like the
-    default model/timeouts."""
+    auto-model list/timeouts."""
 
     verify: str | None = None
     test: str | None = None
@@ -107,9 +109,13 @@ class RepoCommands:
 class PipelineServices:
     registry: ServerRegistry
     github: GitHubConfig | None = None
-    # Default model for agent stages whose ``work.model`` is unset
-    # (pipeline/meta -> default_model). Unset = the server's own default.
-    default_model: str | None = None
+    # The ORDERED auto-model priority list (pipeline/meta -> models): the
+    # pool the system picks from when a stage's ``work.model`` is the
+    # ``"auto"`` sentinel — first entry = most priority (most used), last =
+    # least. Empty = "auto" resolves to the server's own default (the UI
+    # hides the option then). NOT pinned like the config: an edit takes
+    # effect from the next resolution. See opencode/auto_model.py.
+    auto_models: list[str] = field(default_factory=list)
     # Default timeout (seconds) for AGENT stages (pipeline/meta ->
     # agent_timeout) — the wait cap on the agent's MCP report. Unset = the
     # built-in 7200s (2h) default.
@@ -236,14 +242,20 @@ class PipelineServices:
         gh_item = await store.aget(user_scoped(user_id, ("pipeline", "github")), "config")
         if gh_item is not None and gh_item.value:
             github = GitHubConfig.from_value(gh_item.value)
-        default_model: str | None = None
-        meta_item = await store.aget(user_scoped(user_id, ("pipeline", "meta")), "default_model")
+        # The ORDERED auto-model priority list (pipeline/meta -> models).
+        # Tolerant read: a dict value carrying a ``models`` list of
+        # non-empty strings; anything malformed degrades to empty (the
+        # resolver then resolves "auto" to the server default — a store
+        # blip never fails a stage).
+        auto_models: list[str] = []
+        meta_item = await store.aget(user_scoped(user_id, ("pipeline", "meta")), "models")
         if meta_item is not None and meta_item.value:
-            # Store items must be dicts: {"model": "provider/model-id"}.
             value = meta_item.value
-            candidate = value.get("model") if isinstance(value, dict) else value
-            if isinstance(candidate, str) and candidate.strip():
-                default_model = candidate.strip()
+            candidate = value.get("models") if isinstance(value, dict) else value
+            if isinstance(candidate, list):
+                auto_models = [
+                    item.strip() for item in candidate if isinstance(item, str) and item.strip()
+                ]
         agent_timeout: int | None = None
         timeout_item = await store.aget(
             user_scoped(user_id, ("pipeline", "meta")), "agent_timeout"
@@ -300,7 +312,7 @@ class PipelineServices:
         return cls(
             registry=registry,
             github=github,
-            default_model=default_model,
+            auto_models=auto_models,
             agent_timeout=agent_timeout,
             shell_timeout=shell_timeout,
             repo_commands=repo_commands,

@@ -23,7 +23,9 @@ interface GateCardProps {
   /** Per-stage completed execution counts from ``state.attempts``. The card
    * shows the gated subject's count — never a gate-tally or plan-pass counter. */
   attempts?: Record<string, number>;
-  /** The model currently in use — shown as the picker's default option. */
+  /** The model currently in use — the pin's ``work.model`` (may be the
+   * "auto" sentinel: the system picks from the Settings priority list) —
+   * shown as the picker's default option. */
   currentModel?: string;
   /** The gate DIRECTLY FOLLOWS a pr stage (the pr gate): approve merges the
    * PR (the compiler's merge node), then continues to the gate's next stage.

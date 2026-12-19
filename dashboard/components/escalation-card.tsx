@@ -20,7 +20,9 @@ interface EscalationCardProps {
   /** Per-stage completed execution counts from ``state.attempts``. The card
    * shows the escalation target's count — never the plan-pass counter. */
   attempts?: Record<string, number>;
-  /** The model currently in use — shown as the picker's default option. */
+  /** The model currently in use — the pin's ``work.model`` (may be the
+   * "auto" sentinel: the system picks from the Settings priority list) —
+   * shown as the picker's default option. */
   currentModel?: string;
   /** Kind of the stage the escalation came from (verify/deploy get the
    * shell-retry UI; agent stages keep the model + feedback block). */
@@ -87,7 +89,8 @@ function reasonText(payload: EscalationCardProps["payload"]): string | null {
  *   the worktree is cleaned, the branch is retained);
  * - cancel: soft-close the issue (history kept, out of attention).
  *
- * The model picker offers the models curated in Settings (a store read — the
+ * The model picker offers the models curated in Settings plus the "auto"
+ * option (the system picks from the priority list — a store read; the
  * thread page calls no model APIs), like the repo picker. Cancel and mark
  * done get their own confirm step — no nested modals.
  */

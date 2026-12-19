@@ -74,6 +74,7 @@ from plan_approve_build.mcp_signals import (
     poke_message,
 )
 from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.opencode.auto_model import is_auto_model, resolve_auto_model
 from plan_approve_build.opencode.client import (
     OpenCodeError,
     OpenCodeTimeout,
@@ -2315,8 +2316,11 @@ def run_stage_agent(
     the SAME session — README: "retries resume the old session" — UNLESS the
     resolved model changed since creation (OpenCode pins a session's model and
     ignores patches): the session is then recreated on the new model. The model
-    resolves as: explicit ``model`` argument -> ``services.default_model`` ->
-    the server's own default (unset model).
+    resolves as: the explicit ``model`` argument (the ``auto`` sentinel
+    resolves via the Settings priority list — an in-use probe on the stage's
+    server, then a short-prompt availability probe on the idle candidates; an
+    even-split fallback sets ``model_warning``) -> the server's own default
+    (unset model).
 
     RETRY ADOPTION: a node that fails hard never RETURNS, so its session id
     never reaches ``state.sessions`` — when a retry (a NEW run, or a bare
@@ -2370,8 +2374,26 @@ def run_stage_agent(
     _require_signal_bus(services, thread_id)
     key = session_key or stage_id
     client = services.client_for(role)
-    if model is None:
-        model = getattr(services, "default_model", None)
+    # The "auto" sentinel resolves HERE — before the session lookup /
+    # adoption / recreate logic — so the resolved concrete model flows into
+    # the existing create + _session_model_matches machinery unchanged: a
+    # stable load resolves the same idle model again (plain resume, no
+    # churn); a shifted load recreates the session on the new model. The
+    # resolver never raises (every probe is best effort). Its fallback note
+    # rides the updates as ``model_warning`` (the thread page's banner); a
+    # healthy auto resolution writes None (clearing a stale warning); a
+    # NON-auto model leaves the field untouched (the key is omitted).
+    model_updates: dict = {}
+    if is_auto_model(model):
+        model, note = resolve_auto_model(services, role)
+        if note is not None:
+            model_updates["model_warning"] = {
+                **note,
+                "node": stage_id,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        else:
+            model_updates["model_warning"] = None
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
     # The store tracking doubles as the in-flight intent marker — read it for
@@ -2496,7 +2518,7 @@ def run_stage_agent(
             # its own prompt, not recover this one.
             _track_session(services, thread_id, key, session_id, role)
             output, payload = _finish_signal(payload)
-            return output, payload, {"sessions": sessions}
+            return output, payload, {"sessions": sessions, **model_updates}
         # 404: the intent was written but the prompt never landed — fall
         # through and send it fresh (the marker is rewritten below).
     # A stale signal (the failed attempt's report, on the SAME adopted
@@ -2535,7 +2557,7 @@ def run_stage_agent(
         # The work is in hand: clear the intent marker (see above).
         _track_session(services, thread_id, key, session_id, role)
     output, payload = _finish_signal(payload)
-    return output, payload, {"sessions": sessions}
+    return output, payload, {"sessions": sessions, **model_updates}
 
 
 def run_stage_shell(

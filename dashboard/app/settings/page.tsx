@@ -6,16 +6,18 @@ import { useToast } from "@/components/toast";
 import { Spinner } from "@/components/spinner";
 import {
   IconAlertTriangle,
+  IconArrowRight,
   IconCheckCircle,
   IconEye,
   IconEyeOff,
   IconInfo,
+  IconX,
   IconXCircle,
 } from "@/components/icons";
 
 const SERVERS_NS = ["pipeline", "servers"]; // key: role -> ServerInfo
 const GITHUB_NS = ["pipeline", "github"]; // key "config" -> {owner, repo, token}
-const META_NS = ["pipeline", "meta"]; // key "default_model" -> "provider/model-id"
+const META_NS = ["pipeline", "meta"]; // key "models" -> the ordered auto-model priority list
 const REPO_COMMANDS_NS = ["pipeline", "repo_commands"]; // key: repo name -> {verify, test, deploy}
 // The FIFO issue queue (keyed by thread id) — read here only for the
 // "queued right now" count; the concurrency limit lives in
@@ -197,10 +199,11 @@ export default function SettingsPage() {
   const [repoSelection, setRepoSelection] = useState<string[]>([]);
   const [repoOptionsError, setRepoOptionsError] = useState<string | null>(null);
 
-  // Issue-model-picker curation: the checked subset of the dev server's model
-  // list (stored in pipeline/meta -> models). The gate + escalation cards on
-  // the thread pages and the Default model picker below read ONLY this subset —
-  // no model API calls on the thread pages.
+  // Auto-model priority curation: the ORDERED list of models the system
+  // picks from whenever an issue chooses "auto" (stored in
+  // pipeline/meta -> models — first = most priority). The gate + escalation
+  // cards on the thread pages and the new-issue page read ONLY this subset —
+  // no model API calls on those pages.
   const [modelSelection, setModelSelection] = useState<string[]>([]);
 
   // Per-repo command overrides (pipeline/repo_commands -> repo name): the
@@ -209,8 +212,8 @@ export default function SettingsPage() {
   // selection, so a saved edit never becomes invisible.
   const [repoCommands, setRepoCommands] = useState<Record<string, RepoCommandForm>>({});
 
-  // Default model + default timeout
-  const [defaultModel, setDefaultModel] = useState("");
+  // Default timeouts (the auto-model list lives above — the default-model
+  // setting is gone: the system picks from the priority list for "auto").
   const [defaultTimeout, setDefaultTimeout] = useState("");
   const [defaultShellTimeout, setDefaultShellTimeout] = useState("");
   const [models, setModels] = useState<{ providerID: string; id: string; name?: string }[]>([]);
@@ -286,9 +289,9 @@ export default function SettingsPage() {
           : [],
       );
 
-      const metaItem = metaItems.find((i) => i.key === "default_model");
-      const mv = metaItem?.value as { model?: string } | undefined;
-      setDefaultModel(typeof mv?.model === "string" ? mv.model : "");
+      // The legacy default-model item is inert (the backend dropped it);
+      // it is deleted on the next Defaults save (see saveDefaults).
+
       // New keys first, legacy ones as display fallback (the backend reads
       // them the same way; the legacy keys go inert on the next save).
       const timeoutItem =
@@ -589,14 +592,30 @@ export default function SettingsPage() {
     );
   }
 
+  /** Move a selected model up/down in the priority order (the ordered list's
+   * row buttons). Out-of-bounds moves are no-ops (the buttons disable at the
+   * ends anyway). */
+  function moveModel(index: number, delta: number) {
+    setModelSelection((sel) => {
+      const target = index + delta;
+      if (target < 0 || target >= sel.length) return sel;
+      const next = [...sel];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  }
+
   async function saveModelSelection() {
     setBusy(true);
     try {
       await storePut(META_NS, "models", { models: modelSelection });
       toast({
         variant: "success",
-        title: "Model picker saved",
-        description: `${modelSelection.length} model(s) will show up on the gate and escalation cards and in the default model picker.`,
+        title: "Auto model priority saved",
+        description:
+          modelSelection.length > 0
+            ? `${modelSelection.length} model(s) — the system picks from this list (in order) whenever an issue chooses "auto".`
+            : "The list is empty — the \"auto\" option stays hidden until you pick models.",
       });
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
@@ -629,7 +648,7 @@ export default function SettingsPage() {
     }
   }
 
-  // -- default model -----------------------------------------------------------
+  // -- dev server model list + defaults -------------------------------------
 
   async function loadModels() {
     const dev = servers.dev;
@@ -665,7 +684,6 @@ export default function SettingsPage() {
     try {
       // Store items must be dicts. Empty timeout -> {"seconds": null}
       // (cleared -> stages fall back to the built-in defaults: 2h / 30min).
-      await storePut(META_NS, "default_model", { model: defaultModel.trim() });
       const nodeSeconds = Number(defaultTimeout);
       await storePut(META_NS, "agent_timeout", {
         seconds:
@@ -682,12 +700,20 @@ export default function SettingsPage() {
             ? shellSeconds
             : null,
       });
+      // One-time migration: the default-model setting is gone (the system
+      // picks from the auto model priority list for "auto") — delete the
+      // stale store item best-effort (the backend never reads it anyway).
+      try {
+        await storeDelete(META_NS, "default_model");
+      } catch {
+        /* best effort — the item is inert; the next save retries */
+      }
       toast({
         variant: "success",
         title: "Defaults saved",
-        description: defaultModel.trim() || defaultTimeout.trim() || defaultShellTimeout.trim()
-          ? `Model: ${defaultModel.trim() || "(server default)"} · Agent: ${defaultTimeout.trim() || "(7200)"}s · Shell: ${defaultShellTimeout.trim() || "(1800)"}s`
-          : "Stages fall back to the server default model and the built-in timeout defaults.",
+        description: defaultTimeout.trim() || defaultShellTimeout.trim()
+          ? `Agent: ${defaultTimeout.trim() || "(7200)"}s · Shell: ${defaultShellTimeout.trim() || "(1800)"}s`
+          : "Stages fall back to the built-in timeout defaults.",
       });
     } catch (e) {
       toast({ variant: "error", title: "Save failed", description: String(e) });
@@ -724,8 +750,8 @@ export default function SettingsPage() {
       <div>
         <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
         <p className="text-sm text-muted-foreground">
-          Infrastructure config: OpenCode servers, GitHub, and the default model. Pipeline
-          topology and per-node settings live on the{" "}
+          Infrastructure config: OpenCode servers, GitHub, and the auto model
+          priority list. Pipeline topology and per-node settings live on the{" "}
           <a href="/pipeline" className="text-accent underline underline-offset-2">
             Pipeline
           </a>{" "}
@@ -1076,24 +1102,82 @@ export default function SettingsPage() {
         </details>
       </section>
 
-      {/* Section: which models the gate/escalation cards offer */}
-      <section aria-labelledby="models-picker-heading" className="space-y-3">
+      {/* Section: the ORDERED model pool the system picks from for "auto" */}
+      <section aria-labelledby="auto-models-heading" className="space-y-3">
         <h2
-          id="models-picker-heading"
+          id="auto-models-heading"
           className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"
         >
           <IconInfo size={13} />
-          Issue model picker
+          Auto model priority
         </h2>
         <p className="text-sm text-muted-foreground">
-          Which models the thread pages offer when changing the model at a gate
-          or retrying an escalation, and which the Default model picker below
-          offers. The thread pages read this selection and call no model APIs —
-          this page loads the dev server&apos;s list once (the only model-API
-          call in the dashboard). A curated model the server no longer offers is
-          dropped automatically; pick a replacement.
+          The pool the system picks from whenever an issue chooses{" "}
+          <span className="font-mono">auto</span> (new-issue page, escalation
+          card, gate card). The list is <strong>ordered</strong>: first = most
+          priority (most used), last = least — at every session create/resume
+          the system asks the server which models are busy, probes the idle
+          ones for usability, and picks by this order. The thread pages read
+          this selection and call no model APIs — this page loads the dev
+          server&apos;s list once (the only model-API call in the dashboard).
+          A curated model the server no longer offers is dropped
+          automatically; pick a replacement.
         </p>
         <div className="rounded-lg border border-border bg-card p-4">
+          {modelSelection.length > 0 && (
+            <div className="mb-3">
+              <p className="mb-1 text-xs font-medium text-muted-foreground">
+                Priority order (first = most used):
+              </p>
+              <ol className="space-y-1">
+                {modelSelection.map((id, index) => (
+                  <li
+                    key={id}
+                    className="flex flex-wrap items-center gap-1 rounded border border-border bg-background px-2 py-1"
+                  >
+                    <span className="text-xs text-muted-foreground">
+                      {index + 1}.
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-xs">
+                      {id}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => moveModel(index, -1)}
+                      disabled={index === 0}
+                      aria-label={`Move ${id} up in priority`}
+                      title="Move up in priority"
+                      className="inline-flex min-h-10 min-w-10 items-center justify-center rounded border border-border-strong text-muted-foreground hover:text-foreground disabled:opacity-40"
+                    >
+                      <IconArrowRight size={13} className="-rotate-90" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => moveModel(index, 1)}
+                      disabled={index === modelSelection.length - 1}
+                      aria-label={`Move ${id} down in priority`}
+                      title="Move down in priority"
+                      className="inline-flex min-h-10 min-w-10 items-center justify-center rounded border border-border-strong text-muted-foreground hover:text-foreground disabled:opacity-40"
+                    >
+                      <IconArrowRight size={13} className="rotate-90" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleModel(id)}
+                      aria-label={`Remove ${id} from the priority list`}
+                      title="Remove"
+                      className="inline-flex min-h-10 min-w-10 items-center justify-center rounded border border-danger/50 text-danger hover:bg-danger/10"
+                    >
+                      <IconX size={13} />
+                    </button>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+          <p className="mb-1 text-xs font-medium text-muted-foreground">
+            Dev server models (check to add / uncheck to remove):
+          </p>
           {modelsError && (
             <p className="mb-2 flex items-center gap-1.5 text-sm text-danger" role="alert">
               <IconAlertTriangle size={13} />
@@ -1141,7 +1225,7 @@ export default function SettingsPage() {
               disabled={busy}
               className="rounded bg-accent px-3 py-1.5 text-sm font-medium text-accent-foreground disabled:opacity-60"
             >
-              Save selection
+              Save priority list
             </button>
             <button
               type="button"
@@ -1152,7 +1236,7 @@ export default function SettingsPage() {
               Reload list
             </button>
             <span className="text-xs text-muted-foreground">
-              {modelSelection.length} selected
+              {modelSelection.length} in priority order
             </span>
           </div>
         </div>
@@ -1218,55 +1302,26 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* Section C — Defaults (model + timeout) */}
+      {/* Section C — Defaults (timeouts; the default-model setting is gone —
+          the system picks from the auto model priority list for "auto") */}
       <section aria-labelledby="model-heading" className="space-y-3">
         <h2 id="model-heading" className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
           <IconInfo size={13} />
           Defaults
         </h2>
         <p className="text-sm text-muted-foreground">
-          Agent stages (plan / implement / review / test / pr) use the default model when
-          their pipeline config doesn&apos;t set <span className="font-mono">work.model</span>.
-          Timeouts are global per stage kind — the two defaults below apply to every stage
-          (no per-stage overrides). A global, non-modifiable platform timeout also applies
-          to the whole run; the exact value depends on the deployment&apos;s
-          <span className="font-mono"> BG_JOB_TIMEOUT_SECS</span>. A run exceeding it is
-          killed and escalated with a decision point.
+          Timeouts are global per stage kind — the two defaults below apply to
+          every stage (no per-stage overrides). Agent stages whose pipeline
+          config doesn&apos;t set <span className="font-mono">work.model</span>{" "}
+          run on the server&apos;s own default; the{" "}
+          <span className="font-mono">auto</span> choice resolves from the
+          priority list above. A global, non-modifiable platform timeout also
+          applies to the whole run; the exact value depends on the
+          deployment&apos;s <span className="font-mono">BG_JOB_TIMEOUT_SECS</span>.
+          A run exceeding it is killed and escalated with a decision point.
         </p>
         <div className="rounded-lg border border-border bg-card p-4">
-          <Field
-            label="Default model"
-            htmlFor="model-list"
-            hint="Empty = the server's own default. Picked from the models selected in the Issue model picker above."
-          >
-            <select
-              id="model-list"
-              value={defaultModel}
-              disabled={modelsLoading}
-              onChange={(e) => setDefaultModel(e.target.value)}
-              className="w-full rounded border border-border-strong bg-background px-2.5 py-1.5 text-sm focus:border-accent focus:outline-none disabled:opacity-60"
-            >
-              <option value="">(server default)</option>
-              {defaultModel && !modelSelection.includes(defaultModel) && (
-                <option value={defaultModel}>{defaultModel} (current)</option>
-              )}
-              {modelSelection.map((id) => {
-                const m = models.find((mm) => `${mm.providerID}/${mm.id}` === id);
-                return (
-                  <option key={id} value={id}>
-                    {m?.name ? `${m.name} — ${id}` : id}
-                  </option>
-                );
-              })}
-            </select>
-            {modelSelection.length === 0 && (
-              <p className="text-xs text-muted-foreground">
-                No models selected in the Issue model picker above — select some there to make
-                them available here.
-              </p>
-            )}
-          </Field>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-2">
             <Field
               label="Default agent timeout (seconds)"
               htmlFor="default-timeout"
@@ -1294,12 +1349,6 @@ export default function SettingsPage() {
               />
             </Field>
           </div>
-          {modelsError && (
-            <p className="mt-2 flex items-center gap-1.5 text-sm text-danger" role="alert">
-              <IconAlertTriangle size={13} />
-              {modelsError}
-            </p>
-          )}
           <div className="mt-3">
             <button
               type="button"

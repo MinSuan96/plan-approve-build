@@ -99,8 +99,10 @@ class WorkSettings(BaseModel):
     stage's kind may be set (validated against ``_WORK_FIELDS_BY_KIND``)."""
 
     # Agent stages (plan/implement/review/test/pr): model override
-    # ("provider/model-id" or {"providerID", "id"}); unset = the default model
-    # (pipeline/meta -> default_model), then the server default.
+    # ("provider/model-id" or {"providerID", "id"}); the "auto" sentinel
+    # makes the SYSTEM pick from the Settings priority list
+    # (pipeline/meta -> models — opencode/auto_model.py); unset = the
+    # server's own default.
     model: str | dict | None = None
     # Agent stages: prompt override — replaces the hardcoded template.
     # Variables ({issue}, {branch}, ...) are still interpolated when present;

@@ -52,6 +52,13 @@ the OpenCode API) drive the tests:
 - ``POST /_mock/seed``   — ``{"branches": [...], "remote_branches": [...]}``
   seeds refs the pipeline did not cut (leftover branch families from earlier
   runs — the collision self-heal / restart sweep tests stage them here).
+- ``POST /_mock/probe``  — ``{"unusable": ["provider/id", ...]}`` sets the
+  models whose AVAILABILITY probe (``POST /api/experimental/generate/text``)
+  fails (temporarily unavailable — the auto-model resolver skips them).
+- ``POST /_mock/active`` — ``{"sessions": {sid: {"providerID": ..., "id":
+  ...}}}`` injects sessions the IN-USE probe (``GET /api/session/active``)
+  reports as RUNNING: both the session record (carrying the model — the
+  resolver attributes it) and the running flag.
 - ``POST /_mock/reset``  — clear all recorded state + rules (the
   per-test fixture calls it so tests never see each other's sessions).
 
@@ -236,6 +243,11 @@ class MockServerApp:
             },
             "interrupts": list(m.interrupts),
             "rules": self.rules,
+            # The auto-model probe state (the resolver's two probes):
+            "model_probes": list(m.model_probes),
+            "running_sessions": sorted(m.running_sessions),
+            "unusable_models": sorted(m.unusable_models),
+            "requests": list(m.requests),
         }
 
     def _reset(self) -> None:
@@ -263,6 +275,13 @@ class MockServerApp:
         m.behind_count = 0
         m.rebase_conflict = False
         m.force_pushes = []
+        # The auto-model probe scripting (unusable models / running sessions /
+        # the probe + request logs): reset so a previous test's load picture
+        # never leaks into the next.
+        m.unusable_models = set()
+        m.model_probes = []
+        m.running_sessions = set()
+        m.requests = []
         m.respond = None
         m.shell_handler = None
         self.rules = []
@@ -299,6 +318,47 @@ class MockServerApp:
             self.mock.branches.update(payload.get("branches") or [])
             self.mock.remote_branches.update(payload.get("remote_branches") or [])
             await self._send_json(send, 200, {"ok": True})
+            return
+        if path == "/_mock/probe" and method == "POST":
+            # Availability-probe scripting: these models' generate/text
+            # one-shot fails (temporarily unavailable — the auto-model
+            # resolver skips them for this resolution).
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            unusable = payload.get("unusable") or []
+            if not isinstance(unusable, list):
+                await self._send_json(send, 400, {"error": "unusable must be a list"})
+                return
+            self.mock.set_unusable(*[str(item) for item in unusable])
+            await self._send_json(send, 200, {"ok": True, "unusable": sorted(self.mock.unusable_models)})
+            return
+        if path == "/_mock/active" and method == "POST":
+            # In-use-probe scripting: inject sessions the active-session
+            # listing reports as RUNNING — both the session record (carrying
+            # the model, so the resolver can attribute it) and the flag.
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            sessions = payload.get("sessions") or {}
+            if not isinstance(sessions, dict):
+                await self._send_json(send, 400, {"error": "sessions must be an object"})
+                return
+            for sid, model in sessions.items():
+                self.mock.sessions[str(sid)] = {
+                    "prompts": [],
+                    "responses": [],
+                    "env": {},
+                    "model": model,
+                }
+                self.mock.mark_running(str(sid))
+            await self._send_json(send, 200, {"ok": True, "sessions": sorted(self.mock.running_sessions)})
             return
         if path == "/_mock/reset" and method == "POST":
             self._reset()

@@ -1,0 +1,109 @@
+"""Static pins for the auto-model selection surfaces (issue #28).
+
+The live suite (``tests/live/``) is gated behind ``PAB_LIVE``; these source-
+level pins keep the dashboard contract verifiable server-free, exactly how
+the other dashboard changes are protected (see
+``tests/test_dashboard_issue_pipeline_label.py``):
+
+- Settings: the "Default model" select is GONE (the system picks from the
+  priority list); the curated list renders as an ORDERED list with per-row
+  reorder controls; save writes the ordered ``models`` array; the stale
+  ``default_model`` item is deleted on save (one-time migration);
+- ``model-select.tsx``: the "Auto — system picks" option is gated on a
+  NON-EMPTY curated list (issue point 8) and skipped when the current model
+  already IS "auto"; ``AUTO_MODEL`` is exported;
+- create page + thread page: no ``default_model`` store reads remain (the
+  store default is dead — D3);
+- thread page: ``ThreadState.values`` carries ``model_warning`` and the
+  warning banner renders from it with the warning palette + both reason
+  strings (D8 — the degraded-load notification).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+_DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
+_SETTINGS_PAGE = _DASHBOARD / "app" / "settings" / "page.tsx"
+_MODEL_SELECT = _DASHBOARD / "components" / "model-select.tsx"
+_CREATE_PAGE = _DASHBOARD / "app" / "issues" / "new" / "page.tsx"
+_THREAD_PAGE = _DASHBOARD / "app" / "issues" / "[id]" / "page.tsx"
+
+
+def test_settings_default_model_select_is_gone() -> None:
+    """The standalone default-model setting dies completely (D3): no select,
+    no state, no store write for ``default_model`` — the system picks from
+    the priority list for "auto" instead."""
+    page = _SETTINGS_PAGE.read_text(encoding="utf-8")
+    assert 'label="Default model"' not in page
+    assert "defaultModel" not in page, (
+        "the defaultModel state must be gone — the default-model setting is removed"
+    )
+    # The save path no longer WRITES the item ...
+    assert 'storePut(META_NS, "default_model"' not in page
+    # ... and best-effort DELETES the stale one (one-time migration; the
+    # backend never reads it anyway).
+    assert 'storeDelete(META_NS, "default_model")' in page
+
+
+def test_settings_auto_model_priority_ordered_list() -> None:
+    """The curated list is an ORDERED priority list with per-row reorder
+    controls (up/down/remove — phone-safe touch targets), and save writes
+    the ordered ``models`` array to pipeline/meta (same key + shape)."""
+    page = _SETTINGS_PAGE.read_text(encoding="utf-8")
+    assert "Auto model priority" in page, (
+        "the section is renamed: the user curates the pool the SYSTEM picks from"
+    )
+    # The ordered list + the reorder controls.
+    assert "moveModel(index, -1)" in page
+    assert "moveModel(index, 1)" in page
+    assert 'aria-label={`Move ${id} up in priority`}' in page
+    assert 'aria-label={`Move ${id} down in priority`}' in page
+    # Touch targets >= ~40px (dashboard/AGENTS.md mobile rules).
+    assert "min-h-10 min-w-10" in page
+    # Save writes the ORDERED array under the existing key + shape.
+    assert 'storePut(META_NS, "models", { models: modelSelection })' in page
+
+
+def test_model_select_auto_option_gating() -> None:
+    """The "auto" option appears ONLY when a priority list is curated (issue
+    point 8 — hidden when the user picked no models) and is skipped when the
+    current model already IS "auto" (no duplicate)."""
+    source = _MODEL_SELECT.read_text(encoding="utf-8")
+    assert 'export const AUTO_MODEL = "auto"' in source
+    # Gated on a NON-EMPTY curated list + not-currently-auto.
+    assert "models.length > 0 && currentModel !== AUTO_MODEL" in source
+    assert '<option value={AUTO_MODEL}>Auto — system picks</option>' in source
+    # The hint copy points at the renamed Settings section.
+    assert "Auto model priority" in source
+    assert "Issue model picker" not in source
+
+
+def test_create_and_thread_pages_drop_the_store_default_read() -> None:
+    """The store default is dead (D3): neither page reads ``default_model``
+    from pipeline/meta any more — the create page's picker follows the
+    config, the thread page's current model comes from the pin only."""
+    create = _CREATE_PAGE.read_text(encoding="utf-8")
+    thread = _THREAD_PAGE.read_text(encoding="utf-8")
+    assert "default_model" not in create
+    assert "default_model" not in thread
+
+
+def test_thread_page_model_warning_banner() -> None:
+    """D8: the thread page renders the degraded-load warning from the
+    polled state — ``ThreadState.values`` carries ``model_warning``, the
+    banner uses the warning palette, and both fallback reasons have their
+    own copy."""
+    page = _THREAD_PAGE.read_text(encoding="utf-8")
+    # The state channel is typed ...
+    assert "model_warning?:" in page
+    # ... and rendered from it (live indicator, no extra plumbing).
+    assert "values.model_warning" in page
+    assert "ModelWarningBanner" in page
+    # The warning palette (the queue-paused banner's) + mobile wrapping.
+    assert "border-warning/40 bg-warning/5" in page
+    assert "min-w-0" in page
+    # Both reasons carry their own copy.
+    assert "every model on the server is busy" in page
+    assert "no idle model is usable right now" in page
+    assert "all_in_use" in page
