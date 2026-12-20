@@ -18,11 +18,11 @@ running from the checkout under test:
   fields, the paused/concurrency settings, derived filter options, and
   ``missing`` rows for queue items whose thread was deleted;
 - the consolidated page's queue MANAGEMENT actions against the real store: per-row
-  Remove (queued -> draft, item gone), bulk remove via select-all +
-  confirm dialog, Start now (creates the run immediately, bypassing the
-  queue), the status filter's hides-the-waiting hint, and the
-  "Started: <issue>" toast when the dispatcher starts an item between
-  polls;
+  Unqueue (queued -> draft, item gone), bulk Unqueue via the per-row
+  checkboxes + the selection bar (one click — unqueue is reversible),
+  Start now (creates the run immediately, bypassing the queue), the
+  status filter's hides-the-waiting hint, and the "Started: <issue>"
+  toast when the dispatcher starts an item between polls;
 - the thread page's "position N of M" banner agrees with the Issues page's
   ranks (the shared ``lib/queue.ts`` comparator);
 - issue #24: the ↑/↓ reorder controls persist the materialized ``order``
@@ -189,13 +189,13 @@ def _goto_queue(page) -> None:
 
 
 def _row_rank(page, tid: str) -> int:
-    """The rank label (#N) rendered on a waiting row, or -1. The rank span
-    comes first in the row header, so the FIRST ``#N`` in its text is the
-    rank (thread ids are hex — they carry no '#'')."""
+    """The rank label (#N) rendered on a waiting row, or -1. The rank lives
+    in its own col-position cell (the queue actions expansion split it out
+    of the row header); the thread ids are hex — they carry no '#'."""
     row = page.locator(_waiting_row(tid))
     if row.count() == 0:
         return -1
-    m = re.search(r"#(\d+)", row.locator("th").inner_text())
+    m = re.search(r"#(\d+)", row.locator("td.col-position").inner_text())
     return int(m.group(1)) if m else -1
 
 
@@ -622,7 +622,7 @@ def test_thread_page_banner_agrees_with_queue_ranks(page, seeded):
 
 
 def test_remove_row_unqueues_back_to_draft(page, seeded, _client):
-    """The per-row Remove (the thread page's Stop sequence): state queued ->
+    """The per-row Unqueue (the thread page's Stop sequence): state queued ->
     draft FIRST, item last — the row leaves the waiting list and the store
     reflects a re-queueable draft."""
     tid = _seed_queued(_client, "IT queuepage gamma", "it-qp-gamma",
@@ -631,7 +631,7 @@ def test_remove_row_unqueues_back_to_draft(page, seeded, _client):
         _goto_queue(page)
         row = page.locator(_waiting_row(tid))
         assert row.count() == 1, "gamma not in the waiting list"
-        row.get_by_role("button", name="Remove from queue: IT queuepage gamma").click()
+        row.get_by_role("button", name="Unqueue: IT queuepage gamma").click()
         page.wait_for_selector("text=Unqueued", timeout=15_000)
         page.wait_for_selector(_waiting_row(tid), state="detached", timeout=15_000)
         # Store truth: back to draft, queue item gone.
@@ -645,11 +645,13 @@ def test_remove_row_unqueues_back_to_draft(page, seeded, _client):
         _drop_thread(_client, tid)
 
 
-def test_bulk_remove_select_rows_and_confirm(page, seeded, _client):
-    """Bulk remove: CHECK the two seeded rows (per-row checkboxes — the
+def test_bulk_unqueue_select_rows_and_unqueue(page, seeded, _client):
+    """Bulk Unqueue: CHECK the two seeded rows (per-row checkboxes — the
     toolbar no longer filters the waiting list, and leftover stack rows must
-    NOT be swept by a select-all), confirm through the dialog — both issues
-    go back to draft, reported in one toast (the issues-page bulk pattern)."""
+    NOT be swept by a select-all), then the selection bar's one-click
+    Unqueue — both issues go back to draft, reported in one toast. No
+    dialog: unqueue is reversible (the queue actions expansion replaced the
+    confirm dialog with the one-click bulk bar)."""
     delta = _seed_queued(_client, "IT queuepage bulk delta", "it-qp-delta",
                          "2026-01-01T00:00:04Z")
     epsilon = _seed_queued(_client, "IT queuepage bulk epsilon", "it-qp-epsilon",
@@ -664,13 +666,9 @@ def test_bulk_remove_select_rows_and_confirm(page, seeded, _client):
         page.get_by_role(
             "checkbox", name="Select queued issue: IT queuepage bulk epsilon"
         ).check()
-        page.get_by_role("button", name="Remove 2 from queue").click()
-        dialog = page.locator("dialog[open]")
-        dialog.wait_for(state="visible", timeout=10_000)
-        assert "Remove 2 items from the queue?" in dialog.inner_text()
-        dialog.get_by_role("button", name="Remove 2").click()
+        page.get_by_role("button", name="Unqueue 2").click()
         page.wait_for_selector(
-            "text=Removed 2 item(s) from the queue", timeout=15_000
+            "text=Unqueued 2 issue(s)", timeout=15_000
         )
         # Store truth: both back to draft, both queue items gone.
         assert _thread_status(_client, delta) == "draft"
@@ -776,30 +774,32 @@ def test_dispatcher_started_toast_when_item_leaves_queue(page, seeded, stack, _c
 
 
 # --------------------------------------------------------------------------
-# Testing-stage addition (issue/field-rename): the issues page's stacked card
-# moved to its own col-pipeline hook so it says "Pipeline:" like ITS desktop
-# header. The queue sections' desktop headers literally read "Config", so their
-# stacked card must KEEP the shared col-config rule's "Config:" label — this
-# live test pins that scoping boundary in the rendered DOM (the unit suite's
-# source-level pin in tests/test_dashboard_issue_pipeline_label.py cannot see
-# the computed ::before content).
+# Testing-stage addition (issue/field-rename), adapted to the queue actions
+# expansion: the issues page's stacked card moved to its own col-pipeline
+# hook so it says "Pipeline:" like ITS desktop header — and the expansion
+# renamed the queue sections' column to Pipeline too, so their stacked card
+# shares the SAME hook + label. This live test pins the rendered pairing on
+# the queue section (the unit suite's source-level pin in
+# tests/test_dashboard_issue_pipeline_label.py cannot see the computed
+# ::before content).
 # --------------------------------------------------------------------------
 
 
-def test_mobile_stacked_card_config_label_stays_config(page, seeded):
-    """Desktop/mobile pairing on the consolidated Issues page: the waiting table's header
-    column reads "Config", so the 360 px stacked card's injected label must
-    stay "Config:" — never the issues page's "Pipeline:" (the shared
-    col-config rule must not be widened)."""
+def test_mobile_stacked_card_pipeline_label_matches_queue_header(page, seeded):
+    """Desktop/mobile pairing on the consolidated Issues page: the waiting
+    table's header column reads "Pipeline" (the queue actions expansion
+    renamed the column), so the 360 px stacked card's injected label must
+    read "Pipeline:" too — the shared col-pipeline rule now covers both
+    sections, and the old "Config:" label must be gone."""
     tid = seeded["alpha"]
     _goto_queue(page)
     # Desktop half of the pairing: the waiting table's header column reads
-    # Config (thead is hidden once the rows stack, so check it first).
+    # Pipeline (thead is hidden once the rows stack, so check it first).
     headers = page.eval_on_selector_all(
         'section[aria-labelledby="waiting-heading"] thead th',
         "els => els.map(el => el.innerText.trim())",
     )
-    assert "Config" in headers, f"waiting table lacks a Config header: {headers}"
+    assert "Pipeline" in headers, f"waiting table lacks a Pipeline header: {headers}"
     page.set_viewport_size({"width": 360, "height": 844})
     try:
         _goto_queue(page)
@@ -809,15 +809,14 @@ def test_mobile_stacked_card_config_label_stays_config(page, seeded):
             f"row is not stacked into a card at 360px (display={display})"
         )
         before = page.eval_on_selector(
-            f"{row_sel} td.col-config",
+            f"{row_sel} td.col-pipeline",
             "el => getComputedStyle(el, '::before').content",
         )
-        assert "Config" in before, (
-            f"queue stacked card lacks the Config label (content={before!r})"
+        assert "Pipeline" in before, (
+            f"queue stacked card lacks the Pipeline label (content={before!r})"
         )
-        assert "Pipeline" not in before, (
-            "queue stacked card shows the issues page's Pipeline label — the "
-            f"shared col-config rule was widened (content={before!r})"
+        assert "Config" not in before, (
+            f"queue stacked card still shows the old Config label (content={before!r})"
         )
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
@@ -1193,7 +1192,7 @@ def test_remove_on_a_decision_row_is_a_plain_drop(page, seeded, stack, _client):
         row = page.locator(_waiting_row(tid))
         row.wait_for(timeout=20_000)
         row.get_by_role(
-            "button", name="Remove from queue: IT queuepage resume drop"
+            "button", name="Unqueue: IT queuepage resume drop"
         ).click()
         page.wait_for_selector("text=Queue item removed", timeout=15_000)
         page.wait_for_selector(_waiting_row(tid), state="detached", timeout=15_000)
@@ -1201,9 +1200,9 @@ def test_remove_on_a_decision_row_is_a_plain_drop(page, seeded, stack, _client):
         # would have flipped it to draft), and no draft index entry landed.
         assert tid not in _queue_keys(_client)
         assert _thread_status(_client, tid) == "awaiting_gate", (
-            "a decision row's Remove must not demote the paused thread"
+            "a decision row's Unqueue must not demote the paused thread"
         )
         drafts = {i["key"] for i in stack.store_search(["pipeline", "drafts"])}
-        assert tid not in drafts, "a decision row's Remove must not index a draft"
+        assert tid not in drafts, "a decision row's Unqueue must not index a draft"
     finally:
         _teardown_paused(_client, stack, tid)
