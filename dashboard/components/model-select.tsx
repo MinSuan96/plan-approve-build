@@ -69,6 +69,10 @@ interface CuratedModelSelectProps {
    * other fields: rounded-lg / bg-card / text-sm). Defaults to the compact
    * card styling used by the gate/escalation pickers. */
   selectClassName?: string;
+  /** Suppress the built-in "No other models curated" hint. The create-issue
+   * page renders its OWN warning under the picker in that state (issue #34 —
+   * "no model selected" copy); the gate/escalation cards keep the hint. */
+  hideEmptyHint?: boolean;
 }
 
 const DEFAULT_SELECT_CLASS =
@@ -79,12 +83,18 @@ const DEFAULT_SELECT_CLASS =
  * plus the models curated in Settings (a plain store read — no API call). The
  * current model is filtered out of the curated list (the default option already
  * represents it). An empty curated list offers only the default, with a hint
- * to curate in Settings.
+ * to curate in Settings (``hideEmptyHint`` suppresses it — the create-issue
+ * page renders its own warning there, issue #34).
  *
  * The "Auto — system picks" option (value ``AUTO_MODEL``) is offered ONLY
  * when a priority list is curated (an empty list would make "auto" resolve
  * to the server default — the option would promise a choice that isn't
  * there), and skipped when the current model IS "auto" (no duplicate).
+ *
+ * The component itself never selects a default: the caller owns ``value``.
+ * The create-issue page (issue #34) lifts its default selection to
+ * ``AUTO_MODEL`` once the curated list loads; the gate/escalation cards keep
+ * the "" default (= no override — the issue's current model).
  */
 export function CuratedModelSelect({
   id,
@@ -94,6 +104,7 @@ export function CuratedModelSelect({
   currentModel,
   suffix = "current",
   selectClassName,
+  hideEmptyHint,
 }: CuratedModelSelectProps) {
   const { models, loaded } = useCuratedModels();
   const curated = currentModel ? models.filter((m) => m !== currentModel) : models;
@@ -121,7 +132,7 @@ export function CuratedModelSelect({
           </option>
         ))}
       </select>
-      {loaded && curated.length === 0 && (
+      {loaded && !hideEmptyHint && curated.length === 0 && (
         <p className="mt-1 text-xs text-muted-foreground">
           No other models curated — pick some in Settings → Auto model priority.
         </p>

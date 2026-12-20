@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
 import { IconAlertTriangle } from "@/components/icons";
-import { CuratedModelSelect } from "@/components/model-select";
+import { AUTO_MODEL, CuratedModelSelect, useCuratedModels } from "@/components/model-select";
 import { storeGet, storePut, storeSearch } from "@/lib/store";
 import { syncBaseConfig } from "@/lib/base-sync";
 import { createThreadWithNumericId } from "@/lib/thread-id";
@@ -167,6 +167,36 @@ export default function NewIssuePage() {
   // the Settings priority list; a curated provider/model-id overrides the
   // issue's agent stages (applied to the pinned config on submit).
   const [modelChoice, setModelChoice] = useState("");
+  // Issue #34: an UNTOUCHED create-page picker must not sit on a blank
+  // option — once the Settings priority list loads it defaults to "auto"
+  // (the system picks the least-loaded curated model). The touched flag
+  // keeps the default from fighting a deliberate choice (including a
+  // deliberate ""); edit mode is exempt (resubmitting preserves the
+  // thread's existing pin — never silently re-pins it to auto).
+  const [modelTouched, setModelTouched] = useState(false);
+  const { models: curatedModels, loaded: curatedLoaded } = useCuratedModels();
+
+  useEffect(() => {
+    // Invariant: "auto" is only ever set when the curated list is NON-EMPTY
+    // — exactly when CuratedModelSelect renders the auto option — so the
+    // controlled select's value always matches a rendered option.
+    if (
+      !editId &&
+      !modelTouched &&
+      modelChoice === "" &&
+      curatedLoaded &&
+      curatedModels.length > 0
+    ) {
+      setModelChoice(AUTO_MODEL);
+    }
+  }, [editId, modelTouched, modelChoice, curatedLoaded, curatedModels]);
+
+  // The picker's onChange marks the choice touched so the auto-default
+  // effect above never overwrites a deliberate selection.
+  function handleModelChange(value: string) {
+    setModelTouched(true);
+    setModelChoice(value);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -635,15 +665,33 @@ export default function NewIssuePage() {
               <CuratedModelSelect
                 id="model-choice"
                 value={modelChoice}
-                onChange={setModelChoice}
+                onChange={handleModelChange}
+                hideEmptyHint
                 selectClassName="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
               />
-              <p className="mt-1 text-xs text-muted-foreground">
-                Models curated in Settings → Auto model priority. The default
-                follows the config; &quot;auto&quot; lets the system pick the
-                model (least-loaded first); picking one overrides this
-                issue&apos;s agent stages.
-              </p>
+              {curatedLoaded && curatedModels.length === 0 ? (
+                // Issue #34 (1b): with NO model curated in Settings the
+                // "auto" option cannot honestly be offered (no pool to pick
+                // from) — warn instead of letting the picker sit on a blank
+                // option. Same warning palette as ModelWarningBanner;
+                // mobile-safe (flex-wrap + min-w-0, no fixed widths).
+                <p
+                  role="status"
+                  className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-sm text-warning"
+                >
+                  <IconAlertTriangle size={14} />
+                  <span className="min-w-0">
+                    No model selected — please select a model in the settings page.
+                  </span>
+                </p>
+              ) : (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Models curated in Settings → Auto model priority. The default
+                  is &quot;auto&quot; — the system picks the least-loaded model
+                  from that list; picking one overrides this issue&apos;s agent
+                  stages.
+                </p>
+              )}
             </div>
           </div>
         </>

@@ -17,6 +17,17 @@ migration paths only a RUNNING system + a browser expose:
 - the new-issue page's model picker offers "auto" when a priority list is
   curated, and choosing it pins ``work.model: "auto"`` onto the issue's
   agent stages (the create-page -> pin path, issue point 4);
+- the create page's picker DEFAULTS to "auto" when UNTOUCHED (issue #34 —
+  submitting without touching the picker still pins the sentinel), and when
+  the curated list is EMPTY it renders the "no model selected" warning
+  instead of offering "auto" (issue #34 point 1b — no pool to pick from);
+- the create page's guards (issue #34): edit mode PRESERVES the pin's model
+  (the auto default never re-pins an edited issue — D1), ``?duplicate=``
+  counts as creation (auto default, no model inheritance), and a
+  DELIBERATE choice (including "") is never overwritten by the default
+  (the touched flag);
+- the "no model selected" warning is mobile-safe at 360px (the AGENTS.md
+  rule: no sideways page scroll, the text wraps);
 - the gate card's picker HIDES the "auto" option when the curated list is
   EMPTY (issue point 8 — the option would promise a choice that isn't there);
 - the ``idle_unavailable`` warning banner renders with its own copy (the
@@ -120,6 +131,33 @@ def _store_get(client: httpx.Client, namespace: list[str], key: str) -> object:
         return None
     assert r.status_code < 300, f"store get {namespace}/{key} failed: {r.status_code} {r.text}"
     return (r.json() or {}).get("value")
+
+
+def _make_draft_thread(client: httpx.Client, tag: str) -> str:
+    """A draft thread the way the dashboard writes one (the resolver
+    module's shape): the thread + its state write. NO pin — callers seed
+    pins per test (the edit/duplicate prefill reads the state AND the pin)."""
+    r = client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, r.text
+    tid = r.json()["thread_id"]
+    r = client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={"values": {
+            "title": f"Auto model dashboard {tag}",
+            "issue": f"Seed thread for the create-page modes ({tag}).",
+            "repo": "demo",
+            "plan": "",
+            "gate": None,
+            "feedback": None,
+            "round": 0,
+            "status": "draft",
+        }},
+    )
+    assert r.status_code < 300, r.text
+    return tid
 
 
 def _run_to_gate(stack, config_name: str, stages: list[dict], tag: str) -> str:
@@ -358,6 +396,293 @@ def test_create_page_auto_pins_the_sentinel_on_agent_stages(page, stack, _client
     assert (plan.get("work") or {}).get("model") == "auto", (
         f'the plan stage must carry the "auto" sentinel, got {plan!r}'
     )
+
+
+def test_create_page_untouched_default_pins_auto(page, stack, _client, cleanup):
+    """Issue #34: the create page's picker DEFAULTS to "auto" — submitting
+    WITHOUT touching the model picker pins ``work.model: "auto"`` onto the
+    agent stages (the default is load-bearing, not cosmetic: the explicit
+    select above and this untouched submit take the same path)."""
+    threads, items = cleanup
+    # The repos + config + curated models the form needs.
+    _put(_client, META_NS, "repos", {"names": ["demo"]})
+    _put(_client, META_NS, "models", {"models": [MODEL_A, MODEL_B]})
+    items.append((META_NS, "repos"))
+    items.append((META_NS, "models"))
+    config_name = "it-auto-model-untouched"
+    stack.put_config(
+        config_name,
+        [
+            {"id": "plan", "kind": "plan"},
+            {"id": "gate1", "kind": "gate"},
+        ],
+    )
+
+    page.goto(f"{DASHBOARD_URL}/issues/new")
+    page.wait_for_selector("#issue-title", timeout=30_000)
+    page.fill("#issue-title", "Untouched model default on the create page")
+    page.fill("#issue", "Create an issue and leave the model picker untouched.")
+    page.wait_for_selector('#issue-repo option[value="demo"]', state="attached", timeout=30_000)
+    page.wait_for_selector(
+        f'#config-choice option[value="{config_name}"]', state="attached", timeout=30_000
+    )
+    page.select_option("#issue-repo", "demo")
+    page.select_option("#config-choice", config_name)
+    # The picker sits on "auto" WITHOUT any interaction (issue #34: the
+    # default is the system's pick, not a blank option).
+    page.wait_for_function(
+        """() => document.querySelector('#model-choice').value === 'auto'""",
+        timeout=30_000,
+    )
+    page.click('button[type=submit]')
+    page.wait_for_function(
+        "() => /^\\/issues\\/\\d+$/.test(window.location.pathname)", timeout=30_000
+    )
+    tid = page.url.rsplit("/", 1)[-1]
+    assert tid, f"the thread id is missing from the URL {page.url!r}"
+    threads.append(tid)
+
+    # The UNTOUCHED default pinned the sentinel on the agent stage.
+    pin = None
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        pin = _store_get(_client, PINS_NS, tid)
+        if pin is not None:
+            break
+        time.sleep(0.5)
+    assert pin is not None, "the create page never pinned the config"
+    stages = (pin.get("config") or {}).get("stages") or []
+    plan = next((s for s in stages if s.get("id") == "plan"), None)
+    assert plan is not None, f"the plan stage is missing from the pin: {stages!r}"
+    assert (plan.get("work") or {}).get("model") == "auto", (
+        f'the untouched picker must default to the "auto" sentinel, got {plan!r}'
+    )
+
+
+def test_create_page_empty_curated_list_shows_warning(page, stack, _client, cleanup):
+    """Issue #34 (point 1b): with NO model curated in Settings the create
+    page cannot honestly offer "auto" (no pool to pick from) — it renders
+    the "no model selected" warning instead, the "auto" option is absent,
+    and the picker falls back to the empty (follow-the-config) default."""
+    threads, items = cleanup
+    # The repos + an explicitly EMPTY curated list.
+    _put(_client, META_NS, "repos", {"names": ["demo"]})
+    _put(_client, META_NS, "models", {"models": []})
+    items.append((META_NS, "repos"))
+    items.append((META_NS, "models"))
+
+    page.goto(f"{DASHBOARD_URL}/issues/new")
+    page.wait_for_selector("#model-choice", timeout=30_000)
+    # The warning renders once the curated-list read lands ...
+    warning = page.locator("p[role='status']", has_text="No model selected")
+    warning.wait_for(state="visible", timeout=30_000)
+    assert "please select a model in the settings page" in (warning.inner_text() or "")
+    # ... the picker's BUILT-IN empty hint is suppressed at this call site
+    # (``hideEmptyHint``) — the page's own warning is the ONLY message, not
+    # a stack of two (the gate/escalation cards keep the built-in hint).
+    # Sound timing: the warning itself renders on ``loaded``, so by the time
+    # it is visible the hint's render condition has been evaluated.
+    assert page.get_by_text("No other models curated").count() == 0, (
+        "the create page must not stack the built-in hint under its own warning"
+    )
+    # ... the "auto" option is NOT offered (an empty list would make "auto"
+    # promise a choice that isn't there) ...
+    assert page.locator('#model-choice option[value="auto"]').count() == 0, (
+        "the auto option must be hidden when the curated list is empty"
+    )
+    # ... and the picker sits on the empty (follow-the-config) default.
+    select_value = page.evaluate(
+        """() => document.querySelector('#model-choice').value"""
+    )
+    assert select_value == "", select_value
+
+
+def test_create_page_edit_mode_preserves_the_pins_model(page, stack, _client, cleanup):
+    """Issue #34 (D1): edit mode is EXEMPT from the auto default —
+    resubmitting preserves the thread's pin, never silently re-pins it.
+    A thread whose pin carries a model pre-selects it (the "resubmitting
+    preserves" contract); a thread whose pin carries NO model stays on the
+    empty (follow-the-config) default even though the curated list is
+    non-empty and "auto" is offered."""
+    threads, items = cleanup
+    _put(_client, META_NS, "models", {"models": [MODEL_A, MODEL_B]})
+    items.append((META_NS, "models"))
+
+    # Two draft threads: one pinned WITH a model, one WITHOUT.
+    tid_with = _make_draft_thread(_client, "edit-with-model")
+    threads.append(tid_with)
+    config_with = {
+        "name": "it-edit-model",
+        "stages": [
+            {"id": "plan", "kind": "plan", "work": {"model": MODEL_A}},
+            {"id": "gate1", "kind": "gate"},
+        ],
+    }
+    stack.put_config(config_with["name"], config_with["stages"])
+    items.append((CONFIGS_NS, config_with["name"]))
+    _put(_client, PINS_NS, tid_with, {"name": config_with["name"], "config": config_with})
+
+    tid_without = _make_draft_thread(_client, "edit-without-model")
+    threads.append(tid_without)
+    config_without = {
+        "name": "it-edit-nomodel",
+        "stages": [
+            {"id": "plan", "kind": "plan"},
+            {"id": "gate1", "kind": "gate"},
+        ],
+    }
+    stack.put_config(config_without["name"], config_without["stages"])
+    items.append((CONFIGS_NS, config_without["name"]))
+    _put(_client, PINS_NS, tid_without, {"name": config_without["name"], "config": config_without})
+
+    # The thread WITH a model pin: edit pre-selects it (resubmitting
+    # preserves the pin's model).
+    page.goto(f"{DASHBOARD_URL}/issues/new?edit={tid_with}")
+    page.wait_for_selector("#model-choice", timeout=30_000)
+    page.wait_for_function(
+        """(value) => document.querySelector('#model-choice').value === value""",
+        arg=MODEL_A,
+        timeout=30_000,
+    )
+    # "auto" is offered (the curated list is non-empty) but NOT selected —
+    # edit mode never auto-defaults.
+    assert page.locator('#model-choice option[value="auto"]').count() == 1
+
+    # The thread WITHOUT a model pin: the picker stays on the empty default
+    # — the auto default is EXEMPT in edit mode (D1: the pin is preserved,
+    # never silently re-pinned to auto on Save & restart).
+    page.goto(f"{DASHBOARD_URL}/issues/new?edit={tid_without}")
+    page.wait_for_selector("#model-choice", timeout=30_000)
+    # Wait for the curated-list render (the same render that would carry
+    # the auto default if the guard were missing) ...
+    page.wait_for_function(
+        """() => !!document.querySelector('#model-choice option[value="auto"]')""",
+        timeout=30_000,
+    )
+    # ... then give the auto-default effect every chance to misfire.
+    page.wait_for_timeout(2000)
+    select_value = page.evaluate(
+        """() => document.querySelector('#model-choice').value"""
+    )
+    assert select_value == "", (
+        "edit mode must stay on the pin's model (empty = follow the config) — "
+        f"the auto default must not fire, got {select_value!r}"
+    )
+
+
+def test_create_page_deliberate_choice_is_never_overwritten(page, stack, _client, cleanup):
+    """Issue #34: the auto-default never fights a DELIBERATE choice — after
+    the default lands on "auto", the user switching back to the empty
+    (follow-the-config) option KEEPS it (the touched flag), and a
+    deliberate curated pick stays too."""
+    threads, items = cleanup
+    _put(_client, META_NS, "models", {"models": [MODEL_A, MODEL_B]})
+    items.append((META_NS, "models"))
+
+    page.goto(f"{DASHBOARD_URL}/issues/new")
+    page.wait_for_selector("#model-choice", timeout=30_000)
+    # The untouched default lands on "auto" ...
+    page.wait_for_function(
+        """() => document.querySelector('#model-choice').value === 'auto'""",
+        timeout=30_000,
+    )
+    # ... the user deliberately switches back to the empty option (the
+    # follow-the-config escape hatch) — the default must NOT snap back.
+    # (The effect's own condition ``modelChoice === ""`` is TRUE again after
+    # this selection — only the touched flag keeps the choice.)
+    page.select_option("#model-choice", "")
+    page.wait_for_timeout(2000)
+    select_value = page.evaluate(
+        """() => document.querySelector('#model-choice').value"""
+    )
+    assert select_value == "", (
+        f"a deliberate '' choice must survive the auto-default effect, got {select_value!r}"
+    )
+    # A deliberate curated pick stays too.
+    page.select_option("#model-choice", MODEL_B)
+    page.wait_for_timeout(1000)
+    select_value = page.evaluate(
+        """() => document.querySelector('#model-choice').value"""
+    )
+    assert select_value == MODEL_B, select_value
+
+
+def test_create_page_duplicate_mode_gets_the_auto_default(page, stack, _client, cleanup):
+    """Issue #34 (D1): ``?duplicate=`` counts as CREATION — the auto default
+    applies (editId stays null), and the duplicated issue does NOT inherit
+    the source issue's pinned model (duplicate pre-fills title/issue/repo
+    only)."""
+    threads, items = cleanup
+    _put(_client, META_NS, "models", {"models": [MODEL_A, MODEL_B]})
+    _put(_client, META_NS, "repos", {"names": ["demo"]})
+    items.append((META_NS, "models"))
+    items.append((META_NS, "repos"))
+
+    # A source issue pinned to a concrete model.
+    src_tid = _make_draft_thread(_client, "dup-source")
+    threads.append(src_tid)
+    config = {
+        "name": "it-dup-source",
+        "stages": [
+            {"id": "plan", "kind": "plan", "work": {"model": MODEL_A}},
+            {"id": "gate1", "kind": "gate"},
+        ],
+    }
+    stack.put_config(config["name"], config["stages"])
+    items.append((CONFIGS_NS, config["name"]))
+    _put(_client, PINS_NS, src_tid, {"name": config["name"], "config": config})
+
+    page.goto(f"{DASHBOARD_URL}/issues/new?duplicate={src_tid}")
+    page.wait_for_selector("#issue-title", timeout=30_000)
+    # The duplicate pre-fills the title from the source issue ...
+    page.wait_for_function(
+        """() => document.querySelector('#issue-title').value !== "" """,
+        timeout=30_000,
+    )
+    # ... but the model picker follows the CREATE-flow default: "auto" —
+    # not the source issue's pinned model (had duplicate inherited it, the
+    # value would sit on MODEL_A and the auto default would never fire).
+    page.wait_for_function(
+        """() => document.querySelector('#model-choice').value === 'auto'""",
+        timeout=30_000,
+    )
+
+
+def test_create_page_empty_list_warning_is_mobile_safe(page, stack, _client, cleanup):
+    """Issue #34 (1b) on a PHONE viewport (the AGENTS.md mobile rule,
+    ~360-430px): the "no model selected" warning wraps inside the viewport
+    and the page never scrolls sideways at 360px."""
+    threads, items = cleanup
+    _put(_client, META_NS, "repos", {"names": ["demo"]})
+    _put(_client, META_NS, "models", {"models": []})
+    items.append((META_NS, "repos"))
+    items.append((META_NS, "models"))
+
+    page.set_viewport_size({"width": 360, "height": 780})
+    try:
+        page.goto(f"{DASHBOARD_URL}/issues/new")
+        warning = page.locator("p[role='status']", has_text="No model selected")
+        warning.wait_for(state="visible", timeout=30_000)
+        # No horizontal page scroll at 360px (the AGENTS.md rule): the
+        # warning text wraps inside the viewport, never widens it.
+        metrics = page.evaluate(
+            """() => ({
+                scroll: document.documentElement.scrollWidth,
+                inner: window.innerWidth,
+            })"""
+        )
+        assert metrics["scroll"] <= metrics["inner"], (
+            f"the page must not scroll sideways at 360px: {metrics!r}"
+        )
+        # The warning's own box stays inside the viewport (it wraps, not
+        # overflows the right edge).
+        box = warning.bounding_box()
+        assert box is not None, "the warning has no box"
+        assert box["x"] + box["width"] <= metrics["inner"] + 1, (
+            f"the warning overflows the viewport: {box!r} vs {metrics!r}"
+        )
+    finally:
+        page.set_viewport_size({"width": 1280, "height": 800})
 
 
 # --------------------------------------------------------------------------
