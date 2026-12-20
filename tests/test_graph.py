@@ -117,6 +117,10 @@ def test_approve_path_reaches_done():
     # The payload carries the gate's subject — NOT the previous node's output
     # (the plan renders in its own node panel; checkpoints stay small).
     assert "plan" not in intr.value
+    # ...but it DOES carry the reject candidates: every stage before the gate
+    # (here: just the plan stage) — the dashboard renders the destination
+    # picker from it, and the reject decision must name one of them.
+    assert intr.value["reject_targets"] == ["plan"]
 
     result = graph.invoke(_approve(), cfg)
     assert "__interrupt__" not in result
@@ -133,7 +137,10 @@ def test_reject_loops_back_with_feedback_and_resumes_the_session():
     assert result["round"] == 1
     plan_session = result["sessions"]["plan"]
 
-    result = graph.invoke(Command(resume={"action": "reject", "note": "misses the retry path"}), cfg)
+    result = graph.invoke(
+        Command(resume={"action": "reject", "note": "misses the retry path", "reject_target": "plan"}),
+        cfg,
+    )
     assert "__interrupt__" in result
     assert result["round"] == 2
 
@@ -146,7 +153,10 @@ def test_reject_loops_back_with_feedback_and_resumes_the_session():
     assert "PLANNING stage" not in prompts[1]
 
     # Round 3: no cap; the gate simply re-pauses.
-    result = graph.invoke(Command(resume={"action": "reject", "note": "still wrong"}), cfg)
+    result = graph.invoke(
+        Command(resume={"action": "reject", "note": "still wrong", "reject_target": "plan"}),
+        cfg,
+    )
     assert result["round"] == 3
     assert result["status"] == "awaiting_gate"
     assert len(mock.prompts_for(plan_session)) == 3
@@ -155,8 +165,74 @@ def test_reject_loops_back_with_feedback_and_resumes_the_session():
 def test_reject_without_note_is_rejected():
     graph, cfg, mock, gh = _new_graph("no-note")
     graph.invoke(_initial(), cfg)
+    # The destination IS valid here — the test isolates the note rule.
     with pytest.raises(ValueError, match="note"):
-        graph.invoke(Command(resume={"action": "reject", "note": None}), cfg)
+        graph.invoke(
+            Command(
+                resume={
+                    "action": "reject",
+                    "note": None,
+                    "reject_target": "plan",
+                }
+            ),
+            cfg,
+        )
+
+
+def test_reject_without_destination_is_rejected():
+    """A reject WITHOUT a destination is rejected too: the choice is the
+    human's and mandatory (the candidate list the payload carried). An
+    UNKNOWN id is not a valid destination either — fresh threads per case (a
+    failed resume leaves the gate paused for the next attempt)."""
+    graph, cfg, mock, gh = _new_graph("no-destination")
+    graph.invoke(_initial(), cfg)  # plan -> gate1 (the only candidate: plan)
+    with pytest.raises(ValueError, match="destination"):
+        graph.invoke(Command(resume={"action": "reject", "note": "redo"}), cfg)
+
+    graph2, cfg2, _mock2, _gh2 = _new_graph("no-destination-unknown")
+    graph2.invoke(_initial(), cfg2)
+    with pytest.raises(ValueError, match="destination"):
+        graph2.invoke(
+            Command(
+                resume={
+                    "action": "reject",
+                    "note": "redo",
+                    "reject_target": "nope",
+                }
+            ),
+            cfg2,
+        )
+
+
+def test_reject_destination_must_precede_the_gate():
+    """A destination AFTER the gate is not a valid reject target (a reject
+    loops back): plan -> gate1 -> implement, and gate1 rejects to
+    "implement" — rejected (the candidate list carries only "plan")."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "reject-forward",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "reject-forward"}}
+    g.invoke(_initial(), cfg)  # plan -> gate1
+    with pytest.raises(ValueError, match="destination"):
+        g.invoke(
+            Command(
+                resume={
+                    "action": "reject",
+                    "note": "redo",
+                    "reject_target": "implement",
+                }
+            ),
+            cfg,
+        )
 
 
 def test_invalid_action_is_rejected():
@@ -225,18 +301,36 @@ def test_draft_thread_runs_nothing_until_started():
 
 
 def test_gate2_reject_loops_to_implement_not_review():
-    """README: "disapproving at gate 2 goes back to implementation, not
-    review" — the reject bounces to the nearest preceding implement stage,
-    the loop runs implement -> CI -> review -> gate 2 again. The gate payload
-    carries no counter; the dashboard reads the subject's state.attempts."""
+    """The reject destination is the HUMAN's choice: the test picks implement
+    (the natural target — "disapproving at gate 2 goes back to implementation,
+    not review"), and the loop runs implement -> CI -> review -> gate 2 again.
+    The gate payload carries no counter; the dashboard reads the subject's
+    state.attempts — but it DOES carry the reject candidates (every stage
+    before the gate)."""
     graph, cfg, mock, gh = _full_graph("gate2-reject")
     graph.invoke(_initial(), cfg)  # plan -> gate1
     result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> review -> gate2
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert "round" not in result["__interrupt__"][0].value  # no gate/plan tally
+    # The payload offers EVERY stage before the gate as a reject destination.
+    assert result["__interrupt__"][0].value["reject_targets"] == [
+        "plan",
+        "gate1",
+        "implement",
+        "verify",
+        "test",
+        "review",
+    ]
 
     result = graph.invoke(
-        Command(resume={"action": "reject", "note": "the limiter needs a cleanup pass"}), cfg
+        Command(
+            resume={
+                "action": "reject",
+                "note": "the limiter needs a cleanup pass",
+                "reject_target": "implement",
+            }
+        ),
+        cfg,
     )
     # The reject landed on IMPLEMENT (not review): implement re-ran, and so
     # did verify + review on the way back to the gate.
@@ -271,7 +365,14 @@ def test_gate_note_cleared_on_approval_no_leak():
     assert first.get("gate_note") is None
 
     result = graph.invoke(
-        Command(resume={"action": "reject", "note": "rethink the approach"}), cfg
+        Command(
+            resume={
+                "action": "reject",
+                "note": "rethink the approach",
+                "reject_target": "plan",
+            }
+        ),
+        cfg,
     )
     # plan re-ran -> gate1; the note is held on gate_note meanwhile.
     assert result["__interrupt__"][0].value["kind"] == "gate1"
@@ -289,9 +390,9 @@ def test_gate_note_cleared_on_approval_no_leak():
 
 def test_pr_gate_reject_loops_to_implement():
     """The pr gate (gate3) is a PLAIN gate now — its reject takes the same
-    fix-and-reship route as every gate: the nearest preceding implement stage.
-    The old target (the pr stage) just re-found the existing PR and returned
-    straight to the gate."""
+    fix-and-reship route as every gate: the HUMAN picks the destination (here
+    implement, the natural target). The old automatic target (the pr stage)
+    just re-found the existing PR and returned straight to the gate."""
     graph, cfg, mock, gh = _full_graph("gate3-reject")
     graph.invoke(_initial(), cfg)
     for _ in range(2):  # gate1, gate2
@@ -299,7 +400,14 @@ def test_pr_gate_reject_loops_to_implement():
     assert result["__interrupt__"][0].value["kind"] == "gate3"
 
     result = graph.invoke(
-        Command(resume={"action": "reject", "note": "not ready to ship"}), cfg
+        Command(
+            resume={
+                "action": "reject",
+                "note": "not ready to ship",
+                "reject_target": "implement",
+            }
+        ),
+        cfg,
     )
     # implement re-ran; the pipeline works back to the next gate (gate2).
     assert result["__interrupt__"][0].value["kind"] == "gate2"
@@ -350,37 +458,99 @@ def test_gate_skip_optional_stage_goes_to_pr():
     assert result.get("test_output") is None
 
 
-def test_gate_reject_target_override():
-    """A gate's configured reject_target overrides the automatic bounce: this
-    gate2 rejects to review (not the nearest implement), so implement does NOT
-    re-run."""
+def test_gate_reject_destination_from_decision():
+    """The reject destination is the DECISION's, not a config field: this
+    gate2 rejects to review (the human's choice — not the nearest implement),
+    so implement does NOT re-run. There is no reject_target setting anymore."""
     services, mock, gh = mock_services()
     config = PipelineConfig.model_validate(
         {
-            "name": "reject-target",
+            "name": "reject-destination",
             "stages": [
                 {"id": "plan", "kind": "plan"},
                 {"id": "gate1", "kind": "gate"},
                 {"id": "implement", "kind": "implement"},
                 {"id": "verify", "kind": "verify"},
                 {"id": "review", "kind": "review"},
-                {"id": "gate2", "kind": "gate", "gate": {"reject_target": "review"}},
+                {"id": "gate2", "kind": "gate"},
             ],
         }
     )
     graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "reject-target"}}
+    cfg = {"configurable": {"thread_id": "reject-destination"}}
     graph.invoke(_initial(), cfg)  # plan -> gate1
     result = graph.invoke(_approve(), cfg)  # gate1 -> implement -> verify -> review -> gate2
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["attempts"]["implement"] == 1
     assert result["attempts"]["review"] == 1
+    # The payload offers every preceding stage (plan, gate1, implement,
+    # verify, review) — review is among them.
+    assert result["__interrupt__"][0].value["reject_targets"] == [
+        "plan",
+        "gate1",
+        "implement",
+        "verify",
+        "review",
+    ]
 
-    # Reject -> review (the configured target), NOT implement.
-    result = graph.invoke(Command(resume={"action": "reject", "note": "re-check"}), cfg)
+    # Reject -> review (the CHOSEN destination), NOT implement.
+    result = graph.invoke(
+        Command(
+            resume={
+                "action": "reject",
+                "note": "re-check",
+                "reject_target": "review",
+            }
+        ),
+        cfg,
+    )
     assert result["__interrupt__"][0].value["kind"] == "gate2"
     assert result["attempts"]["review"] == 2  # review re-ran
     assert result["attempts"]["implement"] == 1  # implement did NOT
+    # The decision carries the chosen destination (state + timeline).
+    assert result["gate"]["reject_target"] == "review"
+
+
+def test_reject_archives_the_CHOSEN_target_output():
+    """The archive follows the CHOSEN node: gate2 rejects to plan (not the
+    nearest implement), so PLAN's output is archived at the reject — and
+    implement's is NOT (its rerun archives its own output when it runs)."""
+    services, mock, gh = mock_services()
+    config = PipelineConfig.model_validate(
+        {
+            "name": "reject-archive",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement"},
+                {"id": "gate2", "kind": "gate"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "reject-archive"}}
+    graph.invoke(_initial(), cfg)  # plan -> gate1
+    first_plan = graph.invoke(_approve(), cfg)["plan"]  # implement -> gate2
+    assert first_plan
+
+    result = graph.invoke(
+        Command(
+            resume={
+                "action": "reject",
+                "note": "rethink from the plan",
+                "reject_target": "plan",
+            }
+        ),
+        cfg,
+    )
+    # PLAN's first-run output was archived at the reject ...
+    history = result["stage_history"]["plan"]
+    assert len(history) == 1
+    assert history[0]["output"] == first_plan
+    # ... and implement's output was NOT (it reruns and archives its own).
+    assert not (result["stage_history"].get("implement") or [])
+    # The loop went back to PLAN: it re-ran and re-paused at gate1.
+    assert result["__interrupt__"][0].value["kind"] == "gate1"
 
 
 def test_rerun_archives_previous_output():
@@ -397,7 +567,10 @@ def test_rerun_archives_previous_output():
     # SUPERSEDED runs, created when a rerun starts).
     assert not (first.get("stage_history") or {}).get("plan")
 
-    result = graph.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    result = graph.invoke(
+        Command(resume={"action": "reject", "note": "again", "reject_target": "plan"}),
+        cfg,
+    )
     # plan re-ran (round 2) -> gate1.
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     history = result["stage_history"]["plan"]
@@ -632,7 +805,10 @@ def test_escalation_restart_after_reject_starts_fresh():
     cfg = {"configurable": {"thread_id": "esc-restart-reject"}}
     result = graph.invoke(_initial(), cfg)  # plan in S1 -> gate1
     s1 = result["sessions"]["plan"]
-    graph.invoke(Command(resume={"action": "reject", "note": "fix the plan"}), cfg)
+    graph.invoke(
+        Command(resume={"action": "reject", "note": "fix the plan", "reject_target": "plan"}),
+        cfg,
+    )
     # The reject resumed S1 with the note (round 2) ...
     assert len(mock.prompts_for(s1)) == 2
     assert result["__interrupt__"][0].value["kind"] == "gate1"
@@ -2118,7 +2294,10 @@ def test_session_recreated_when_resolved_model_changes():
 
     # Stable load: reject -> the SAME model resolves -> the session resumes
     # (no churn).
-    result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    result = g.invoke(
+        Command(resume={"action": "reject", "note": "again", "reject_target": "plan"}),
+        cfg,
+    )
     assert result["sessions"]["plan"] == first
     resumed = mock.prompts_for(first)[-1]
     assert resumed.startswith("You are being re-run")
@@ -2134,7 +2313,10 @@ def test_session_recreated_when_resolved_model_changes():
         "model": {"providerID": "opencode", "id": "model-a"},
     }
     mock.mark_running("ses_busy_a")
-    result = g.invoke(Command(resume={"action": "reject", "note": "redo"}), cfg)
+    result = g.invoke(
+        Command(resume={"action": "reject", "note": "redo", "reject_target": "plan"}),
+        cfg,
+    )
     second = result["sessions"]["plan"]
     assert second != first
     assert mock.sessions[second]["model"] == {"providerID": "opencode", "id": "model-b"}
@@ -2663,7 +2845,10 @@ def test_stop_interrupts_the_stages_existing_session():
     # Stop the retry: gate2 reject would normally bounce to implement; with
     # the stop flag set, implement bails instead — interrupting its session.
     _stop_via_update_state(g, cfg, "implement")
-    result = g.invoke(_approve({"action": "reject", "note": "redo"}), cfg)
+    result = g.invoke(
+        _approve({"action": "reject", "note": "redo", "reject_target": "implement"}),
+        cfg,
+    )
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
     assert intr["node"] == "implement"
@@ -4763,7 +4948,10 @@ def test_worktree_is_created_once_and_reused():
     cfg = {"configurable": {"thread_id": "reuse"}}
     result = graph.invoke(_initial(), cfg)
     # plan created the worktree; a reject loop must not create another.
-    graph.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    graph.invoke(
+        Command(resume={"action": "reject", "note": "again", "reject_target": "plan"}),
+        cfg,
+    )
     assert len(mock.worktrees) == 1
     assert result["worktree"] == "/wt/0"
 

@@ -22,7 +22,12 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
         {entries.map((entry, i) => {
           const status = entry.delta.status;
           const gate = entry.delta.gate as
-            | { action?: string; note?: string | null; skip?: string }
+            | {
+                action?: string;
+                note?: string | null;
+                skip?: string;
+                reject_target?: string;
+              }
             | undefined;
           return (
             <li key={i} className="entry-rise flex items-baseline gap-2 text-sm">
@@ -34,6 +39,8 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
                 <span className="text-xs text-muted-foreground">
                   {gate.action === "skip" ? (
                     <>gate: approve and skip {gate.skip ?? "the optional stage"}</>
+                  ) : gate.action === "reject" ? (
+                    <>gate: reject → {gate.reject_target ?? "the chosen node"}</>
                   ) : (
                     <>gate: {gate.action}</>
                   )}

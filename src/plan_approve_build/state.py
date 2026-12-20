@@ -23,9 +23,14 @@ MAX_ROUNDS = 3
 
 
 class GateDecision(TypedDict):
-    """A gate answer. Reject requires a note — "no 'no' without a note".
-    Escalate hands the issue to the escalation decision point (no note
-    required); manual rejects are unlimited and never auto-escalate.
+    """A gate answer. A reject requires a note AND a destination — "no 'no'
+    without a note", and no rejection without somewhere to go. Escalate hands
+    the issue to the escalation decision point (no note required); manual
+    rejects are unlimited and never auto-escalate.
+
+    ``reject_target`` (a REJECT decision): the stage the human chose to go to
+    (one of the gate's PRECEDING stages — validated by the gate node against
+    the candidate list in its interrupt payload; mandatory for a reject).
 
     ``skip`` is offered when the gate's next stage is optional — or a deploy
     stage (always optional): skipping jumps past it. At the pr gate skip
@@ -41,6 +46,10 @@ class GateDecision(TypedDict):
     # (the dashboard renders it as "approve and skip <stage>" — a skip IS an
     # approval that jumps past the optional stage and its gate).
     skip: NotRequired[str]
+    # For a "reject" decision: the stage the human chose to go to (one of
+    # the gate's PRECEDING stages — the gate node validates it against the
+    # candidate list; the compiler's gate router follows it).
+    reject_target: NotRequired[str]
 
 
 class TimelineEvent(TypedDict):

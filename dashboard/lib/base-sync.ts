@@ -18,15 +18,15 @@
 //   pipeline/servers, outputs. The only write is the one PUT to "base".
 // - Topology-only diff (stage id/kind/order/optional — exactly the fields
 //   the base editor locks): node-setting edits never trigger a write or a
-//   toast. (A legacy `release: true` gate flag — removed from the schema —
-//   is part of the signature too, so a stale stored base is rewritten once
-//   and the dead field disappears.)
+//   toast. (Legacy gate fields removed from the schema — the `release: true`
+//   flag and `reject_target` — are part of the signature too, so a stale
+//   stored base is rewritten once and the dead fields disappear.)
 // - Merge, not overwrite: work settings carry over by stage id (same kind,
 //   filtered to the fields valid for that kind — a stale field like the
 //   removed `review_target` is dropped, not written back); gate tuning
 //   (note_required, round_cap) carries over by stage id. max_rounds carries
-//   over. Everything structural (order, kinds, optional, reject_target)
-//   comes from the code default.
+//   over. Everything structural (order, kinds, optional) comes from the
+//   code default.
 // - Idempotent: after one sync the signatures match; steady state is one
 //   read and no write. Concurrent tabs converge to the same merge.
 // - Never throws: page loads must not break on a sync failure. The result
@@ -49,20 +49,19 @@ export type BaseSyncResult = "synced" | "unchanged" | "absent" | "error";
  * The structural shape of a config: what the base editor locks (stage
  * id/kind/order/optional). Node settings are deliberately NOT part of the
  * signature, so a user's edits never trigger a rewrite — only a stale seed
- * does. The legacy `release` flag (removed from the schema; the pr gate
- * merges by TOPOLOGY now) is marked too: a stored base still carrying it
- * differs from the default, so the first sync rewrites it away.
+ * does. The legacy gate fields removed from the schema are marked too: the
+ * `release` flag (the pr gate merges by TOPOLOGY now) and `reject_target` (a
+ * reject's destination is the human's decision now) — a stored base still
+ * carrying either differs from the default, so the first sync rewrites it
+ * away.
  */
 function topologySignature(cfg: PipelineConfig): string {
   return JSON.stringify(
-    cfg.stages.map((s) => [
-      s.id,
-      s.kind,
-      s.optional ?? false,
-      (s.gate as Record<string, unknown> | null | undefined)?.release === true
-        ? "legacy"
-        : "",
-    ]),
+    cfg.stages.map((s) => {
+      const gate = s.gate as Record<string, unknown> | null | undefined;
+      const legacy = gate?.release === true || gate?.reject_target !== undefined;
+      return [s.id, s.kind, s.optional ?? false, legacy ? "legacy" : ""];
+    }),
   );
 }
 

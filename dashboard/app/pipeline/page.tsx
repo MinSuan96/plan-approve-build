@@ -1034,11 +1034,6 @@ export default function PipelinePage() {
           stage={drawerStage}
           models={models}
           lockStructure={readOnly}
-          precedingIds={
-            drawerIndex != null && draft
-              ? draft.stages.slice(0, drawerIndex).map((s) => s.id)
-              : []
-          }
           onSave={onDrawerSave}
           onClose={() => setDrawerIndex(null)}
         />

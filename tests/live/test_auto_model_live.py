@@ -211,7 +211,10 @@ def test_auto_skips_the_busy_model_on_retry(stack, _client, cleanup):
 
     # The load shifts: a foreign session runs on the top-priority model.
     _mock_active(_client, {"ses_foreign_a": {"providerID": "acme", "id": "auto-a"}})
-    stack.resume(tid, {"action": "reject", "note": "redo the plan"})
+    stack.resume(
+        tid,
+        {"action": "reject", "note": "redo the plan", "reject_target": "plan"},
+    )
     assert stack.interrupt_kind(tid) == "gate1"
 
     second = stack.values(tid)["sessions"]["plan"]

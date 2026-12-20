@@ -1,18 +1,21 @@
 """GATE executor factory — the human approval gate.
 
 Pauses the thread with ``interrupt()`` carrying everything a dashboard needs to
-render the gate (stage id, gated subject, skip target). The decision arrives as
-``Command(resume=...)`` and is validated here: when ``note_required`` is set,
-a reject without a note is rejected — "no 'no' without a note".
+render the gate (stage id, gated subject, skip target, the stages a reject may
+go to). The decision arrives as ``Command(resume=...)`` and is validated here:
+when ``note_required`` is set, a reject without a note is rejected — "no 'no'
+without a note" — and a reject WITHOUT a valid destination is rejected too (the
+human chooses it; it is mandatory).
 
-Decisions: ``approve`` (continue), ``reject`` (loop back with the note —
-unlimited, never auto-escalating), ``escalate`` (hand the issue to the
-escalation decision point), plus ``skip`` when the gate's next stage is
-optional — or a deploy stage (always optional): skipping jumps past it. At the
-pr gate skip MERGES the PR and skips the deploy stage (merge, don't ship —
-the merge router reads the recorded skip decision). ``state["gate_attempts"]``
-keeps a per-gate reject tally for display; nothing enforces a cap on manual
-rejects — ``round_cap`` is reserved for future per-gate cap tuning.
+Decisions: ``approve`` (continue), ``reject`` (loop back to the stage the
+HUMAN CHOSE with the note — unlimited, never auto-escalating), ``escalate``
+(hand the issue to the escalation decision point), plus ``skip`` when the
+gate's next stage is optional — or a deploy stage (always optional): skipping
+jumps past it. At the pr gate skip MERGES the PR and skips the deploy stage
+(merge, don't ship — the merge router reads the recorded skip decision).
+``state["gate_attempts"]`` keeps a per-gate reject tally for display; nothing
+enforces a cap on manual rejects — ``round_cap`` is reserved for future
+per-gate cap tuning.
 
 A gate that DIRECTLY FOLLOWS a pr stage (the pr gate) merges the PR on
 approve: the compiler routes approve into the merge node (GitHub API), then
@@ -57,17 +60,24 @@ def make_gate_node(
     settings: GateSettings,
     previous_stage: str | None = None,
     skip_stage: str | None = None,
-    reject_target: str | None = None,
-    reject_target_kind: str | None = None,
+    reject_targets: list[str] | None = None,
+    stage_kinds: dict[str, str] | None = None,
     services=None,
 ):
     """Build a gate executor bound to a stage id, its settings, the stage it
     gates (the node before it — dashboards show that as the gate's subject),
     — when the NEXT stage is optional — the stage a "skip" would jump past
     (the gate then offers skip: the compiler routes it past that stage and its
-    gate to the next work stage), and — the stage a REJECT loops back to.
+    gate to the next work stage), and — the stages a REJECT may go to (all the
+    stages BEFORE this gate: the pipeline is linear, a reject is a loop back).
 
-    The reject target matters for two things at the reject: its current output
+    The reject destination is the HUMAN's decision, not a bound constant: the
+    interrupt payload carries the candidate list (``reject_targets``) so the
+    dashboard renders the picker, and the decision must carry ``reject_target``
+    (a member of the list) — a reject without a valid one is rejected, exactly
+    like a reject without a note.
+
+    The chosen target matters for two things at the reject: its current output
     is archived (so the node card minimizes it the MOMENT of the reject, before
     the rerun node starts), and the note rides to the review stage on the
     ``gate_note`` channel (implement consumes/clears ``feedback`` first).
@@ -80,9 +90,6 @@ def make_gate_node(
     allowed = NORMAL_ACTIONS
     if skip_stage:
         allowed = allowed + (SKIP_ACTION,)
-    archive_fields, clear_fields = (
-        stage_output_fields(reject_target_kind) if reject_target_kind else ((), ())
-    )
 
     def gate(state: PipelineState, config: RunnableConfig) -> dict:
         # The payload carries the gate's subject (the stage it follows), NOT
@@ -100,6 +107,11 @@ def make_gate_node(
             # the dashboard offers "Skip <stage>", which jumps past it (and its
             # gate) to the next work stage.
             payload["skip"] = skip_stage
+        if reject_targets:
+            # The stages a REJECT may go to (all the stages BEFORE this gate):
+            # the dashboard renders the destination picker from this list —
+            # the choice is the human's, and mandatory for a reject.
+            payload["reject_targets"] = list(reject_targets)
         decision = interrupt(payload)
 
         if not isinstance(decision, dict):
@@ -128,11 +140,33 @@ def make_gate_node(
         ):
             raise ValueError("A rejected gate requires a note (no 'no' without a note).")
 
+        reject_target = None
+        if action == "reject":
+            # A reject WITHOUT a destination is rejected too: the human chooses
+            # where the issue goes — one of the gate's PRECEDING stages (the
+            # candidate list the interrupt payload carried). Mandatory, like
+            # the note.
+            reject_target = decision.get("reject_target")
+            if not (
+                isinstance(reject_target, str)
+                and reject_targets
+                and reject_target in reject_targets
+            ):
+                candidates = ", ".join(reject_targets or []) or "none"
+                raise ValueError(
+                    "A rejected gate requires a destination — choose the node "
+                    f"to go to (one of: {candidates})."
+                )
+
         attempts = dict(state.get("gate_attempts") or {})
         if action == "reject":
             attempts[stage_id] = attempts.get(stage_id, 0) + 1
 
         decision_value = {"action": action, "note": note}
+        if action == "reject":
+            # Record the CHOSEN destination: state["gate"] and the timeline
+            # event carry it, and the compiler's gate router follows it.
+            decision_value["reject_target"] = reject_target
         if action == "skip" and skip_stage:
             # Record WHICH optional stage was skipped: a skip IS an approval
             # that jumps past the optional stage (and its gate), so the
@@ -160,16 +194,21 @@ def make_gate_node(
             # review reads ``gate_note`` to check the human's concern is
             # addressed. It persists until the next gate approval (below).
             updates["gate_note"] = note
-            # Archive the reject target's current output so its node card is
+            # Archive the CHOSEN target's current output so its node card is
             # minimized the MOMENT of the reject — committed now, before the
             # rerun node even starts (the rerun's own work_node archive is then
-            # a no-op, the field already cleared).
-            if reject_target:
-                updates.update(
-                    _archive_stage_output(
-                        state, reject_target, archive_fields, clear_fields
-                    )
+            # a no-op, the field already cleared). The target was just
+            # validated against the candidate list, so it is always a real
+            # preceding stage here; its kind comes from the stage map.
+            kind = (stage_kinds or {}).get(reject_target)
+            archive_fields, clear_fields = (
+                stage_output_fields(kind) if kind else ((), ())
+            )
+            updates.update(
+                _archive_stage_output(
+                    state, reject_target, archive_fields, clear_fields
                 )
+            )
         elif action != "escalate":
             # approve / skip: the note has done its job (review has seen it);
             # clear it so it never leaks into later stages. Escalate KEEPS it

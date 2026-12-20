@@ -13,6 +13,10 @@ interface InterruptPayload {
    * e.g. skip test -> pr. At the pr gate skip MERGES the PR and skips the
    * deploy stage (merge, don't ship). */
   skip?: string;
+  /** The nodes a REJECT may go to — every stage BEFORE this gate (the
+   * pipeline is linear, a reject is a loop back). The human picks one at
+   * reject time; the choice is mandatory. */
+  reject_targets?: string[];
 }
 
 export type GateAction = "approve" | "reject" | "escalate" | "skip";
@@ -35,19 +39,23 @@ interface GateCardProps {
    * (approve = merge + deploy; skip = merge only). */
   skipIsDeploy?: boolean;
   /** `model` (a curated provider/model-id) rewrites the issue's pinned config
-   * before the decision resumes — the next agent stages run on it. */
+   * before the decision resumes — the next agent stages run on it.
+   * `reject_target` (a REJECT decision): the node the human chose the
+   * rejection goes to (one of ``payload.reject_targets``). */
   onDecide: (decision: {
     action: GateAction;
     note: string | null;
     model?: string;
+    reject_target?: string;
   }) => Promise<void>;
 }
 
 /**
  * GATE card: the decision UI only — the gated stage's own output (the plan,
  * CI runs, …) renders in that stage's node panel, not duplicated here.
- * Reject requires a note; escalate hands the issue to the escalation
- * decision point (no note required).
+ * Reject requires a note AND a destination (the node the issue goes to after
+ * the rejection — any stage before this gate); escalate hands the issue to
+ * the escalation decision point (no note required).
  *
  * The pr gate (mergeOnApprove) merges the PR on approve — when its skip
  * target is the deploy stage too, approve is the ship-it button ("Approve &
@@ -71,6 +79,13 @@ export function GateCard({
 }: GateCardProps) {
   const [note, setNote] = useState("");
   const [model, setModel] = useState("");
+  // The reject destination: the human's choice, mandatory to reject. A single
+  // candidate preselects it (a plan -> gate pipeline then still sends an
+  // explicit, valid choice — without pointless friction).
+  const candidates = payload.reject_targets ?? [];
+  const [rejectTarget, setRejectTarget] = useState(
+    candidates.length === 1 ? candidates[0] : "",
+  );
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // The gate reviews the stage compiled before it; its panel shows that
@@ -82,6 +97,10 @@ export function GateCard({
       setError("A rejected gate requires a note.");
       return;
     }
+    if (action === "reject" && !rejectTarget) {
+      setError("Choose where the rejection goes.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -89,14 +108,17 @@ export function GateCard({
         action,
         note: note.trim() || null,
         model: model.trim() || undefined,
+        ...(action === "reject" ? { reject_target: rejectTarget } : {}),
       });
       // The gate re-pauses for the next round with the same card mounted —
       // clear the note so the next rejection starts from an empty field. The
       // model reset is safe too: a chosen model was already written to the
       // issue's pinned config, so leaving the picker at its default now
-      // means it.
+      // means it. The destination resets the same way (the next rejection
+      // chooses again — a single candidate stays preselected).
       setNote("");
       setModel("");
+      setRejectTarget(candidates.length === 1 ? candidates[0] : "");
     } catch (e) {
       // Keep the note on failure so the decision can be retried.
       setError(String(e));
@@ -130,6 +152,32 @@ export function GateCard({
           aria-describedby={error ? "gate-note-error" : undefined}
           className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent"
         />
+        <div>
+          <label
+            htmlFor="gate-reject-target"
+            className="block text-xs font-medium text-muted-foreground"
+          >
+            Reject destination{" "}
+            <span className="text-danger">(required to reject)</span>
+          </label>
+          <select
+            id="gate-reject-target"
+            value={rejectTarget}
+            onChange={(e) => setRejectTarget(e.target.value)}
+            disabled={busy}
+            className="w-full rounded border border-border-strong bg-background px-3 py-2 text-sm outline-none focus:border-accent disabled:opacity-60"
+          >
+            <option value="">Choose a node…</option>
+            {candidates.map((sid) => (
+              <option key={sid} value={sid}>
+                {sid}
+              </option>
+            ))}
+          </select>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Where the issue goes after a rejection — any stage before this gate.
+          </p>
+        </div>
         {error && (
           <p
             id="gate-note-error"

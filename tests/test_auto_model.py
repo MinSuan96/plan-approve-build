@@ -362,7 +362,10 @@ def test_warning_channel_set_then_cleared():
     }
     # The load frees up: the retry's auto resolution is healthy -> cleared.
     mock.running_sessions.clear()
-    result = g.invoke(Command(resume={"action": "reject", "note": "redo"}), cfg)
+    result = g.invoke(
+        Command(resume={"action": "reject", "note": "redo", "reject_target": "plan"}),
+        cfg,
+    )
     assert result.get("model_warning") is None
 
 
@@ -410,7 +413,10 @@ def test_auto_session_recreation_on_model_change():
     assert sorted(mock.model_probes) == ["opencode/model-a", "opencode/model-b"]
 
     # Stable load: reject -> the SAME model resolves -> resume (no churn).
-    result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    result = g.invoke(
+        Command(resume={"action": "reject", "note": "again", "reject_target": "plan"}),
+        cfg,
+    )
     assert result["sessions"]["plan"] == first
     resumed = mock.prompts_for(first)[-1]
     assert resumed.startswith("You are being re-run")
@@ -421,7 +427,10 @@ def test_auto_session_recreation_on_model_change():
     # availability probe confirms it usable) and the stale session is
     # REPLACED.
     _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
-    result = g.invoke(Command(resume={"action": "reject", "note": "redo"}), cfg)
+    result = g.invoke(
+        Command(resume={"action": "reject", "note": "redo", "reject_target": "plan"}),
+        cfg,
+    )
     second = result["sessions"]["plan"]
     assert second != first
     assert mock.sessions[second]["model"] == {"providerID": "opencode", "id": "model-b"}
