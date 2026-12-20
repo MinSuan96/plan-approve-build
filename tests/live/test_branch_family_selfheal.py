@@ -16,9 +16,10 @@ and they cover what ONLY the running system can prove here:
   the issue's branch (a leftover of earlier runs of the SAME issue) runs
   without a ``RuntimeError`` — the branch is RESET to the base (or reused if
   a worktree holds it) and the run converges on the one branch.
-- **the cancel family sweep end to end**: a LEGACY ``issue/<slug>`` leftover
-  from earlier runs is deleted by the cancel cleanup (never left to collide),
-  and the timeline records the sweep.
+- **the cancel family sweep end to end**: the issue's branch is deleted by the
+  cancel cleanup (local + origin) while the LEGACY unsuffixed ``issue/<slug>``
+  primary SURVIVES the sweep (it may belong to a same-title sibling issue),
+  and the timeline records the outcome.
 
 The leftover state is staged through ``POST /_mock/seed`` (the mock server's
 control endpoint) — the pre-fix world arose from a MISSED best-effort cleanup
@@ -62,11 +63,12 @@ def _seed(stack, *, branches=(), remote_branches=()) -> None:
 
 def test_self_heal_existing_branch_resets_to_the_base(stack):
     """The deterministic-name self-heal, end to end: the checkout ALREADY holds
-    the issue's branch (``<slug>-<number>``, a leftover of earlier runs of the
-    SAME issue) when the plan stage runs. The branch is RESET to the base and
-    re-pushed clean, and the run converges on the one branch — and the branch
-    name proves the real Aegra runtime handed the plan stage THIS thread's id
-    (a wrong id would name a different branch and miss the reset)."""
+    the issue's branch (``issue/<slug>-<number>``, a leftover of earlier runs
+    of the SAME issue) when the plan stage runs. The branch is RESET to the
+    base and re-pushed clean, and the run converges on the one branch — and
+    the branch name proves the real Aegra runtime handed the plan stage THIS
+    thread's id (a wrong id would name a different branch and miss the
+    reset)."""
     name = "it-selfheal-crash"
     config = stack.put_config(name, _minimal(name))
     tid = stack.create_thread()
@@ -128,11 +130,13 @@ def test_restart_keeps_the_branch_and_resets_in_place(stack):
 
 
 def test_cancel_sweeps_the_branch_family_too(stack):
-    """The terminal CANCEL branch sweeps the issue's branch + its LEGACY family
-    (the ``issue/<slug>`` candidates): a leftover is deleted with the branch,
-    both ride the timeline event, and the issue ends ``cancelled``. Best-effort
-    unchanged — a failure there would ride the timeline, never block the
-    cancellation (covered in the unit suite; this pins the happy path)."""
+    """The terminal CANCEL branch sweeps the issue's branch (local + origin)
+    and keeps the LEGACY family boundary honest: the unsuffixed
+    ``issue/<slug>`` primary SURVIVES the sweep (it may belong to a same-title
+    sibling issue — only ``state.branch`` and this thread's suffixed candidate
+    are family), and the issue ends ``cancelled``. Best-effort unchanged — a
+    failure there would ride the timeline, never block the cancellation
+    (covered in the unit suite; this pins the happy path)."""
     name = "it-cancel-family"
     config = stack.put_config(name, _minimal(name))
     tid = stack.create_thread()
@@ -140,10 +144,14 @@ def test_cancel_sweeps_the_branch_family_too(stack):
     assert stack.interrupt_kind(tid) == "gate1"
     branch = stack.values(tid)["branch"]
 
-    # The LEGACY leftover: this thread's suffixed ``issue/<slug>`` candidate,
-    # local AND on origin (an earlier run pushed it — the sweep takes it too).
-    leftover = issue_branch_candidates("", ISSUE, tid)[1]
-    _seed(stack, branches=[leftover], remote_branches=[leftover])
+    # Under the canonical ``issue/<slug>-<number>`` naming the thread's
+    # suffixed ``issue/<slug>`` candidate EQUALS the issue's branch (the same
+    # thread produces the same name) — so the sweep's meaningful invariant is
+    # the BOUNDARY: seed the UNSUFFIXED legacy primary ``issue/<slug>``
+    # (local AND on origin) and assert cancel does NOT touch it (it may
+    # belong to a same-title sibling).
+    primary = issue_branch_candidates("", ISSUE, tid)[0]
+    _seed(stack, branches=[primary], remote_branches=[primary])
 
     stack.resume(tid, {"action": "escalate", "note": None})
     stack.resume(tid, {"action": "cancel"})
@@ -151,9 +159,13 @@ def test_cancel_sweeps_the_branch_family_too(stack):
     after = stack.values(tid)
     assert after["status"] == "cancelled"
     ms = stack.mock_state()
+    # The issue's branch went — locally AND on origin.
     assert branch in ms["removed_branches"]
-    assert leftover in ms["removed_branches"]
     assert branch not in ms["branches"]
-    assert leftover not in ms["branches"]
+    assert branch not in ms["remote_branches"]
+    # The unsuffixed primary SURVIVES (not this thread's family member).
+    assert primary not in ms["removed_branches"]
+    assert primary in ms["branches"]
+    assert primary in ms["remote_branches"]
     esc = _escalated_events(after)
     assert esc[-1]["delta"]["branches"] == "removed dev + origin"

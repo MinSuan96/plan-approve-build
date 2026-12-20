@@ -1671,7 +1671,10 @@ export default function ThreadDetailPage() {
                             {ghOwner && repoBasename(values.repo) && (
                               <p className="text-xs">
                                 <a
-                                  href={`https://github.com/${ghOwner}/${repoBasename(values.repo)}/commits/${encodeURIComponent(values.branch)}`}
+                                  href={`https://github.com/${ghOwner}/${repoBasename(values.repo)}/commits/${values.branch
+                                    .split("/")
+                                    .map(encodeURIComponent)
+                                    .join("/")}`}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="text-accent underline"

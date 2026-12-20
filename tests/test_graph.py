@@ -17,16 +17,21 @@ from langgraph.types import Command
 from mock_opencode import FakeStore as _FakeStore
 from mock_opencode import mock_services
 from plan_approve_build.graph import build_graph
-from plan_approve_build.nodes.agents import issue_branch_candidates, issue_branch_name
+from plan_approve_build.nodes.agents import (
+    ensure_worktree,
+    issue_branch_candidates,
+    issue_branch_name,
+)
 from plan_approve_build.pipeline_schema import PipelineConfig
 
 ISSUE = "Add rate limiting to /api/build"
 
 
 def _branch(thread_id: str, title: str = "") -> str:
-    """The branch a thread's issues cut under the ``<slug>-<number>`` naming
-    (the same helper the nodes use — the tests that PIN the naming assert the
-    shape explicitly; the rest just need the thread's branch identity)."""
+    """The branch a thread's issues cut under the ``issue/<slug>-<number>``
+    naming (the same helper the nodes use — the tests that PIN the naming
+    assert the shape explicitly; the rest just need the thread's branch
+    identity)."""
     return issue_branch_name(title, ISSUE, thread_id)
 
 
@@ -4446,10 +4451,10 @@ def test_pr_node_reuses_an_existing_open_pr():
 
 
 def test_worktree_branch_naming_is_deterministic():
-    """The branch name is deterministic: ``<slug>-<number>`` — the title's
-    slug + the issue number (the thread's numeric id). Two issues with the
-    SAME title get DIFFERENT names (the numbers differ) — no collision
-    machinery is needed."""
+    """The branch name is deterministic: ``issue/<slug>-<number>`` — the
+    ``issue/`` namespace + the title's slug + the issue number (the thread's
+    numeric id). Two issues with the SAME title get DIFFERENT names (the
+    numbers differ) — no collision machinery is needed."""
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
 
@@ -4457,7 +4462,7 @@ def test_worktree_branch_naming_is_deterministic():
         {**_initial(), "title": "Add rate limiting"},
         {"configurable": {"thread_id": "7"}},
     )
-    assert result["branch"] == "add-rate-limiting-7"
+    assert result["branch"] == "issue/add-rate-limiting-7"
     assert result["worktree"] == "/wt/0"
 
     # Second issue, same title, different number: a DIFFERENT branch (no
@@ -4466,9 +4471,151 @@ def test_worktree_branch_naming_is_deterministic():
         {**_initial(), "title": "Add rate limiting"},
         {"configurable": {"thread_id": "8"}},
     )
-    assert result2["branch"] == "add-rate-limiting-8"
+    assert result2["branch"] == "issue/add-rate-limiting-8"
     assert result2["branch"] != result["branch"]
     assert result2["worktree"] == "/wt/1"
+
+
+def test_untitled_issue_falls_back_to_the_issue_slug():
+    """An untitled issue (no title, empty body) falls back to the ``issue``
+    slug — the branch still sits under the ``issue/`` namespace
+    (``issue/issue-<number>``); cosmetic, but the shape is pinned."""
+    assert issue_branch_name("", "", "30") == "issue/issue-30"
+
+
+def test_worktree_directory_name_is_flat_on_both_provisioning_paths():
+    """The issue branch lives under ``issue/``, but the worktree DIRECTORY
+    never carries the slash: both provisioning paths name it with the branch
+    name's slashes flattened (:func:`worktree_dir_name` —
+    ``issue-<slug>-<number>``). A slashed directory name would NEST under the
+    workspace root on the real OpenCode server (it joins directory + name),
+    diverging from the shell fallback's flat shape — the identity must be ONE
+    consistent shape on both paths."""
+    # The dev role through the graph (the worktree API path).
+    services, mock, gh = mock_services()
+    graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
+    result = graph.invoke(
+        {**_initial(), "title": "Add rate limiting"},
+        {"configurable": {"thread_id": "31"}},
+    )
+    assert result["branch"] == "issue/add-rate-limiting-31"
+    # The worktree API was asked for the FLAT directory name — the branch
+    # with the slash flattened, NEVER the branch itself.
+    assert mock.worktree_names == ["issue-add-rate-limiting-31"]
+
+    # The test role: the same flat identity for its own worktree.
+    services2, mock2, _ = mock_services()
+    updates = ensure_worktree(
+        {
+            "repo": "demo",
+            "branch": "issue/add-rate-limiting-31",
+            "base_branch": "main",
+            "target_branch": "main",
+        },
+        services2,
+        role="test",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["test_worktree"]
+    assert mock2.worktree_names == ["issue-add-rate-limiting-31"]
+
+
+def test_test_role_reuses_the_worktree_by_flat_directory_name():
+    """The test-role idempotency lookup matches the provisioned directory by
+    its FLAT name (the branch with the slash flattened): the API path's
+    directory (last segment ``issue-<slug>-<number>``) AND the shell
+    fallback's (``<repo>--issue-<slug>-<number>``). A re-run whose state lost
+    the worktree field REUSES it instead of cutting a duplicate — the branch
+    itself (with the slash) matches NEITHER shape, so the lookup argument is
+    the flattened name."""
+    branch = "issue/add-rate-limiting-31"
+    flat = "issue-add-rate-limiting-31"
+
+    # The API shape: a directory whose LAST segment is the flat name, sitting
+    # on the local default branch (the agent checks the issue branch out
+    # itself — the branch match must miss it).
+    services, mock, gh = mock_services()
+    api_dir = f"/srv/wt/{flat}"
+    mock.worktrees.append(api_dir)
+    mock.worktree_branches[api_dir] = "main"
+    updates = ensure_worktree(
+        {"repo": "demo", "branch": branch, "base_branch": "main", "target_branch": "main"},
+        services,
+        role="test",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates["test_worktree"] == api_dir  # reused, not re-cut
+    assert mock.worktree_names == []  # no create_worktree call
+
+    # The shell-fallback shape: the repo-prefixed directory.
+    services2, mock2, _ = mock_services()
+    shell_dir = f"/srv/wt/.worktrees/demo--{flat}"
+    mock2.worktrees.append(shell_dir)
+    mock2.worktree_branches[shell_dir] = "main"
+    updates2 = ensure_worktree(
+        {"repo": "demo", "branch": branch, "base_branch": "main", "target_branch": "main"},
+        services2,
+        role="test",
+        thread_id="31",
+        title="Add rate limiting",
+        issue=ISSUE,
+    )
+    assert updates2["test_worktree"] == shell_dir
+    assert mock2.worktree_names == []
+
+
+def test_fence_pins_the_slashed_issue_branch():
+    """The permission fence interpolates ``state.branch`` into its push
+    patterns — under the ``issue/<slug>-<number>`` naming the branch carries
+    a slash: the allow patterns are built with it as a LITERAL (the slash
+    changes nothing in the rule shape), the catch-all push deny still
+    precedes them (last match wins), and pr keeps its ``gh`` allowance."""
+    from plan_approve_build.nodes.agents import permissions_for
+
+    branch = "issue/add-rate-limiting-31"
+    rules = permissions_for("test", branch)
+    resources = [(r["resource"], r["effect"]) for r in rules]
+    assert ("git push origin " + branch, "allow") in resources
+    assert ("git push origin " + branch + " *", "allow") in resources
+    assert ("git push -u origin " + branch, "allow") in resources
+    assert ("git push --force-with-lease origin " + branch, "allow") in resources
+    assert ("git push --force-with-lease origin " + branch + " *", "allow") in resources
+    # Ordering: the catch-all deny MUST precede the branch allows.
+    order = [r["resource"] for r in rules]
+    assert order.index("git push *") < order.index(f"git push origin {branch}")
+    # tier 3: the same branch allows + gh.
+    pr_rules = permissions_for("pr", branch)
+    pr_pairs = {(r["resource"], r["effect"]) for r in pr_rules}
+    assert ("git push origin " + branch, "allow") in pr_pairs
+    assert ("gh *", "allow") in pr_pairs
+
+
+def test_test_prompt_checkout_command_survives_the_slash():
+    """The TEST prompt's git block interpolates the branch into real git
+    commands (``git checkout -B <branch> origin/<branch>``, ``git cherry
+    origin/<branch>``) — under the ``issue/`` naming the slash must land in
+    the commands VERBATIM (valid git syntax, no quoting/escaping artifacts)."""
+    from plan_approve_build.nodes import prompts
+
+    branch = issue_branch_name(ISSUE, ISSUE, "7")
+    assert branch == "issue/add-rate-limiting-to-api-build-7"
+    text = prompts.render(
+        None,
+        prompts.TEST,
+        issue="I",
+        plan="P",
+        implement_summary="S",
+        branch=branch,
+        base="main",
+        command_section="",
+        ci_evidence_section="",
+    )
+    assert f"git checkout -B {branch} origin/{branch}" in text
+    assert f"git cherry origin/{branch}" in text
 
 
 # --------------------------------------------------------------------------
@@ -4494,7 +4641,7 @@ def test_existing_branch_name_self_heals_with_a_reset():
     # presence assertion below can only pass if the ``git branch -f`` RESET
     # handler adds it — the assertion exercises the handler, not the seed.
     branch = issue_branch_name("Add rate limiting", ISSUE, "crash-1")
-    assert branch == "add-rate-limiting-crash1"
+    assert branch == "issue/add-rate-limiting-crash1"
 
     def handler(cmd, cwd):
         c = (cmd or "").strip()
@@ -4528,12 +4675,20 @@ def test_cancel_sweeps_the_leftover_branch_family():
     exists: the cleanup sweeps BOTH family members (the extra_branches sweep).
     (Restart no longer sweeps — it resets the workspace in place — so the
     family sweep lives on the cancel terminal only.)"""
-    graph, cfg, mock, gh = _new_graph("cancel-fam")
+    # The id keeps its "_" in the LEGACY candidate derivation (dashes only
+    # are stripped) but NOT in the canonical ``issue/<slug>-<number>`` one —
+    # so the two DIVERGE. Under the canonical naming a suffixed candidate
+    # may COINCIDE with ``state.branch`` for a typical id (the same thread
+    # produces the same name) — the ``!= state.branch`` guard is what keeps
+    # the sweep honest then; here it diverges, so the sweep is exercised
+    # as a real leftover BEYOND state.branch.
+    graph, cfg, mock, gh = _new_graph("cancel_fam")
     result = graph.invoke(_initial(), cfg)  # branch set, worktree /wt/0
     branch = result["branch"]
     # A LEGACY leftover from earlier runs of THIS thread (the suffix hashes
     # the id) — the old ``issue/<slug>`` naming.
-    leftover = issue_branch_candidates("", ISSUE, "cancel-fam")[1]
+    leftover = issue_branch_candidates("", ISSUE, "cancel_fam")[1]
+    assert leftover != branch
     mock.branches.add(leftover)
 
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
@@ -4723,8 +4878,9 @@ def test_done_deletes_shell_worktree():
     cfg = {"configurable": {"thread_id": "cleanup-shell"}}
     result = graph.invoke({**_initial(), "repo": "fresh"}, cfg)
     wt = result["worktree"]
-    # The shell worktree is named after the branch (<repo>--<branch>).
-    assert wt.startswith("/repo/.worktrees/fresh--add-rate-limiting-to-api-build-")
+    # The shell worktree is named after the branch (<repo>--<branch with the
+    # slash flattened>: fresh--issue-<slug>-<number>).
+    assert wt.startswith("/repo/.worktrees/fresh--issue-add-rate-limiting-to-api-build-")
     result = graph.invoke(_approve(), cfg)  # gate1 -> done
     assert result["status"] == "done"
     assert wt in mock.removed_worktrees

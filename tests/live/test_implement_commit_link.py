@@ -368,7 +368,7 @@ def test_issue_page_shows_commit_link_beside_branch_link(page, seeded):
 
     # The branch-history link STILL renders (github configured -> owner set).
     branch_link = panel.locator(
-        f'a[href="https://github.com/{OWNER}/{REPO}/commits/{BRANCH.replace("/", "%2F")}"]'
+        f'a[href="https://github.com/{OWNER}/{REPO}/commits/{BRANCH}"]'
     )
     branch_link.wait_for(state="visible", timeout=10_000)
     assert "View commits on GitHub" in _norm(branch_link.inner_text())
@@ -384,7 +384,7 @@ def test_issue_page_omits_commit_link_when_field_absent(page, seeded):
 
     assert panel.locator(f'a[href^="https://github.com/{OWNER}/{REPO}/commit/"]').count() == 0
     branch_link = panel.locator(
-        f'a[href="https://github.com/{OWNER}/{REPO}/commits/{BRANCH.replace("/", "%2F")}"]'
+        f'a[href="https://github.com/{OWNER}/{REPO}/commits/{BRANCH}"]'
     )
     branch_link.wait_for(state="visible", timeout=10_000)
 

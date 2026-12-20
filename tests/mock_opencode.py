@@ -78,6 +78,13 @@ class MockOpenCode:
         self.prompt_messages: dict[str, dict] = {}
         self.worktrees: list[str] = []
         self.worktree_branches: dict[str, str | None] = {}
+        # The ``name`` the pipeline requested per POST /api/worktree, IN
+        # ORDER — the worktree DIRECTORY identity (the branch name with the
+        # slash flattened). The mock's own directories stay ``/wt/N`` (the
+        # shape the assertions read); this records what was ASKED for, so the
+        # flat-name contract is pinnable (a slashed name would nest the
+        # directory on the real server).
+        self.worktree_names: list[str] = []
         # Worktrees the pipeline removed (DELETE /api/worktree or shell
         # `git worktree remove`) — cleanup-on-terminal assertions read this.
         self.removed_worktrees: list[str] = []
@@ -698,6 +705,7 @@ class MockOpenCode:
             wt_dir = f"/wt/{len(self.worktrees)}"
             self.worktrees.append(wt_dir)
             self.worktree_branches[wt_dir] = body.get("branch")
+            self.worktree_names.append(body.get("name"))
             return self._json({"directory": wt_dir})
         if method == "DELETE" and path == "/api/worktree":
             if self.fail_worktree_removal:
