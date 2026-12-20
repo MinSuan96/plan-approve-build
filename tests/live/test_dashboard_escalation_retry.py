@@ -22,6 +22,17 @@ proves — and what this module pins — is the FULL loop the issue names
   configured one — the mock's shell log records it), consumes it on success
   (``verify_command`` shows the resolved command), and the pipeline
   completes.
+- the THREAD-SWITCH reset (the review finding's outcome): A's typed card
+  state must never ride an /issues/A -> /issues/B switch into B's Retry
+  decision (the queue feature's headline scenario: several issues waiting
+  on a human decision). The pin switches threads for real — the app's own
+  router instance (a soft navigation; the window marker proves it) — and
+  asserts the incoming card's inputs are fresh. The call site keys the card
+  on the thread id; probes established the current Next version remounts
+  the PAGE on a param switch (dev AND prod), so the pin is the outcome
+  guard for the app's explicit contract: if a framework/app change ever
+  restores mounted-page behavior, the key is what resets the card — and
+  this pin fails loudly if neither holds.
 
 How the shell-source escalation shape is built: the same pattern as the
 prefill suite — a fresh hard-fail records no command for its own round, so
@@ -475,3 +486,85 @@ def test_shell_retry_command_override_runs_through_the_dispatcher(page, stack):
         assert state["values"].get("verify_command") == OVERRIDE_COMMAND, state["values"]
     finally:
         _cleanup(stack, tid)
+
+
+def test_thread_switch_resets_the_card_inputs(page, stack):
+    """The review finding's OUTCOME, pinned: two escalated threads, A's
+    feedback typed, a REAL soft switch to B, and B's card's inputs FRESH —
+    A's edit must never ride the switch into B's Retry decision.
+
+    What the probes established about the mechanism (dev AND prod builds of
+    the current Next version): the App Router REMOUNTS the page component on
+    a dynamic-param switch (every DOM node is new), so the leak does not
+    reproduce today — this pin is the outcome guard. If a framework/app
+    change ever restores mounted-page behavior (the page's thread-tagged
+    refs suggest an earlier version did), the card's ``key={threadId}`` is
+    what resets it — and this pin fails loudly if neither holds.
+
+    The COMMAND dimension (the leak the value-keyed prefill sync alone
+    cannot close when both threads' source commands are EQUAL — the common
+    same-repo case) rides the same remount: EVERY useState in the card
+    resets, the feedback input included.
+
+    The switch is a REAL soft navigation — the app's own router instance
+    (``window.next.router.push``, exposed by dev AND prod builds). The
+    window marker proves it: a full page load would wipe the marker AND
+    reset the inputs WITHOUT the app's contract being exercised (the pin
+    would pass vacuously)."""
+    _drain(stack.client)
+    config = stack.put_config(CONFIG_NAME, [PLAN_STAGE, GATE1])
+    tid_a = stack.create_thread()
+    tid_b = stack.create_thread()
+    title_a = "IT esc leak A"
+    title_b = "IT esc leak B"
+    # One armed prompt failure per thread: each plan stage dies into a
+    # stage_error escalation (the card's agent-source feedback UI). Started
+    # sequentially — runs/wait blocks each run to its interrupt, so the two
+    # armed failures land one per thread with no race.
+    stack.mock_fail(prompts=2)
+    stack.start(
+        tid_a, title_a, title=title_a, config_name=config["name"], config=config
+    )
+    stack.start(
+        tid_b, title_b, title=title_b, config_name=config["name"], config=config
+    )
+    try:
+        _wait_escalation(stack, tid_a)
+        _wait_escalation(stack, tid_b)
+
+        # A's card: type the feedback that must NOT ride the switch.
+        page.goto(f"{DASHBOARD_URL}/issues/{tid_a}")
+        page.wait_for_selector("text=Escalated — your call", timeout=20_000)
+        fb = page.locator("#esc-feedback")
+        fb.wait_for(state="visible", timeout=20_000)
+        fb.fill(FEEDBACK_TEXT)
+        assert fb.input_value() == FEEDBACK_TEXT
+
+        # The soft switch — the app's router instance (dev-exposed).
+        assert page.evaluate("typeof window.next?.router?.push") == "function", (
+            "window.next.router is not exposed — the live dashboard must run "
+            "in dev mode (tests/live/conftest.py) for the soft-switch pin"
+        )
+        page.evaluate("window.__leakPin = 'A'")
+        page.evaluate(f"window.next.router.push('/issues/{tid_b}')")
+        page.wait_for_function(
+            f"() => window.location.pathname === '/issues/{tid_b}'", timeout=15_000
+        )
+        assert page.evaluate("window.__leakPin") == "A", (
+            "the switch was a FULL page load (the window marker is gone) — "
+            "the mounted-page scenario was not reproduced; the inputs would "
+            "read fresh WITHOUT the fix, passing the pin vacuously"
+        )
+
+        # B's state landed (the header shows B's title) — and the card's
+        # feedback input is FRESH: A's edit did not ride the switch.
+        page.wait_for_selector(f"text={title_b}", timeout=20_000)
+        fb_b = page.locator("#esc-feedback")
+        fb_b.wait_for(state="visible", timeout=20_000)
+        assert fb_b.input_value() == "", (
+            f"A's feedback rode the thread switch into B's card "
+            f"({fb_b.input_value()!r}) — the card lost its thread key"
+        )
+    finally:
+        _cleanup(stack, tid_a)
+        _cleanup(stack, tid_b)

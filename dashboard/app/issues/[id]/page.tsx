@@ -1606,10 +1606,23 @@ export default function ThreadDetailPage() {
 
       {/* Escalation decision point: the pipeline paused waiting for the
           human's call (retry / restart / edit+restart / mark done /
-          cancel). */}
+          cancel).
+          KEYED ON THE THREAD: the card's typed state (feedback/model/
+          command, the confirm steps, the error line) must never ride a
+          thread switch — A's edits landing in B's Retry decision is a
+          data-integrity path (several issues waiting on a human decision
+          is the queue feature's headline scenario). The current Next
+          version remounts this page on a dynamic-param switch anyway
+          (verified against dev AND prod builds), so the key is the
+          EXPLICIT contract rather than a framework dependency: a future
+          version that re-renders without remounting still resets the card.
+          (The interrupt id is NOT the discriminator — langgraph derives it
+          from the checkpoint namespace: structural, shared across threads
+          and nodes.) */}
       {interrupt &&
         (interrupt.value as { kind?: string }).kind === "escalation" && (
           <EscalationCard
+            key={threadId}
             interruptId={interrupt.id}
             payload={interrupt.value as {
               gate?: string;
