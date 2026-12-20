@@ -526,7 +526,20 @@ def test_edit_button_opens_prefilled_draft_editor(page, seed_thread):
     submit = page.get_by_role("button", name="Save changes")
     submit.wait_for(state="visible")
     assert page.get_by_role("button", name="Save & restart").count() == 0
-    # Prefill: the seeded description and the pinned config.
+    # Prefill: the seeded description and the pinned config. The config
+    # <option>s load ASYNC from the store (and the prefill effect commits
+    # in a later render) — a controlled <select> reads '' until its option
+    # renders AND the state value lands. Wait for the value itself instead
+    # of racing it (the full-suite load made this flake visible; the
+    # isolated re-run passes).
+    page.wait_for_function(
+        """(want) => {
+            const el = document.querySelector("#config-choice");
+            return !!el && el.value === want;
+        }""",
+        arg=CONFIG_UI_A,
+        timeout=20_000,
+    )
     assert page.input_value("#issue") == "Find the bug in the frobnicator."
     assert page.input_value("#config-choice") == CONFIG_UI_A
 

@@ -1,22 +1,48 @@
-"""Queue worker — the FIFO dispatcher that starts queued issues.
+"""Queue worker — the dispatcher that starts queued issues and resumes
+decisions made on paused ones.
 
 Pressing Start on a thread page does NOT run the pipeline directly: it
 flips the thread's status ``draft -> queued`` and drops one store item
 (``pipeline/queue/<thread_id>`` -> ``{"enqueued_at": <ISO-8601>}``). This
-worker polls Aegra and starts the oldest queued issue whenever a
-concurrency slot is free — the same run the Start button used to create
-(``POST /threads/<id>/runs`` with ``assistant_id: "pipeline"`` and
-``input: {"status": "planning"}``).
+worker polls Aegra and starts queued issues — in queue ORDER (manual
+order first, then oldest) — whenever a concurrency slot is free, with
+the same run the Start button used to create (``POST /threads/<id>/runs``
+with ``assistant_id: "pipeline"`` and ``input: {"status": "planning"}``).
+A gate/escalation decision made on a paused thread takes the same path:
+the dashboard re-queues the thread AT THE TOP (a DECISION item carrying
+the decision's ``resume`` payload) and the worker RESUMES it (``command:
+{"resume": ...}``) when a slot frees — the thread released its slot the
+moment it paused, so a human decision never blocks the queue.
 
 Queue contract:
 
-- **FIFO by start time**: ``enqueued_at`` is literally the moment Start
-  was pressed; items sort by it (tie-break: thread id).
-- **Slots**: an issue holds one from its first run until a terminal
-  status (``done`` / ``cancelled``) — ``awaiting_gate`` and ``escalated``
-  hold theirs too. ``queued`` / ``draft`` issues hold nothing; ``error``
-  threads don't either (their run is dead — the queue keeps moving, and a
-  crashed issue is restartable by hand).
+- **Ordering**: items sort by an optional integer ``order`` FIRST (the
+  queue page's ↑/↓ reorder materializes the displayed order as 1..N; a
+  decision re-queued at the top carries ``order: 0``), then FIFO by
+  ``enqueued_at`` (the moment Start was pressed) among the items without
+  one. Ties anywhere break by ``enqueued_at`` then thread id. The rule
+  is identical in all three comparators: this file's ``_queue_sort_key``,
+  ``dashboard/lib/queue.ts::compareQueueOrder``, and the ``/api/queue``
+  snapshot.
+- **Two item kinds**: a PLAIN item (``{"enqueued_at": iso}``) starts a
+  ``queued`` thread's fresh run; a DECISION item additionally carries
+  ``"resume": {...}`` — the decision (minus the model, which the
+  dashboard applies to the pin first). The dispatcher resumes a decision
+  item's thread ONLY while it still sits at a decision point
+  (``awaiting_gate`` / ``escalated`` — ``RESUMABLE_STATUSES``); a thread
+  resumed elsewhere, moved on, or terminal prunes the item (the
+  dispatcher never double-resumes). Terminal escalation decisions
+  (cancel / done) never queue — the dashboard runs them immediately.
+- **Slots**: only ``planning`` / ``running`` hold one
+  (``SLOT_STATUSES``) — a human-waiting thread (``awaiting_gate`` /
+  ``escalated``) consumes zero compute while a human decides, so it
+  RELEASES its slot and the queue keeps flowing. A thread whose run is
+  BUSY while its status hasn't caught up yet (a decision resume whose
+  first checkpoint is still on its way) counts too — the run IS the
+  work, and the tick window must never over-start. ``done`` /
+  ``cancelled`` free theirs; ``queued`` / ``draft`` issues hold nothing;
+  ``error`` threads don't either (their run is dead — the queue keeps
+  moving, and a crashed issue is restartable by hand).
 - **Concurrency** is read from the store every tick
   (``pipeline/meta`` key ``queue_concurrency`` -> ``{"concurrency": n}``;
   missing/malformed -> 1; clamped to >= 1), so raising it starts more on
@@ -89,6 +115,11 @@ import httpx
 from plan_approve_build.graph import DEFAULT_USER, user_scoped
 from plan_approve_build.mcp_signals import AGENT_ERROR_KEY, EVENTS_NS
 from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.nodes.gate import (
+    LEGACY_APPROVE_ALIASES,
+    NORMAL_ACTIONS as GATE_NODE_ACTIONS,
+    SKIP_ACTION as GATE_SKIP_ACTION,
+)
 
 ASSISTANT = "pipeline"
 
@@ -98,7 +129,12 @@ ASSISTANT = "pipeline"
 # fans out over every thread), the THREAD MIRROR (one item per thread — the
 # issues list's display fields, so listing every issue never fans out over
 # thread states), and the settings item that carries the concurrency limit.
-QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> {"enqueued_at": iso}
+QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> the item (see below)
+# Queue item value: {"enqueued_at": iso, "order"?: int, "resume"?: dict,
+# "attempts"?: int, "last_error"?: str} — ``order`` is the manual/top rank
+# (sorts first); ``resume`` makes it a DECISION item (a paused thread's
+# human decision, dispatched as a resume run); ``attempts``/``last_error``
+# are the poison-pill bookkeeping.
 DRAFTS_NS = ("pipeline", "drafts")  # key: thread_id -> {"draft_since": iso}
 THREADS_NS = ("pipeline", "threads")  # key: thread_id -> the display mirror
 PINS_NS = ("pipeline", "pins")  # key: thread_id -> the pinned config snapshot
@@ -106,11 +142,78 @@ META_NS = ("pipeline", "meta")  # keys "queue_concurrency" / "queue_paused"
 CONCURRENCY_KEY = "queue_concurrency"
 PAUSED_KEY = "queue_paused"
 
-# Pipeline statuses that HOLD a slot — an issue in progress, gate pauses
-# and escalations included. A slot frees only at done/cancelled (the
-# thread leaves the busy/interrupted candidate sets entirely); ``error``
-# threads never hold one (their run is dead).
-ACTIVE_STATUSES = frozenset({"planning", "running", "awaiting_gate", "escalated"})
+# Pipeline statuses that HOLD a concurrency slot: the issue is actively
+# working (its run is computing). The human-waiting states — ``awaiting_gate``
+# and ``escalated`` — deliberately do NOT: a paused thread consumes zero
+# compute while a human decides, so holding a slot would let one decision
+# block the whole queue. The dashboard's in-flight section keeps SHOWING
+# them (its display set lives in dashboard/lib/queue.ts); the accounting
+# counts only this set. ``error`` threads never hold one (their run is
+# dead).
+SLOT_STATUSES = frozenset({"planning", "running"})
+
+# Pipeline statuses a queued DECISION item (a ``resume`` payload) may
+# resume: the two human decision points. Anything else prunes the item —
+# a thread resumed from another tab, moved on, or terminal has nothing
+# left to resume (the dispatcher never double-resumes).
+RESUMABLE_STATUSES = frozenset({"awaiting_gate", "escalated"})
+
+# The resume actions each pending interrupt KIND accepts — the nodes' OWN
+# decision sets (gate.py: the normal actions + "skip" + the legacy ship-gate
+# merge aliases; escalation.py: its retry actions). ``_dispatch`` checks a
+# DECISION item's action against the thread's CURRENT interrupt kind before
+# resuming, because while the item sat in the queue another actor can SWAP
+# the interrupt: the agent-error pass (``_escalate_one_reported_error``)
+# and the kill watchdog resume a gate-paused thread with
+# {action: "escalate"}, moving it from the gate to the escalation decision
+# point without any knowledge of the queued item. Replaying the gate
+# decision (approve/reject/...) onto the escalation interrupt — or an
+# escalation decision onto a gate — raises inside the node: the resume
+# CONSUMES the interrupt, the run errors, no decision card remains — the
+# thread bricks and BOTH decisions are lost. Queueing widens that race
+# window from milliseconds (the old immediate resume) to the whole queue
+# wait, so the guard lives here, in the one place that dispatches resumes
+# (and it covers any other kind-swapping actor and corrupt payloads). A
+# mismatch prunes the item with a loud log: the thread page re-renders the
+# CURRENT card and the user decides fresh.
+#
+# The escalation set deliberately EXCLUDES cancel/done (the node's terminal
+# actions): the thread page never queues terminal decisions — they stay
+# immediate — so a queued cancel/done means a malformed item, pruned and
+# logged rather than executed through the queue (the card still offers both
+# immediately).
+GATE_DECISION_ACTIONS = frozenset(
+    {*GATE_NODE_ACTIONS, GATE_SKIP_ACTION, *LEGACY_APPROVE_ALIASES}
+)
+ESCALATION_DECISION_ACTIONS = frozenset({"continue", "restart"})
+
+
+def _pending_interrupt_kind(state: dict) -> str | None:
+    """The kind of the thread's CURRENT pending interrupt — a gate's stage
+    id (the gate payload's ``kind``) or "escalation". ``None`` when the
+    state view carries no interrupt (the visibility race's other side: the
+    resume attempt then self-resolves — 400 stranded / 409 conflict /
+    success — so the kind guard must NOT prune on it)."""
+    interrupts = state.get("interrupts") or []
+    if not interrupts:
+        return None
+    payload = (interrupts[0] or {}).get("value") or {}
+    kind = payload.get("kind")
+    return kind if isinstance(kind, str) else None
+
+# Pipeline statuses that must NOT count while a thread's run is busy: the
+# just-finished shapes (``done`` / ``cancelled`` — a terminal status written
+# over a run that is still finalizing), the dead run (``error``), and the
+# "not started" shapes (``draft`` / ``queued`` — a run in flight on such a
+# thread is the manual-start / double-tick anomaly the 409 prune is designed
+# for, so it must not consume a slot). Every other busy thread counts —
+# including one whose status hasn't caught up with a decision resume yet
+# (``awaiting_gate`` / ``escalated`` mid-resume: the run IS the work, and
+# without it the tick window between a resume dispatch and the graph's
+# first checkpoint write could over-start).
+BUSY_NON_SLOT_STATUSES = frozenset(
+    {"done", "cancelled", "error", "draft", "queued"}
+)
 
 # Aegra's search cap (one page is enough for live candidates) and the cap
 # on how many candidate thread states one tick fetches for the slot count:
@@ -190,15 +293,29 @@ def _timestamp_is_old(value: Any, max_age_secs: float = ZOMBIE_STALE_SECS) -> bo
     return (datetime.now(timezone.utc) - ts).total_seconds() >= max_age_secs
 
 
-def _queue_sort_key(enqueued_at: str, thread_id: str) -> tuple:
+def _queue_sort_key(value: Any, thread_id: str) -> tuple:
     """The dispatch sort key — the mirror of ``compareQueueOrder`` in
-    ``dashboard/lib/queue.ts``: FIFO by enqueued_at; on a tie, numeric thread
-    ids sort numerically ("9" before "10") and anything else falls back to
-    the lexicographic id compare. Numeric ids sort before non-numeric ones
-    on a tie (the 0/1 discriminator keeps the tuple types consistent)."""
+    ``dashboard/lib/queue.ts``. Three levels:
+
+    1. items WITH an integer ``order`` (the queue page's manual reorder,
+       or a decision re-queued at the top) sort FIRST, by ``order``;
+    2. items WITHOUT one follow — FIFO by ``enqueued_at`` (the moment
+       Start was pressed), the original contract;
+    3. ties anywhere break by ``enqueued_at`` then thread id: numeric
+       thread ids sort numerically ("9" before "10") and anything else
+       falls back to the lexicographic id compare. Numeric ids sort
+       before non-numeric ones on a tie (the 0/1 discriminator keeps the
+       tuple types consistent)."""
+    value = value if isinstance(value, dict) else {}
+    order = value.get("order")
+    if isinstance(order, int) and not isinstance(order, bool):
+        head: tuple = (0, order)
+    else:
+        head = (1, 0)
+    enqueued_at = str(value.get("enqueued_at") or "")
     if thread_id.isascii() and thread_id.isdigit():
-        return (enqueued_at, 0, int(thread_id), "")
-    return (enqueued_at, 1, 0, thread_id)
+        return (*head, enqueued_at, 0, int(thread_id), "")
+    return (*head, enqueued_at, 1, 0, thread_id)
 
 
 def _mirror_aged(mirrored_at: Any, cutoff: float) -> bool:
@@ -292,14 +409,13 @@ class QueueWorker:
         concurrency = await self._concurrency()
         active = await self._count_active()
         slots = concurrency - active
-        # FIFO by start time (the moment Start was pressed); on a tie, numeric
-        # ids sort numerically ("9" before "10") — see _queue_sort_key.
+        # Queue order: manual ``order`` first (the queue page's ↑/↓ and a
+        # decision re-queued at the top), then FIFO by start time (the
+        # moment Start was pressed); on a tie, numeric ids sort numerically
+        # ("9" before "10") — see _queue_sort_key.
         ordered = sorted(
             items,
-            key=lambda i: _queue_sort_key(
-                str((i.get("value") or {}).get("enqueued_at") or ""),
-                str(i.get("key") or ""),
-            ),
+            key=lambda i: _queue_sort_key(i.get("value"), str(i.get("key") or "")),
         )
         for position, item in enumerate(ordered, start=1):
             if slots <= 0:
@@ -310,10 +426,22 @@ class QueueWorker:
         self, item: dict, position: int, active: int, concurrency: int
     ) -> int:
         """Try to start one queued item. Returns 1 when a slot was consumed
-        (the run started), 0 otherwise (prune / conflict / failure)."""
+        (the run started), 0 otherwise (prune / conflict / failure).
+
+        Two item kinds share the queue: a PLAIN item (a ``queued`` thread —
+        the run starts fresh) and a DECISION item (a ``resume`` payload —
+        an ``escalated``/``awaiting_gate`` thread whose human decision
+        re-entered the queue at the top; the run RESUMES the pending
+        interrupt instead of starting a new pipeline). A DECISION item is
+        dispatched only while its action still FITS the thread's current
+        pending interrupt (the kind guard below): an interrupt swapped
+        while the item waited — or a corrupt payload — prunes instead of
+        bricking the thread."""
         thread_id = str(item.get("key") or "")
         if not thread_id:
             return 0
+        value = item.get("value")
+        resume = value.get("resume") if isinstance(value, dict) else None
         state = await self._thread_state(thread_id)
         if state is None:
             # Thread deleted while queued — prune the stale entry.
@@ -321,13 +449,54 @@ class QueueWorker:
             log.info("pruned queue item %s — thread no longer exists", thread_id)
             return 0
         status = (state.get("values") or {}).get("status")
-        if status != "queued":
-            # Started by hand ("Start now"), already running, or otherwise
-            # no longer queued — prune; the dispatcher never double-starts.
-            await self._delete_item(item)
-            log.info("pruned queue item %s — status is %r, not queued", thread_id, status)
-            return 0
-        outcome = await self._create_run(thread_id)
+        if resume is not None:
+            if status not in RESUMABLE_STATUSES:
+                # Resumed from another tab, moved on, or terminal — prune;
+                # the dispatcher never double-resumes.
+                await self._delete_item(item)
+                log.info(
+                    "pruned queue item %s — status is %r, not a decision point",
+                    thread_id,
+                    status,
+                )
+                return 0
+            # Kind guard (see GATE_DECISION_ACTIONS): the decision must
+            # still FIT the thread's CURRENT pending interrupt. The state
+            # fetch above already carries the interrupts — no extra round
+            # trip. A mismatch (or a payload whose action is not a string
+            # at all) prunes with a loud log; no interrupt in the view is
+            # NOT a mismatch — the resume attempt self-resolves it.
+            action = resume.get("action") if isinstance(resume, dict) else None
+            kind = _pending_interrupt_kind(state)
+            allowed = (
+                ESCALATION_DECISION_ACTIONS
+                if kind == "escalation"
+                else GATE_DECISION_ACTIONS
+            )
+            if not isinstance(action, str) or (
+                kind is not None and action not in allowed
+            ):
+                await self._delete_item(item)
+                log.error(
+                    "pruned queue item %s — queued decision %r does not fit "
+                    "the pending interrupt (kind %r accepts: %s) — the "
+                    "thread page re-renders the current card for a fresh "
+                    "decision",
+                    thread_id,
+                    action,
+                    kind,
+                    ", ".join(sorted(allowed)),
+                )
+                return 0
+            outcome = await self._create_resume_run(thread_id, resume)
+        else:
+            if status != "queued":
+                # Started by hand ("Start now"), already running, or otherwise
+                # no longer queued — prune; the dispatcher never double-starts.
+                await self._delete_item(item)
+                log.info("pruned queue item %s — status is %r, not queued", thread_id, status)
+                return 0
+            outcome = await self._create_run(thread_id)
         if outcome == "started":
             await self._delete_item(item)
             log.info(
@@ -340,17 +509,34 @@ class QueueWorker:
             return 1
         if outcome == "conflict":
             # The thread is already busy — something else started it (the
-            # double-tick race, or a manual start whose delete was lost).
-            # A prune, never a failure.
+            # double-tick race, a manual start whose delete was lost, or a
+            # decision made from another tab). A prune, never a failure.
             await self._delete_item(item)
             log.info("pruned queue item %s — thread already busy (409)", thread_id)
+            return 0
+        if outcome == "stranded":
+            # Aegra refuses EVERY resume on this thread (an earlier run
+            # errored while its interrupt stayed pending) — retrying can
+            # never succeed. Prune with a loud log; the thread page's
+            # stranded guidance (direct close / delete) is the way out.
+            await self._delete_item(item)
+            log.error(
+                "pruned queue item %s — thread is stranded (Aegra refuses "
+                "resumes); the queued decision is lost — close or delete "
+                "the issue from its page",
+                thread_id,
+            )
             return 0
         await self._record_failure(item, thread_id, outcome)
         return 0
 
     async def _record_failure(self, item: dict, thread_id: str, outcome: str) -> None:
-        """Bump the item's attempt counter; past the cap, dequeue + demote
-        to draft (loud log — the queue never wedges on one bad issue)."""
+        """Bump the item's attempt counter; past the cap, dequeue — a PLAIN
+        item's thread is demoted to ``draft`` (loud log — the queue never
+        wedges on one bad issue; the thread page's Start button becomes the
+        manual retry). A DECISION item's thread is left PAUSED at its
+        decision point instead: it is mid-flight, not a draft — the decision
+        card on its page is the manual retry (a fresh decision re-queues)."""
         value = dict(item.get("value") or {})
         attempts = int(value.get("attempts") or 0) + 1
         value["attempts"] = attempts
@@ -369,6 +555,18 @@ class QueueWorker:
             )
             return
         await self._delete_item(item)
+        if value.get("resume") is not None:
+            # A decision item: NO demote — the thread sits at its decision
+            # point (the card stays mounted); dequeuing is the whole story.
+            log.error(
+                "run creation for decision resume %s failed %d times (%s) — "
+                "dequeued; the issue stays paused at its decision point, "
+                "its card on the thread page is the manual retry",
+                thread_id,
+                attempts,
+                outcome,
+            )
+            return
         # Best-effort demote: the thread page's Start button (draft state)
         # becomes the manual retry.
         demoted = False
@@ -1003,12 +1201,16 @@ class QueueWorker:
         Candidates: pipeline threads whose THREAD status is ``busy`` or
         ``interrupted`` (the search filters make the fan-out touch only
         live threads, never the draft/terminal backlog). Their pipeline
-        status decides: ``ACTIVE_STATUSES`` hold a slot; ``done`` /
-        ``cancelled`` (a just-finished run) and ``draft``/``queued`` (not
-        in the candidate sets anyway) never do. ``error``-status threads
-        don't hold slots. Overflow beyond ``MAX_ACTIVE_FETCH`` candidates
-        counts as active without fetching (conservative).
-        """
+        status decides: ``SLOT_STATUSES`` (``planning`` / ``running``) hold
+        a slot — a human-waiting thread (``awaiting_gate`` / ``escalated``)
+        does NOT (it consumes zero compute while a human decides; its
+        decision re-queues it at the top instead). A thread whose run is
+        BUSY while its status hasn't caught up (a decision resume whose
+        first checkpoint is still on its way) counts too — the run IS the
+        work — except the shapes that must not count
+        (``BUSY_NON_SLOT_STATUSES``: just-finished, dead, and not-started).
+        Overflow beyond ``MAX_ACTIVE_FETCH`` candidates counts as active
+        without fetching (conservative)."""
         candidates: dict[str, dict] = {}
         for thread_status in ("busy", "interrupted"):
             r = await self.client.post(
@@ -1038,7 +1240,12 @@ class QueueWorker:
             state = await self._thread_state(str(t["thread_id"]))
             if state is None:
                 continue  # deleted between search and fetch — not active
-            if (state.get("values") or {}).get("status") in ACTIVE_STATUSES:
+            status = (state.get("values") or {}).get("status")
+            if status in SLOT_STATUSES:
+                active += 1
+            elif t.get("status") == "busy" and status not in BUSY_NON_SLOT_STATUSES:
+                # The run is in flight while the pipeline status hasn't
+                # caught up (a decision resume mid-flight) — count it.
                 active += 1
         return active
 
@@ -1066,6 +1273,28 @@ class QueueWorker:
             return "started"
         if r.status_code == 409:
             return "conflict"
+        return f"HTTP {r.status_code}"
+
+    async def _create_resume_run(self, thread_id: str, resume: Any) -> str:
+        """Resume the thread's pending interrupt with a queued decision —
+        the SAME command shape the thread page's decision card sends.
+        Returns ``"started"``, ``"conflict"`` (409 — already busy),
+        ``"stranded"`` (400 "Cannot resume" — an earlier run errored while
+        the interrupt stayed pending; the thread can NEVER accept a
+        decision again, so retrying is pointless), or ``"HTTP <status>"``."""
+        r = await self.client.post(
+            f"/threads/{thread_id}/runs",
+            json={
+                "assistant_id": ASSISTANT,
+                "command": {"resume": resume},
+            },
+        )
+        if r.is_success:
+            return "started"
+        if r.status_code == 409:
+            return "conflict"
+        if r.status_code == 400 and "cannot resume" in (r.text or "").lower():
+            return "stranded"
         return f"HTTP {r.status_code}"
 
     async def _delete_item(self, item: dict) -> None:
