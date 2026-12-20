@@ -437,12 +437,13 @@ def test_equal_orders_tie_break_on_enqueued_at():
 
 
 def test_malformed_order_is_ignored():
-    # A non-integer ``order`` (string / bool / float / null) is NOT a rank — the
-    # item falls back to the FIFO block (the worker's malformed-value
-    # tolerance, same as the concurrency/pause settings). The dashboard's
-    # comparators mirror this EXACTLY (integer-only ranks — see
-    # tests/test_queue_order_parity.py): a float rank on one side only would
-    # sort the display order against the dispatch order.
+    # A malformed ``order`` (string / bool / non-integer-valued float / null)
+    # is NOT a rank — the item falls back to the FIFO block (the worker's
+    # malformed-value tolerance, same as the concurrency/pause settings). The
+    # dashboard's comparators mirror this EXACTLY (integer-VALUE ranks — an
+    # integer-valued float like 2.0 is a rank on BOTH sides; see
+    # tests/test_queue_order_parity.py): a rank accepted on one side only
+    # would sort the display order against the dispatch order.
     fake = FakeAegra()
     fake.set_concurrency(1)
     fake.add_thread("s", pipeline_status="queued")
@@ -484,6 +485,24 @@ def test_malformed_order_is_ignored():
     fake4.enqueue("zero", "2026-01-01T00:00:01Z", order=0)
     tick(fake4)
     assert started_ids(fake4) == ["neg"]
+    # Control: an INTEGER-VALUED FLOAT is a valid rank too — JSON has a
+    # SINGLE Number type, so a raw-written 2.0 arrives here as float 2.0 but
+    # in the dashboard's JS as the integer 2 (which it RANKS;
+    # Number.isInteger(2)). The worker ranks it too, or the displayed order
+    # would disagree with the dispatch order (the TS side cannot tell 2.0
+    # from 2 — the worker is the side that relaxes; the parity test in
+    # tests/test_queue_order_parity.py pins both sides together).
+    fake5 = FakeAegra()
+    fake5.set_concurrency(1)
+    fake5.add_thread("fltint", pipeline_status="queued")
+    fake5.add_thread("fifo", pipeline_status="queued")
+    fake5.enqueue("fltint", "2026-01-01T00:00:09Z", order=2.0)
+    fake5.enqueue("fifo", "2026-01-01T00:00:01Z")
+    tick(fake5)
+    # If 2.0 were malformed, BOTH would be unordered and FIFO would put the
+    # earlier "fifo" first; ranked, "fltint" (rank 2) sorts ahead of the
+    # FIFO block despite the later enqueued_at.
+    assert started_ids(fake5) == ["fltint"]
 
 
 # --------------------------------------------------------------------------
@@ -980,9 +999,12 @@ def test_sweep_never_touches_busy_threads():
     assert fake.deleted_threads == []
 
 
-def test_sweep_runs_while_paused():
+def test_sweep_zombie_runs_while_paused():
     # Housekeeping, not dispatch: the sweep deletes zombies even while the
-    # queue is paused (the dispatch pass itself stays frozen).
+    # queue is paused (the dispatch pass itself stays frozen). (Distinct
+    # name from the draft-index sweep's pause test — a duplicate name here
+    # SHADOWED it: Python keeps the LAST binding, so the draft-side test
+    # never ran.)
     fake = FakeAegra()
     fake.set_paused(True)
     _frozen_zombie(fake)

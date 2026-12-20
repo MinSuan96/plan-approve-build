@@ -71,13 +71,19 @@ submit issue  →  draft  (no run, no branch/worktree)
   page's ↑/↓ manual reorder materializes the displayed order as 1..N; a
   decision re-queued at the top carries `order: 0`), then FIFO by
   `enqueued_at` among the items without one ("manual order wins, new work
-  goes to the back" — a newly enqueued item carries no `order`). Ties
-  anywhere break by `enqueued_at` then thread id. The rule is identical in
-  all three comparators: `queue_worker.py::_queue_sort_key`,
-  `lib/queue.ts::compareQueueOrder`, and the `/api/queue` snapshot — the
-  dispatcher, the page's ranks, and the thread page's position banner can
-  never disagree. Reordering writes only the items whose `order` changed
-  (a swap is 2 writes; the first move materializes the queue once).
+  goes to the back" — a newly enqueued item carries no `order`). A rank is
+  an integer OR an integer-valued float: JSON has a single Number type, so
+  a raw-written `2.0` reaches the Python worker as float `2.0` but the
+  dashboard's JS as the integer `2` (which it ranks) — the worker accepts
+  integer-valued floats too (`float.is_integer()`), and a malformed rank (a
+  non-integer float, string, bool, null, NaN/Infinity) sorts with the FIFO
+  block on all three comparators. Ties anywhere break by `enqueued_at` then
+  thread id. The rule is identical in all three comparators:
+  `queue_worker.py::_queue_sort_key`, `lib/queue.ts::compareQueueOrder`, and
+  the `/api/queue` snapshot — the dispatcher, the page's ranks, and the
+  thread page's position banner can never disagree. Reordering writes only
+  the items whose `order` changed (a swap is 2 writes; the first move
+  materializes the queue once).
 - **Decision resume** (issue #24): a thread paused at a gate or escalation
   (`awaiting_gate` / `escalated`) holds NO slot — a human decision must not
   block the queue. The thread page's `decide()` therefore does not resume

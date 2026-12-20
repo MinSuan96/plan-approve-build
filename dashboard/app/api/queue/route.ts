@@ -260,10 +260,13 @@ export async function GET() {
           position: 0, // assigned below, after the sort
           enqueued_at: String(value.enqueued_at ?? ""),
           order:
-            // INTEGER-only — the worker's rank tolerance (queue_worker.py's
-            // ``_queue_sort_key``): a malformed ``order`` (float/string/
-            // bool/null) is not a rank; the row carries none and sorts with
-            // the FIFO block, exactly where the dispatcher puts it.
+            // INTEGER ranks — the worker's tolerance (queue_worker.py's
+            // ``_queue_sort_key`` accepts integers AND integer-valued floats;
+            // JSON has a single Number type, so a raw-written 2.0 reaches JS
+            // as the integer 2 and is a rank HERE too). A malformed ``order``
+            // (non-integer float / string / bool / null / NaN / Infinity) is
+            // not a rank; the row carries none and sorts with the FIFO block,
+            // exactly where the dispatcher puts it.
             typeof value.order === "number" && Number.isInteger(value.order)
               ? value.order
               : undefined,

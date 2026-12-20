@@ -6,10 +6,13 @@ queue page's ranks and the thread page's position banner sort with
 ``dashboard/lib/queue.ts::compareQueueOrder`` (TypeScript, run under Node's
 type stripping — no build step needed). A divergence means the user SEES one
 order while the dispatcher runs another — e.g. the malformed-``order``
-tolerance: the worker accepts INTEGER ranks only (``isinstance(order, int)``),
-so a float/string/bool/null ``order`` must fall to the FIFO block on BOTH
-sides (before the fix the TS comparator accepted any finite number and sorted
-``order: 2.5`` into the ordered block the worker never saw).
+tolerance: a rank is an integer OR an integer-valued float (JSON has a single
+Number type — a raw-written 2.0 reaches Python as float 2.0, which the worker
+accepts via ``float.is_integer()``, and JS's JSON.parse as the integer 2,
+which the comparator ranks), so a malformed ``order`` (non-integer float /
+string / bool / null) must fall to the FIFO block on BOTH sides (before the
+fix the TS comparator accepted ANY finite number and sorted ``order: 2.5``
+into the ordered block the worker never saw).
 
 The test sorts ONE case list through both comparators and asserts the exact
 same dispatch order. Node is a dev dependency of the dashboard — when it is
@@ -62,7 +65,15 @@ _CASES: list[tuple[dict, str]] = [
     ({"enqueued_at": "2026-01-01T00:00:00Z", "order": 2}, "ord2"),
     ({"enqueued_at": "2026-01-01T00:00:00Z", "order": 1}, "ord1"),
     ({"enqueued_at": "2026-01-01T00:00:00Z", "order": -5}, "ordneg"),
+    # an INTEGER-VALUED FLOAT is a rank on BOTH sides: JSON has a single
+    # Number type — a raw-write 2.0 reaches Python as float 2.0 (the worker
+    # must accept it: ``float.is_integer()``) but JS's JSON.parse collapses
+    # it to the integer 2 (which the comparator ranks). The TS side cannot
+    # tell 2.0 from 2 — the worker is the side that must relax. Ties with
+    # ord2's rank 2 break on enqueued_at (…00 before …09) on BOTH sides.
+    ({"enqueued_at": "2026-01-01T00:00:09Z", "order": 2.0}, "fltint"),
     # malformed orders — NOT ranks: these items sort with the FIFO block
+    # (2.5 is not integer-valued — malformed on both sides)
     ({"enqueued_at": "2026-01-01T00:00:04Z", "order": 2.5}, "flt"),
     ({"enqueued_at": "2026-01-01T00:00:05Z", "order": "3"}, "str"),
     ({"enqueued_at": "2026-01-01T00:00:06Z", "order": True}, "bool"),
@@ -138,7 +149,8 @@ def _py_order(cases: list[tuple[dict, str]]) -> list[str]:
 @pytest.mark.skipif(_NODE is None, reason="node not on PATH (dashboard dev dependency)")
 def test_comparators_agree_on_the_dispatch_order() -> None:
     """The worker's and the dashboard's order rules produce the SAME sequence
-    for every item shape — ranks first (integers only), FIFO by enqueued_at,
+    for every item shape — ranks first (integer values, int or integer-valued
+    float), FIFO by enqueued_at,
     numeric-id tie-breaks, malformed values tolerated identically."""
     ts = _ts_order(_CASES)
     py = _py_order(_CASES)

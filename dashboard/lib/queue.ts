@@ -126,13 +126,17 @@ export function compareQueueOrder(
   aOrder?: number | null,
   bOrder?: number | null,
 ): number {
-  // INTEGER-only ranks — the worker's own tolerance (queue_worker.py's
-  // ``_queue_sort_key`` accepts ``isinstance(order, int)`` and nothing else):
-  // a malformed ``order`` (a float like 2.5, a string, a bool, null) is NOT a
-  // rank on EITHER side — the item falls back to the FIFO block everywhere,
-  // so the displayed order can never disagree with the dispatch order.
-  // ``Number.isInteger`` also excludes NaN/Infinity (the route's display
-  // tolerance) and non-numbers.
+  // INTEGER ranks — the worker's own tolerance (queue_worker.py's
+  // ``_queue_sort_key`` accepts integers AND integer-valued floats): JSON
+  // has a SINGLE Number type, so a raw-written 2.0 arrives at the Python
+  // worker as float 2.0 but JS's JSON.parse collapses it to the integer 2 —
+  // the worker accepts integer-valued floats so the two sides rank the same
+  // items. A malformed ``order`` (a non-integer float like 2.5, a string, a
+  // bool, null, NaN/Infinity) is NOT a rank on EITHER side — the item falls
+  // back to the FIFO block everywhere, so the displayed order can never
+  // disagree with the dispatch order. ``Number.isInteger`` is exactly the
+  // JS-side half of that rule (it also excludes NaN/Infinity and
+  // non-numbers).
   const aHas = typeof aOrder === "number" && Number.isInteger(aOrder);
   const bHas = typeof bOrder === "number" && Number.isInteger(bOrder);
   if (aHas || bHas) {

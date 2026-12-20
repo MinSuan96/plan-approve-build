@@ -450,13 +450,15 @@ def test_api_queue_snapshot_contract(page, seeded):
 
 
 def test_api_queue_malformed_order_is_not_a_rank(page, _client):
-    """The /api/queue row normalization matches the worker's INTEGER-only
+    """The /api/queue row normalization matches the worker's integer-VALUE
     rank tolerance (queue_worker.py's ``_queue_sort_key`` — and the shared
-    comparator's own check): a queue item whose ``order`` is a FLOAT is not a
-    rank — the row carries NO ``order`` and sorts with the FIFO block, exactly
-    where the dispatcher puts it. Before the fix the route normalized with
-    ``Number.isFinite`` and a fractional ``order`` (0.5) ranked AHEAD of a
-    valid rank 1 — the displayed order diverged from the dispatch order."""
+    comparator's own check): a queue item whose ``order`` is a non-integer-
+    valued FLOAT is not a rank — the row carries NO ``order`` and sorts with
+    the FIFO block, exactly where the dispatcher puts it. (An integer-valued
+    float IS a rank on both sides — the companion test below pins that.)
+    Before the fix the route normalized with ``Number.isFinite`` and a
+    fractional ``order`` (0.5) ranked AHEAD of a valid rank 1 — the displayed
+    order diverged from the dispatch order."""
     valid = _seed_queued(_client, "IT queuepage ord-valid", "it-qp-ord", "2026-01-01T00:00:03Z")
     malformed = _seed_queued(_client, "IT queuepage ord-bad", "it-qp-ord", "2026-01-01T00:00:01Z")
     plain = _seed_queued(_client, "IT queuepage ord-plain", "it-qp-ord", "2026-01-01T00:00:02Z")
@@ -511,6 +513,62 @@ def test_api_queue_malformed_order_is_not_a_rank(page, _client):
         )
     finally:
         for tid in (valid, malformed, plain):
+            try:
+                _client.request("DELETE", f"{STACK}/store/items",
+                                json={"namespace": QUEUE_NS, "key": tid})
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                pass
+            _drop_thread(_client, tid)
+
+
+def test_api_queue_integer_valued_float_order_is_a_rank(page, _client):
+    """The flip side of the malformed-order contract: an INTEGER-VALUED float
+    ``order`` (2.0 — reachable only via a raw store write; the dashboard's JS
+    writers can never emit it, JSON.stringify(2.0) === "2") IS a rank on both
+    sides. JSON has a single Number type: the store preserves the float, the
+    route's JS sees ``JSON.parse("2.0") === 2`` and RANKS it — so the worker
+    (queue_worker.py's ``_queue_sort_key``) accepts integer-valued floats
+    too, or the displayed order would disagree with the dispatch order. The
+    unit parity test (tests/test_queue_order_parity.py) pins the two
+    comparators together on 2.0; this pins the route's end of the store →
+    JS → rank path over the REAL store."""
+    ranked = _seed_queued(_client, "IT queuepage fltint", "it-qp-flt", "2026-01-01T00:00:03Z")
+    fifo = _seed_queued(_client, "IT queuepage fltfifo", "it-qp-flt", "2026-01-01T00:00:01Z")
+    try:
+        # The raw write stores the FLOAT (2.0) — httpx's json= sends it
+        # verbatim and the store preserves the decimal point.
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": ranked,
+                "value": {"enqueued_at": "2026-01-01T00:00:03Z", "order": 2.0},
+            },
+        )
+        assert r.status_code < 300, r.text
+        r = _client.get(
+            f"{STACK}/store/items",
+            params={"namespace": "pipeline.queue", "key": ranked},
+        )
+        assert r.status_code < 300, r.text
+        raw_order = (r.json().get("value") or {}).get("order")
+        assert isinstance(raw_order, float) and raw_order == 2.0, (
+            f"the store must preserve the float rank: {raw_order!r}"
+        )
+
+        resp = page.request.get(f"{DASHBOARD_URL}/api/queue")
+        assert resp.status == 200, resp.text()
+        rows = {row["thread_id"]: row for row in resp.json()["items"]}
+        rk, ff = rows[ranked], rows[fifo]
+        # The route ranks it (JS's JSON.parse collapsed 2.0 to the integer 2)
+        # — ahead of the FIFO item enqueued EARLIER: the ordered block beats
+        # the FIFO block, exactly where the worker's key (which accepts the
+        # same float) places it.
+        assert rk.get("order") == 2, rk
+        assert ff.get("order") is None, ff
+        assert rk["position"] < ff["position"], (rk["position"], ff["position"])
+    finally:
+        for tid in (ranked, fifo):
             try:
                 _client.request("DELETE", f"{STACK}/store/items",
                                 json={"namespace": QUEUE_NS, "key": tid})

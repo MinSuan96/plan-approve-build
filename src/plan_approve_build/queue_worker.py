@@ -18,10 +18,13 @@ Queue contract:
 
 - **Ordering**: items sort by an optional integer ``order`` FIRST (the
   queue page's ↑/↓ reorder materializes the displayed order as 1..N; a
-  decision re-queued at the top carries ``order: 0``), then FIFO by
-  ``enqueued_at`` (the moment Start was pressed) among the items without
-  one. Ties anywhere break by ``enqueued_at`` then thread id. The rule
-  is identical in all three comparators: this file's ``_queue_sort_key``,
+  decision re-queued at the top carries ``order: 0``) — integer-valued
+  floats are ranks too (JSON has a single Number type: a raw-written
+  ``2.0`` arrives as float 2.0 here but as the integer 2 in the
+  dashboard's JS, which ranks it), then FIFO by ``enqueued_at`` (the
+  moment Start was pressed) among the items without one. Ties anywhere
+  break by ``enqueued_at`` then thread id. The rule is identical in all
+  three comparators: this file's ``_queue_sort_key``,
   ``dashboard/lib/queue.ts::compareQueueOrder``, and the ``/api/queue``
   snapshot.
 - **Two item kinds**: a PLAIN item (``{"enqueued_at": iso}``) starts a
@@ -131,11 +134,12 @@ ASSISTANT = "pipeline"
 # issues list's display fields, so listing every issue never fans out over
 # thread states), and the settings item that carries the concurrency limit.
 QUEUE_NS = ("pipeline", "queue")  # key: thread_id -> the item (see below)
-# Queue item value: {"enqueued_at": iso, "order"?: int, "resume"?: dict,
+# Queue item value: {"enqueued_at": iso, "order"?: int|float, "resume"?: dict,
 # "attempts"?: int, "last_error"?: str} — ``order`` is the manual/top rank
-# (sorts first); ``resume`` makes it a DECISION item (a paused thread's
-# human decision, dispatched as a resume run); ``attempts``/``last_error``
-# are the poison-pill bookkeeping.
+# (sorts first; an integer-valued FLOAT is a rank too — JSON has a single
+# Number type, so a raw-written 2.0 ranks like the integer 2); ``resume``
+# makes it a DECISION item (a paused thread's human decision, dispatched as
+# a resume run); ``attempts``/``last_error`` are the poison-pill bookkeeping.
 DRAFTS_NS = ("pipeline", "drafts")  # key: thread_id -> {"draft_since": iso}
 THREADS_NS = ("pipeline", "threads")  # key: thread_id -> the display mirror
 PINS_NS = ("pipeline", "pins")  # key: thread_id -> the pinned config snapshot
@@ -299,7 +303,8 @@ def _queue_sort_key(value: Any, thread_id: str) -> tuple:
     ``dashboard/lib/queue.ts``. Three levels:
 
     1. items WITH an integer ``order`` (the queue page's manual reorder,
-       or a decision re-queued at the top) sort FIRST, by ``order``;
+       or a decision re-queued at the top) sort FIRST, by ``order`` —
+       integer-valued FLOATS are ranks too (see below);
     2. items WITHOUT one follow — FIFO by ``enqueued_at`` (the moment
        Start was pressed), the original contract;
     3. ties anywhere break by ``enqueued_at`` then thread id: numeric
@@ -309,10 +314,24 @@ def _queue_sort_key(value: Any, thread_id: str) -> tuple:
        tuple types consistent)."""
     value = value if isinstance(value, dict) else {}
     order = value.get("order")
-    if isinstance(order, int) and not isinstance(order, bool):
-        head: tuple = (0, order)
+    if isinstance(order, bool):
+        rank: int | None = None
+    elif isinstance(order, int):
+        rank = order
+    elif isinstance(order, float) and order.is_integer():
+        # An integer-valued FLOAT is a rank too — JSON has a SINGLE Number
+        # type: a raw-written 2.0 arrives here as float 2.0, but the
+        # dashboard's JSON.parse collapses it to the integer 2 and RANKS it
+        # (``Number.isInteger(2)``). The TS side cannot tell 2.0 from 2 —
+        # the type info is lost at parse — so the worker is the side that
+        # relaxes, and parity holds across the whole value space: NaN/inf
+        # are not integer-valued (``is_integer()`` is False — malformed, and
+        # ``int()`` would raise on them); -0.0 ranks as 0, matching JS's
+        # ``-0 === 0``; a huge int never reaches ``float()`` (no overflow).
+        rank = int(order)
     else:
-        head = (1, 0)
+        rank = None
+    head: tuple = (0, rank) if rank is not None else (1, 0)
     enqueued_at = str(value.get("enqueued_at") or "")
     if thread_id.isascii() and thread_id.isdigit():
         return (*head, enqueued_at, 0, int(thread_id), "")
