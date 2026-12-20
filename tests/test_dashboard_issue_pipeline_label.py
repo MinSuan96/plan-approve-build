@@ -13,7 +13,10 @@ contract so the hook/label pairing cannot drift when the live gate is closed:
 
 - the issues page's config cell carries ``col-pipeline`` — never ``col-config``;
 - globals.css injects "Pipeline: " for ``td.col-pipeline``;
-- the moved queue sections keep ``col-config`` + "Config: " (their headers say "Config").
+- the consolidated page's queue sections use the SAME ``col-pipeline`` hook +
+  "Pipeline: " label — their desktop headers read "Pipeline" (the queue
+  sections' old ``col-config`` / "Config:" pairing is retired: no component
+  carries the hook anymore).
 """
 
 from __future__ import annotations
@@ -76,17 +79,18 @@ def test_globals_css_stacked_labels_match_desktop_headers() -> None:
         "globals.css must inject 'Pipeline: ' for td.col-pipeline (the issues "
         "page's desktop header)"
     )
-    # The consolidated page's queue sections keep their own hook and label:
-    # their desktop headers say "Config", so their mobile cards must keep
-    # saying "Config:".
+    # The consolidated page's queue sections moved onto the same hook and
+    # label as the All issues table (their desktop headers read "Pipeline",
+    # so their mobile cards must too) — the col-config pairing is retired.
     queue = _QUEUE_COMPONENT.read_text(encoding="utf-8")
-    assert 'className="col-config"' in queue, (
-        "the queue sections' cells must keep the col-config hook"
+    assert 'className="col-pipeline"' in queue, (
+        "the queue sections' cells must carry the col-pipeline hook"
     )
-    assert '<th scope="col">Config</th>' in queue, (
-        "the queue sections' desktop headers read Config"
+    assert "col-config" not in queue, (
+        "the queue sections must not carry the retired col-config hook — "
+        "their desktop headers read Pipeline, so their mobile label comes "
+        "from the col-pipeline rule"
     )
-    assert _before_content(css, "col-config") == "Config: ", (
-        "the queue sections' 'Config:' mobile label must stay untouched — the "
-        "All issues table's Pipeline fix is scoped via its own col-pipeline rule"
+    assert '<th scope="col">Pipeline</th>' in queue, (
+        "the queue sections' desktop headers read Pipeline"
     )
