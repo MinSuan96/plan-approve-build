@@ -17,6 +17,10 @@ migration paths only a RUNNING system + a browser expose:
 - the new-issue page's model picker offers "auto" when a priority list is
   curated, and choosing it pins ``work.model: "auto"`` onto the issue's
   agent stages (the create-page -> pin path, issue point 4);
+- the create page's picker DEFAULTS to "auto" when UNTOUCHED (issue #34 —
+  submitting without touching the picker still pins the sentinel), and when
+  the curated list is EMPTY it renders the "no model selected" warning
+  instead of offering "auto" (issue #34 point 1b — no pool to pick from);
 - the gate card's picker HIDES the "auto" option when the curated list is
   EMPTY (issue point 8 — the option would promise a choice that isn't there);
 - the ``idle_unavailable`` warning banner renders with its own copy (the
@@ -358,6 +362,97 @@ def test_create_page_auto_pins_the_sentinel_on_agent_stages(page, stack, _client
     assert (plan.get("work") or {}).get("model") == "auto", (
         f'the plan stage must carry the "auto" sentinel, got {plan!r}'
     )
+
+
+def test_create_page_untouched_default_pins_auto(page, stack, _client, cleanup):
+    """Issue #34: the create page's picker DEFAULTS to "auto" — submitting
+    WITHOUT touching the model picker pins ``work.model: "auto"`` onto the
+    agent stages (the default is load-bearing, not cosmetic: the explicit
+    select above and this untouched submit take the same path)."""
+    threads, items = cleanup
+    # The repos + config + curated models the form needs.
+    _put(_client, META_NS, "repos", {"names": ["demo"]})
+    _put(_client, META_NS, "models", {"models": [MODEL_A, MODEL_B]})
+    items.append((META_NS, "repos"))
+    items.append((META_NS, "models"))
+    config_name = "it-auto-model-untouched"
+    stack.put_config(
+        config_name,
+        [
+            {"id": "plan", "kind": "plan"},
+            {"id": "gate1", "kind": "gate"},
+        ],
+    )
+
+    page.goto(f"{DASHBOARD_URL}/issues/new")
+    page.wait_for_selector("#issue-title", timeout=30_000)
+    page.fill("#issue-title", "Untouched model default on the create page")
+    page.fill("#issue", "Create an issue and leave the model picker untouched.")
+    page.wait_for_selector('#issue-repo option[value="demo"]', state="attached", timeout=30_000)
+    page.wait_for_selector(
+        f'#config-choice option[value="{config_name}"]', state="attached", timeout=30_000
+    )
+    page.select_option("#issue-repo", "demo")
+    page.select_option("#config-choice", config_name)
+    # The picker sits on "auto" WITHOUT any interaction (issue #34: the
+    # default is the system's pick, not a blank option).
+    page.wait_for_function(
+        """() => document.querySelector('#model-choice').value === 'auto'""",
+        timeout=30_000,
+    )
+    page.click('button[type=submit]')
+    page.wait_for_function(
+        "() => /^\\/issues\\/\\d+$/.test(window.location.pathname)", timeout=30_000
+    )
+    tid = page.url.rsplit("/", 1)[-1]
+    assert tid, f"the thread id is missing from the URL {page.url!r}"
+    threads.append(tid)
+
+    # The UNTOUCHED default pinned the sentinel on the agent stage.
+    pin = None
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        pin = _store_get(_client, PINS_NS, tid)
+        if pin is not None:
+            break
+        time.sleep(0.5)
+    assert pin is not None, "the create page never pinned the config"
+    stages = (pin.get("config") or {}).get("stages") or []
+    plan = next((s for s in stages if s.get("id") == "plan"), None)
+    assert plan is not None, f"the plan stage is missing from the pin: {stages!r}"
+    assert (plan.get("work") or {}).get("model") == "auto", (
+        f'the untouched picker must default to the "auto" sentinel, got {plan!r}'
+    )
+
+
+def test_create_page_empty_curated_list_shows_warning(page, stack, _client, cleanup):
+    """Issue #34 (point 1b): with NO model curated in Settings the create
+    page cannot honestly offer "auto" (no pool to pick from) — it renders
+    the "no model selected" warning instead, the "auto" option is absent,
+    and the picker falls back to the empty (follow-the-config) default."""
+    threads, items = cleanup
+    # The repos + an explicitly EMPTY curated list.
+    _put(_client, META_NS, "repos", {"names": ["demo"]})
+    _put(_client, META_NS, "models", {"models": []})
+    items.append((META_NS, "repos"))
+    items.append((META_NS, "models"))
+
+    page.goto(f"{DASHBOARD_URL}/issues/new")
+    page.wait_for_selector("#model-choice", timeout=30_000)
+    # The warning renders once the curated-list read lands ...
+    warning = page.locator("p[role='status']", has_text="No model selected")
+    warning.wait_for(state="visible", timeout=30_000)
+    assert "please select a model in the settings page" in (warning.inner_text() or "")
+    # ... the "auto" option is NOT offered (an empty list would make "auto"
+    # promise a choice that isn't there) ...
+    assert page.locator('#model-choice option[value="auto"]').count() == 0, (
+        "the auto option must be hidden when the curated list is empty"
+    )
+    # ... and the picker sits on the empty (follow-the-config) default.
+    select_value = page.evaluate(
+        """() => document.querySelector('#model-choice').value"""
+    )
+    assert select_value == "", select_value
 
 
 # --------------------------------------------------------------------------

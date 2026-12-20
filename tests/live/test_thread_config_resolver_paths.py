@@ -32,8 +32,11 @@ EXIST as strings; only a running system proves they RENDER:
   store default is gone — the pin is the only source);
 - issue #32: with NO ``work.model`` on the pin's agent stages the picker's
   default option renders EMPTY (the old "Keep current config" label is
-  gone) and the curated list shows AS-IS — on the thread page AND on the
-  create-issue page, which never passes a current model.
+  gone) and the curated list shows AS-IS — on the thread page, whose pin
+  carries no model for legacy issues;
+- issue #34: on the create-issue page (which never passes a current model)
+  an UNTOUCHED picker defaults to "auto" — the system picks from the
+  priority list — instead of sitting on the blank option.
 
 Boots per :mod:`tests.live.conftest` (isolated Postgres, mock OpenCode,
 ``aegra serve``, dashboard from the checkout under test). Run with the live
@@ -563,12 +566,13 @@ def test_gate_card_picker_is_empty_without_a_pinned_model(page, stack, _client):
         _delete(_client, CONFIGS_NS, config_name)
 
 
-def test_new_issue_page_picker_default_is_empty(page, _client):
-    """Issue #32 on the create-issue page — the call site that NEVER passes
-    ``currentModel`` (a brand-new issue has no model yet): the Model picker's
-    default option renders EMPTY (the old "Keep current config" label is
-    gone), the select sits on it (empty = follow the config), and the
-    curated list + "auto" still render."""
+def test_new_issue_page_picker_defaults_to_auto(page, _client):
+    """Issue #34 on the create-issue page — the call site that NEVER passes
+    ``currentModel`` (a brand-new issue has no model yet): an UNTOUCHED
+    picker defaults to "auto" (the system picks from the Settings priority
+    list) instead of sitting on a blank option. The empty-value option still
+    exists with an EMPTY label (issue #32's contract — the escape hatch to
+    follow the config), and the option order is unchanged."""
     _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
     try:
         page.goto(f"{DASHBOARD_URL}/issues/new")
@@ -579,6 +583,15 @@ def test_new_issue_page_picker_default_is_empty(page, _client):
             """() => !!document.querySelector('#model-choice option[value="acme/curated-x"]')""",
             timeout=30_000,
         )
+        # The auto-default lands with the same render: the select sits on
+        # "auto" (issue #34 — the untouched default is the system's pick,
+        # not a blank option).
+        page.wait_for_function(
+            """() => document.querySelector('#model-choice').value === 'auto'""",
+            timeout=30_000,
+        )
+        # The empty-value option still exists with an EMPTY label (issue
+        # #32's contract): the follow-the-config escape hatch.
         default_text = page.evaluate(
             """() => document.querySelector('#model-choice option[value=""]').textContent"""
         )
@@ -591,10 +604,6 @@ def test_new_issue_page_picker_default_is_empty(page, _client):
             """() => Array.from(document.querySelectorAll('#model-choice option')).map((o) => o.value)"""
         )
         assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
-        select_value = page.evaluate(
-            """() => document.querySelector('#model-choice').value"""
-        )
-        assert select_value == "", select_value
     finally:
         _delete(_client, META_NS, "models")
 

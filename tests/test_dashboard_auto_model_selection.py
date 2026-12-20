@@ -15,6 +15,13 @@ the other dashboard changes are protected (see
 - ``model-select.tsx`` (issue #32): the default (empty-value) option shows
   the selected model/config when there is one and renders EMPTY otherwise —
   the misleading "Keep current config" label is gone;
+- ``model-select.tsx`` (issue #34): ``hideEmptyHint`` suppresses the
+  built-in empty-list hint — the create-issue page renders its OWN warning
+  in that state, the gate/escalation cards keep the hint;
+- create page (issue #34): an UNTOUCHED picker defaults to "auto" once the
+  Settings priority list loads (guarded: create flow only, never a
+  deliberate choice, never in edit mode), and an EMPTY list renders the
+  "no model selected" warning with the warning palette;
 - create page + thread page: no ``default_model`` store reads remain (the
   store default is dead — D3);
 - thread page: ``ThreadState.values`` carries ``model_warning`` and the
@@ -32,6 +39,8 @@ from pathlib import Path
 _DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
 _SETTINGS_PAGE = _DASHBOARD / "app" / "settings" / "page.tsx"
 _MODEL_SELECT = _DASHBOARD / "components" / "model-select.tsx"
+_GATE_CARD = _DASHBOARD / "components" / "gate-card.tsx"
+_ESCALATION_CARD = _DASHBOARD / "components" / "escalation-card.tsx"
 _CREATE_PAGE = _DASHBOARD / "app" / "issues" / "new" / "page.tsx"
 _THREAD_PAGE = _DASHBOARD / "app" / "issues" / "[id]" / "page.tsx"
 _NODE_DRAWER = _DASHBOARD / "components" / "node-drawer.tsx"
@@ -91,7 +100,11 @@ def test_model_select_default_option_is_empty_without_a_current_model() -> None:
     one exists and EMPTY otherwise — the misleading "Keep current config"
     label is gone. The ``value=""`` option itself stays (empty = follow the
     issue's pinned config at all three call sites), and the selected-model
-    branch (``${currentModel} (${suffix})``) is unchanged."""
+    branch (``${currentModel} (${suffix})``) is unchanged. Issue #34 keeps
+    this component contract: the CREATE page no longer DEFAULTS its selection
+    to "" (it lifts it to "auto" — see the create-page pin below); the empty
+    option remains as the escape hatch and still serves the gate/escalation
+    legacy case (a pin with no agent-stage ``work.model``)."""
     source = _MODEL_SELECT.read_text(encoding="utf-8")
     # The misleading label is gone entirely ...
     assert "Keep current config" not in source, (
@@ -104,6 +117,47 @@ def test_model_select_default_option_is_empty_without_a_current_model() -> None:
     # ... and an EMPTY label when no current model is selected (issue: "when
     # no selected config, show empty") — the ternary's other branch.
     assert ': ""' in source
+
+
+def test_create_page_defaults_the_picker_to_auto_and_warns_when_empty() -> None:
+    """Issue #34: the create-issue page's picker no longer sits on a blank
+    default — once the Settings priority list loads, an UNTOUCHED create-page
+    picker defaults to "auto" (the system picks the least-loaded curated
+    model); when the list is EMPTY the page warns ("no model selected")
+    instead of offering an "auto" option with no pool to pick from. Edit
+    mode is exempt (D1 — resubmitting preserves the thread's pin), and a
+    deliberate choice (including a deliberate "") is never overwritten."""
+    page = _CREATE_PAGE.read_text(encoding="utf-8")
+    # The page reads the curated list itself (the picker's own hook) ...
+    assert "useCuratedModels()" in page
+    # ... and lifts the default selection to the AUTO_MODEL sentinel, guarded
+    # so it only applies to the CREATE flow (edit preserves the pin) and
+    # never fights a deliberate user choice.
+    assert "setModelChoice(AUTO_MODEL)" in page
+    assert "!editId" in page
+    assert "!modelTouched" in page
+    # The picker's built-in empty hint is suppressed at this call site (the
+    # page renders its own warning in that state).
+    assert "hideEmptyHint" in page
+    # The warning copy (issue: "no model selected please select model in the
+    # setting page") + the warning palette (ModelWarningBanner's).
+    assert "No model selected" in page
+    assert "please select a model in the settings page" in page
+    assert "border-warning/40 bg-warning/5" in page
+    # The old hint's claim is GONE — the default no longer follows the
+    # config; the new copy says the default IS "auto".
+    assert "The default follows the config" not in page
+
+
+def test_gate_and_escalation_cards_keep_the_builtin_empty_hint() -> None:
+    """Issue #34 (D3): the hint suppression is scoped to the create page —
+    the gate/escalation cards keep the picker's built-in "No other models
+    curated" hint (a live test waits for that string on the gate card)."""
+    for card in (_GATE_CARD, _ESCALATION_CARD):
+        source = card.read_text(encoding="utf-8")
+        assert "hideEmptyHint" not in source, (
+            f"{card.name}: the cards must NOT suppress the built-in hint"
+        )
 
 
 def test_create_and_thread_pages_drop_the_store_default_read() -> None:
