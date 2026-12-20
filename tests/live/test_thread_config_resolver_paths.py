@@ -36,7 +36,11 @@ EXIST as strings; only a running system proves they RENDER:
   carries no model for legacy issues;
 - issue #34: on the create-issue page (which never passes a current model)
   an UNTOUCHED picker defaults to "auto" — the system picks from the
-  priority list — instead of sitting on the blank option.
+  priority list — instead of sitting on the blank option;
+- issue #34 requirement (2): the ESCALATION card's picker shows the issue's
+  model exactly like the gate card's does — the pin's agent-stage
+  ``work.model`` renders as the default option's "(current)" model, and the
+  select sits on "" (no override — the issue keeps its current model).
 
 Boots per :mod:`tests.live.conftest` (isolated Postgres, mock OpenCode,
 ``aegra serve``, dashboard from the checkout under test). Run with the live
@@ -555,6 +559,118 @@ def test_gate_card_picker_is_empty_without_a_pinned_model(page, stack, _client):
             """() => Array.from(document.querySelectorAll('#gate-model option')).map((o) => o.value)"""
         )
         assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
+        select_value = page.evaluate(
+            """() => document.querySelector('#gate-model').value"""
+        )
+        assert select_value == "", select_value
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_escalation_card_shows_the_issue_model_as_current(page, stack, _client):
+    """Issue #34 requirement (2) on the ESCALATION card (the gate card's
+    twin — pinned by the tests above): the issue's model — the pin's
+    agent-stage ``work.model`` — renders as the escalation picker's default
+    option ``<model> (current)``, and the select sits on "" (no override —
+    the issue keeps its current model). Reached through the REAL decision
+    path: the gate card's Escalate button hands the issue to the escalation
+    decision point, and the thread page swaps the cards on the poll."""
+    config_name = "it-res-esc-model"
+    tid = None
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [
+                {"id": "escplan", "kind": "plan", "work": {"model": "acme/pinned-model-y"}},
+                {"id": "escgate", "kind": "gate"},
+            ],
+            "esc-model",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # Hand the issue to the escalation decision point (the gate card's
+        # Escalate button — the manual escalation path; no note required).
+        page.get_by_role("button", name="Escalate", exact=True).click()
+        # The resumed run lands at the escalation interrupt; the thread
+        # page's poller swaps the GateCard for the EscalationCard.
+        page.wait_for_selector("#esc-model", timeout=30_000)
+        # The escalation picker's default option carries the issue's model
+        # once the curated list loads ("Loading…" -> "<model> (current)").
+        page.wait_for_function(
+            """() => {
+                const el = document.querySelector('#esc-model option[value=""]');
+                return !!el && el.textContent.includes("acme/pinned-model-y (current)");
+            }""",
+            timeout=30_000,
+        )
+        # The select sits on the empty default ("" = no override — the
+        # issue keeps its current model), with the curated models offered
+        # alongside (the pin's model is not in the curated list, so nothing
+        # is filtered and "auto" is offered).
+        select_value = page.evaluate(
+            """() => document.querySelector('#esc-model').value"""
+        )
+        assert select_value == "", select_value
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#esc-model option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_gate_card_shows_an_auto_pin_as_current_without_a_duplicate_option(page, stack, _client):
+    """Issue #34's DOMINANT post-change state: every new issue pins
+    ``work.model: "auto"`` by default, so the thread pages' pickers show
+    "auto (current)" as the default option — and the extra "Auto — system
+    picks" option is SKIPPED (the default option already represents it;
+    the component's no-duplicate rule)."""
+    config_name = "it-res-gate-autopin"
+    tid = None
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [
+                {"id": "autoplan", "kind": "plan", "work": {"model": "auto"}},
+                {"id": "autogate", "kind": "gate"},
+            ],
+            "auto-pin",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # The curated render carries the loaded default option:
+        # "auto (current)" — the issue's model (the resolver may run the
+        # stage on a fallback model when the curated pool is unusable —
+        # the PIN still carries the sentinel, and the pin is the picker's
+        # only source).
+        page.wait_for_function(
+            """() => {
+                const el = document.querySelector('#gate-model option[value=""]');
+                return !!el && el.textContent.includes("auto (current)");
+            }""",
+            timeout=30_000,
+        )
+        # The duplicate "Auto — system picks" option is SKIPPED (the
+        # default option already represents it) ...
+        assert page.locator('#gate-model option[value="auto"]').count() == 0, (
+            "the auto option must not duplicate the 'auto (current)' default"
+        )
+        # ... the curated models are still offered, and the select sits on
+        # the default ("" = no override — the issue keeps running on auto).
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#gate-model option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "acme/curated-x", "acme/curated-y"], option_values
         select_value = page.evaluate(
             """() => document.querySelector('#gate-model').value"""
         )
