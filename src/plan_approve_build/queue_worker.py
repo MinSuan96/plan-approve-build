@@ -115,6 +115,11 @@ import httpx
 from plan_approve_build.graph import DEFAULT_USER, user_scoped
 from plan_approve_build.mcp_signals import AGENT_ERROR_KEY, EVENTS_NS
 from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.nodes.gate import (
+    LEGACY_APPROVE_ALIASES,
+    NORMAL_ACTIONS as GATE_NODE_ACTIONS,
+    SKIP_ACTION as GATE_SKIP_ACTION,
+)
 
 ASSISTANT = "pipeline"
 
@@ -152,6 +157,49 @@ SLOT_STATUSES = frozenset({"planning", "running"})
 # a thread resumed from another tab, moved on, or terminal has nothing
 # left to resume (the dispatcher never double-resumes).
 RESUMABLE_STATUSES = frozenset({"awaiting_gate", "escalated"})
+
+# The resume actions each pending interrupt KIND accepts — the nodes' OWN
+# decision sets (gate.py: the normal actions + "skip" + the legacy ship-gate
+# merge aliases; escalation.py: its retry actions). ``_dispatch`` checks a
+# DECISION item's action against the thread's CURRENT interrupt kind before
+# resuming, because while the item sat in the queue another actor can SWAP
+# the interrupt: the agent-error pass (``_escalate_one_reported_error``)
+# and the kill watchdog resume a gate-paused thread with
+# {action: "escalate"}, moving it from the gate to the escalation decision
+# point without any knowledge of the queued item. Replaying the gate
+# decision (approve/reject/...) onto the escalation interrupt — or an
+# escalation decision onto a gate — raises inside the node: the resume
+# CONSUMES the interrupt, the run errors, no decision card remains — the
+# thread bricks and BOTH decisions are lost. Queueing widens that race
+# window from milliseconds (the old immediate resume) to the whole queue
+# wait, so the guard lives here, in the one place that dispatches resumes
+# (and it covers any other kind-swapping actor and corrupt payloads). A
+# mismatch prunes the item with a loud log: the thread page re-renders the
+# CURRENT card and the user decides fresh.
+#
+# The escalation set deliberately EXCLUDES cancel/done (the node's terminal
+# actions): the thread page never queues terminal decisions — they stay
+# immediate — so a queued cancel/done means a malformed item, pruned and
+# logged rather than executed through the queue (the card still offers both
+# immediately).
+GATE_DECISION_ACTIONS = frozenset(
+    {*GATE_NODE_ACTIONS, GATE_SKIP_ACTION, *LEGACY_APPROVE_ALIASES}
+)
+ESCALATION_DECISION_ACTIONS = frozenset({"continue", "restart"})
+
+
+def _pending_interrupt_kind(state: dict) -> str | None:
+    """The kind of the thread's CURRENT pending interrupt — a gate's stage
+    id (the gate payload's ``kind``) or "escalation". ``None`` when the
+    state view carries no interrupt (the visibility race's other side: the
+    resume attempt then self-resolves — 400 stranded / 409 conflict /
+    success — so the kind guard must NOT prune on it)."""
+    interrupts = state.get("interrupts") or []
+    if not interrupts:
+        return None
+    payload = (interrupts[0] or {}).get("value") or {}
+    kind = payload.get("kind")
+    return kind if isinstance(kind, str) else None
 
 # Pipeline statuses that must NOT count while a thread's run is busy: the
 # just-finished shapes (``done`` / ``cancelled`` — a terminal status written
@@ -384,7 +432,11 @@ class QueueWorker:
         the run starts fresh) and a DECISION item (a ``resume`` payload —
         an ``escalated``/``awaiting_gate`` thread whose human decision
         re-entered the queue at the top; the run RESUMES the pending
-        interrupt instead of starting a new pipeline)."""
+        interrupt instead of starting a new pipeline). A DECISION item is
+        dispatched only while its action still FITS the thread's current
+        pending interrupt (the kind guard below): an interrupt swapped
+        while the item waited — or a corrupt payload — prunes instead of
+        bricking the thread."""
         thread_id = str(item.get("key") or "")
         if not thread_id:
             return 0
@@ -406,6 +458,34 @@ class QueueWorker:
                     "pruned queue item %s — status is %r, not a decision point",
                     thread_id,
                     status,
+                )
+                return 0
+            # Kind guard (see GATE_DECISION_ACTIONS): the decision must
+            # still FIT the thread's CURRENT pending interrupt. The state
+            # fetch above already carries the interrupts — no extra round
+            # trip. A mismatch (or a payload whose action is not a string
+            # at all) prunes with a loud log; no interrupt in the view is
+            # NOT a mismatch — the resume attempt self-resolves it.
+            action = resume.get("action") if isinstance(resume, dict) else None
+            kind = _pending_interrupt_kind(state)
+            allowed = (
+                ESCALATION_DECISION_ACTIONS
+                if kind == "escalation"
+                else GATE_DECISION_ACTIONS
+            )
+            if not isinstance(action, str) or (
+                kind is not None and action not in allowed
+            ):
+                await self._delete_item(item)
+                log.error(
+                    "pruned queue item %s — queued decision %r does not fit "
+                    "the pending interrupt (kind %r accepts: %s) — the "
+                    "thread page re-renders the current card for a fresh "
+                    "decision",
+                    thread_id,
+                    action,
+                    kind,
+                    ", ".join(sorted(allowed)),
                 )
                 return 0
             outcome = await self._create_resume_run(thread_id, resume)

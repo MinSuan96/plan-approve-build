@@ -92,9 +92,22 @@ submit issue  →  draft  (no run, no branch/worktree)
   cancel / done) keep the immediate stream: closing an issue never waits
   behind a full queue, and their resume run only cleans up. The dispatcher
   resumes a decision item ONLY while the thread still sits at a decision
-  point (anything else prunes); a stranded thread (Aegra refuses every
-  resume) is pruned with a loud log — the thread page's stranded guidance
-  (direct close / delete) is the way out.
+  point (anything else prunes) AND the queued action still FITS the
+  thread's CURRENT pending interrupt — a **kind guard**: the gate interrupt
+  accepts approve/reject/skip/escalate (+ the legacy merge aliases), the
+  escalation interrupt accepts continue/restart. While the item waited,
+  another actor can SWAP the interrupt (the agent-error / kill-watchdog
+  passes resume a gate-paused thread with `{action: escalate}`), and
+  replaying the mismatched decision raises inside the node — the resume
+  CONSUMES the interrupt, the run errors, no card remains (the thread
+  bricks and BOTH decisions are lost; queueing widens that race window
+  from milliseconds to the whole queue wait). A mismatch prunes with a
+  loud log — the page re-renders the CURRENT card for a fresh decision.
+  A stranded thread (Aegra refuses every resume) is pruned with a loud log
+  too — and the thread page PRE-CHECKS the stranded shape (its latest run
+  errored) before queueing a non-terminal decision, showing the stranded
+  guidance (direct close / delete) instead of a bounce that reverts the
+  banner silently.
 - **Draft index** (`pipeline/drafts/<thread_id>` → `{"draft_since": <ISO-8601>}`):
   a derived cache of the draft threads so the dashboard's exhaustive "Not in
   queue" list needs no full-thread fan-out (drafts are a bounded set; display

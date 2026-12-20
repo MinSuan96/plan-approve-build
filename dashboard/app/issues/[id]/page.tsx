@@ -192,6 +192,22 @@ function rejectionText(rejection: { status: number; body: string }): string {
   return rejection.body.slice(0, 200) || `HTTP ${rejection.status}`;
 }
 
+/** The stranded-thread guidance: an earlier run errored while its interrupt
+ * stayed pending, so Aegra refuses every resume ("Cannot resume") — the
+ * graph can never receive a decision for this thread again, yet the
+ * checkpoint still carries the interrupt so the decision card renders. The
+ * way out is the direct close (the escalation card's cancel/done bypass the
+ * graph) or Delete. Shared by decide()'s stranded pre-check (non-terminal
+ * decisions, which never stream) — the signpost the old immediate-resume 400
+ * used to surface on-page. */
+function strandedGuidance(action: string): string {
+  return `This issue's pipeline is stranded (an earlier run errored while it was paused), so it can no longer accept decisions. ${
+    action === "continue" || action === "restart"
+      ? "Cancel issue or Mark done close it directly; Delete removes it."
+      : "Delete the issue to remove it."
+  }`;
+}
+
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -759,6 +775,24 @@ export default function ThreadDetailPage() {
     };
   }, [threadId]);
 
+  // The stranded shape (see ``strandedGuidance``): an earlier run ERRORED
+  // while its interrupt stayed pending, so Aegra refuses every resume. The
+  // latest run being "error" IS the shape (Aegra orders runs newest-first);
+  // the resume gate it trips is ``thread.status == "interrupted"`` (a run
+  // that errored finalizes the thread to "error"). A failed fetch degrades
+  // to "not stranded" — the queue + the worker's stranded prune (a loud
+  // server-side log) remain the backstop.
+  async function threadIsStranded(): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/aegra/threads/${threadId}/runs`);
+      if (!res.ok) return false;
+      const runs = (await res.json()) as { status?: string }[];
+      return runs[0]?.status === "error";
+    } catch {
+      return false;
+    }
+  }
+
   // One decision channel for both interrupt kinds: gate decisions
   // ({action, note}) and escalation decisions ({action, feedback?, model?,
   // command?}). ``command`` (a shell-stage retry override) passes through to
@@ -795,6 +829,10 @@ export default function ThreadDetailPage() {
     // mid-stream is the normal disconnect noise the state poll absorbs (the
     // run's outcome renders from the checkpointed state, not this stream).
     let rejection: { status: number; body: string } | null = null;
+    // The stranded pre-check caught the shape BEFORE queueing (no item
+    // written, no banner to revert) — the guidance is set after the
+    // finally's refresh (which clears the error banner on success).
+    let strandedPre = false;
     const terminal = decision.action === "cancel" || decision.action === "done";
     try {
       // Model override on escalation: rewrite this thread's pinned config
@@ -823,18 +861,28 @@ export default function ThreadDetailPage() {
           // intentionally empty — state polling renders the activity
         }
       } else if (!rejection) {
-        // Queue at the top: one DECISION item (order 0 + the resume
-        // payload — the exact shape the worker dispatches). The thread's
-        // status stays at its decision point until the dispatcher resumes
-        // it; the decision-queued banner takes over from here.
-        try {
-          await storePut(QUEUE_NS, threadId, {
-            enqueued_at: new Date().toISOString(),
-            order: 0,
-            resume: resumeDecision,
-          });
-        } catch (e) {
-          rejection = { status: 0, body: `queue write failed: ${e}` };
+        // Stranded pre-check: queueing a decision on a stranded thread
+        // would only bounce — the worker's resume gets the 400 "Cannot
+        // resume", the item is pruned with a server-side log, and the
+        // banner silently reverts with no on-page explanation. Check
+        // FIRST and show the guidance instead (the signpost the old
+        // immediate-resume 400 used to surface).
+        if (await threadIsStranded()) {
+          strandedPre = true;
+        } else {
+          // Queue at the top: one DECISION item (order 0 + the resume
+          // payload — the exact shape the worker dispatches). The thread's
+          // status stays at its decision point until the dispatcher resumes
+          // it; the decision-queued banner takes over from here.
+          try {
+            await storePut(QUEUE_NS, threadId, {
+              enqueued_at: new Date().toISOString(),
+              order: 0,
+              resume: resumeDecision,
+            });
+          } catch (e) {
+            rejection = { status: 0, body: `queue write failed: ${e}` };
+          }
         }
       }
     } catch (e) {
@@ -850,6 +898,13 @@ export default function ThreadDetailPage() {
       // refresh() clears the error banner on success — any rejection is set
       // AFTER it (below), so a failed decision is never silently swallowed.
       await refresh();
+    }
+    if (strandedPre) {
+      // The pre-check caught the stranded shape BEFORE queueing — no item
+      // was written and no banner will revert. Show the guidance (after
+      // the finally's refresh, which clears the error banner on success).
+      setError(strandedGuidance(decision.action));
+      return;
     }
     if (!rejection) {
       if (!terminal) {
@@ -869,12 +924,12 @@ export default function ThreadDetailPage() {
       return;
     }
     // Stranded thread: an earlier run errored while its interrupt stayed
-    // pending, so the thread is no longer "interrupted" and Aegra refuses
-    // every resume ("Cannot resume: thread is not in interrupted state") —
-    // yet the checkpoint still carries the interrupt, so the decision card
-    // renders. The graph can never receive a decision for this thread:
-    // terminal escalation decisions (cancel / done) are honoured directly
-    // instead; anything else surfaces the rejection with guidance.
+    // pending, so Aegra refuses every resume ("Cannot resume: thread is
+    // not in interrupted state"). NON-TERMINAL decisions never reach here
+    // — decide() pre-checks the stranded shape BEFORE queueing (above)
+    // and shows the guidance there. This is the TERMINAL leftover:
+    // cancel/done keep the immediate stream, and the 400 there is honoured
+    // by closing the issue directly.
     const stranded = rejection.status === 400 && /cannot resume/i.test(rejection.body);
     if (
       stranded &&
@@ -883,15 +938,7 @@ export default function ThreadDetailPage() {
       await closeIssueDirectly(decision.action);
       return;
     }
-    setError(
-      stranded
-        ? `Decision refused: ${rejectionText(rejection)} — this issue's pipeline is stranded (an earlier run errored while it was paused), so it can no longer accept decisions. ${
-            decision.action === "continue" || decision.action === "restart"
-              ? "Cancel issue or Mark done close it directly; Delete removes it."
-              : "Delete the issue to remove it."
-          }`
-        : `Decision rejected (${rejection.status}): ${rejectionText(rejection)}`,
-    );
+    setError(`Decision rejected (${rejection.status}): ${rejectionText(rejection)}`);
   }
 
   /** Close the issue WITHOUT the graph — the stranded-thread fallback for

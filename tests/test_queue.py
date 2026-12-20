@@ -1706,3 +1706,121 @@ def test_decision_item_at_top_dispatches_before_older_fifo_items():
     assert started_ids(fake) == ["decided"]
     # ...and the older FIFO item waits for the freed-then-refilled slot.
     assert fake.queue_keys() == ["old"]
+
+
+def test_decision_item_kind_mismatch_is_pruned(caplog):
+    """THE race the kind guard exists for: a gate decision (approve) sits
+    queued while the agent-error pass escalates the thread — the pending
+    interrupt swaps from the gate to the escalation. Replaying
+    {action: approve} onto the ESCALATION interrupt raises inside the node
+    (the resume CONSUMES the interrupt, the run errors, no decision card
+    remains — the thread bricks and BOTH decisions are lost). The mismatch
+    prunes with a loud log instead; the thread page re-renders the CURRENT
+    card and the user decides fresh."""
+    fake = FakeAegra()
+    fake.add_thread(
+        "swapped",
+        thread_status="interrupted",
+        pipeline_status="escalated",  # the pass moved it gate -> escalation
+        interrupts=[{"id": "int-2", "value": {"kind": "escalation"}}],
+    )
+    fake.enqueue(
+        "swapped",
+        "2026-01-01T00:00:01Z",
+        order=0,
+        resume={"action": "approve", "note": None},  # decided at the GATE
+    )
+    with caplog.at_level(logging.ERROR, logger="plan_approve_build.queue_worker"):
+        tick(fake)
+    assert fake.runs == []  # never replayed onto the wrong interrupt
+    assert fake.queue_keys() == []
+    assert any("does not fit" in r.getMessage() for r in caplog.records)
+
+
+def test_escalation_decision_on_a_swapped_gate_interrupt_is_pruned(caplog):
+    """The reverse swap: an escalation retry (continue) was queued while
+    the thread sat escalated, but a manual resume from another tab moved
+    it ON to a gate (retry -> the pipeline re-runs -> pauses at a gate).
+    {action: continue} does not fit a gate interrupt — prune, don't brick."""
+    fake = FakeAegra()
+    fake.add_thread(
+        "moved-on",
+        thread_status="interrupted",
+        pipeline_status="awaiting_gate",
+        interrupts=[{"id": "int-3", "value": {"kind": "gate1"}}],
+    )
+    fake.enqueue(
+        "moved-on",
+        "2026-01-01T00:00:01Z",
+        order=0,
+        resume={"action": "continue"},
+    )
+    with caplog.at_level(logging.ERROR, logger="plan_approve_build.queue_worker"):
+        tick(fake)
+    assert fake.runs == []
+    assert fake.queue_keys() == []
+
+
+def test_queued_terminal_escalation_action_is_pruned(caplog):
+    """cancel/done are the escalation node's TERMINAL actions — the thread
+    page never queues them (terminal decisions stay immediate). A queued
+    one is malformed: pruned loudly, never executed through the queue."""
+    for action in ("cancel", "done"):
+        fake = FakeAegra()
+        fake.add_thread(
+            "t",
+            thread_status="interrupted",
+            pipeline_status="escalated",
+            interrupts=[{"id": "i", "value": {"kind": "escalation"}}],
+        )
+        fake.enqueue(
+            "t", "2026-01-01T00:00:01Z", order=0, resume={"action": action}
+        )
+        with caplog.at_level(logging.ERROR, logger="plan_approve_build.queue_worker"):
+            tick(fake)
+        assert fake.runs == [], action
+        assert fake.queue_keys() == [], action
+
+
+def test_decision_item_malformed_payload_is_pruned(caplog):
+    """A corrupt item (no action / a non-string action / a non-dict
+    resume) fits NOTHING — pruned loudly instead of POSTed to the graph
+    (the node would raise on it and brick the thread)."""
+    for resume in ({}, {"note": "n"}, {"action": ["approve"]}, "approve"):
+        fake = FakeAegra()
+        fake.add_thread(
+            "bad",
+            thread_status="interrupted",
+            pipeline_status="awaiting_gate",
+            interrupts=[{"id": "i", "value": {"kind": "gate1"}}],
+        )
+        fake.enqueue("bad", "2026-01-01T00:00:01Z", order=0, resume=resume)
+        with caplog.at_level(logging.ERROR, logger="plan_approve_build.queue_worker"):
+            tick(fake)
+        assert fake.runs == [], resume
+        assert fake.queue_keys() == [], resume
+
+
+def test_decision_item_matching_interrupt_kinds_dispatch():
+    """The guard passes what it should: a gate decision on a gate interrupt
+    and a retry decision on an escalation interrupt both dispatch — and so
+    do the gate's skip + legacy merge alias (the node's own action sets)."""
+    for tid, kind, pipeline_status, action in (
+        ("gate", "gate1", "awaiting_gate", "approve"),
+        ("gate-skip", "gate1", "awaiting_gate", "skip"),
+        ("gate-legacy", "gate1", "awaiting_gate", "merge"),
+        ("gate-escalate", "gate1", "awaiting_gate", "escalate"),
+        ("esc", "escalation", "escalated", "continue"),
+        ("esc-restart", "escalation", "escalated", "restart"),
+    ):
+        fake = FakeAegra()
+        fake.add_thread(
+            tid,
+            thread_status="interrupted",
+            pipeline_status=pipeline_status,
+            interrupts=[{"id": f"i-{tid}", "value": {"kind": kind}}],
+        )
+        fake.enqueue(tid, "2026-01-01T00:00:01Z", order=0, resume={"action": action})
+        tick(fake)
+        assert started_ids(fake) == [tid], action
+        assert fake.queue_keys() == [], action
