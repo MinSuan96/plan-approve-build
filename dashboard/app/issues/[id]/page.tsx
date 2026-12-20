@@ -11,11 +11,13 @@ import { Markdown } from "@/components/markdown";
 import { MarkdownOutput } from "@/components/markdown-output";
 import { CopyButton } from "@/components/copy-button";
 import { RelativeTime } from "@/components/relative-time";
+import { RunTiming } from "@/components/timing";
+import { durationBetween, formatDuration } from "@/lib/duration";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storeGet, storePut, storeSearch, type StoreItem } from "@/lib/store";
-import { compareQueueOrder, isPausedMeta } from "@/lib/queue";
+import { compareQueueOrder, isPausedMeta, RUNNING_STATUSES } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
@@ -98,6 +100,34 @@ interface ThreadState {
     >;
     /** Checkpointed run-activity history (full history, across reloads). */
     timeline?: { node: string; at?: string; delta: Record<string, unknown> }[];
+    /** Run-timing metadata (issue #35): when the pipeline's first run
+     * started, when it reached a terminal status (done/cancelled), and the
+     * resolved config's name (durable even if the pin is edited later).
+     * Legacy threads carry none of them. */
+    started_at?: string;
+    completed_at?: string;
+    config_name?: string;
+    /** Per-stage attempt log (newest last). ``run`` is the 1-based attempt
+     * number — it joins with ``stage_history[].run`` and the "attempt N"
+     * labels; an entry without ``completed_at`` is the attempt in flight
+     * (never committed — the live marker carries it). */
+    node_runs?: Record<
+      string,
+      {
+        run?: number;
+        started_at?: string;
+        completed_at?: string;
+        duration_s?: number;
+        status?: string;
+        model?: string;
+      }[]
+    >;
+    /** Latest resolved model per agent stage (after "auto" resolution — what
+     * the stage ACTUALLY ran on). */
+    stage_models?: Record<string, { model?: string; at?: string }>;
+    /** Branch selections (base -> target) — the header's meta strip. */
+    base_branch?: string;
+    target_branch?: string;
   };
   next: string[];
   interrupts: { id: string; value: Record<string, unknown> }[];
@@ -141,6 +171,12 @@ const META_NS = ["pipeline", "meta"];
 // Per-thread side items cleaned up when the issue is deleted.
 const SESSIONS_NS = ["pipeline", "sessions"];
 const OUTPUTS_NS = ["pipeline", "outputs"];
+// The timing wrapper's live start markers (nodes/timing.py): one item per
+// RUNNING stage under ["pipeline","nodes",<thread_id>] -> <stage_id> =
+// {run, started_at} — the node card's "started X ago" while a run is in
+// flight (graph state only commits when a node returns). Deleted with the
+// thread like the other side items.
+const NODES_NS = ["pipeline", "nodes"];
 // The halt marker (thread-level): Stop/Delete write ["pipeline","events",
 // <thread_id>] -> "halt" = {status, at}. A node blocked in a stage's wait
 // loop reads it on every store-check iteration — a mid-wait stop bails in
@@ -262,6 +298,24 @@ export default function ThreadDetailPage() {
   // must say the issue won't start until the queue is resumed, not promise a
   // start. Same fetch cycle as the position — it flips live too.
   const [queuePaused, setQueuePaused] = useState(false);
+  // The thread's created_at (the Aegra thread row — the issue's CREATION
+  // time; one GET on mount, hidden on failure): the header meta strip's
+  // "created" item. The pipeline's own started_at comes from the state.
+  const [createdAt, setCreatedAt] = useState<string | null>(null);
+  // The RUNNING stage's live start marker (pipeline/nodes/<thread_id> ->
+  // <stage_id> = {run, started_at} — the timing wrapper writes it on node
+  // ENTRY; the checkpointed node_runs only commits on return). Refreshed
+  // while a run is in flight (the poll cadence), so "started X ago" on the
+  // running node's card is fresh. The marker carries the thread+stage it
+  // belongs to and the card gates on BOTH (plus the attempt number), so a
+  // stale marker — a thread switch, a previous attempt, a failed delete —
+  // never renders and the effect never needs to reset it.
+  const [nodeMarker, setNodeMarker] = useState<{
+    thread: string;
+    stage: string;
+    run: number;
+    started_at: string;
+  } | null>(null);
   // The thread the CURRENT `state` was fetched for — on a switch, `state` still
   // holds the previous thread's data for a moment while `threadId` is already
   // the new one; the auto-maximize effect only acts when these match, so it
@@ -881,6 +935,9 @@ export default function ThreadDetailPage() {
           values: {
             status,
             escalation_choice: action,
+            // Terminal metadata (issue #35): every writer of a terminal
+            // status records when it happened — the issue's "time taken".
+            completed_at: new Date().toISOString(),
             timeline: [
               {
                 node: action === "cancel" ? "escalated" : "done",
@@ -1134,6 +1191,8 @@ export default function ThreadDetailPage() {
       }
       await removeSideItems(SESSIONS_NS);
       await removeSideItems(OUTPUTS_NS);
+      // The timing wrapper's live start markers (else they accumulate).
+      await removeSideItems(NODES_NS);
       // The pipeline MCP bus items for this thread (else they accumulate):
       // the per-thread signals + the halt marker (namespaces carry the
       // thread id), and the session registry (keyed by session id — swept
@@ -1165,6 +1224,23 @@ export default function ThreadDetailPage() {
   const terminal = values.status === "done" || values.status === "cancelled";
   const interrupts = terminal ? [] : (state?.interrupts ?? []);
   const interrupt = interrupts[0];
+
+  // The LATEST model an agent stage actually RAN on (stage_models — after
+  // "auto" resolution); until the first agent stage completes, the pin's
+  // configured model (what the pickers show) stands in.
+  const latestStageModel = (() => {
+    const models = values.stage_models;
+    if (!models) return null;
+    let best: { stage: string; model: string; at?: string } | null = null;
+    for (const [stage, rec] of Object.entries(models)) {
+      if (rec && typeof rec.model === "string" && rec.model) {
+        if (!best || (rec.at ?? "") >= (best.at ?? "")) {
+          best = { stage, model: rec.model, at: rec.at };
+        }
+      }
+    }
+    return best;
+  })();
 
   // Panel highlighting, derived before the early return so the auto-open
   // effect below can run unconditionally:
@@ -1221,6 +1297,62 @@ export default function ThreadDetailPage() {
     runningId && stageList.some((s) => s.id === runningId && WORK_STAGE_KINDS.has(s.kind))
       ? runningId
       : null;
+
+  // The thread's created_at (the Aegra thread row — the issue's CREATION
+  // time): ONE GET on mount for the header meta strip; hidden on failure
+  // (display tolerance — the pipeline's own timing lives in the state).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`/api/aegra/threads/${threadId}`);
+        if (!res.ok) return;
+        const thread = (await res.json()) as { created_at?: string };
+        if (!cancelled && typeof thread.created_at === "string") {
+          setCreatedAt(thread.created_at);
+        }
+      } catch {
+        /* hidden on failure — display tolerance */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [threadId]);
+
+  // The running stage's live start marker (pipeline/nodes/<thread_id>):
+  // refetched while a run is in flight — the `state` dep rides the 2s poll,
+  // so the marker flips when the next attempt starts. setState only ever
+  // happens in the async callback (never synchronously in the effect body);
+  // staleness is gated at render time on the marker's thread+stage identity
+  // and attempt number.
+  useEffect(() => {
+    if (!runActive || !runningId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const value = (await storeGet([...NODES_NS, threadId], runningId)) as
+          | { run?: number; started_at?: string }
+          | null;
+        if (cancelled) return;
+        setNodeMarker(
+          value && typeof value.started_at === "string"
+            ? {
+                thread: threadId,
+                stage: runningId,
+                run: typeof value.run === "number" ? value.run : -1,
+                started_at: value.started_at,
+              }
+            : null,
+        );
+      } catch {
+        if (!cancelled) setNodeMarker(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [runActive, runningId, threadId, state]);
 
   // DETERMINISTIC silent seed for the attention chime: the moment a
   // thread's first state render lands, record its CURRENT interrupt (if
@@ -1442,6 +1574,65 @@ export default function ThreadDetailPage() {
         </div>
       </div>
 
+      {/* Metadata strip (issue #35): created / started / took (or live
+          elapsed) / branch / model — flex-wrap, mobile-first. The pipeline's
+          timings come from the state (started_at/completed_at); created_at
+          from the thread row (one GET on mount, hidden on failure). */}
+      {(createdAt ||
+        values.started_at ||
+        values.branch ||
+        latestStageModel ||
+        currentModel) && (
+        <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          {createdAt && (
+            <span className="whitespace-nowrap">
+              created <RelativeTime iso={createdAt} />
+            </span>
+          )}
+          {values.started_at && (
+            <RunTiming
+              startedAt={values.started_at}
+              completedAt={values.completed_at}
+              active={RUNNING_STATUSES.has(values.status ?? "")}
+              className="flex gap-x-4"
+            />
+          )}
+          {values.branch && (
+            <span
+              className="min-w-0 truncate"
+              title={
+                values.base_branch || values.target_branch
+                  ? `${values.branch} (${values.base_branch ?? "?"} → ${values.target_branch ?? "?"})`
+                  : values.branch
+              }
+            >
+              branch: <span className="font-mono">{values.branch}</span>
+              {(values.base_branch || values.target_branch) && (
+                <span>
+                  {" "}
+                  ({values.base_branch ?? "…"} → {values.target_branch ?? "…"})
+                </span>
+              )}
+            </span>
+          )}
+          {(latestStageModel || currentModel) && (
+            <span
+              className="whitespace-nowrap"
+              title={
+                latestStageModel
+                  ? `Model the ${latestStageModel.stage} stage actually ran on`
+                  : "Model configured for this issue's agent stages"
+              }
+            >
+              model:{" "}
+              <span className="font-mono">
+                {latestStageModel?.model ?? currentModel}
+              </span>
+            </span>
+          )}
+        </div>
+      )}
+
       {error && (
         <p
           role="alert"
@@ -1589,6 +1780,33 @@ export default function ThreadDetailPage() {
         // Completed runs of this stage (the in-flight run is attempts + 1 —
         // the count commits when the node finishes).
         const stageAttempts = values.attempts?.[stage.id] ?? 0;
+        // The stage's completed-attempt log (node_runs — the timing wrapper
+        // records start/finish/duration/model per attempt; the in-flight
+        // attempt is NOT committed, the live marker carries it). Drives the
+        // completed node's "took" line and the Previous-runs join; legacy
+        // threads have none (the labels render as today).
+        const stageNodeRuns = values.node_runs?.[stage.id] ?? [];
+        const lastRunEntry =
+          stageNodeRuns.length > 0
+            ? stageNodeRuns[stageNodeRuns.length - 1]
+            : null;
+        const lastRunDuration =
+          lastRunEntry && lastRunEntry.completed_at
+            ? typeof lastRunEntry.duration_s === "number"
+              ? lastRunEntry.duration_s
+              : durationBetween(lastRunEntry.started_at, lastRunEntry.completed_at)
+            : null;
+        // The live start marker counts only while it belongs to THIS thread's
+        // running stage AND names the CURRENT attempt (a stale marker from a
+        // thread switch or an earlier attempt never renders).
+        const runningMarker =
+          isRunning &&
+          nodeMarker &&
+          nodeMarker.thread === threadId &&
+          nodeMarker.stage === stage.id &&
+          nodeMarker.run === stageAttempts + 1
+            ? nodeMarker
+            : null;
         const border =
           pending || isSubject || isEscalationSource
             ? "border-warning/60"
@@ -1631,12 +1849,17 @@ export default function ThreadDetailPage() {
                 </span>
               )}
               {isRunning ? (
-                <span className="ms-2 inline-flex items-center gap-1.5 text-xs font-medium text-accent">
+                <span className="ms-2 inline-flex flex-wrap items-center gap-x-1.5 text-xs font-medium text-accent">
                   <span
                     className="inline-block size-1.5 animate-pulse rounded-full bg-accent"
                     aria-hidden="true"
                   />
                   attempt {stageAttempts + 1} running…
+                  {runningMarker && (
+                    <span className="font-normal text-muted-foreground">
+                      · started <RelativeTime iso={runningMarker.started_at} />
+                    </span>
+                  )}
                 </span>
               ) : (
                 stageAttempts > 0 && (
@@ -1645,6 +1868,9 @@ export default function ThreadDetailPage() {
                     title="Completed attempts of this node"
                   >
                     attempt {stageAttempts}
+                    {lastRunDuration != null && (
+                      <> · took {formatDuration(lastRunDuration)}</>
+                    )}
                   </span>
                 )
               )}
@@ -1916,6 +2142,7 @@ export default function ThreadDetailPage() {
               {WORK_STAGE_KINDS.has(stage.kind) && (
                 <StageHistory
                   entries={values.stage_history?.[stage.id] ?? []}
+                  nodeRuns={stageNodeRuns}
                   liveOutput={liveOutput}
                   stale={staleOutput}
                   threadId={threadId}
@@ -2011,8 +2238,22 @@ function StageEmpty({ message, hasPrev }: { message: string; hasPrev: boolean })
  * this list as the newest entry, so the panel shows ONE collapsed list
  * instead of a second "previous output" block beside it.
  */
+/** One entry of the per-stage attempt log (state ``node_runs``) — joined
+ * with a "Previous runs" entry by its ``run`` number (the timing wrapper
+ * records every attempt's start/finish/duration; legacy threads and
+ * capped-out attempts have no join and render as today). */
+interface NodeRunTiming {
+  run?: number;
+  started_at?: string;
+  completed_at?: string;
+  duration_s?: number;
+  status?: string;
+  model?: string;
+}
+
 function StageHistory({
   entries,
+  nodeRuns,
   liveOutput,
   stale,
   threadId,
@@ -2026,6 +2267,8 @@ function StageHistory({
     chars?: number;
     truncated?: boolean;
   }[];
+  /** The stage's node_runs attempt log (the timing join source). */
+  nodeRuns?: NodeRunTiming[];
   liveOutput?: string;
   stale?: boolean;
   threadId: string;
@@ -2067,6 +2310,11 @@ function StageHistory({
           <PreviousRunEntry
             key={i}
             entry={entry}
+            timing={
+              entry.run
+                ? (nodeRuns ?? []).find((nr) => nr && nr.run === entry.run)
+                : undefined
+            }
             index={i}
             threadId={threadId}
             stageId={stageId}
@@ -2107,6 +2355,7 @@ function StageHistory({
  */
 function PreviousRunEntry({
   entry,
+  timing,
   index,
   threadId,
   stageId,
@@ -2120,6 +2369,9 @@ function PreviousRunEntry({
     truncated?: boolean;
     unarchived?: boolean;
   };
+  /** The attempt's node_runs entry (joined by run number; undefined = no
+   * join — legacy / capped-out entries render their summary as today). */
+  timing?: NodeRunTiming;
   index: number;
   threadId: string;
   stageId: string;
@@ -2146,13 +2398,37 @@ function PreviousRunEntry({
     if (open && status === "idle" && storeKey) void load();
   }, [open, status, storeKey, load]);
 
+  // The attempt's timing (node_runs join): the summary becomes
+  // "run N · <started> · took <duration>" — the attempt's START is the
+  // informative instant (the archive's own ``at`` is ≈ its finish). No join
+  // -> the summary renders exactly as it did before the metadata.
+  const timingDuration =
+    timing && typeof timing.duration_s === "number"
+      ? timing.duration_s
+      : timing
+        ? durationBetween(timing.started_at, timing.completed_at)
+        : null;
+  const timingStarted = timing?.started_at || entry.at;
+
   return (
     <details
       className="rounded border border-border bg-background px-2 py-1"
       onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
     >
       <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-        {entry.at ? (
+        {timing ? (
+          <>
+            {typeof timing.run === "number" ? `run ${timing.run} · ` : ""}
+            {timingStarted ? (
+              <RelativeTime iso={timingStarted} />
+            ) : (
+              `Run ${index + 1}`
+            )}
+            {timingDuration != null && (
+              <> · took {formatDuration(timingDuration)}</>
+            )}
+          </>
+        ) : entry.at ? (
           <RelativeTime iso={entry.at} />
         ) : entry.unarchived ? (
           "latest completed run"

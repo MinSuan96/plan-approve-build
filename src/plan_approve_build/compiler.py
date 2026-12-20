@@ -44,6 +44,7 @@ from plan_approve_build.nodes.plan import make_plan_node
 from plan_approve_build.nodes.pr import make_pr_node
 from plan_approve_build.nodes.review import make_review_node
 from plan_approve_build.nodes.test import make_test_node
+from plan_approve_build.nodes.timing import with_timing
 from plan_approve_build.nodes.verify import make_verify_node
 from plan_approve_build.pipeline_schema import WORK_KINDS, PipelineConfig, StageConfig, WorkSettings
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
@@ -315,6 +316,10 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     builder = StateGraph(PipelineState)
     # Config-level cap on automatic retry rounds (unset -> the built-in 3).
     max_rounds = config.max_rounds or MAX_ROUNDS
+    # The resolved config's name — recorded in the state at the first run
+    # (durable display identity even if the pin is edited later). Every node
+    # is wrapped with the timing wrapper below, which writes it.
+    config_name = getattr(config, "name", None)
 
     # The pr gate: the ONE gate that directly follows a pr stage (the schema
     # enforces at most one). Approving it ALWAYS merges the PR — the
@@ -345,11 +350,32 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
             pr_gate_next.optional or pr_gate_next.kind == "deploy"
         ):
             merge_skip_target = _skip_target(stages, merge_index + 1)
-        builder.add_node("merge", make_merge_node(services, merge_pr_stage, max_rounds))
+        builder.add_node(
+            "merge",
+            with_timing(
+                "merge",
+                make_merge_node(services, merge_pr_stage, max_rounds),
+                config_name=config_name,
+                services=services,
+            ),
+        )
 
     for index, stage in enumerate(stages):
-        builder.add_node(stage.id, _executor_for(index, stage, stages, services, max_rounds))
-    builder.add_node("done", make_done_node(services))
+        builder.add_node(
+            stage.id,
+            with_timing(
+                stage.id,
+                _executor_for(index, stage, stages, services, max_rounds),
+                config_name=config_name,
+                services=services,
+            ),
+        )
+    builder.add_node(
+        "done",
+        with_timing(
+            "done", make_done_node(services), config_name=config_name, services=services
+        ),
+    )
     # The built-in "escalated" node is the escalation DECISION point (not
     # terminal): it interrupts, and the router below picks the target from
     # the applied choice. Its cancel branch cleans up the issue's worktrees.
@@ -358,7 +384,13 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     # host, not an agent), agent stages retry fresh.
     stage_kinds = {s.id: s.kind for s in stages}
     builder.add_node(
-        "escalated", make_escalation_node(stages[0].id, services, stage_kinds)
+        "escalated",
+        with_timing(
+            "escalated",
+            make_escalation_node(stages[0].id, services, stage_kinds),
+            config_name=config_name,
+            services=services,
+        ),
     )
 
     builder.add_edge(START, stages[0].id)

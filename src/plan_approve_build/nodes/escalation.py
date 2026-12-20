@@ -66,6 +66,8 @@ Side-effect free before the interrupt: resume replays the node from the top.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
@@ -160,6 +162,9 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
             return {
                 "status": "cancelled",
                 "escalation_choice": action,
+                # Terminal metadata (issue #35): every writer of a terminal
+                # status records when it happened — the issue's "time taken".
+                "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 **updates,
                 **branch_updates,
                 "timeline": [
@@ -183,6 +188,9 @@ def make_escalation_node(first_stage: str, services=None, stage_kinds: dict | No
             return {
                 "status": "done",
                 "escalation_choice": action,
+                # Terminal metadata (issue #35): every writer of a terminal
+                # status records when it happened — the issue's "time taken".
+                "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 **updates,
                 "timeline": [
                     timeline_event(

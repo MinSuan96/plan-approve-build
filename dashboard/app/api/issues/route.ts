@@ -87,13 +87,17 @@ interface ThreadRef {
 // The mirror's display fields (worker: _mirror_value) — the same shape the
 // rows have always carried, so rowStatus/labelOf/the filters and the page
 // are unchanged. Missing optional fields are OMITTED (never null), exactly
-// like a values-less row.
+// like a values-less row. ``started_at``/``completed_at``: the run-timing
+// metadata (issue #35) the page's timing cell renders — legacy threads
+// carry neither (the cell falls back to the thread's created_at).
 interface MirrorValues {
   title?: string;
   issue?: string;
   repo?: string;
   status?: string;
   round?: number;
+  started_at?: string;
+  completed_at?: string;
 }
 
 interface MirrorItem {

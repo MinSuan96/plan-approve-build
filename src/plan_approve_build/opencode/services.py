@@ -151,6 +151,14 @@ class PipelineServices:
     # starting it twice (see nodes/agents.py run_stage_agent/run_stage_shell).
     # Unset in tests (tracking skipped).
     sessions_ns: tuple[str, ...] | None = None
+    # Pre-scoped live-node-marker namespace (nodes/timing.py): every wrapped
+    # node writes ``pipeline/nodes/<thread_id>/<stage_id>`` = {run, started_at}
+    # on entry and deletes it on return, so the dashboard can show "started
+    # X ago" for a node that is RUNNING right now — graph state only commits
+    # when a node RETURNS. The marker doubles as the crash-recovery intent
+    # record for the attempt's true start time. Unset in tests (markers
+    # skipped; the checkpointed ``node_runs`` record is the only one).
+    nodes_ns: tuple[str, ...] | None = None
     # The store user these namespaces are scoped under (``user_scoped`` root):
     # the registry/signal items the pipeline MCP server reads and writes
     # through the Aegra HTTP API land under the authenticated identity — the
@@ -324,6 +332,10 @@ class PipelineServices:
             # so Stop can interrupt a session whose run was cancelled before
             # the id reached the graph state.
             sessions_ns=user_scoped(user_id, ("pipeline", "sessions")),
+            # The timing wrapper's live start markers (per thread + stage):
+            # the dashboard's "started X ago" for a RUNNING node (state only
+            # commits on node return) and the crash-recovery intent record.
+            nodes_ns=user_scoped(user_id, ("pipeline", "nodes")),
             # The MCP signal bus (mcp_signals.py): the session registry the
             # pipeline MCP server resolves tool calls through, and the signals
             # namespace it reports stage results into. Both scoped under the

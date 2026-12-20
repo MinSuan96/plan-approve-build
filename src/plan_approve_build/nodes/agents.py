@@ -108,6 +108,26 @@ def bump_attempts(state: PipelineState, stage_id: str) -> dict[str, int]:
     return attempts
 
 
+def record_stage_model(state: PipelineState, stage_id: str, model: Any) -> dict[str, dict]:
+    """Read-modify-write of ``state.stage_models``: record the model this
+    stage's attempt ACTUALLY resolved to (after "auto" resolution — what
+    "model chosen" means at run time; the pin's ``work.model`` is only the
+    input). Keyed by stage, latest wins; the timing wrapper copies it into the
+    attempt's ``node_runs`` entry on return. A missing/empty model records
+    nothing (the previous entry stays — never clobber with a blank)."""
+    models = {
+        key: dict(value)
+        for key, value in (state.get("stage_models") or {}).items()
+        if isinstance(value, dict)
+    }
+    if isinstance(model, str) and model.strip():
+        models[stage_id] = {
+            "model": model,
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    return models
+
+
 # The two named timeout defaults (timeout consolidation): one per stage kind,
 # both settable in ONE place (Settings -> pipeline/meta agent_timeout /
 # shell_timeout). Unset store values fall through to these. The GLOBAL
@@ -2547,7 +2567,11 @@ def run_stage_agent(
             # its own prompt, not recover this one.
             _track_session(services, thread_id, key, session_id, role)
             output, payload = _finish_signal(payload)
-            return output, payload, {"sessions": sessions, **model_updates}
+            return output, payload, {
+                "sessions": sessions,
+                "stage_models": record_stage_model(state, stage_id, model),
+                **model_updates,
+            }
         # 404: the intent was written but the prompt never landed — fall
         # through and send it fresh (the marker is rewritten below).
     # A stale signal (the failed attempt's report, on the SAME adopted
@@ -2586,7 +2610,11 @@ def run_stage_agent(
         # The work is in hand: clear the intent marker (see above).
         _track_session(services, thread_id, key, session_id, role)
     output, payload = _finish_signal(payload)
-    return output, payload, {"sessions": sessions, **model_updates}
+    return output, payload, {
+        "sessions": sessions,
+        "stage_models": record_stage_model(state, stage_id, model),
+        **model_updates,
+    }
 
 
 def run_stage_shell(

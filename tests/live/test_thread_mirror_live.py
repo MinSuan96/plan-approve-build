@@ -51,9 +51,12 @@ def _reconcile_mirrors() -> None:
     asyncio.run(_run())
 
 
-def _seed_thread(client: httpx.Client, tid: str, title: str) -> None:
+def _seed_thread(
+    client: httpx.Client, tid: str, title: str, extra_values: dict | None = None
+) -> None:
     """A pipeline thread with an explicit id — the same shape the dashboard's
-    new-issue flow writes (graph metadata + a draft state)."""
+    new-issue flow writes (graph metadata + a draft state). ``extra_values``
+    seeds additional state fields (the run-timing metadata tests)."""
     r = client.post(
         f"{STACK}/threads",
         json={
@@ -63,20 +66,20 @@ def _seed_thread(client: httpx.Client, tid: str, title: str) -> None:
         },
     )
     assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    values = {
+        "title": title,
+        "issue": f"{title} — seeded for the thread-mirror suite.",
+        "repo": "demo",
+        "plan": "",
+        "gate": None,
+        "feedback": None,
+        "round": 0,
+        "status": "draft",
+    }
+    values.update(extra_values or {})
     s = client.post(
         f"{STACK}/threads/{tid}/state",
-        json={
-            "values": {
-                "title": title,
-                "issue": f"{title} — seeded for the thread-mirror suite.",
-                "repo": "demo",
-                "plan": "",
-                "gate": None,
-                "feedback": None,
-                "round": 0,
-                "status": "draft",
-            }
-        },
+        json={"values": values},
     )
     assert s.status_code < 300, f"state seed failed: {s.status_code} {s.text}"
 
@@ -148,6 +151,42 @@ def test_reconcile_backfills_display_fields(stack):
         assert "plan" not in values
         assert "gate" not in values
         assert "feedback" not in values
+        # The run-timing metadata is OMITTED when the state has none (the
+        # omit-when-absent convention — legacy threads carry neither).
+        assert "started_at" not in values
+        assert "completed_at" not in values
+    finally:
+        _drop_thread(client, tid)
+
+
+# --------------------------------------------------------------------------
+# 1b. the run-timing metadata (issue #35) rides the mirror
+# --------------------------------------------------------------------------
+
+
+def test_reconcile_mirrors_run_timing_fields(stack):
+    tid = "it-mirror-timing"
+    client = stack.client
+    _drop_thread(client, tid)
+    try:
+        _seed_thread(
+            client,
+            tid,
+            "Mirror timing",
+            extra_values={
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "completed_at": "2026-01-01T00:42:00+00:00",
+            },
+        )
+        _reconcile_mirrors()
+
+        m = _mirror_item(client, tid)
+        assert m is not None, "the reconcile pass did not backfill the item"
+        values = m["values"]
+        # The issues list's timing cell renders these — they ride the mirror
+        # like every other display field.
+        assert values["started_at"] == "2026-01-01T00:00:00+00:00"
+        assert values["completed_at"] == "2026-01-01T00:42:00+00:00"
     finally:
         _drop_thread(client, tid)
 

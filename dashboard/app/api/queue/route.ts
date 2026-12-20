@@ -68,11 +68,15 @@ interface ThreadRef {
 
 // The display fields every section needs — the mirror's `values` shape and
 // the fallback state read's shape, narrowed to what the rows use.
+// ``started_at``/``completed_at``: the run-timing metadata (issue #35) the
+// queue sections' timing cell renders (legacy threads carry neither).
 interface DisplayValues {
   status?: string;
   title?: string;
   issue?: string;
   repo?: string;
+  started_at?: string;
+  completed_at?: string;
 }
 
 interface MirrorItem {
@@ -299,6 +303,8 @@ export async function GET() {
         status,
         config: configNameOf(tid, pins, defaultName),
         updated_at: t.updated_at,
+        started_at: values?.started_at,
+        completed_at: values?.completed_at,
       });
     }
 
