@@ -28,8 +28,7 @@ changed surface, each proven against the running stack:
   exactly once — and the synthesis itself completed (two oscillator notes
   recorded per chime);
 - a gate decision CLEARING the interrupt never chimes: approving the gate
-  through the card's own button (which re-queues the issue at the top —
-  issue #24 — and the dispatcher resumes it) leaves the counter untouched.
+  through the card's own button leaves the counter untouched.
 
 NOTE (testing stage, live run against the head as committed): the issues-
 page chime was solid — every issues-page test above passes. The THREAD-page
@@ -76,59 +75,23 @@ setup is a setup error, not a silent skip.
 
 from __future__ import annotations
 
-import asyncio
 import os
 import time
 
 import httpx
 import pytest
 
-from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import MOCK_URL as MOCK
 from tests.live.conftest import STACK_URL as STACK
 from tests.live.conftest import dashboard_gate
 
 PINS_NS = ["pipeline", "pins"]
 CONFIGS_NS = ["pipeline", "configs"]
-QUEUE_NS = ["pipeline", "queue"]
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
 
 CONFIG = "it-attention-sound"
-
-
-def _tick() -> None:
-    """One dispatch pass of the REAL worker against the REAL stack. The
-    gate card's decision no longer resumes the run directly (issue #24 —
-    the paused thread holds no slot): it re-queues the thread AT THE TOP,
-    and the dispatcher is what resumes it.
-
-    ``asyncio.run`` needs NO loop on the calling thread — and the browser
-    module's Playwright sync API keeps one RUNNING there (its greenlet
-    bridge drives the async side on the thread's loop), so when a loop is
-    already running the pass goes to a fresh loop in a worker thread
-    instead (the ``test_agent_error_escalation`` pattern). Both call
-    shapes behave identically."""
-
-    async def _run() -> None:
-        async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
-            await QueueWorker(client, "anonymous").tick()
-
-    if asyncio.events._get_running_loop() is not None:
-        import concurrent.futures
-
-        def _fresh_loop() -> None:
-            loop = asyncio.new_event_loop()
-            try:
-                loop.run_until_complete(_run())
-            finally:
-                loop.close()
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(_fresh_loop).result()
-    else:
-        asyncio.run(_run())
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
 DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
@@ -336,11 +299,6 @@ def seed_thread(_client: httpx.Client):
     for tid in made:
         _delete_thread(_client, tid)
         _client.request("DELETE", f"{STACK}/store/items", json={"namespace": PINS_NS, "key": tid})
-        # The thread's QUEUE item goes with it: a decision clicked through
-        # the card re-queues the thread (issue #24), and a leaked item —
-        # worse, an ``order``-carrying one that sorts ahead of everything —
-        # would poison the queue state the next module's tests assert on.
-        _client.request("DELETE", f"{STACK}/store/items", json={"namespace": QUEUE_NS, "key": tid})
 
 
 # --------------------------------------------------------------------------
@@ -582,9 +540,8 @@ def test_thread_page_chimes_when_escalation_arrives(page, _client, seed_thread):
 def test_gate_decision_clearing_interrupt_stays_silent(page, _client, seed_thread):
     """A decision CLEARING the interrupt never chimes: after the gate pause
     chimed once, approving it through the card's own button (the real user
-    flow — the decision re-queues the issue at the top, the dispatcher
-    resumes it, and the page's poller then delivers the cleared state)
-    must leave the counter untouched."""
+    flow — the page's poller then delivers the cleared state) must leave
+    the counter untouched."""
     tid = seed_thread("decision chime", status="queued")
     page.goto(f"{DASHBOARD_URL}/issues/{tid}")
     page.wait_for_selector("text=In queue", timeout=20_000)
@@ -595,16 +552,10 @@ def test_gate_decision_clearing_interrupt_stays_silent(page, _client, seed_threa
         "the arriving gate interrupt did not chime exactly once"
     )
 
-    # Approve via the gate card's own button: the decision RE-QUEUES the
-    # issue at the top (issue #24 — the paused thread holds no slot, so
-    # the decision waits for a dispatcher slot like any queue item). The
-    # banner proves the item landed; the tick dispatches it — the run
-    # resumes and completes (config is plan -> gate1, so approval ends
-    # it), and the interrupt clears.
+    # Approve via the gate card's own button: the run completes and the
+    # interrupt clears (config is plan -> gate1, so approval ends it).
     page.wait_for_selector("[data-interrupt-id]", timeout=20_000)
     page.click("[data-interrupt-id] button:text-is('Approve')")
-    page.wait_for_selector("text=Decision queued", timeout=20_000)
-    _tick()
     page.wait_for_selector("[data-interrupt-id]", state="detached", timeout=60_000)
     # Give the poller a couple of ticks on the cleared state: the effect
     # re-runs with no interrupt — the guard must keep it silent.
