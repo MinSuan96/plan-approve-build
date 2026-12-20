@@ -218,7 +218,7 @@ with the server password). The stage kind fixes the server role:
   cloned into `workspace/<name>` at the first work stage that needs it (token
   from settings). A run without a repo fails loudly at the first work stage.
 - **Worktrees**: the first dev stage creates the issue's branch
-  (`<slug>-<number>`, deterministic from the issue number) and its worktree
+  (`issue/<slug>-<number>`, deterministic from the issue number) and its worktree
   on the dev server, and **publishes the branch to origin immediately** (the
   pipeline's one git push — required, so any topology finds it on origin);
   every dev stage reuses them. The **test stage gets its own worktree on the

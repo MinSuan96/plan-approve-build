@@ -24,8 +24,9 @@ nothing by the deadline -> :class:`AgentSignalTimeout` (the stage timeout —
 an idle session is NOT done: the agent may have delegated the work away).
 
 Worktrees: every dev-server stage runs in the issue's own worktree on the
-issue's branch — ``<slug>-<number>`` (the title's slug + the issue number,
-:func:`issue_branch_name`), cut from the issue's start ref
+issue's branch — ``issue/<slug>-<number>`` (the ``issue/`` namespace + the
+title's slug + the issue number, :func:`issue_branch_name`), cut from the
+issue's start ref
 (:func:`issue_start_ref`: the issue's ``base_branch`` — normalized at
 provisioning by :func:`normalize_branch_selections`, so ALWAYS non-empty),
 created once (by the first dev stage to run) and reused.
@@ -1313,7 +1314,7 @@ def _shell_worktree(
     instead of ``branch``, DETACHED — provisioning is local-only, so the
     issue branch may not exist locally yet; the agent checks it out itself."""
     name = repo_dir.replace("\\", "/").rstrip("/").split("/")[-1]
-    slug = branch.replace("/", "-")
+    slug = worktree_dir_name(branch)
     target = _join_path(_join_path(workspace, ".worktrees"), f"{name}--{slug}")
     # Reuse an existing worktree for this branch / at this identity's path.
     code, out = client.run_shell_command("git worktree list --porcelain", cwd=repo_dir)
@@ -1344,33 +1345,47 @@ def _shell_worktree(
 
 
 def issue_branch_name(title: str, issue: str, thread_id: str) -> str:
-    """The issue's deterministic branch name: ``<slug>-<number>``.
+    """The issue's deterministic branch name: ``issue/<slug>-<number>``.
 
     ``slug``: the title (or the issue's first line when untitled), slugified
-    to ≤60 chars. ``number``: the issue number — the thread's numeric id
+    to ≤60 chars. ``number``: the issue id — the thread's numeric id
     ("1", "2", …, allocated by the dashboard's thread-id counter), unique per
     issue, so names never collide; legacy UUID threads (predating the counter)
-    use the first 8 hex chars of the thread id instead. The same name names
-    the worktree (``create_worktree(name=...)`` / the shell fallback's
-    directory)."""
+    use the first 8 hex chars of the thread id instead. The branch sits under
+    the ``issue/`` namespace; the worktree DIRECTORY is named from the same
+    name with the slash flattened (:func:`worktree_dir_name`)."""
     slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
     tid = str(thread_id or "").strip()
     if tid.isdigit():
         number = tid
     else:
         number = tid.replace("-", "").replace("_", "")[:8] or "0"
-    return f"{slug}-{number}"
+    return f"issue/{slug}-{number}"
+
+
+def worktree_dir_name(branch: str) -> str:
+    """The worktree DIRECTORY name for ``branch``: the branch name with the
+    slashes flattened (``issue/<slug>-<number>`` -> ``issue-<slug>-<number>``).
+    The slash stays only in the git branch, never in paths — both worktree
+    provisioning paths (the OpenCode worktree API and the shell fallback) name
+    their directory this way, so the identity is one consistent shape."""
+    return branch.replace("/", "-")
 
 
 def issue_branch_candidates(title: str, issue: str, thread_id: str) -> list[str]:
     """The LEGACY ``issue/<slug>`` branch-name candidates, primary first —
     used ONLY by the cleanup sweep (:func:`plan_approve_build.nodes
     .escalation._family_branches`): threads checkpointed before the
-    ``<slug>-<number>`` naming still carry those names, and a cancel's family
-    sweep deletes them (the suffixed variant's hash derives from the thread's
-    id, so only that thread's cleanup may delete it). New issues never create
-    these names — :func:`issue_branch_name` is deterministic and collision-free
-    by construction (the issue number is in the name)."""
+    ``issue/<slug>-<number>`` naming still carry those names, and a cancel's
+    family sweep deletes them (the suffixed variant's hash derives from the
+    thread's id, so only that thread's cleanup may delete it). With the
+    canonical ``issue/<slug>-<number>`` naming the suffixed candidate
+    COINCIDES with the canonical name for typical thread ids (numeric ids,
+    and UUIDs — both derivations take the same first-8 stripped chars); the
+    ``!= state.branch`` guard in :func:`family_branches` is what keeps cancel
+    correct either way. New issues never create the unsuffixed primary —
+    :func:`issue_branch_name` is deterministic and collision-free by
+    construction (the issue number is in the name)."""
     slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
     candidates = [f"issue/{slug}"]
     if thread_id:
@@ -1383,10 +1398,16 @@ def family_branches(state: PipelineState, thread_id: str | None) -> list[str]:
     (the cancel/restart cleanup sweeps them): this thread's suffixed
     ``issue/<slug>`` candidates (the suffix hash derives from THIS thread's
     id, so only this thread's cleanup may delete them — a leftover from
-    earlier runs must be swept, not left to collide). The canonical primary is
-    deliberately NOT here: it may belong to another issue with the same title,
-    so cleanup deletes it only as ``state.branch``. The ``<slug>-<number>``
-    names are deterministic and unique per issue — never swept as family."""
+    earlier runs must be swept, not left to collide). Under the canonical
+    ``issue/<slug>-<number>`` naming the suffixed candidate may EQUAL
+    ``state.branch`` (the same name from the same thread) — the ``!= current``
+    filter below is what keeps the sweep honest: the branch goes away as
+    ``state.branch`` instead, and a same-thread leftover with ``state.branch``
+    unset is still swept (that name can only have been produced by THIS
+    thread). The canonical primary (``issue/<slug>``) is deliberately NOT
+    here: it may belong to another issue with the same title, so cleanup
+    deletes it only as ``state.branch``. The ``issue/<slug>-<number>`` names
+    are deterministic and unique per issue — never swept as family."""
     current = (state.get("branch") or "").strip()
     candidates = issue_branch_candidates(
         state.get("title") or "", state.get("issue") or "", thread_id or ""
@@ -1427,9 +1448,9 @@ def _issue_branch(
 
     The name is deterministic (:func:`issue_branch_name` — the issue number
     makes it unique per issue), so there is no collision machinery: a fresh
-    issue gets ``<slug>-<number>``. When the name already exists locally it is
-    an earlier attempt of THIS issue whose state never committed (the node
-    failed before returning) or a cleanup leftover:
+    issue gets ``issue/<slug>-<number>``. When the name already exists locally
+    it is an earlier attempt of THIS issue whose state never committed (the
+    node failed before returning) or a cleanup leftover:
 
     - checked out in a worktree: REUSE the branch + worktree (``reset=False``)
       — it is this issue's own in-flight setup (the resume model); git also
@@ -1616,8 +1637,9 @@ def ensure_worktree(
     non-empty downstream). Every other git action (fetch/sync/push/merge)
     belongs to the stage agents.
 
-    - ``dev``: branch ``<slug>-<number>`` (``issue_branch_name`` — the issue
-      number makes it unique, so start never collides) cut from the start ref
+    - ``dev``: branch ``issue/<slug>-<number>`` (``issue_branch_name`` — the
+      issue number makes it unique, so start never collides) cut from the
+      start ref
       (``issue_start_ref`` — the issue's ``base_branch``, normalized; the
       LOCAL remote-tracking ref, possibly stale — the agents rebase onto the
       head of the base at the start of their turn) and PUBLISHED immediately
@@ -1719,9 +1741,12 @@ def ensure_worktree(
         if dev:
             worktree = _find_worktree(client, project["id"], directory, branch)
             if worktree is None:
-                # The worktree is named after the branch (the issue's identity
-                # on the server — `<slug>-<number>`).
-                worktree = client.create_worktree(project["id"], branch=branch, name=branch)
+                # The worktree directory is named after the branch (the issue's
+                # identity on the server — ``issue/<slug>-<number>``), with the
+                # slash flattened so the directory stays flat.
+                worktree = client.create_worktree(
+                    project["id"], branch=branch, name=worktree_dir_name(branch)
+                )
             # The dev worktree must actually BE on the branch (the API can
             # land a detached HEAD when the branch cannot be applied) —
             # verify/repair before any agent runs in it.
@@ -1734,10 +1759,14 @@ def ensure_worktree(
             # directory by name.
             base = detect_base_branch(client, directory)
             worktree = _find_worktree(client, project["id"], directory, branch) or (
-                _find_worktree_by_name(client, project["id"], directory, branch)
+                _find_worktree_by_name(
+                    client, project["id"], directory, worktree_dir_name(branch)
+                )
             )
             if worktree is None:
-                worktree = client.create_worktree(project["id"], branch=base, name=branch)
+                worktree = client.create_worktree(
+                    project["id"], branch=base, name=worktree_dir_name(branch)
+                )
     else:
         # Fresh clone: no OpenCode project registration — plain git worktree.
         if dev:

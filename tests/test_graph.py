@@ -24,9 +24,10 @@ ISSUE = "Add rate limiting to /api/build"
 
 
 def _branch(thread_id: str, title: str = "") -> str:
-    """The branch a thread's issues cut under the ``<slug>-<number>`` naming
-    (the same helper the nodes use — the tests that PIN the naming assert the
-    shape explicitly; the rest just need the thread's branch identity)."""
+    """The branch a thread's issues cut under the ``issue/<slug>-<number>``
+    naming (the same helper the nodes use — the tests that PIN the naming
+    assert the shape explicitly; the rest just need the thread's branch
+    identity)."""
     return issue_branch_name(title, ISSUE, thread_id)
 
 
@@ -4446,10 +4447,10 @@ def test_pr_node_reuses_an_existing_open_pr():
 
 
 def test_worktree_branch_naming_is_deterministic():
-    """The branch name is deterministic: ``<slug>-<number>`` — the title's
-    slug + the issue number (the thread's numeric id). Two issues with the
-    SAME title get DIFFERENT names (the numbers differ) — no collision
-    machinery is needed."""
+    """The branch name is deterministic: ``issue/<slug>-<number>`` — the
+    ``issue/`` namespace + the title's slug + the issue number (the thread's
+    numeric id). Two issues with the SAME title get DIFFERENT names (the
+    numbers differ) — no collision machinery is needed."""
     services, mock, gh = mock_services()
     graph = build_graph(checkpointer=MemorySaver(), config=_minimal_config(), services=services)
 
@@ -4457,7 +4458,7 @@ def test_worktree_branch_naming_is_deterministic():
         {**_initial(), "title": "Add rate limiting"},
         {"configurable": {"thread_id": "7"}},
     )
-    assert result["branch"] == "add-rate-limiting-7"
+    assert result["branch"] == "issue/add-rate-limiting-7"
     assert result["worktree"] == "/wt/0"
 
     # Second issue, same title, different number: a DIFFERENT branch (no
@@ -4466,7 +4467,7 @@ def test_worktree_branch_naming_is_deterministic():
         {**_initial(), "title": "Add rate limiting"},
         {"configurable": {"thread_id": "8"}},
     )
-    assert result2["branch"] == "add-rate-limiting-8"
+    assert result2["branch"] == "issue/add-rate-limiting-8"
     assert result2["branch"] != result["branch"]
     assert result2["worktree"] == "/wt/1"
 
@@ -4494,7 +4495,7 @@ def test_existing_branch_name_self_heals_with_a_reset():
     # presence assertion below can only pass if the ``git branch -f`` RESET
     # handler adds it — the assertion exercises the handler, not the seed.
     branch = issue_branch_name("Add rate limiting", ISSUE, "crash-1")
-    assert branch == "add-rate-limiting-crash1"
+    assert branch == "issue/add-rate-limiting-crash1"
 
     def handler(cmd, cwd):
         c = (cmd or "").strip()
@@ -4528,12 +4529,20 @@ def test_cancel_sweeps_the_leftover_branch_family():
     exists: the cleanup sweeps BOTH family members (the extra_branches sweep).
     (Restart no longer sweeps — it resets the workspace in place — so the
     family sweep lives on the cancel terminal only.)"""
-    graph, cfg, mock, gh = _new_graph("cancel-fam")
+    # The id keeps its "_" in the LEGACY candidate derivation (dashes only
+    # are stripped) but NOT in the canonical ``issue/<slug>-<number>`` one —
+    # so the two DIVERGE. Under the canonical naming a suffixed candidate
+    # may COINCIDE with ``state.branch`` for a typical id (the same thread
+    # produces the same name) — the ``!= state.branch`` guard is what keeps
+    # the sweep honest then; here it diverges, so the sweep is exercised
+    # as a real leftover BEYOND state.branch.
+    graph, cfg, mock, gh = _new_graph("cancel_fam")
     result = graph.invoke(_initial(), cfg)  # branch set, worktree /wt/0
     branch = result["branch"]
     # A LEGACY leftover from earlier runs of THIS thread (the suffix hashes
     # the id) — the old ``issue/<slug>`` naming.
-    leftover = issue_branch_candidates("", ISSUE, "cancel-fam")[1]
+    leftover = issue_branch_candidates("", ISSUE, "cancel_fam")[1]
+    assert leftover != branch
     mock.branches.add(leftover)
 
     graph.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
@@ -4723,8 +4732,9 @@ def test_done_deletes_shell_worktree():
     cfg = {"configurable": {"thread_id": "cleanup-shell"}}
     result = graph.invoke({**_initial(), "repo": "fresh"}, cfg)
     wt = result["worktree"]
-    # The shell worktree is named after the branch (<repo>--<branch>).
-    assert wt.startswith("/repo/.worktrees/fresh--add-rate-limiting-to-api-build-")
+    # The shell worktree is named after the branch (<repo>--<branch with the
+    # slash flattened>: fresh--issue-<slug>-<number>).
+    assert wt.startswith("/repo/.worktrees/fresh--issue-add-rate-limiting-to-api-build-")
     result = graph.invoke(_approve(), cfg)  # gate1 -> done
     assert result["status"] == "done"
     assert wt in mock.removed_worktrees

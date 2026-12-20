@@ -109,7 +109,7 @@ class PipelineState(TypedDict, total=False):
     # through MAX_ROUNDS bounce; a failure when the count exceeds the cap
     # escalates. Escalation retry preserves these counts (restart resets them).
     attempts: dict[str, int]
-    branch: str | None  # the issue's branch (<slug>-<number>) on the dev server
+    branch: str | None  # the issue's branch (issue/<slug>-<number>) on the dev server
     # Branch selections from the new-issue page — ALWAYS non-empty downstream:
     # an empty selection is normalized at provisioning (ensure_worktree picks
     # the repo's default, main/master) and persisted, so no consumer falls

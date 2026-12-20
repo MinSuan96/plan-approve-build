@@ -571,9 +571,10 @@ def test_uncloned_repo_is_cloned_then_shell_worktree():
         {**_initial(), "repo": "fresh"}, {"configurable": {"thread_id": "clone"}}
     )
     assert result["status"] == "awaiting_gate"
-    # The shell worktree is named after the branch (<repo>--<branch>).
+    # The shell worktree is named after the branch (<repo>--<branch with the
+    # slash flattened>: fresh--issue-<slug>-<number>).
     assert result["worktree"].startswith(
-        "/repo/.worktrees/fresh--add-rate-limiting-to-api-build-"
+        "/repo/.worktrees/fresh--issue-add-rate-limiting-to-api-build-"
     )
     assert any("git clone" in s["command"] for s in mock.shells.values())
 

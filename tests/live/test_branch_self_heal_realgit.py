@@ -53,7 +53,7 @@ pytestmark = pytest.mark.skipif(GIT is None, reason="git binary not available")
 # first 8 chars are the issue number in the branch name.
 TITLE = "Merge-and-deploy vs optional deploy"
 THREAD = "21a7e41e-abcd-4321-8765-0123456789ab"
-# The issue's deterministic branch (<slug>-<number>).
+# The issue's deterministic branch (issue/<slug>-<number>).
 BRANCH = issue_branch_name(TITLE, TITLE, THREAD)
 # The LEGACY family candidates (the cancel sweep's targets) + a branch used as
 # ``state.branch`` in the cleanup tests.
