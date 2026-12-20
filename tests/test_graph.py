@@ -2047,24 +2047,15 @@ def test_merge_conflict_recovery_after_resolution():
 
 
 # --------------------------------------------------------------------------
-# Node config knobs: default model, prompt overrides, max_rounds
+# Node config knobs: auto model, prompt overrides, max_rounds
 # --------------------------------------------------------------------------
 
 
-def test_default_model_applies_when_stage_has_no_model():
-    """services.default_model (pipeline/meta -> default_model) is used when
-    the stage's work.model is unset."""
+def test_stage_model_beats_the_auto_list():
+    """An explicit stage model needs NO resolution — it beats a populated
+    auto priority list (the session carries it; no probes run)."""
     services, mock, gh = mock_services()
-    services.default_model = "opencode/hy4-flash-free"
-    g = build_graph(config=_minimal_config(), services=services)
-    result = g.invoke(_initial(), {"configurable": {"thread_id": "dm"}})
-    session = mock.sessions[result["sessions"]["plan"]]
-    assert session["model"] == {"providerID": "opencode", "id": "hy4-flash-free"}
-
-
-def test_stage_model_overrides_the_default():
-    services, mock, gh = mock_services()
-    services.default_model = "opencode/hy4-flash-free"
+    services.auto_models = ["opencode/hy4-flash-free", "strata/other"]
     config = PipelineConfig.model_validate(
         {
             "name": "c",
@@ -2078,6 +2069,10 @@ def test_stage_model_overrides_the_default():
     result = g.invoke(_initial(), {"configurable": {"thread_id": "dm2"}})
     session = mock.sessions[result["sessions"]["plan"]]
     assert session["model"] == {"providerID": "strata", "id": "qwen4"}
+    # The explicit model resolved nothing: no in-use probe, no availability
+    # probe (the resolver only runs for the "auto" sentinel).
+    assert not any("/api/session/active" in r for r in mock.requests)
+    assert mock.model_probes == []
 
 
 def test_no_model_anywhere_sends_no_ref():
@@ -2090,22 +2085,50 @@ def test_no_model_anywhere_sends_no_ref():
 
 def test_session_recreated_when_resolved_model_changes():
     """OpenCode pins a session's model at creation and ignores model patches,
-    so when the resolved model changes (settings default / escalation dialog)
-    the retry recreates the session on the new model instead of resuming the
-    stale one. Same model -> resume as before."""
+    so when the resolved model changes the retry recreates the session on the
+    new model instead of resuming the stale one. Same model -> resume as
+    before. With the "auto" sentinel the resolution is load-driven: a stable
+    load resolves the same model (plain resume); a shifted load (a foreign
+    session occupies the busy model) moves the choice — and recreates."""
     services, mock, gh = mock_services()
-    services.default_model = "opencode/model-a"
+    services.auto_models = ["opencode/model-a", "opencode/model-b"]
+    config = PipelineConfig.model_validate(
+        {
+            "name": "auto-switch",
+            "stages": [
+                {"id": "plan", "kind": "plan", "work": {"model": "auto"}},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
     g = build_graph(
-        checkpointer=MemorySaver(), config=_minimal_config(), services=services
+        checkpointer=MemorySaver(), config=config, services=services
     )
     cfg = {"configurable": {"thread_id": "model-switch"}}
     result = g.invoke(_initial(), cfg)
     first = result["sessions"]["plan"]
+    # Round 1: both models idle -> the availability probe -> the
+    # top-priority model.
     assert mock.sessions[first]["model"] == {"providerID": "opencode", "id": "model-a"}
 
-    # Reject at gate1 -> the plan stage retries; with a different default the
-    # stale session is replaced on the new model.
-    services.default_model = "opencode/model-b"
+    # Stable load: reject -> the SAME model resolves -> the session resumes
+    # (no churn).
+    result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    assert result["sessions"]["plan"] == first
+    resumed = mock.prompts_for(first)[-1]
+    assert resumed.startswith("You are being re-run")
+    assert "PLANNING stage" not in resumed
+
+    # The load shifts: model-a gets a foreign running session -> the retry's
+    # auto resolution lands on model-b (the only idle one) and the stale
+    # session is replaced on the new model.
+    mock.sessions["ses_busy_a"] = {
+        "prompts": [],
+        "responses": [],
+        "env": {},
+        "model": {"providerID": "opencode", "id": "model-a"},
+    }
+    mock.mark_running("ses_busy_a")
     result = g.invoke(Command(resume={"action": "reject", "note": "redo"}), cfg)
     second = result["sessions"]["plan"]
     assert second != first
@@ -2113,15 +2136,6 @@ def test_session_recreated_when_resolved_model_changes():
     # The recreated session has NO history — it gets the full template, not
     # the continuation (which would leave it contextless).
     assert "PLANNING stage" in mock.prompts_for(second)[0]
-
-    # Same model -> the session resumes (no churn).
-    result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
-    assert result["sessions"]["plan"] == second
-    assert mock.sessions[second]["model"]["id"] == "model-b"
-    # The resumed session gets the continuation, not a re-brief.
-    resumed = mock.prompts_for(second)[-1]
-    assert resumed.startswith("You are being re-run")
-    assert "PLANNING stage" not in resumed
 
 
 def test_prompt_override_replaces_the_template():

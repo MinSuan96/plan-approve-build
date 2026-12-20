@@ -775,19 +775,28 @@ def test_services_empty_store():
     assert services.github is None
 
 
-def test_services_load_default_model():
-    """pipeline/meta -> default_model ({"model": ...}) becomes the services'
-    default model; blank/absent entries stay unset."""
+def test_services_load_auto_models():
+    """pipeline/meta -> models ({"models": [...]}) becomes the services'
+    ORDERED auto-model priority list (the order IS the priority — preserved);
+    blank/malformed entries degrade to empty (the resolver then resolves
+    "auto" to the server default — a store blip never fails a stage)."""
     store = FakeStore(
         {
-            (_ns(("pipeline", "meta")), "default_model"): {"model": "opencode/hy4-flash-free"},
+            (_ns(("pipeline", "meta")), "models"): {
+                "models": ["opencode/hy4-flash-free", "strata/qwen4"]
+            },
         }
     )
     services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
-    assert services.default_model == "opencode/hy4-flash-free"
+    assert services.auto_models == ["opencode/hy4-flash-free", "strata/qwen4"]
 
-    blank = FakeStore({(_ns(("pipeline", "meta")), "default_model"): {"model": "   "}})
-    assert asyncio.run(PipelineServices.from_store(blank, "anonymous")).default_model is None
+    blank = FakeStore(
+        {(_ns(("pipeline", "meta")), "models"): {"models": ["   ", 42, None, ""]}}
+    )
+    assert asyncio.run(PipelineServices.from_store(blank, "anonymous")).auto_models == []
+
+    malformed = FakeStore({(_ns(("pipeline", "meta")), "models"): {"nope": True}})
+    assert asyncio.run(PipelineServices.from_store(malformed, "anonymous")).auto_models == []
 
 
 def test_services_load_default_timeout():

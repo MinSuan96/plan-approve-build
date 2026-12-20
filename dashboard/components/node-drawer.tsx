@@ -195,23 +195,25 @@ export function NodeDrawer({
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
                   placeholder={
-                    models.length > 0 ? "empty = default model" : "provider/model-id"
+                    models.length > 0 ? "empty = server default, or auto" : "provider/model-id, or auto"
                   }
-                  list={models.length > 0 ? "nd-models" : undefined}
+                  list="nd-models"
                   spellCheck={false}
                   className={`${inputCls} font-mono`}
                 />
-                {models.length > 0 && (
-                  <datalist id="nd-models">
-                    {models.map((m) => (
-                      <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
-                        {m.name ?? ""}
-                      </option>
-                    ))}
-                  </datalist>
-                )}
+                <datalist id="nd-models">
+                  <option value="auto">
+                    system picks from the Settings priority list
+                  </option>
+                  {models.map((m) => (
+                    <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
+                      {m.name ?? ""}
+                    </option>
+                  ))}
+                </datalist>
                 <p className="mt-1 text-xs text-muted-foreground/80">
-                  Empty = the default model (Settings page), then the server default.
+                  Empty = the server default. &apos;auto&apos; = the system picks
+                  from the Settings priority list.
                 </p>
               </div>
               <div>

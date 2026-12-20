@@ -130,6 +130,17 @@ class PipelineState(TypedDict, total=False):
     # implement stage when a failure bounces
     merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (the pr gate's merge node)
     stage_error: dict | None  # {node, error} set when a work node fails hard
+    # The latest auto-model resolution's degraded-load warning: set by an
+    # auto resolution that hit the even-split fallback (no usable idle
+    # model — every model in use, or every idle model's availability probe
+    # failed). Shape: {node, reason ("all_in_use" | "idle_unavailable"),
+    # model ("provider/id"), active (its active-session count), at (iso)}.
+    # Plain overwrite semantics (like stage_error/conflict): a HEALTHY auto
+    # resolution writes None (clearing a stale warning); a NON-auto
+    # resolution omits the key (the last auto warning stays visible until
+    # the next auto resolution). Display-only — the thread page's warning
+    # banner reads it; the graph never branches on it.
+    model_warning: dict | None
     # ``draft``: the issue was submitted but NOT started — no run was
     # created, so no stage ran and no branch/worktree exists. The
     # dashboard's new-issue flow writes this status directly; the thread

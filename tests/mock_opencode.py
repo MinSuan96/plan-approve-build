@@ -18,6 +18,20 @@ agent is needed. Script the behavior via the hooks:
 - ``mock.fail_branch_removal`` — branch removals (``git branch -D`` /
   ``git push --delete``) fail (cleanup tests); ``mock.removed_branches``
   records what the cleanup deleted;
+- ``mock.unusable_models`` (+ ``mock.set_unusable(...)``) — the
+  availability probe (``POST /api/experimental/generate/text``) fails for
+  these "provider/id" models (temporarily unavailable); ``mock.model_probes``
+  records every probe's model body (which models were probed — the gating);
+- ``mock.running_sessions`` (+ ``mock.mark_running(sid)``) — the in-use probe
+  (``GET /api/session/active``) reports these sessions as running (inject
+  their record with a ``model`` via ``mock.sessions[sid]`` so the resolver
+  can attribute the model);
+- ``mock.requests`` — every request handled, IN ORDER, as ``"METHOD
+  host/path"`` (the host shows which role's server it landed on —
+  ``mock-dev`` / ``mock-test`` / ``mock-production``);
+- ``mock.models`` (+ ``mock.set_models(...)``) — the REGISTERED models
+  ``GET /api/model`` lists (the Settings page's checkbox source via the
+  dashboard proxy; empty by default, tests script the curated set);
 - ``gh.merge_state_script(n, check_index) -> state`` — PR mergeability
   scripting (``"dirty"``/``"clean"``/...) for conflict-loop tests.
 
@@ -110,12 +124,58 @@ class MockOpenCode:
         # Session ids the pipeline interrupted (the stop button's cleanup):
         # tests assert the stopped stage's session(s) got the interrupt.
         self.interrupts: list[str] = []
+        # -- auto-model probe scripting (the resolver's two probes) ----------
+        # Scripted "provider/id" strings whose availability probe (the
+        # generate/text one-shot) must FAIL — "temporarily unavailable"
+        # models (the resolver skips them; a later resolution probes again).
+        self.unusable_models: set[str] = set()
+        # Every generate/text request's model body recorded ("provider/id"
+        # or None) — assertions prove WHICH models were probed (the gating).
+        self.model_probes: list[str | None] = []
+        # Session ids the in-use probe reports as RUNNING (GET
+        # /api/session/active). Inject the session record too
+        # (``sessions[sid]`` with a "model") so the resolver can attribute
+        # the model to a curated entry.
+        self.running_sessions: set[str] = set()
+        # Every request handled, IN ORDER, as "METHOD host/path" — the URL
+        # HOST is included so tests can assert which role's server a probe
+        # landed on (mock-dev vs mock-test vs mock-production) and the
+        # in-use-before-availability order.
+        self.requests: list[str] = []
+        # The REGISTERED models ``GET /api/model`` lists — the Settings page's
+        # checkbox list reads them through the dashboard's proxy (the only
+        # model-API call in the dashboard). Scriptable via the live server's
+        # ``/_mock/models`` control: a list of ``{"providerID", "id",
+        # "name"?}`` dicts. Empty by default (the route answers an empty
+        # list); tests script the set they curate.
+        self.models: list[dict] = []
         self._sid = 0
         self._shid = 0
         # Serializes id allocation: parallel reviewer sessions are created
         # from threads (run_parallel) — two increments must never hand out
         # the same session id.
         self._lock = threading.Lock()
+
+    # -- scripting helpers --------------------------------------------------
+
+    def set_unusable(self, *ids: str) -> None:
+        """Script the availability probe to FAIL for these "provider/id"
+        models (they answer like a temporarily-unavailable provider — the
+        resolver skips them for THIS resolution)."""
+        self.unusable_models = set(ids)
+
+    def mark_running(self, session_id: str) -> None:
+        """Report the session as RUNNING to the in-use probe (GET
+        /api/session/active). Inject its record (``sessions[sid]`` carrying
+        a ``model``) first so the resolver can attribute the model."""
+        self.running_sessions.add(session_id)
+
+    def set_models(self, *models: dict) -> None:
+        """Script the REGISTERED model list (``GET /api/model``): each dict
+        carries ``providerID`` + ``id`` (and optionally ``name``). The
+        Settings page offers these as checkboxes to curate into the priority
+        list — a curated model the server does not list gets pruned there."""
+        self.models = [dict(m) for m in models]
 
     # -- default scripted behavior ------------------------------------------
 
@@ -348,6 +408,9 @@ class MockOpenCode:
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         method = request.method
+        # Every request, in order, with its HOST — the auto-model tests
+        # assert which role's server a probe landed on + probe ordering.
+        self.requests.append(f"{method} {request.url.host}{path}")
         try:
             body = json.loads(request.content) if request.content else {}
         except json.JSONDecodeError:
@@ -372,6 +435,19 @@ class MockOpenCode:
                 "metadata": body.get("metadata") or {},
             }
             return self._json({"data": {"id": sid, "projectID": self.project_id}})
+        # The in-use probe: the sessions whose agent is running right now.
+        # CRITICAL ordering: this MUST be checked BEFORE the
+        # /api/session/{id} GET route below — "active" would otherwise be
+        # captured as a session id and answer 404.
+        if method == "GET" and path == "/api/session/active":
+            return self._json(
+                {
+                    "data": {
+                        sid: {"type": "running"}
+                        for sid in sorted(self.running_sessions)
+                    }
+                }
+            )
         m = re.fullmatch(r"/api/session/([^/]+)", path)
         if m and method == "GET":
             sess = self.sessions.get(m.group(1))
@@ -424,6 +500,27 @@ class MockOpenCode:
         m = re.fullmatch(r"/api/experimental/session/([^/]+)/wait", path)
         if m and method == "POST":
             return self._json({})
+        # The availability probe: stateless one-shot generation. The model
+        # body is RECORDED (which models were probed — proves the gating:
+        # probe only when there is a real choice); a scripted-unusable model
+        # answers like the real API's ProviderRequestError (502 —
+        # "temporarily unavailable"). No model ref in the body = the server
+        # default — the resolver never probes that way; the route just
+        # answers with the default text.
+        if method == "POST" and path == "/api/experimental/generate/text":
+            model = body.get("model")
+            ref: str | None = None
+            if isinstance(model, dict):
+                provider = model.get("providerID") or model.get("provider")
+                model_id = model.get("id") or model.get("model")
+                if provider and model_id:
+                    ref = f"{provider}/{model_id}"
+            elif isinstance(model, str) and model.strip():
+                ref = model.strip()
+            self.model_probes.append(ref)
+            if ref and ref in self.unusable_models:
+                return self._json({"error": "provider request failed"}, 502)
+            return self._json({"data": {"text": "pong"}})
         m = re.fullmatch(r"/api/session/([^/]+)/message/([^/]+)", path)
         if m and method == "GET":
             # One message by id — the shell stages read their session shell's
@@ -581,6 +678,13 @@ class MockOpenCode:
                         msg["status"] = "killed"
                         msg.pop("exit", None)
             return self._json(None, 204)
+
+        # The registered model list (the Settings page's checkbox source, via
+        # the dashboard's /api/servers/models proxy). The real API answers its
+        # registered set; the mock answers the scripted list (empty by
+        # default — ``set_models`` / the live server's ``/_mock/models``).
+        if method == "GET" and path == "/api/model":
+            return self._json({"data": self.models})
 
         # projects
         if method == "GET" and path == "/api/project":

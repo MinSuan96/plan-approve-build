@@ -162,11 +162,11 @@ export default function NewIssuePage() {
   const [defaultName, setDefaultName] = useState<string | null>(null);
   const [configChoice, setConfigChoice] = useState("");
 
-  // Model choice: "" = the model currently in use (the store default); a
-  // curated provider/model-id overrides the issue's agent stages (applied to
-  // the pinned config on submit). The default option shows the current model.
+  // Model choice: "" = follow the config (the agent stages' own work.model —
+  // unset there = the server's own default); "auto" = the system picks from
+  // the Settings priority list; a curated provider/model-id overrides the
+  // issue's agent stages (applied to the pinned config on submit).
   const [modelChoice, setModelChoice] = useState("");
-  const [currentModel, setCurrentModel] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -183,10 +183,6 @@ export default function NewIssuePage() {
             | { name?: string }
             | undefined)?.name ?? null,
         );
-        const dm = (metaItems.find((i) => i.key === "default_model")?.value as
-          | { model?: string }
-          | undefined)?.model;
-        setCurrentModel(typeof dm === "string" && dm.trim() ? dm.trim() : null);
         // Refresh the stored "base" to the current pipeline default so
         // pinning it on submit resolves the fresh topology (runs read the
         // config from the store at run time). Fire-and-forget: filling the
@@ -215,10 +211,12 @@ export default function NewIssuePage() {
     }
   }, [configNames, defaultName, configChoice]);
 
-  // Pin the issue's config, applying the model override to the agent stages.
-  // "" model = pin by name (follow the config + the store default); a model
-  // pins a snapshot with work.model set on every agent stage, so the factory
-  // runs this issue's plan/implement/review/test/pr on it.
+  // Pin the issue's config, applying the model choice to the agent stages.
+  // "" model = pin by name (the agent stages follow the config — unset
+  // work.model there = the server's own default); "auto" pins the sentinel
+  // (the system picks from the Settings priority list at every session
+  // create/resume); a curated model pins that model on every agent stage,
+  // so the factory runs this issue's plan/implement/review/test/pr on it.
   async function pinIssueConfig(threadId: string, configName: string, model: string) {
     if (!configName) return;
     if (!model) {
@@ -638,14 +636,13 @@ export default function NewIssuePage() {
                 id="model-choice"
                 value={modelChoice}
                 onChange={setModelChoice}
-                currentModel={currentModel ?? undefined}
-                suffix="default"
                 selectClassName="w-full rounded-lg border border-border-strong bg-card px-3 py-2 text-sm outline-none focus:border-accent"
               />
               <p className="mt-1 text-xs text-muted-foreground">
-                Models curated in Settings → Issue model picker. The default is the
-                model in use now; picking one overrides this issue&apos;s agent
-                stages.
+                Models curated in Settings → Auto model priority. The default
+                follows the config; &quot;auto&quot; lets the system pick the
+                model (least-loaded first); picking one overrides this
+                issue&apos;s agent stages.
               </p>
             </div>
           </div>

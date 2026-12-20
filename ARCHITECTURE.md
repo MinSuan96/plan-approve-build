@@ -327,8 +327,10 @@ Timeouts are NOT per-stage: the two named defaults (Settings → `pipeline/meta`
 of their kind. An old pinned config carrying `work.timeout` still loads —
 pydantic ignores the extra field; the stale value is inert.
 
-Field meanings: `model` (`"provider/model-id"` or `{providerID, id}`; unset →
-the default model, then the server default), `prompt` (override the hardcoded
+Field meanings: `model` (`"provider/model-id"` or `{providerID, id}`; the
+`"auto"` sentinel makes the system pick from the Settings priority list —
+`pipeline/meta` `models`, see `opencode/auto_model.py`; unset → the server
+default), `prompt` (override the hardcoded
 template — contract variables still interpolate; see
 [§8](#8-opencode-integration-layer)), `command` (verify: CI, default
 `make test`; deploy: the deploy command; test: the boot command — each
@@ -1074,8 +1076,11 @@ goes idle:
   (or a 404) deletes and recreates the session on the new model. An unset
   model (server default) always matches; transient API errors count as a
   match (never churn on a flaky server).
-- **Model resolution**: explicit `work.model` → `services.default_model`
-  (`pipeline/meta` → `default_model`) → the server's own default.
+- **Model resolution**: explicit `work.model` (the `"auto"` sentinel resolves
+  via the Settings priority list — `opencode/auto_model.py`: an in-use probe
+  on the stage's server, then a short-prompt availability probe on the idle
+  candidates; the even-split fallback sets `model_warning`) → the server's
+  own default.
 - **Store-side tracking**: `_track_session` writes the session id to
   `pipeline/sessions/<thread_id>` → `<stage_key>` **before** the wait —
   graph state only commits when a node RETURNS, so a run cancelled mid-stage
@@ -1425,10 +1430,11 @@ clients through it:
 - `registry` — role → `ServerInfo`.
 - `github` — `GitHubConfig(owner, token)` or `None` (a stray `repo` key in
   older store entries is ignored — the repo is per call).
-- `default_model` / `agent_timeout` / `shell_timeout` — from
-  `pipeline/meta` (model resolution and timeout resolution, [§6](#6-stage-execution);
-  the legacy `default_timeout` / `default_shell_timeout` keys are still read
-  as a fallback).
+- `auto_models` — the ORDERED priority list the system picks from for the
+  `"auto"` sentinel (`pipeline/meta` → `models`; first = most priority);
+  `agent_timeout` / `shell_timeout` — from `pipeline/meta` (timeout
+  resolution, [§6](#6-stage-execution); the legacy `default_timeout` /
+  `default_shell_timeout` keys are still read as a fallback).
 - `repo_commands` — `pipeline/repo_commands` → per-repo `RepoCommands`
   (verify/test/deploy commands) that **beat** the config's `work.command`
   for that repo (repo-keyed — shared across every config; curated on
@@ -1565,12 +1571,11 @@ reference for where everything lives.
 | --- | --- | --- |
 | `pipeline/configs` | `<name>` | a `PipelineConfig` JSON (carries its `name`) |
 | `pipeline/meta` | `default` | `{"name": "<config>"}` — the config new runs use |
-| `pipeline/meta` | `default_model` | `{"model": "provider/model-id"}` — used when a stage's `work.model` is unset |
 | `pipeline/meta` | `agent_timeout` | `{"seconds": n}` — default wait cap for agent stages (unset → 7200s = 2h; the legacy `default_timeout` key is still read as a fallback) |
 | `pipeline/meta` | `shell_timeout` | `{"seconds": n}` — default command timeout for shell stages (verify/deploy) (unset → 1800s = 30min; the legacy `default_shell_timeout` key is still read as a fallback) |
 | `pipeline/meta` | `repos` | `{"names": [...]}` — the repos curated on Settings → issue picker repos (read by the dashboard's new-issue page only; the graph never reads it) |
 | `pipeline/repo_commands` | `<repo name>` | `{"verify", "test", "deploy"}` — per-repo command overrides curated on Settings → Repo commands; each beats the config's `work.command` for that repo (keyed by the repo basename — legacy slash paths match; empty/null field = fall back). Repo-keyed, shared across configs; **not pinned** — an edit takes effect from the next node run |
-| `pipeline/meta` | `models` | `{"models": [...]}` — the models curated on Settings → model picker (read by the dashboard's gate + escalation cards only) |
+| `pipeline/meta` | `models` | `{"models": [...]}` — the ORDERED auto-model priority list curated on Settings (first = most priority): the system picks from it whenever a stage's `work.model` is the `"auto"` sentinel (`opencode/auto_model.py`); the dashboard's pickers read the same list to offer "auto" + the curated models |
 | `pipeline/meta` | `queue_concurrency` | `{"concurrency": n}` — how many issues the queue dispatcher runs at once (Settings → Queue; missing/malformed → 1; the graph never reads it) |
 | `pipeline/meta` | `queue_paused` | `{"paused": true}` — the dispatcher's pause flag (the Issues page queue section's "Stop queue" / "Start queue"; missing/malformed → not paused; while paused the worker dispatches nothing; the graph never reads it) |
 | `pipeline/meta` | `thread_seq` | `{"next": n}` — the numeric thread-id counter: new threads get ids `"1"`, `"2"`, … allocated from this value (incremented past any number whose thread already exists), persisted at allocation time by the dashboard's `/api/thread-id` route and by `cli.py start`; missing/malformed → 1. It lives in the same Postgres-backed store as the threads, so numbering survives restarts and redeploys; **old threads keep their UUIDs — no migration, numbering starts at 1** |
@@ -1674,7 +1679,7 @@ Pages and the store namespaces they edit:
 | `/issues/<id>` | thread detail: issue section, node panels (previous runs collapsed — each entry lazy-loads the run's FULL output from its `pipeline/outputs` store side item on expand and shows it directly, un-truncated, the inline preview being fallback only; every panel whose stage has a tracked session - agent stages AND verify/deploy - carries an OpenCode web-UI session link + Copy-password), gate card (approve / skip / reject-with-note), escalation card (retry / restart / rewrite / mark done / cancel), Stop button, minimized/full shell output toggle (lazy-loaded from the store side item), live SSE timeline. A **draft** issue shows a "Not started" banner with the **Start** button — Start **enqueues** the issue (status → `queued` + a `pipeline/queue` item; no run yet — the queue worker starts it, see [Issue queue](#issue-queue)); a **queued** issue shows its queue position ("In queue — position N of M") plus a **Start now** override that starts the run immediately, bypassing the queue. New timeline events toast as nodes finish (history seeds silently); "needs your attention" entries toast once when they newly appear on `/issues`. A decision resume the server **refuses** (400 "Cannot resume: thread is not in interrupted state" — a *stranded* thread: an earlier run errored while its interrupt stayed pending, so the checkpoint still shows the card but the graph can never receive a decision) is surfaced, never swallowed; the terminal decisions (cancel / mark done) then fall back to a **direct close** — same status + cleanup + timeline event via a state update (the fresh checkpoint clears the interrupt), mirroring the pipeline page's cancel-on-config-delete; non-terminal refusals point at Delete | reads threads/state/timeline + the store side items (`pipeline/outputs`, `pipeline/sessions`, pins, `pipeline/queue`); gate/escalation decisions and stops go out as run commands — **Stop ALSO writes the thread's HALT marker** (`pipeline/events` → `halt`, status "stopped": a node blocked mid-wait bails at once into the same "stopped" escalation instead of spinning to its stage timeout; best effort — the follow-up run's `stop_request` entry bail remains the authoritative path); **Delete writes the marker (status "deleted") before pulling the worktrees** (the blocked node ends its run — no escalation: the thread is going away) and sweeps the thread's MCP bus items (signals + halt + a registry sweep by `value.thread_id`); enqueue/Start-now/delete touch `pipeline/queue` |
 | `/queue` | compatibility redirect to `/issues#waiting`; queue management itself lives on `/issues` (see above). The batched `/api/queue` route joins queue items, the draft index, active candidates, pins, and meta for the consolidated page — display fields from the `pipeline/threads` **thread mirror** like `/api/issues` (parallel searches, no state fan-out; a thread the mirror has no item for falls back to ONE live state read, and a row's `missing` flag comes from thread-search MEMBERSHIP, replacing the old state 404) | reads `pipeline/queue`, `pipeline/drafts`, `pipeline/threads`, `pipeline/pins`, `pipeline/meta` (via `/api/queue`); the redirect itself writes nothing |
 | `/pipeline` | named configs: topology view (node chain, per-node settings drawer — reorder/add/remove), the editor header's single **Config name** input (names a new config AND renames an existing one — one binding, `draft.name`; JSON mode edits the name inside the JSON), "Edit JSON" mode, set default, guarded delete (lists live pinned threads; delete cancels them — a thread paused at an interrupt is DELETED instead, its frozen run cannot be finalized — and deletes their worktrees), legacy-version migration, config-level loop cap; `base` is a read-only baseline (Duplicate to customize; its name input is disabled) | reads/writes `pipeline/configs`, `pipeline/meta` → `default`, `pipeline/versions`; reads pins (delete guard), repoints pins during migration |
-| `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), the queue section (concurrent-issue limit + how many issues are queued right now), default model + node/shell timeouts ("load models" from the dev server) | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands`; reads `pipeline/queue` (the queued count) |
+| `/settings` | infrastructure: OpenCode servers per role (workspace + test-connection), GitHub owner/token (test-connection), the curated repo selection, per-repo test/verify/deploy command overrides ("Repo commands" — beat the config's `work.command`), the queue section (concurrent-issue limit + how many issues are queued right now), the **auto model priority list** (ordered — the system picks from it for "auto"; "load models" from the dev server) + agent/shell timeouts | reads/writes `pipeline/servers`, `pipeline/github`, `pipeline/meta`, `pipeline/repo_commands`; reads `pipeline/queue` (the queued count) |
 
 Other API routes: `/api/login`, `/api/logout`, `/api/github/repos` (the repo
 curation list), `/api/github/test`, `/api/servers/models`, `/api/servers/test`,

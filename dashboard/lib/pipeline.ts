@@ -24,8 +24,9 @@ export interface GateSettings {
 }
 
 export interface WorkSettings {
-  /** "provider/model-id" — agent stages only. Unset = the default model
-   * (pipeline/meta -> default_model), then the server default. */
+  /** "provider/model-id" — agent stages only. The "auto" sentinel makes the
+   * SYSTEM pick from the Settings priority list (pipeline/meta -> models);
+   * unset = the server's own default. */
   model?: string | { providerID?: string; id?: string };
   /** Agent stages: prompt override — replaces the hardcoded template.
    * Variables ({issue}, {branch}, ...) still interpolate when present. */

@@ -5,7 +5,10 @@ Covers the routes the pipeline needs:
 - sessions: create (idempotent via client-chosen ``id``), prompt (async agent
   run), wait-until-idle, message history, delete, session-scoped shell (the
   CI verify / deploy stages run their command THROUGH a session so it shows
-  in the web UI)
+  in the web UI), the active-session listing + one session's read (the
+  auto-model resolver's in-use probe)
+- experimental: stateless one-shot text generation (the auto-model
+  resolver's availability probe — registered != usable)
 - shell: run a command, poll status, read output
 - worktrees: per-issue checkouts (list/create/remove)
 - projects: locate the repo on a server (worktree creation needs projectID)
@@ -165,6 +168,15 @@ class OpenCodeClient:
         result = self._request("GET", f"/api/session/{session_id}")
         return self._unwrap(result) or {}
 
+    def list_active_sessions(self) -> dict:
+        """The sessions whose agent is running right now on this server
+        (``GET /api/session/active``): ``{sessionID: {"type": "running"}}`` —
+        sessions missing from the result are idle. The listing carries NO
+        model: read each id with :meth:`get_session` to attribute it (the
+        auto-model resolver's in-use probe)."""
+        result = self._request("GET", "/api/session/active")
+        return self._unwrap(result) or {}
+
     def delete_session(self, session_id: str) -> None:
         self._request("DELETE", f"/api/session/{session_id}")
 
@@ -192,6 +204,32 @@ class OpenCodeClient:
             json={},
             timeout=timeout or self._wait_timeout,
         )
+
+    def generate_text(
+        self, prompt: str, model: Any = None, *, timeout: float | None = None
+    ) -> str | None:
+        """Stateless one-shot text generation (``POST
+        /api/experimental/generate/text``) — NO session is created.
+
+        ``model`` is a ``"provider/model-id"`` string or a Model.Ref object
+        (unset = the server's default). The auto-model resolver's
+        availability probe uses it: the call ASKS the actual model, so a
+        registered-but-broken model fails here (404 ModelNotFound / 422
+        UnsupportedModel / 502 ProviderRequestError / 503
+        ServiceUnavailable — raised as :class:`OpenCodeError` like any
+        non-2xx). Returns the generated text."""
+        body: dict[str, Any] = {"prompt": prompt}
+        ref = parse_model_ref(model)
+        if ref is not None:
+            body["model"] = ref
+        result = self._request(
+            "POST", "/api/experimental/generate/text", json=body, timeout=timeout
+        )
+        data = self._unwrap(result) or {}
+        if isinstance(data, dict):
+            text = data.get("text")
+            return str(text) if text is not None else None
+        return None
 
     def get_messages(self, session_id: str) -> list[dict]:
         result = self._request("GET", f"/api/session/{session_id}/message")

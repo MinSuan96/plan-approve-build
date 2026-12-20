@@ -5,8 +5,8 @@ headline branch: a DRAFT/QUEUED issue pinned NAME-ONLY shows its config's
 panels even under a >300-item ``pipeline`` prefix. But ``resolveThreadConfig``
 (dashboard/lib/thread-config.ts) is a full mirror of the server's
 ``_resolve_config`` with more branches, and the thread page's config effect
-carries two more targeted reads (``pipeline/meta`` -> ``default_model``,
-``pipeline/github`` -> ``config``). The static source pin
+carries two more targeted reads (the curated ``pipeline/meta`` -> ``models``
+list, ``pipeline/github`` -> ``config``). The static source pin
 (``tests/test_dashboard_thread_config_resolution.py``) proves those branches
 EXIST as strings; only a running system proves they RENDER:
 
@@ -26,10 +26,10 @@ EXIST as strings; only a running system proves they RENDER:
 - a draft's display FOLLOWS a config re-pin (the edit-then-start contract: a
   draft follows config edits until start — the pin shape the issue editor
   writes is what the page must render after);
-- the effect's targeted ``default_model`` read reaches the gate card's model
-  picker (``"<model> (current)"``) — and a pin snapshot's ``work.model``
-  override WINS over the store default (the precedence the old broad-search
-  scan also had).
+- the curated ``pipeline/meta`` -> ``models`` list reaches the gate card's
+  model picker (the "auto" option + the curated models) — and the pin
+  snapshot's ``work.model`` renders as the picker's "(current)" model (the
+  store default is gone — the pin is the only source).
 
 Boots per :mod:`tests.live.conftest` (isolated Postgres, mock OpenCode,
 ``aegra serve``, dashboard from the checkout under test). Run with the live
@@ -406,7 +406,7 @@ def test_draft_display_follows_a_config_repin(seeded, page, _client):
 
 
 # --------------------------------------------------------------------------
-# the effect's targeted reads (default_model -> the gate card's picker)
+# the effect's targeted reads (the curated models list -> the gate card's picker)
 # --------------------------------------------------------------------------
 
 
@@ -421,48 +421,62 @@ def _run_to_gate(stack, config_name: str, stages: list[dict], tag: str) -> str:
     return tid
 
 
-def test_default_model_reaches_the_gate_card_model_picker(page, stack, _client):
-    """The effect's targeted ``pipeline/meta`` -> ``default_model`` read: a
-    running issue paused at a gate shows the STORE DEFAULT model in the gate
-    card's picker (``"<model> (current)"``) — the read that replaced the old
-    broad-search meta scan. (The github-owner read's surface — the implement
-    panel's branch-history link — is covered by
+def test_curated_list_offers_auto_in_the_gate_card_model_picker(page, stack, _client):
+    """The thread page's model surface (the store default is GONE — D3): with
+    a NON-EMPTY curated list (``pipeline/meta`` -> ``models``) the gate card's
+    picker offers the "auto" option (the system picks from the priority list)
+    plus the curated models, and the pin's ``work.model`` still renders as
+    the default option's "(current)" model. (The github-owner read's surface —
+    the implement panel's branch-history link — is covered by
     ``test_implement_commit_link.test_issue_page_shows_commit_link_beside_branch_link``.)"""
     config_name = "it-res-gate-model"
     tid = None
-    _put(_client, META_NS, "default_model", {"model": "acme/store-default-x"})
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
     try:
         tid = _run_to_gate(
             stack,
             config_name,
-            [{"id": "gateplan", "kind": "plan"}, {"id": "gategate", "kind": "gate"}],
-            "store-default",
+            [
+                {"id": "gateplan", "kind": "plan", "work": {"model": "acme/pinned-model-y"}},
+                {"id": "gategate", "kind": "gate"},
+            ],
+            "curated-auto",
         )
         page.goto(f"{DASHBOARD_URL}/issues/{tid}")
         page.wait_for_selector("#gate-model", timeout=30_000)
-        # The picker's default option carries the current model once the
+        # The picker's default option carries the pin's model once the
         # curated list loads ("Loading…" -> "<model> (current)").
         page.wait_for_function(
             """() => {
                 const el = document.querySelector('#gate-model option[value=""]');
-                return !!el && el.textContent.includes("acme/store-default-x (current)");
+                return !!el && el.textContent.includes("acme/pinned-model-y (current)");
             }""",
             timeout=30_000,
         )
+        # The curated list is non-empty -> the "auto" option is offered ...
+        page.wait_for_function(
+            """() => !!document.querySelector('#gate-model option[value="auto"]')""",
+            timeout=30_000,
+        )
+        # ... together with the curated models themselves.
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#gate-model option')).map((o) => o.value)"""
+        )
+        assert "acme/curated-x" in option_values, option_values
+        assert "acme/curated-y" in option_values, option_values
     finally:
         if tid:
             _delete_thread(_client, tid)
-        _delete(_client, META_NS, "default_model")
+        _delete(_client, META_NS, "models")
         _delete(_client, CONFIGS_NS, config_name)
 
 
-def test_pin_model_override_wins_over_the_store_default(page, stack, _client):
-    """The precedence: the resolved config's agent-stage ``work.model``
-    override WINS over the store default (same order as the old broad-search
-    scan) — the gate card shows the PINNED model, not the store default."""
+def test_pin_model_is_the_pickers_current_model(page, stack, _client):
+    """The pin is the ONLY source of the current model now (the store
+    default read is gone — D3): the resolved config's agent-stage
+    ``work.model`` renders as the gate card picker's "(current)" model."""
     config_name = "it-res-gate-pinmodel"
     tid = None
-    _put(_client, META_NS, "default_model", {"model": "acme/store-default-z"})
     try:
         tid = _run_to_gate(
             stack,
@@ -471,7 +485,7 @@ def test_pin_model_override_wins_over_the_store_default(page, stack, _client):
                 {"id": "pinmodelplan", "kind": "plan", "work": {"model": "acme/pinned-model-y"}},
                 {"id": "pinmodelgate", "kind": "gate"},
             ],
-            "pin-override",
+            "pin-model",
         )
         page.goto(f"{DASHBOARD_URL}/issues/{tid}")
         page.wait_for_selector("#gate-model", timeout=30_000)
@@ -482,18 +496,7 @@ def test_pin_model_override_wins_over_the_store_default(page, stack, _client):
             }""",
             timeout=30_000,
         )
-        # And NOT the store default — the pinned override won.
-        option_text = page.evaluate(
-            """() => {
-                const el = document.querySelector('#gate-model option[value=""]');
-                return el ? el.textContent : "";
-            }"""
-        )
-        assert "acme/store-default-z" not in option_text, (
-            f"the store default overrode the pin's model: {option_text!r}"
-        )
     finally:
         if tid:
             _delete_thread(_client, tid)
-        _delete(_client, META_NS, "default_model")
         _delete(_client, CONFIGS_NS, config_name)

@@ -55,6 +55,19 @@ interface ThreadState {
     /** Set when a work node fails hard ({node, error}); cleared by the next
      * successful work-node run — drives the node's red "failed" highlight. */
     stage_error?: { node?: string; error?: string } | null;
+    /** The latest auto-model resolution's degraded-load warning: set when an
+     * "auto" resolution hit the even-split fallback (no usable idle model —
+     * every model in use, or every idle model's availability probe failed);
+     * cleared by the next healthy auto resolution (a non-auto stage leaves
+     * it untouched). Display-only — drives the warning banner; the graph
+     * never reads it. */
+    model_warning?: {
+      node?: string;
+      reason?: string;
+      model?: string;
+      active?: number;
+      at?: string;
+    } | null;
     gate?: { action: string; note: string | null } | null;
     feedback?: string | null;
     /** Merge-conflict context (set while the pr stage resolves a conflict;
@@ -663,25 +676,17 @@ export default function ThreadDetailPage() {
       setStages(resolved.config.stages ?? null);
       setConfigName(resolved.label);
 
-      // The model in use: the resolved config's agent-stage override, else
-      // the store default (pipeline/meta -> default_model) — same precedence
-      // as before. A store blip here leaves the model unset (the pickers
-      // show no model) rather than losing the resolved pipeline.
+      // The model in use: the resolved config's agent-stage work.model ONLY
+      // — the store default is gone (the system picks from the Settings
+      // priority list when a stage's model is "auto"). A pin carrying
+      // "auto" displays as "auto (current)". A store blip here leaves the
+      // model unset (the pickers show no model) rather than losing the
+      // resolved pipeline.
       const pinModel = resolved.config.stages
         ?.find((s) => AGENT_STAGE_KINDS.has(s.kind) && s.work?.model)?.work?.model;
-      let storeDefault: string | undefined;
-      try {
-        storeDefault = ((await storeGet(META_NS, "default_model")) as
-          | { model?: string }
-          | null)?.model;
-      } catch {
-        /* leave unset — display tolerance, like the resolver */
-      }
       if (!cancelled) {
         setCurrentModel(
-          (typeof pinModel === "string" && pinModel.trim()) ||
-            (typeof storeDefault === "string" && storeDefault.trim()) ||
-            null,
+          (typeof pinModel === "string" && pinModel.trim()) || null,
         );
       }
 
@@ -1461,6 +1466,14 @@ export default function ThreadDetailPage() {
         onStopQueue={() => void dequeueThread()}
         onStartNow={() => void startThreadNow()}
       />
+
+      {/* The degraded-load warning: the thread's LATEST auto-model
+          resolution hit the even-split fallback (no usable idle model), so
+          the named stage was placed on the lightest-load model anyway. A
+          live indicator — it appears/disappears with values.model_warning. */}
+      {values.model_warning && (
+        <ModelWarningBanner warning={values.model_warning} />
+      )}
 
       {/* Escalation decision point: the pipeline paused waiting for the
           human's call (retry / restart / edit+restart / mark done /
@@ -2358,6 +2371,52 @@ function ShellOutputToggle({
         </pre>
       )}
     </div>
+  );
+}
+
+/**
+ * The degraded-load warning banner: the thread's LATEST auto-model
+ * resolution hit the even-split fallback (no usable idle model — every
+ * model in use, or every idle model's availability check failed), so the
+ * named stage was placed on the lightest-load model anyway. A LIVE
+ * indicator, not a log: it appears/disappears with ``values.model_warning``
+ * (the next healthy auto resolution clears it; a non-auto stage leaves it
+ * untouched). Warning palette like the queue-paused banner; wraps at 360px.
+ */
+function ModelWarningBanner({
+  warning,
+}: {
+  warning: NonNullable<ThreadState["values"]["model_warning"]>;
+}) {
+  const node = warning.node ? `stage ${warning.node}` : "the stage";
+  const active =
+    typeof warning.active === "number"
+      ? `, ${warning.active} active session${warning.active === 1 ? "" : "s"}`
+      : "";
+  return (
+    <p
+      role="status"
+      className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-sm text-warning"
+    >
+      <IconAlertTriangle size={14} className="shrink-0" />
+      <span className="min-w-0">
+        {warning.reason === "all_in_use" ? (
+          <>
+            Auto model selection: every model on the server is busy — {node}{" "}
+            was placed on{" "}
+            <span className="font-mono text-xs">{warning.model}</span> (lightest
+            load{active}). It rebalances automatically as models free up.
+          </>
+        ) : (
+          <>
+            Auto model selection: no idle model is usable right now
+            (availability checks failed) — {node} was placed on{" "}
+            <span className="font-mono text-xs">{warning.model}</span> (lightest
+            load). The next session re-checks.
+          </>
+        )}
+      </span>
+    </p>
   );
 }
 

@@ -5,12 +5,19 @@ import { storeSearch } from "@/lib/store";
 
 const META_NS = ["pipeline", "meta"];
 
+/** The sentinel value a stage's model carries to ask the SYSTEM to pick:
+ * the backend resolves it from the Settings priority list (an in-use probe
+ * on the stage's server, then an availability probe on the idle candidates —
+ * see src/plan_approve_build/opencode/auto_model.py). */
+export const AUTO_MODEL = "auto";
+
 /**
  * The curated model list, read from the store (pipeline/meta -> models).
  *
  * Settings owns the list — it is the ONLY page that calls the dev server's
- * model API. The thread pages (gate + escalation cards) read this selection
- * and make no model API calls of their own, mirroring the repo picker.
+ * model API. The thread pages (gate + escalation cards) and the new-issue
+ * page read this selection and make no model API calls of their own,
+ * mirroring the repo picker.
  */
 export function useCuratedModels() {
   const [models, setModels] = useState<string[]>([]);
@@ -30,7 +37,7 @@ export function useCuratedModels() {
         if (!cancelled) setModels(list);
       } catch {
         // No curated list (or a store hiccup): the picker offers only the
-        // current config — curate some in Settings -> Issue model picker.
+        // current config — curate some in Settings -> Auto model priority.
       } finally {
         if (!cancelled) setLoaded(true);
       }
@@ -51,11 +58,13 @@ interface CuratedModelSelectProps {
   /** The model currently in use. Shown as the default option
    * ("provider/model-id (current)") and filtered out of the curated list so
    * it never appears twice. Unset -> the default option reads "Keep current
-   * config" and the curated list is shown as-is. */
+   * config" and the curated list is shown as-is. "auto" is shown as-is (the
+   * system picks from the Settings priority list) and the extra "Auto"
+   * option is skipped (the default option already represents it). */
   currentModel?: string;
   /** Suffix for the default option: "current" (thread pages — the model this
-   * issue runs on) or "default" (create-issue page — the store default). */
-  suffix?: "current" | "default";
+   * issue runs on). */
+  suffix?: "current";
   /** Override the select's classes (e.g. the create-issue page matches its
    * other fields: rounded-lg / bg-card / text-sm). Defaults to the compact
    * card styling used by the gate/escalation pickers. */
@@ -71,6 +80,11 @@ const DEFAULT_SELECT_CLASS =
  * current model is filtered out of the curated list (the default option already
  * represents it). An empty curated list offers only the default, with a hint
  * to curate in Settings.
+ *
+ * The "Auto — system picks" option (value ``AUTO_MODEL``) is offered ONLY
+ * when a priority list is curated (an empty list would make "auto" resolve
+ * to the server default — the option would promise a choice that isn't
+ * there), and skipped when the current model IS "auto" (no duplicate).
  */
 export function CuratedModelSelect({
   id,
@@ -83,6 +97,7 @@ export function CuratedModelSelect({
 }: CuratedModelSelectProps) {
   const { models, loaded } = useCuratedModels();
   const curated = currentModel ? models.filter((m) => m !== currentModel) : models;
+  const showAuto = models.length > 0 && currentModel !== AUTO_MODEL;
   return (
     <div>
       <select
@@ -99,6 +114,7 @@ export function CuratedModelSelect({
               : "Keep current config"
             : "Loading…"}
         </option>
+        {showAuto && <option value={AUTO_MODEL}>Auto — system picks</option>}
         {curated.map((m) => (
           <option key={m} value={m}>
             {m}
@@ -107,7 +123,7 @@ export function CuratedModelSelect({
       </select>
       {loaded && curated.length === 0 && (
         <p className="mt-1 text-xs text-muted-foreground">
-          No other models curated — pick some in Settings → Issue model picker.
+          No other models curated — pick some in Settings → Auto model priority.
         </p>
       )}
     </div>
