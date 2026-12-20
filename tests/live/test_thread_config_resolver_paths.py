@@ -5,8 +5,8 @@ headline branch: a DRAFT/QUEUED issue pinned NAME-ONLY shows its config's
 panels even under a >300-item ``pipeline`` prefix. But ``resolveThreadConfig``
 (dashboard/lib/thread-config.ts) is a full mirror of the server's
 ``_resolve_config`` with more branches, and the thread page's config effect
-carries two more targeted reads (``pipeline/meta`` -> ``default_model``,
-``pipeline/github`` -> ``config``). The static source pin
+carries two more targeted reads (the curated ``pipeline/meta`` -> ``models``
+list, ``pipeline/github`` -> ``config``). The static source pin
 (``tests/test_dashboard_thread_config_resolution.py``) proves those branches
 EXIST as strings; only a running system proves they RENDER:
 
@@ -26,10 +26,21 @@ EXIST as strings; only a running system proves they RENDER:
 - a draft's display FOLLOWS a config re-pin (the edit-then-start contract: a
   draft follows config edits until start — the pin shape the issue editor
   writes is what the page must render after);
-- the effect's targeted ``default_model`` read reaches the gate card's model
-  picker (``"<model> (current)"``) — and a pin snapshot's ``work.model``
-  override WINS over the store default (the precedence the old broad-search
-  scan also had).
+- the curated ``pipeline/meta`` -> ``models`` list reaches the gate card's
+  model picker (the "auto" option + the curated models) — and the pin
+  snapshot's ``work.model`` renders as the picker's "(current)" model (the
+  store default is gone — the pin is the only source);
+- issue #32: with NO ``work.model`` on the pin's agent stages the picker's
+  default option renders EMPTY (the old "Keep current config" label is
+  gone) and the curated list shows AS-IS — on the thread page, whose pin
+  carries no model for legacy issues;
+- issue #34: on the create-issue page (which never passes a current model)
+  an UNTOUCHED picker defaults to "auto" — the system picks from the
+  priority list — instead of sitting on the blank option;
+- issue #34 requirement (2): the ESCALATION card's picker shows the issue's
+  model exactly like the gate card's does — the pin's agent-stage
+  ``work.model`` renders as the default option's "(current)" model, and the
+  select sits on "" (no override — the issue keeps its current model).
 
 Boots per :mod:`tests.live.conftest` (isolated Postgres, mock OpenCode,
 ``aegra serve``, dashboard from the checkout under test). Run with the live
@@ -406,7 +417,7 @@ def test_draft_display_follows_a_config_repin(seeded, page, _client):
 
 
 # --------------------------------------------------------------------------
-# the effect's targeted reads (default_model -> the gate card's picker)
+# the effect's targeted reads (the curated models list -> the gate card's picker)
 # --------------------------------------------------------------------------
 
 
@@ -421,48 +432,62 @@ def _run_to_gate(stack, config_name: str, stages: list[dict], tag: str) -> str:
     return tid
 
 
-def test_default_model_reaches_the_gate_card_model_picker(page, stack, _client):
-    """The effect's targeted ``pipeline/meta`` -> ``default_model`` read: a
-    running issue paused at a gate shows the STORE DEFAULT model in the gate
-    card's picker (``"<model> (current)"``) — the read that replaced the old
-    broad-search meta scan. (The github-owner read's surface — the implement
-    panel's branch-history link — is covered by
+def test_curated_list_offers_auto_in_the_gate_card_model_picker(page, stack, _client):
+    """The thread page's model surface (the store default is GONE — D3): with
+    a NON-EMPTY curated list (``pipeline/meta`` -> ``models``) the gate card's
+    picker offers the "auto" option (the system picks from the priority list)
+    plus the curated models, and the pin's ``work.model`` still renders as
+    the default option's "(current)" model. (The github-owner read's surface —
+    the implement panel's branch-history link — is covered by
     ``test_implement_commit_link.test_issue_page_shows_commit_link_beside_branch_link``.)"""
     config_name = "it-res-gate-model"
     tid = None
-    _put(_client, META_NS, "default_model", {"model": "acme/store-default-x"})
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
     try:
         tid = _run_to_gate(
             stack,
             config_name,
-            [{"id": "gateplan", "kind": "plan"}, {"id": "gategate", "kind": "gate"}],
-            "store-default",
+            [
+                {"id": "gateplan", "kind": "plan", "work": {"model": "acme/pinned-model-y"}},
+                {"id": "gategate", "kind": "gate"},
+            ],
+            "curated-auto",
         )
         page.goto(f"{DASHBOARD_URL}/issues/{tid}")
         page.wait_for_selector("#gate-model", timeout=30_000)
-        # The picker's default option carries the current model once the
+        # The picker's default option carries the pin's model once the
         # curated list loads ("Loading…" -> "<model> (current)").
         page.wait_for_function(
             """() => {
                 const el = document.querySelector('#gate-model option[value=""]');
-                return !!el && el.textContent.includes("acme/store-default-x (current)");
+                return !!el && el.textContent.includes("acme/pinned-model-y (current)");
             }""",
             timeout=30_000,
         )
+        # The curated list is non-empty -> the "auto" option is offered ...
+        page.wait_for_function(
+            """() => !!document.querySelector('#gate-model option[value="auto"]')""",
+            timeout=30_000,
+        )
+        # ... together with the curated models themselves.
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#gate-model option')).map((o) => o.value)"""
+        )
+        assert "acme/curated-x" in option_values, option_values
+        assert "acme/curated-y" in option_values, option_values
     finally:
         if tid:
             _delete_thread(_client, tid)
-        _delete(_client, META_NS, "default_model")
+        _delete(_client, META_NS, "models")
         _delete(_client, CONFIGS_NS, config_name)
 
 
-def test_pin_model_override_wins_over_the_store_default(page, stack, _client):
-    """The precedence: the resolved config's agent-stage ``work.model``
-    override WINS over the store default (same order as the old broad-search
-    scan) — the gate card shows the PINNED model, not the store default."""
+def test_pin_model_is_the_pickers_current_model(page, stack, _client):
+    """The pin is the ONLY source of the current model now (the store
+    default read is gone — D3): the resolved config's agent-stage
+    ``work.model`` renders as the gate card picker's "(current)" model."""
     config_name = "it-res-gate-pinmodel"
     tid = None
-    _put(_client, META_NS, "default_model", {"model": "acme/store-default-z"})
     try:
         tid = _run_to_gate(
             stack,
@@ -471,7 +496,7 @@ def test_pin_model_override_wins_over_the_store_default(page, stack, _client):
                 {"id": "pinmodelplan", "kind": "plan", "work": {"model": "acme/pinned-model-y"}},
                 {"id": "pinmodelgate", "kind": "gate"},
             ],
-            "pin-override",
+            "pin-model",
         )
         page.goto(f"{DASHBOARD_URL}/issues/{tid}")
         page.wait_for_selector("#gate-model", timeout=30_000)
@@ -482,18 +507,309 @@ def test_pin_model_override_wins_over_the_store_default(page, stack, _client):
             }""",
             timeout=30_000,
         )
-        # And NOT the store default — the pinned override won.
-        option_text = page.evaluate(
-            """() => {
-                const el = document.querySelector('#gate-model option[value=""]');
-                return el ? el.textContent : "";
-            }"""
-        )
-        assert "acme/store-default-z" not in option_text, (
-            f"the store default overrode the pin's model: {option_text!r}"
-        )
     finally:
         if tid:
             _delete_thread(_client, tid)
-        _delete(_client, META_NS, "default_model")
         _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_gate_card_picker_is_empty_without_a_pinned_model(page, stack, _client):
+    """Issue #32 on the thread page: when the pin carries NO agent-stage
+    ``work.model``, the gate card picker's default option renders EMPTY —
+    the old "Keep current config" label is gone — and the curated list
+    shows AS-IS (there is no current model to filter out or duplicate)."""
+    config_name = "it-res-gate-nomodel"
+    tid = None
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [
+                {"id": "nomodelplan", "kind": "plan"},
+                {"id": "nomodelgate", "kind": "gate"},
+            ],
+            "no-model",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # The curated option renders once the store read lands — that same
+        # render carries the LOADED default option ("Loading…" is gone).
+        # (wait_for_function, not wait_for_selector: an <option> inside a
+        # CLOSED select is never "visible" — the DOM query is the check.)
+        page.wait_for_function(
+            """() => !!document.querySelector('#gate-model option[value="acme/curated-x"]')""",
+            timeout=30_000,
+        )
+        # The default (value="") option is EMPTY — issue #32: "when no
+        # selected config, show empty".
+        default_text = page.evaluate(
+            """() => document.querySelector('#gate-model option[value=""]').textContent"""
+        )
+        assert default_text.strip() == "", f"default option text: {default_text!r}"
+        # ... and the misleading copy appears nowhere in the picker.
+        picker_text = page.evaluate(
+            """() => document.querySelector('#gate-model').textContent"""
+        )
+        assert "Keep current config" not in picker_text, picker_text
+        # No current model -> nothing is filtered from the curated list,
+        # "auto" is still offered, and the select sits on the empty option
+        # (value "" = follow the issue's config).
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#gate-model option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
+        select_value = page.evaluate(
+            """() => document.querySelector('#gate-model').value"""
+        )
+        assert select_value == "", select_value
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_escalation_card_shows_the_issue_model_as_current(page, stack, _client):
+    """Issue #34 requirement (2) on the ESCALATION card (the gate card's
+    twin — pinned by the tests above): the issue's model — the pin's
+    agent-stage ``work.model`` — renders as the escalation picker's default
+    option ``<model> (current)``, and the select sits on "" (no override —
+    the issue keeps its current model). Reached through the REAL decision
+    path: the gate card's Escalate button hands the issue to the escalation
+    decision point, and the thread page swaps the cards on the poll."""
+    config_name = "it-res-esc-model"
+    tid = None
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [
+                {"id": "escplan", "kind": "plan", "work": {"model": "acme/pinned-model-y"}},
+                {"id": "escgate", "kind": "gate"},
+            ],
+            "esc-model",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # Hand the issue to the escalation decision point (the gate card's
+        # Escalate button — the manual escalation path; no note required).
+        page.get_by_role("button", name="Escalate", exact=True).click()
+        # The resumed run lands at the escalation interrupt; the thread
+        # page's poller swaps the GateCard for the EscalationCard.
+        page.wait_for_selector("#esc-model", timeout=30_000)
+        # The escalation picker's default option carries the issue's model
+        # once the curated list loads ("Loading…" -> "<model> (current)").
+        page.wait_for_function(
+            """() => {
+                const el = document.querySelector('#esc-model option[value=""]');
+                return !!el && el.textContent.includes("acme/pinned-model-y (current)");
+            }""",
+            timeout=30_000,
+        )
+        # The select sits on the empty default ("" = no override — the
+        # issue keeps its current model), with the curated models offered
+        # alongside (the pin's model is not in the curated list, so nothing
+        # is filtered and "auto" is offered).
+        select_value = page.evaluate(
+            """() => document.querySelector('#esc-model').value"""
+        )
+        assert select_value == "", select_value
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#esc-model option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_gate_card_shows_an_auto_pin_as_current_without_a_duplicate_option(page, stack, _client):
+    """Issue #34's DOMINANT post-change state: every new issue pins
+    ``work.model: "auto"`` by default, so the thread pages' pickers show
+    "auto (current)" as the default option — and the extra "Auto — system
+    picks" option is SKIPPED (the default option already represents it;
+    the component's no-duplicate rule)."""
+    config_name = "it-res-gate-autopin"
+    tid = None
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [
+                {"id": "autoplan", "kind": "plan", "work": {"model": "auto"}},
+                {"id": "autogate", "kind": "gate"},
+            ],
+            "auto-pin",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # The curated render carries the loaded default option:
+        # "auto (current)" — the issue's model (the resolver may run the
+        # stage on a fallback model when the curated pool is unusable —
+        # the PIN still carries the sentinel, and the pin is the picker's
+        # only source).
+        page.wait_for_function(
+            """() => {
+                const el = document.querySelector('#gate-model option[value=""]');
+                return !!el && el.textContent.includes("auto (current)");
+            }""",
+            timeout=30_000,
+        )
+        # The duplicate "Auto — system picks" option is SKIPPED (the
+        # default option already represents it) ...
+        assert page.locator('#gate-model option[value="auto"]').count() == 0, (
+            "the auto option must not duplicate the 'auto (current)' default"
+        )
+        # ... the curated models are still offered, and the select sits on
+        # the default ("" = no override — the issue keeps running on auto).
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#gate-model option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "acme/curated-x", "acme/curated-y"], option_values
+        select_value = page.evaluate(
+            """() => document.querySelector('#gate-model').value"""
+        )
+        assert select_value == "", select_value
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_new_issue_page_picker_defaults_to_auto(page, _client):
+    """Issue #34 on the create-issue page — the call site that NEVER passes
+    ``currentModel`` (a brand-new issue has no model yet): an UNTOUCHED
+    picker defaults to "auto" (the system picks from the Settings priority
+    list) instead of sitting on a blank option. The empty-value option still
+    exists with an EMPTY label (issue #32's contract — the escape hatch to
+    follow the config), and the option order is unchanged."""
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        page.goto(f"{DASHBOARD_URL}/issues/new")
+        page.wait_for_selector("#model-choice", timeout=30_000)
+        # The curated option renders once the store read lands (DOM query —
+        # an <option> inside a CLOSED select is never "visible").
+        page.wait_for_function(
+            """() => !!document.querySelector('#model-choice option[value="acme/curated-x"]')""",
+            timeout=30_000,
+        )
+        # The auto-default lands with the same render: the select sits on
+        # "auto" (issue #34 — the untouched default is the system's pick,
+        # not a blank option).
+        page.wait_for_function(
+            """() => document.querySelector('#model-choice').value === 'auto'""",
+            timeout=30_000,
+        )
+        # The empty-value option still exists with an EMPTY label (issue
+        # #32's contract): the follow-the-config escape hatch.
+        default_text = page.evaluate(
+            """() => document.querySelector('#model-choice option[value=""]').textContent"""
+        )
+        assert default_text.strip() == "", f"default option text: {default_text!r}"
+        picker_text = page.evaluate(
+            """() => document.querySelector('#model-choice').textContent"""
+        )
+        assert "Keep current config" not in picker_text, picker_text
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#model-choice option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
+    finally:
+        _delete(_client, META_NS, "models")
+
+
+def test_gate_decision_model_contract_through_the_picker(page, stack, _client):
+    """Issue #32's contract AROUND the changed label — the picker's VALUES
+    still drive the decision chain: an UNTOUCHED picker (value "") means NO
+    override (the pin is left alone and the post-gate agent stage's session
+    carries no model), while picking a curated model rewrites the pin's
+    agent stages BEFORE the resume — the post-gate stage's session records
+    it. (The label change must never touch this load-bearing contract.)"""
+    stages = [
+        {"id": "decplan", "kind": "plan"},
+        {"id": "decgate", "kind": "gate"},
+        {"id": "decimpl", "kind": "implement"},
+    ]
+    tids: list[str] = []
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x"]})
+    try:
+        # -- Phase A: the untouched picker (value "") = no override ----------
+        tid_a = _run_to_gate(stack, "it-res-dec-a", stages, "decide-no-model")
+        tids.append(tid_a)
+        before = set(stack.mock_state()["sessions"])
+        page.goto(f"{DASHBOARD_URL}/issues/{tid_a}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # Leave the picker on its empty default and approve.
+        page.get_by_role("button", name="Approve", exact=True).click()
+        # The post-gate agent stage starts a NEW session — model-less.
+        new_sid: str | None = None
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            sessions = stack.mock_state()["sessions"]
+            fresh = set(sessions) - before
+            if fresh:
+                new_sid = fresh.pop()
+                break
+            time.sleep(0.5)
+        assert new_sid is not None, "the post-gate stage never started a session"
+        # The client converts the stage's "provider/model-id" into a Model.Ref
+        # ({"providerID", "id"}) at session creation — no override means NO
+        # model ref at all (the server default).
+        assert stack.mock_state()["sessions"][new_sid]["model"] is None, (
+            "the no-override decision must leave the stage model-less: "
+            f"{stack.mock_state()['sessions'][new_sid]!r}"
+        )
+        # ... and the pin is untouched (no work.model on any stage).
+        pin_a = _pin_value(_client, tid_a)
+        for s in (pin_a.get("config") or {}).get("stages", []):
+            assert not (s.get("work") or {}).get("model"), pin_a
+
+        # -- Phase B: a picked model rewrites the pin before the resume -----
+        tid_b = _run_to_gate(stack, "it-res-dec-b", stages, "decide-model")
+        tids.append(tid_b)
+        page.goto(f"{DASHBOARD_URL}/issues/{tid_b}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        page.wait_for_function(
+            """() => !!document.querySelector('#gate-model option[value="acme/curated-x"]')""",
+            timeout=30_000,
+        )
+        page.select_option("#gate-model", "acme/curated-x")
+        page.get_by_role("button", name="Approve", exact=True).click()
+        # The pin's agent stages carry the chosen model (the rewrite happens
+        # BEFORE the resume; the gate stage itself is untouched) ...
+        pin_b: dict | None = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            pin_b = _pin_value(_client, tid_b)
+            by_id = {s.get("id"): s for s in (pin_b or {}).get("config", {}).get("stages", [])}
+            if (by_id.get("decimpl", {}).get("work") or {}).get("model") == "acme/curated-x":
+                break
+            time.sleep(0.5)
+        by_id = {s.get("id"): s for s in (pin_b or {}).get("config", {}).get("stages", [])}
+        assert (by_id.get("decimpl", {}).get("work") or {}).get("model") == "acme/curated-x", pin_b
+        assert not (by_id.get("decgate", {}).get("work") or {}).get("model"), pin_b
+        # ... and the post-gate stage's session records the chosen model —
+        # as a Model.Ref ({"providerID", "id"}), the shape the client sends
+        # at session creation (client.py's model-ref conversion).
+        chosen_ref = {"providerID": "acme", "id": "curated-x"}
+        deadline = time.time() + 60
+        hit = False
+        while time.time() < deadline:
+            sessions = stack.mock_state()["sessions"]
+            if any(s.get("model") == chosen_ref for s in sessions.values()):
+                hit = True
+                break
+            time.sleep(0.5)
+        assert hit, "the post-gate stage never ran on the chosen model"
+    finally:
+        for t in tids:
+            _delete_thread(_client, t)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, "it-res-dec-a")
+        _delete(_client, CONFIGS_NS, "it-res-dec-b")

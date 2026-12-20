@@ -11,6 +11,7 @@ import {
 } from "react";
 import { STATUS_FILTER_OPTIONS, StatusBadge } from "@/components/status-badge";
 import { RelativeTime } from "@/components/relative-time";
+import { RunTiming } from "@/components/timing";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -34,6 +35,11 @@ interface ThreadRow {
     issue?: string;
     title?: string;
     repo?: string;
+    /** Run-timing metadata (issue #35): when the run started / completed —
+     * the timing cell renders them; never-started and legacy rows fall back
+     * to ``created_at``. */
+    started_at?: string;
+    completed_at?: string;
   };
   interrupted?: boolean;
   /** Pinned pipeline config name (null/undefined = unresolvable). */
@@ -387,15 +393,16 @@ export default function IssuesPage() {
     } catch {
       /* best effort */
     }
-    // Session/output/signal/halt items live at <ns>/<thread_id> with the
-    // stage (or "halt") as the KEY — delete via the item's own (full)
-    // namespace, not the bare prefix (the bare prefix + key would delete the
-    // wrong item or nothing).
+    // Session/output/signal/halt/node-marker items live at <ns>/<thread_id>
+    // with the stage (or "halt") as the KEY — delete via the item's own
+    // (full) namespace, not the bare prefix (the bare prefix + key would
+    // delete the wrong item or nothing).
     for (const ns of [
       ["pipeline", "sessions"],
       ["pipeline", "outputs"],
       ["pipeline", "mcp", "signals"],
       ["pipeline", "events"],
+      ["pipeline", "nodes"],
     ] as const) {
       try {
         const items = await storeSearch([...ns], 500);
@@ -970,7 +977,7 @@ export default function IssuesPage() {
             >
               <table>
                 <caption className="visually-hidden">
-                  Pipeline issues with their status and creation time
+                  Pipeline issues with their status and run timing
                 </caption>
                 <thead>
                   <tr>
@@ -990,7 +997,7 @@ export default function IssuesPage() {
                     <th scope="col">Repo</th>
                     <th scope="col">Status</th>
                     <th scope="col">Pipeline</th>
-                    <th scope="col">Created</th>
+                    <th scope="col">Timing</th>
                     <th scope="col">
                       <span className="visually-hidden">Actions</span>
                     </th>
@@ -1040,8 +1047,17 @@ export default function IssuesPage() {
                           <span className="text-muted-foreground">—</span>
                         )}
                       </td>
-                      <td className="col-created text-xs text-muted-foreground">
-                        <RelativeTime iso={r.created_at} />
+                      {/* The timing cell (issue #35): started + took —
+                          replaces the old "Created" column. Rows that never
+                          started (draft/queued, legacy threads) fall back to
+                          the thread's created_at. */}
+                      <td className="col-timing text-xs text-muted-foreground">
+                        <RunTiming
+                          startedAt={r.values?.started_at}
+                          completedAt={r.values?.completed_at}
+                          fallbackAt={r.created_at}
+                          fallbackLabel="created"
+                        />
                       </td>
                       <td className="col-actions">
                         <button

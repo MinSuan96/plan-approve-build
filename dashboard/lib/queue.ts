@@ -71,6 +71,10 @@ export interface ActiveRow {
   status?: string;
   config?: string | null;
   updated_at?: string;
+  /** Run-timing metadata (issue #35): when the run started / completed —
+   * the section's timing cell renders them (legacy threads carry neither). */
+  started_at?: string;
+  completed_at?: string;
 }
 
 /** One row of the DRAFT INDEX (``pipeline/drafts``): a draft thread joined
@@ -167,6 +171,11 @@ export function queueLabel(title?: string): string {
  * {"paused": boolean}) — written by the Issues page's Stop/Start queue button, read
  * every tick by the worker (queue_worker.py::_paused). */
 export const PAUSED_KEY = "queue_paused";
+
+/** The statuses where a run is ACTUALLY in progress (a gate pause /
+ * escalation wait for a human instead) — the run-timing cell shows its live
+ * "running <elapsed>" line for these only (issues list + queue sections). */
+export const RUNNING_STATUSES = new Set(["planning", "running"]);
 
 /** The queue's paused state from pipeline/meta items: ONLY a literal
  * {"paused": true} pauses — missing or malformed means not paused (mirrors

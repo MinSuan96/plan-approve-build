@@ -101,7 +101,10 @@ def test_restart_after_gate_reject_starts_fresh(stack):
     stack.start(tid, ISSUE, config_name=name, config=config)
     s1 = stack.values(tid)["sessions"]["plan"]
 
-    stack.resume(tid, {"action": "reject", "note": "fix the plan"})
+    stack.resume(
+        tid,
+        {"action": "reject", "note": "fix the plan", "reject_target": "plan"},
+    )
     assert stack.interrupt_kind(tid) == "gate1"
     # The reject resumed S1 with the note (round 2) ...
     sessions = stack.mock_state()["sessions"]

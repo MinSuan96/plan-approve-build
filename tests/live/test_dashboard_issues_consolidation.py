@@ -339,22 +339,28 @@ def test_start_next_now_header_button_starts_queue_head(
         }
         assert tid not in keys
         # The run executes the real pipeline (mock OpenCode) and pauses at
-        # the gate — the slot-holding state.
+        # the gate — the slot-holding state. WAIT FOR THE INTERRUPT ITSELF,
+        # not just the status: the plan node commits ``awaiting_gate`` ONE
+        # SUPERSTEP BEFORE the gate node's interrupt commits, and a poll
+        # landing in that window sees the status WITHOUT the interrupt (the
+        # first full live-suite run exposed the race as an IndexError on
+        # ``interrupts[0]``). A run that never interrupts (a stage error /
+        # escalation) now fails the deadline loudly with its last state
+        # instead of tripping over the empty list.
         deadline = time.time() + 90
         state: dict = {}
+        interrupts: list = []
         while time.time() < deadline:
             r = _client.get(f"{STACK}/threads/{tid}/state")
             assert r.status_code < 300, r.text
             state = r.json()
-            if state.get("interrupts") or (state.get("values") or {}).get(
-                "status"
-            ) in ("awaiting_gate", "escalated", "done"):
+            interrupts = state.get("interrupts") or []
+            if interrupts:
                 break
             time.sleep(1)
         else:
             pytest.fail(f"run never paused: last state {state}")
         assert state["values"]["status"] == "awaiting_gate"
-        interrupts = state.get("interrupts") or []
         assert (interrupts[0].get("value") or {}).get("kind") == "gate1"
     finally:
         # Free the slot, then tear the thread down (best effort).

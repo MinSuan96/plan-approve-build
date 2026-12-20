@@ -24,8 +24,9 @@ nothing by the deadline -> :class:`AgentSignalTimeout` (the stage timeout —
 an idle session is NOT done: the agent may have delegated the work away).
 
 Worktrees: every dev-server stage runs in the issue's own worktree on the
-issue's branch — ``<slug>-<number>`` (the title's slug + the issue number,
-:func:`issue_branch_name`), cut from the issue's start ref
+issue's branch — ``issue/<slug>-<number>`` (the ``issue/`` namespace + the
+title's slug + the issue number, :func:`issue_branch_name`), cut from the
+issue's start ref
 (:func:`issue_start_ref`: the issue's ``base_branch`` — normalized at
 provisioning by :func:`normalize_branch_selections`, so ALWAYS non-empty),
 created once (by the first dev stage to run) and reused.
@@ -74,6 +75,7 @@ from plan_approve_build.mcp_signals import (
     poke_message,
 )
 from plan_approve_build.nodes.events import timeline_event
+from plan_approve_build.opencode.auto_model import is_auto_model, resolve_auto_model
 from plan_approve_build.opencode.client import (
     OpenCodeError,
     OpenCodeTimeout,
@@ -104,6 +106,26 @@ def bump_attempts(state: PipelineState, stage_id: str) -> dict[str, int]:
     attempts = dict(state.get("attempts") or {})
     attempts[stage_id] = attempts.get(stage_id, 0) + 1
     return attempts
+
+
+def record_stage_model(state: PipelineState, stage_id: str, model: Any) -> dict[str, dict]:
+    """Read-modify-write of ``state.stage_models``: record the model this
+    stage's attempt ACTUALLY resolved to (after "auto" resolution — what
+    "model chosen" means at run time; the pin's ``work.model`` is only the
+    input). Keyed by stage, latest wins; the timing wrapper copies it into the
+    attempt's ``node_runs`` entry on return. A missing/empty model records
+    nothing (the previous entry stays — never clobber with a blank)."""
+    models = {
+        key: dict(value)
+        for key, value in (state.get("stage_models") or {}).items()
+        if isinstance(value, dict)
+    }
+    if isinstance(model, str) and model.strip():
+        models[stage_id] = {
+            "model": model,
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+    return models
 
 
 # The two named timeout defaults (timeout consolidation): one per stage kind,
@@ -1312,7 +1334,7 @@ def _shell_worktree(
     instead of ``branch``, DETACHED — provisioning is local-only, so the
     issue branch may not exist locally yet; the agent checks it out itself."""
     name = repo_dir.replace("\\", "/").rstrip("/").split("/")[-1]
-    slug = branch.replace("/", "-")
+    slug = worktree_dir_name(branch)
     target = _join_path(_join_path(workspace, ".worktrees"), f"{name}--{slug}")
     # Reuse an existing worktree for this branch / at this identity's path.
     code, out = client.run_shell_command("git worktree list --porcelain", cwd=repo_dir)
@@ -1343,33 +1365,47 @@ def _shell_worktree(
 
 
 def issue_branch_name(title: str, issue: str, thread_id: str) -> str:
-    """The issue's deterministic branch name: ``<slug>-<number>``.
+    """The issue's deterministic branch name: ``issue/<slug>-<number>``.
 
     ``slug``: the title (or the issue's first line when untitled), slugified
-    to ≤60 chars. ``number``: the issue number — the thread's numeric id
+    to ≤60 chars. ``number``: the issue id — the thread's numeric id
     ("1", "2", …, allocated by the dashboard's thread-id counter), unique per
     issue, so names never collide; legacy UUID threads (predating the counter)
-    use the first 8 hex chars of the thread id instead. The same name names
-    the worktree (``create_worktree(name=...)`` / the shell fallback's
-    directory)."""
+    use the first 8 hex chars of the thread id instead. The branch sits under
+    the ``issue/`` namespace; the worktree DIRECTORY is named from the same
+    name with the slash flattened (:func:`worktree_dir_name`)."""
     slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
     tid = str(thread_id or "").strip()
     if tid.isdigit():
         number = tid
     else:
         number = tid.replace("-", "").replace("_", "")[:8] or "0"
-    return f"{slug}-{number}"
+    return f"issue/{slug}-{number}"
+
+
+def worktree_dir_name(branch: str) -> str:
+    """The worktree DIRECTORY name for ``branch``: the branch name with the
+    slashes flattened (``issue/<slug>-<number>`` -> ``issue-<slug>-<number>``).
+    The slash stays only in the git branch, never in paths — both worktree
+    provisioning paths (the OpenCode worktree API and the shell fallback) name
+    their directory this way, so the identity is one consistent shape."""
+    return branch.replace("/", "-")
 
 
 def issue_branch_candidates(title: str, issue: str, thread_id: str) -> list[str]:
     """The LEGACY ``issue/<slug>`` branch-name candidates, primary first —
     used ONLY by the cleanup sweep (:func:`plan_approve_build.nodes
     .escalation._family_branches`): threads checkpointed before the
-    ``<slug>-<number>`` naming still carry those names, and a cancel's family
-    sweep deletes them (the suffixed variant's hash derives from the thread's
-    id, so only that thread's cleanup may delete it). New issues never create
-    these names — :func:`issue_branch_name` is deterministic and collision-free
-    by construction (the issue number is in the name)."""
+    ``issue/<slug>-<number>`` naming still carry those names, and a cancel's
+    family sweep deletes them (the suffixed variant's hash derives from the
+    thread's id, so only that thread's cleanup may delete it). With the
+    canonical ``issue/<slug>-<number>`` naming the suffixed candidate
+    COINCIDES with the canonical name for typical thread ids (numeric ids,
+    and UUIDs — both derivations take the same first-8 stripped chars); the
+    ``!= state.branch`` guard in :func:`family_branches` is what keeps cancel
+    correct either way. New issues never create the unsuffixed primary —
+    :func:`issue_branch_name` is deterministic and collision-free by
+    construction (the issue number is in the name)."""
     slug = slugify(title or (issue or "").split("\n")[0]) or "issue"
     candidates = [f"issue/{slug}"]
     if thread_id:
@@ -1382,10 +1418,16 @@ def family_branches(state: PipelineState, thread_id: str | None) -> list[str]:
     (the cancel/restart cleanup sweeps them): this thread's suffixed
     ``issue/<slug>`` candidates (the suffix hash derives from THIS thread's
     id, so only this thread's cleanup may delete them — a leftover from
-    earlier runs must be swept, not left to collide). The canonical primary is
-    deliberately NOT here: it may belong to another issue with the same title,
-    so cleanup deletes it only as ``state.branch``. The ``<slug>-<number>``
-    names are deterministic and unique per issue — never swept as family."""
+    earlier runs must be swept, not left to collide). Under the canonical
+    ``issue/<slug>-<number>`` naming the suffixed candidate may EQUAL
+    ``state.branch`` (the same name from the same thread) — the ``!= current``
+    filter below is what keeps the sweep honest: the branch goes away as
+    ``state.branch`` instead, and a same-thread leftover with ``state.branch``
+    unset is still swept (that name can only have been produced by THIS
+    thread). The canonical primary (``issue/<slug>``) is deliberately NOT
+    here: it may belong to another issue with the same title, so cleanup
+    deletes it only as ``state.branch``. The ``issue/<slug>-<number>`` names
+    are deterministic and unique per issue — never swept as family."""
     current = (state.get("branch") or "").strip()
     candidates = issue_branch_candidates(
         state.get("title") or "", state.get("issue") or "", thread_id or ""
@@ -1426,9 +1468,9 @@ def _issue_branch(
 
     The name is deterministic (:func:`issue_branch_name` — the issue number
     makes it unique per issue), so there is no collision machinery: a fresh
-    issue gets ``<slug>-<number>``. When the name already exists locally it is
-    an earlier attempt of THIS issue whose state never committed (the node
-    failed before returning) or a cleanup leftover:
+    issue gets ``issue/<slug>-<number>``. When the name already exists locally
+    it is an earlier attempt of THIS issue whose state never committed (the
+    node failed before returning) or a cleanup leftover:
 
     - checked out in a worktree: REUSE the branch + worktree (``reset=False``)
       — it is this issue's own in-flight setup (the resume model); git also
@@ -1615,8 +1657,9 @@ def ensure_worktree(
     non-empty downstream). Every other git action (fetch/sync/push/merge)
     belongs to the stage agents.
 
-    - ``dev``: branch ``<slug>-<number>`` (``issue_branch_name`` — the issue
-      number makes it unique, so start never collides) cut from the start ref
+    - ``dev``: branch ``issue/<slug>-<number>`` (``issue_branch_name`` — the
+      issue number makes it unique, so start never collides) cut from the
+      start ref
       (``issue_start_ref`` — the issue's ``base_branch``, normalized; the
       LOCAL remote-tracking ref, possibly stale — the agents rebase onto the
       head of the base at the start of their turn) and PUBLISHED immediately
@@ -1718,9 +1761,12 @@ def ensure_worktree(
         if dev:
             worktree = _find_worktree(client, project["id"], directory, branch)
             if worktree is None:
-                # The worktree is named after the branch (the issue's identity
-                # on the server — `<slug>-<number>`).
-                worktree = client.create_worktree(project["id"], branch=branch, name=branch)
+                # The worktree directory is named after the branch (the issue's
+                # identity on the server — ``issue/<slug>-<number>``), with the
+                # slash flattened so the directory stays flat.
+                worktree = client.create_worktree(
+                    project["id"], branch=branch, name=worktree_dir_name(branch)
+                )
             # The dev worktree must actually BE on the branch (the API can
             # land a detached HEAD when the branch cannot be applied) —
             # verify/repair before any agent runs in it.
@@ -1733,10 +1779,14 @@ def ensure_worktree(
             # directory by name.
             base = detect_base_branch(client, directory)
             worktree = _find_worktree(client, project["id"], directory, branch) or (
-                _find_worktree_by_name(client, project["id"], directory, branch)
+                _find_worktree_by_name(
+                    client, project["id"], directory, worktree_dir_name(branch)
+                )
             )
             if worktree is None:
-                worktree = client.create_worktree(project["id"], branch=base, name=branch)
+                worktree = client.create_worktree(
+                    project["id"], branch=base, name=worktree_dir_name(branch)
+                )
     else:
         # Fresh clone: no OpenCode project registration — plain git worktree.
         if dev:
@@ -2315,8 +2365,11 @@ def run_stage_agent(
     the SAME session — README: "retries resume the old session" — UNLESS the
     resolved model changed since creation (OpenCode pins a session's model and
     ignores patches): the session is then recreated on the new model. The model
-    resolves as: explicit ``model`` argument -> ``services.default_model`` ->
-    the server's own default (unset model).
+    resolves as: the explicit ``model`` argument (the ``auto`` sentinel
+    resolves via the Settings priority list — an in-use probe on the stage's
+    server, then a short-prompt availability probe on the idle candidates; an
+    even-split fallback sets ``model_warning``) -> the server's own default
+    (unset model).
 
     RETRY ADOPTION: a node that fails hard never RETURNS, so its session id
     never reaches ``state.sessions`` — when a retry (a NEW run, or a bare
@@ -2370,8 +2423,26 @@ def run_stage_agent(
     _require_signal_bus(services, thread_id)
     key = session_key or stage_id
     client = services.client_for(role)
-    if model is None:
-        model = getattr(services, "default_model", None)
+    # The "auto" sentinel resolves HERE — before the session lookup /
+    # adoption / recreate logic — so the resolved concrete model flows into
+    # the existing create + _session_model_matches machinery unchanged: a
+    # stable load resolves the same idle model again (plain resume, no
+    # churn); a shifted load recreates the session on the new model. The
+    # resolver never raises (every probe is best effort). Its fallback note
+    # rides the updates as ``model_warning`` (the thread page's banner); a
+    # healthy auto resolution writes None (clearing a stale warning); a
+    # NON-auto model leaves the field untouched (the key is omitted).
+    model_updates: dict = {}
+    if is_auto_model(model):
+        model, note = resolve_auto_model(services, role)
+        if note is not None:
+            model_updates["model_warning"] = {
+                **note,
+                "node": stage_id,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        else:
+            model_updates["model_warning"] = None
     sessions = dict(state.get("sessions") or {})
     session_id = sessions.get(key)
     # The store tracking doubles as the in-flight intent marker — read it for
@@ -2496,7 +2567,11 @@ def run_stage_agent(
             # its own prompt, not recover this one.
             _track_session(services, thread_id, key, session_id, role)
             output, payload = _finish_signal(payload)
-            return output, payload, {"sessions": sessions}
+            return output, payload, {
+                "sessions": sessions,
+                "stage_models": record_stage_model(state, stage_id, model),
+                **model_updates,
+            }
         # 404: the intent was written but the prompt never landed — fall
         # through and send it fresh (the marker is rewritten below).
     # A stale signal (the failed attempt's report, on the SAME adopted
@@ -2535,7 +2610,11 @@ def run_stage_agent(
         # The work is in hand: clear the intent marker (see above).
         _track_session(services, thread_id, key, session_id, role)
     output, payload = _finish_signal(payload)
-    return output, payload, {"sessions": sessions}
+    return output, payload, {
+        "sessions": sessions,
+        "stage_models": record_stage_model(state, stage_id, model),
+        **model_updates,
+    }
 
 
 def run_stage_shell(

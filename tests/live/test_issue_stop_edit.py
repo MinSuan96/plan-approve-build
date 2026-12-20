@@ -526,17 +526,18 @@ def test_edit_button_opens_prefilled_draft_editor(page, seed_thread):
     submit = page.get_by_role("button", name="Save changes")
     submit.wait_for(state="visible")
     assert page.get_by_role("button", name="Save & restart").count() == 0
-    # Prefill: the seeded description and the pinned config. The config
-    # <option>s load ASYNC from the store (and the prefill effect commits
-    # in a later render) — a controlled <select> reads '' until its option
-    # renders AND the state value lands. Wait for the value itself instead
-    # of racing it (the full-suite load made this flake visible; the
-    # isolated re-run passes).
+    # Prefill: the seeded description and the pinned config. Wait for the
+    # page's OWN readiness gate first — the submit button stays DISABLED
+    # until the prefill (thread state + pin search) lands — then for the
+    # select's value to APPLY: its options load separately, so a controlled
+    # value set before the options land reads back empty (next dev's
+    # Strict Mode runs the effect twice — the same race the _settle helpers
+    # exist for; reading straight away flakes under load).
+    from playwright.sync_api import expect  # lazy: the module collects without playwright
+
+    expect(submit).to_be_enabled(timeout=20_000)
     page.wait_for_function(
-        """(want) => {
-            const el = document.querySelector("#config-choice");
-            return !!el && el.value === want;
-        }""",
+        """(want) => document.querySelector("#config-choice")?.value === want""",
         arg=CONFIG_UI_A,
         timeout=20_000,
     )

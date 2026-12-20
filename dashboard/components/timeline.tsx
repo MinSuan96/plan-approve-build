@@ -1,6 +1,9 @@
+import { RelativeTime } from "@/components/relative-time";
+
 export interface TimelineEntry {
   node: string;
-  /** ISO timestamp (checkpointed events carry it; not rendered). */
+  /** ISO timestamp — rendered as a relative time ("2 h ago", absolute in
+   * the hover title); checkpointed events carry it. */
   at?: string;
   delta: Record<string, unknown>;
 }
@@ -9,8 +12,9 @@ export interface TimelineEntry {
  * Run activity: one row per executor output, rendered from the thread's
  * checkpointed ``timeline`` state — the full history (first run included,
  * across reject loops and page reloads), not just the streams observed by
- * this browser session. New entries animate in (opt-in motion; static under
- * reduced motion).
+ * this browser session. Each row carries WHEN it happened (the event's
+ * ``at``). New entries animate in (opt-in motion; static under reduced
+ * motion).
  */
 export function Timeline({ entries }: { entries: TimelineEntry[] }) {
   if (entries.length === 0) return null;
@@ -22,11 +26,22 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
         {entries.map((entry, i) => {
           const status = entry.delta.status;
           const gate = entry.delta.gate as
-            | { action?: string; note?: string | null; skip?: string }
+            | {
+                action?: string;
+                note?: string | null;
+                skip?: string;
+                reject_target?: string;
+              }
             | undefined;
           return (
-            <li key={i} className="entry-rise flex items-baseline gap-2 text-sm">
+            <li
+              key={i}
+              className="entry-rise flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm"
+            >
               <span className="font-mono text-xs text-accent">{entry.node}</span>
+              {entry.at && (
+                <RelativeTime iso={entry.at} className="text-xs text-muted-foreground" />
+              )}
               {typeof status === "string" && (
                 <span className="text-xs text-muted-foreground">→ {status}</span>
               )}
@@ -34,6 +49,8 @@ export function Timeline({ entries }: { entries: TimelineEntry[] }) {
                 <span className="text-xs text-muted-foreground">
                   {gate.action === "skip" ? (
                     <>gate: approve and skip {gate.skip ?? "the optional stage"}</>
+                  ) : gate.action === "reject" ? (
+                    <>gate: reject → {gate.reject_target ?? "the chosen node"}</>
                   ) : (
                     <>gate: {gate.action}</>
                   )}

@@ -23,9 +23,14 @@ MAX_ROUNDS = 3
 
 
 class GateDecision(TypedDict):
-    """A gate answer. Reject requires a note — "no 'no' without a note".
-    Escalate hands the issue to the escalation decision point (no note
-    required); manual rejects are unlimited and never auto-escalate.
+    """A gate answer. A reject requires a note AND a destination — "no 'no'
+    without a note", and no rejection without somewhere to go. Escalate hands
+    the issue to the escalation decision point (no note required); manual
+    rejects are unlimited and never auto-escalate.
+
+    ``reject_target`` (a REJECT decision): the stage the human chose to go to
+    (one of the gate's PRECEDING stages — validated by the gate node against
+    the candidate list in its interrupt payload; mandatory for a reject).
 
     ``skip`` is offered when the gate's next stage is optional — or a deploy
     stage (always optional): skipping jumps past it. At the pr gate skip
@@ -41,6 +46,10 @@ class GateDecision(TypedDict):
     # (the dashboard renders it as "approve and skip <stage>" — a skip IS an
     # approval that jumps past the optional stage and its gate).
     skip: NotRequired[str]
+    # For a "reject" decision: the stage the human chose to go to (one of
+    # the gate's PRECEDING stages — the gate node validates it against the
+    # candidate list; the compiler's gate router follows it).
+    reject_target: NotRequired[str]
 
 
 class TimelineEvent(TypedDict):
@@ -86,6 +95,35 @@ class PipelineState(TypedDict, total=False):
     # — it never lingers as the live output until the new run lands. Bounded
     # per entry (preview) and per stage (capped) so checkpoints stay lean.
     stage_history: dict[str, list[dict]]
+    # Run-timing metadata (issue #35). ``started_at``: when the pipeline's
+    # FIRST run entered its first node (ISO-8601 UTC, same format as the
+    # timeline events). ``completed_at``: when the pipeline reached a terminal
+    # status (done/cancelled) — the issue's "time taken" is
+    # ``completed_at - started_at`` (wall time; the per-node entries below let
+    # the UI show where the time went). ``config_name``: the resolved pipeline
+    # config's name, recorded at the first run — durable display identity even
+    # if the pin is edited later. Both are OPTIONAL: legacy threads have
+    # neither and every reader tolerates the absence (no migration).
+    started_at: str | None
+    completed_at: str | None
+    config_name: str | None
+    # Per-stage attempt log: stage_id -> [{"run": int, "started_at": str,
+    # "completed_at"?: str, "duration_s"?: float, "status"?: str,
+    # "model"?: str}, ...] (newest last). ``run`` is the 1-based attempt
+    # number — it joins with ``stage_history[].run`` and the "attempt N"
+    # labels (an archived entry with ``run: N`` was produced by attempt N).
+    # An entry without ``completed_at`` is the attempt IN FLIGHT (written on
+    # node entry, closed on return). Capped per stage (newest kept — entries
+    # carry their own run numbers, so capping is display-safe), like
+    # ``stage_history``. Written by the compiler's timing wrapper
+    # (nodes/timing.py) — the sole writer, the same discipline stage_history
+    # follows (the pipeline is linear: one node at a time).
+    node_runs: dict[str, list[dict]]
+    # Latest resolved model per AGENT stage: stage_id -> {"model": str,
+    # "at": str}. The CONCRETE model the stage's attempt actually ran on —
+    # after "auto" resolution (what "model chosen" means at run time; the
+    # pin's ``work.model`` is only the input). Shell stages have no model.
+    stage_models: dict[str, dict]
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # note/error/findings fed into the next work stage
     # The latest human gate-REJECT note, on its own channel: ``feedback`` is
@@ -109,7 +147,7 @@ class PipelineState(TypedDict, total=False):
     # through MAX_ROUNDS bounce; a failure when the count exceeds the cap
     # escalates. Escalation retry preserves these counts (restart resets them).
     attempts: dict[str, int]
-    branch: str | None  # the issue's branch (<slug>-<number>) on the dev server
+    branch: str | None  # the issue's branch (issue/<slug>-<number>) on the dev server
     # Branch selections from the new-issue page — ALWAYS non-empty downstream:
     # an empty selection is normalized at provisioning (ensure_worktree picks
     # the repo's default, main/master) and persisted, so no consumer falls
@@ -130,6 +168,17 @@ class PipelineState(TypedDict, total=False):
     # implement stage when a failure bounces
     merge_outcome: str | None  # "merged" | "conflict" | "conflict_capped" (the pr gate's merge node)
     stage_error: dict | None  # {node, error} set when a work node fails hard
+    # The latest auto-model resolution's degraded-load warning: set by an
+    # auto resolution that hit the even-split fallback (no usable idle
+    # model — every model in use, or every idle model's availability probe
+    # failed). Shape: {node, reason ("all_in_use" | "idle_unavailable"),
+    # model ("provider/id"), active (its active-session count), at (iso)}.
+    # Plain overwrite semantics (like stage_error/conflict): a HEALTHY auto
+    # resolution writes None (clearing a stale warning); a NON-auto
+    # resolution omits the key (the last auto warning stays visible until
+    # the next auto resolution). Display-only — the thread page's warning
+    # banner reads it; the graph never branches on it.
+    model_warning: dict | None
     # ``draft``: the issue was submitted but NOT started — no run was
     # created, so no stage ran and no branch/worktree exists. The
     # dashboard's new-issue flow writes this status directly; the thread

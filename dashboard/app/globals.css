@@ -413,8 +413,11 @@ textarea:user-invalid {
   .table-wrap td.col-attempts::before {
     content: "Attempts: ";
   }
-  .table-wrap td.col-updated::before {
-    content: "Updated: ";
+  /* Run-timing cells (issue #35): the All issues table's Timing column
+     (app/issues/page.tsx) and the queue section's Timing column
+     (components/issue-queue.tsx). */
+  .table-wrap td.col-timing::before {
+    content: "Timing: ";
   }
 
   /* Long issue titles ellipsize on ONE line inside the card instead of

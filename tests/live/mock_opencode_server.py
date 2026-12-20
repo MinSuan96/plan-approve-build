@@ -52,6 +52,17 @@ the OpenCode API) drive the tests:
 - ``POST /_mock/seed``   — ``{"branches": [...], "remote_branches": [...]}``
   seeds refs the pipeline did not cut (leftover branch families from earlier
   runs — the collision self-heal / restart sweep tests stage them here).
+- ``POST /_mock/probe``  — ``{"unusable": ["provider/id", ...]}`` sets the
+  models whose AVAILABILITY probe (``POST /api/experimental/generate/text``)
+  fails (temporarily unavailable — the auto-model resolver skips them).
+- ``POST /_mock/active`` — ``{"sessions": {sid: {"providerID": ..., "id":
+  ...}}}`` injects sessions the IN-USE probe (``GET /api/session/active``)
+  reports as RUNNING: both the session record (carrying the model — the
+  resolver attributes it) and the running flag.
+- ``POST /_mock/models`` — ``{"models": [{"providerID": ..., "id": ...,
+  "name"?: ...}, ...]}`` scripts the REGISTERED model list ``GET
+  /api/model`` answers (the Settings page's checkbox source via the
+  dashboard proxy; empty by default).
 - ``POST /_mock/reset``  — clear all recorded state + rules (the
   per-test fixture calls it so tests never see each other's sessions).
 
@@ -225,6 +236,7 @@ class MockServerApp:
             "remote_branches": sorted(m.remote_branches),
             "worktrees": list(m.worktrees),
             "worktree_branches": dict(m.worktree_branches),
+            "worktree_names": list(m.worktree_names),
             "shells": {
                 shid: {
                     "command": s.get("command"),
@@ -236,6 +248,14 @@ class MockServerApp:
             },
             "interrupts": list(m.interrupts),
             "rules": self.rules,
+            # The auto-model probe state (the resolver's two probes):
+            "model_probes": list(m.model_probes),
+            "running_sessions": sorted(m.running_sessions),
+            "unusable_models": sorted(m.unusable_models),
+            "requests": list(m.requests),
+            # The registered model list GET /api/model answers (the Settings
+            # page's checkbox source):
+            "models": [dict(x) for x in m.models],
         }
 
     def _reset(self) -> None:
@@ -246,6 +266,7 @@ class MockServerApp:
         m.prompt_messages = {}
         m.worktrees = []
         m.worktree_branches = {}
+        m.worktree_names = []
         m.removed_worktrees = []
         m.removed_branches = []
         m.branches = set()
@@ -263,6 +284,16 @@ class MockServerApp:
         m.behind_count = 0
         m.rebase_conflict = False
         m.force_pushes = []
+        # The auto-model probe scripting (unusable models / running sessions /
+        # the probe + request logs): reset so a previous test's load picture
+        # never leaks into the next.
+        m.unusable_models = set()
+        m.model_probes = []
+        m.running_sessions = set()
+        m.requests = []
+        # The registered model list (GET /api/model): reset to empty so a
+        # previous test's scripted model set never leaks into the next.
+        m.models = []
         m.respond = None
         m.shell_handler = None
         self.rules = []
@@ -299,6 +330,78 @@ class MockServerApp:
             self.mock.branches.update(payload.get("branches") or [])
             self.mock.remote_branches.update(payload.get("remote_branches") or [])
             await self._send_json(send, 200, {"ok": True})
+            return
+        if path == "/_mock/probe" and method == "POST":
+            # Availability-probe scripting: these models' generate/text
+            # one-shot fails (temporarily unavailable — the auto-model
+            # resolver skips them for this resolution).
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            unusable = payload.get("unusable") or []
+            if not isinstance(unusable, list):
+                await self._send_json(send, 400, {"error": "unusable must be a list"})
+                return
+            self.mock.set_unusable(*[str(item) for item in unusable])
+            await self._send_json(send, 200, {"ok": True, "unusable": sorted(self.mock.unusable_models)})
+            return
+        if path == "/_mock/active" and method == "POST":
+            # In-use-probe scripting: inject sessions the active-session
+            # listing reports as RUNNING — both the session record (carrying
+            # the model, so the resolver can attribute it) and the flag.
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            sessions = payload.get("sessions") or {}
+            if not isinstance(sessions, dict):
+                await self._send_json(send, 400, {"error": "sessions must be an object"})
+                return
+            for sid, model in sessions.items():
+                self.mock.sessions[str(sid)] = {
+                    "prompts": [],
+                    "responses": [],
+                    "env": {},
+                    "model": model,
+                }
+                self.mock.mark_running(str(sid))
+            await self._send_json(send, 200, {"ok": True, "sessions": sorted(self.mock.running_sessions)})
+            return
+        if path == "/_mock/models" and method == "POST":
+            # Registered-model scripting: GET /api/model answers THIS list (the
+            # Settings page's checkbox source via the dashboard proxy). Body
+            # {"models": [{"providerID": ..., "id": ..., "name"?: ...}, ...]} —
+            # an empty list clears it (the default). Tests script the set they
+            # curate into the priority list.
+            body = await self._read_body(receive)
+            try:
+                payload = json.loads(body) if body else {}
+            except json.JSONDecodeError:
+                await self._send_json(send, 400, {"error": "invalid JSON"})
+                return
+            models = payload.get("models") or []
+            if not isinstance(models, list):
+                await self._send_json(send, 400, {"error": "models must be a list"})
+                return
+            cleaned: list[dict] = []
+            for item in models:
+                if not isinstance(item, dict):
+                    continue
+                provider = item.get("providerID")
+                model_id = item.get("id")
+                if not isinstance(provider, str) or not isinstance(model_id, str):
+                    continue
+                entry: dict = {"providerID": provider, "id": model_id}
+                if isinstance(item.get("name"), str):
+                    entry["name"] = item["name"]
+                cleaned.append(entry)
+            self.mock.set_models(*cleaned)
+            await self._send_json(send, 200, {"ok": True, "models": self.mock.models})
             return
         if path == "/_mock/reset" and method == "POST":
             self._reset()

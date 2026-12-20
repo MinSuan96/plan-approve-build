@@ -4,8 +4,9 @@ Topology rules (deliberately narrow):
 
 - stages execute in order;
 - a gate approves -> the next stage (or ``done`` when it was the last);
-- a gate rejects -> the PREVIOUS stage with feedback (unlimited — manual
-  rejects are human decisions and never auto-escalate);
+- a gate rejects -> the node the human CHOSE with feedback (the decision
+  carries the destination — every stage before the gate is a candidate;
+  unlimited — manual rejects are human decisions and never auto-escalate);
 - a gate that DIRECTLY FOLLOWS a pr stage (the pr gate) ALWAYS merges the PR
   on approve — via the compiler-internal ``merge`` node — then continues to
   the gate's next stage; a merge conflict bounces to the pr stage (its
@@ -43,6 +44,7 @@ from plan_approve_build.nodes.plan import make_plan_node
 from plan_approve_build.nodes.pr import make_pr_node
 from plan_approve_build.nodes.review import make_review_node
 from plan_approve_build.nodes.test import make_test_node
+from plan_approve_build.nodes.timing import with_timing
 from plan_approve_build.nodes.verify import make_verify_node
 from plan_approve_build.pipeline_schema import WORK_KINDS, PipelineConfig, StageConfig, WorkSettings
 from plan_approve_build.state import MAX_ROUNDS, PipelineState
@@ -52,11 +54,11 @@ from plan_approve_build.state import MAX_ROUNDS, PipelineState
 
 
 def _bounce_target(stages: list[StageConfig], index: int) -> str:
-    """Where a failure or a gate reject bounces: the nearest preceding
-    implement stage, else the previous stage, else the first. Used by the
-    verify/review/test automatic loops AND the gate reject routing (README:
-    the fix belongs in the code — re-reviewing unchanged code changes
-    nothing)."""
+    """Where a failure bounces: the nearest preceding implement stage, else
+    the previous stage, else the first. Used by the verify/review/test
+    AUTOMATIC loops only (README: the fix belongs in the code — re-reviewing
+    unchanged code changes nothing). Gate rejects no longer route automatically:
+    the human chooses the destination node at reject time."""
     for i in range(index - 1, -1, -1):
         if stages[i].kind == "implement":
             return stages[i].id
@@ -94,22 +96,23 @@ def _find_verify_stage(stages: list[StageConfig], index: int) -> str | None:
 
 
 def _gate_router(
-    reject_target: str,
     next_id: str,
     skip_target: str | None = None,
     approve_id: str | None = None,
     skip_id: str | None = None,
+    fallback: str | None = None,
 ):
     """Normal gate: approve -> next (or ``approve_id`` — the pr gate routes
     approve into the merge node instead), skip -> past the optional next stage
     (and its gate), or ``skip_id`` when set (the pr gate routes skip into the
     merge node TOO — the PR merges; the merge router reads the recorded skip
     decision and lands it past the optional stage instead), escalate ->
-    decision point, reject -> the bounce target (unlimited). The reject target
-    is the gate's configured ``reject_target`` or, unset, the nearest preceding
-    implement stage (README: "disapproving at gate 2 goes back to
-    implementation, not review"); the compiler falls back to the previous stage
-    when no implement precedes the gate (gate 1 -> re-plan)."""
+    decision point, reject -> the node the human CHOSE (the decision's
+    ``reject_target`` — the gate node validated it against the gate's
+    preceding stages and recorded it; unlimited). ``fallback`` (the gate's
+    previous stage) is a defensive last resort only — a recorded reject always
+    carries a validated target; the schema forbids a first-stage gate, so a
+    previous stage always exists."""
 
     def route(state: PipelineState) -> str:
         decision = state.get("gate")
@@ -124,7 +127,9 @@ def _gate_router(
                     return skip_target
             if action == "escalate":
                 return "escalated"
-        return reject_target
+        # reject (or no recorded decision — defensive): the destination the
+        # human chose, recorded in the decision.
+        return (decision or {}).get("reject_target") or fallback
 
     return route
 
@@ -282,20 +287,20 @@ def _executor_for(
             if (next_stage and (next_stage.optional or next_stage.kind == "deploy"))
             else None
         )
-        # The stage a reject loops back to (configured target, else the
-        # automatic bounce). The gate archives its output AT the reject, so the
-        # node card is minimized before the rerun node starts.
-        reject_target = (
-            stage.gate.reject_target if stage.gate else None
-        ) or _bounce_target(stages, index)
-        target_stage = next((s for s in stages if s.id == reject_target), None)
+        # A REJECT's destination is the human's decision: every stage BEFORE
+        # the gate is a candidate (the pipeline is linear — a reject is a loop
+        # back), the interrupt payload offers them, and the decision carries
+        # the choice. The gate archives the CHOSEN target's output AT the
+        # reject (so its node card is minimized before the rerun node starts) —
+        # ``stage_kinds`` maps the target id to its kind for that.
+        reject_targets = [s.id for s in stages[:index]]
         return make_gate_node(
             stage.id,
             stage.gate,
             previous,
             skip_stage=skip_stage,
-            reject_target=reject_target,
-            reject_target_kind=target_stage.kind if target_stage else None,
+            reject_targets=reject_targets,
+            stage_kinds={s.id: s.kind for s in stages},
             services=services,
         )
     if stage.kind == "escalated":
@@ -311,6 +316,10 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     builder = StateGraph(PipelineState)
     # Config-level cap on automatic retry rounds (unset -> the built-in 3).
     max_rounds = config.max_rounds or MAX_ROUNDS
+    # The resolved config's name — recorded in the state at the first run
+    # (durable display identity even if the pin is edited later). Every node
+    # is wrapped with the timing wrapper below, which writes it.
+    config_name = getattr(config, "name", None)
 
     # The pr gate: the ONE gate that directly follows a pr stage (the schema
     # enforces at most one). Approving it ALWAYS merges the PR — the
@@ -341,11 +350,32 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
             pr_gate_next.optional or pr_gate_next.kind == "deploy"
         ):
             merge_skip_target = _skip_target(stages, merge_index + 1)
-        builder.add_node("merge", make_merge_node(services, merge_pr_stage, max_rounds))
+        builder.add_node(
+            "merge",
+            with_timing(
+                "merge",
+                make_merge_node(services, merge_pr_stage, max_rounds),
+                config_name=config_name,
+                services=services,
+            ),
+        )
 
     for index, stage in enumerate(stages):
-        builder.add_node(stage.id, _executor_for(index, stage, stages, services, max_rounds))
-    builder.add_node("done", make_done_node(services))
+        builder.add_node(
+            stage.id,
+            with_timing(
+                stage.id,
+                _executor_for(index, stage, stages, services, max_rounds),
+                config_name=config_name,
+                services=services,
+            ),
+        )
+    builder.add_node(
+        "done",
+        with_timing(
+            "done", make_done_node(services), config_name=config_name, services=services
+        ),
+    )
     # The built-in "escalated" node is the escalation DECISION point (not
     # terminal): it interrupts, and the router below picks the target from
     # the applied choice. Its cancel branch cleans up the issue's worktrees.
@@ -354,7 +384,13 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
     # host, not an agent), agent stages retry fresh.
     stage_kinds = {s.id: s.kind for s in stages}
     builder.add_node(
-        "escalated", make_escalation_node(stages[0].id, services, stage_kinds)
+        "escalated",
+        with_timing(
+            "escalated",
+            make_escalation_node(stages[0].id, services, stage_kinds),
+            config_name=config_name,
+            services=services,
+        ),
     )
 
     builder.add_edge(START, stages[0].id)
@@ -364,14 +400,13 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
         next_id = next_stage.id if next_stage is not None else "done"
 
         if stage.kind == "gate":
-            # Reject loops back to the gate's configured reject_target, else
-            # the nearest preceding implement stage (the fix belongs in the
-            # code — README), else the previous stage (gate 1 -> re-plan). The
-            # schema forbids a gate as the first stage, so a backward target
-            # always exists.
-            reject_target = (stage.gate.reject_target if stage.gate else None) or _bounce_target(
-                stages, index
-            )
+            # A REJECT's destination is the human's decision: every stage
+            # BEFORE the gate is a candidate (the pipeline is linear — a reject
+            # is a loop back), the interrupt payload offers them, and the
+            # router follows the choice the gate node recorded. The schema
+            # forbids a gate as the first stage, so a candidate always exists.
+            reject_targets = [s.id for s in stages[:index]]
+            previous_id = stages[index - 1].id
             # A gate whose NEXT stage is optional — or a DEPLOY stage (always
             # optional) — offers "skip": jump past the optional stage AND the
             # gates that review it -> the next work stage (e.g. gate2 -> skip
@@ -391,24 +426,23 @@ def compile_pipeline(config: PipelineConfig, checkpointer=None, services=None):
                 # skip merges then lands on the skip target (the deploy is
                 # skipped). Either way the gate ALWAYS merges.
                 router = _gate_router(
-                    reject_target,
                     next_id,
                     skip_target,
                     approve_id="merge",
                     skip_id="merge",
+                    fallback=previous_id,
                 )
-                targets = {
-                    reject_target: reject_target,
-                    "merge": "merge",
-                    "escalated": "escalated",
-                }
+                # No id collisions: the candidates all PRECEDE the gate, while
+                # merge/escalated are compiler-internal and the next/skip
+                # targets always FOLLOW it.
+                targets = {sid: sid for sid in reject_targets}
+                targets["merge"] = "merge"
+                targets["escalated"] = "escalated"
             else:
-                router = _gate_router(reject_target, next_id, skip_target)
-                targets = {
-                    reject_target: reject_target,
-                    next_id: next_id,
-                    "escalated": "escalated",
-                }
+                router = _gate_router(next_id, skip_target, fallback=previous_id)
+                targets = {sid: sid for sid in reject_targets}
+                targets[next_id] = next_id
+                targets["escalated"] = "escalated"
                 if skip_target:
                     targets[skip_target] = skip_target
             builder.add_conditional_edges(stage.id, router, targets)

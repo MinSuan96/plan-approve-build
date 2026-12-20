@@ -8,7 +8,7 @@ Examples:
     uv run cli.py start --issue "Add rate limiting to /api/build"
     uv run cli.py status <thread_id>
     uv run cli.py approve <thread_id>
-    uv run cli.py reject <thread_id> --note "plan misses the retry path"
+    uv run cli.py reject <thread_id> --note "plan misses the retry path" --target plan
     uv run cli.py list
 
 Set LANGGRAPH_URL to point at a non-default server (Aegra default is
@@ -149,7 +149,41 @@ async def cmd_reject(args) -> int:
     if not args.note or not args.note.strip():
         print("error: a rejected gate requires a note (no 'no' without a note)", file=sys.stderr)
         return 2
-    return await _resume(args, {"action": "reject", "note": args.note})
+    # The destination is MANDATORY (the human's choice — the gate node
+    # validates it against the gate's preceding stages): check it against the
+    # pending interrupt's candidate list locally, so a wrong --target is a
+    # friendly error here instead of a server ValueError mid-resume. (A
+    # thread paused before the candidate list existed carries none — the
+    # server validates then.)
+    client = _client(args.url)
+    value = _pending_interrupt_value(await client.threads.get_state(args.thread_id))
+    targets = (value or {}).get("reject_targets") or []
+    if targets and args.target not in targets:
+        print(
+            "error: --target must be one of the gate's preceding stages: "
+            + ", ".join(targets),
+            file=sys.stderr,
+        )
+        return 2
+    return await _resume(
+        args, {"action": "reject", "note": args.note, "reject_target": args.target}
+    )
+
+
+def _pending_interrupt_value(state) -> dict | None:
+    """The first pending interrupt's payload (dict or SDK object — Aegra
+    returns plain dicts; the SDK may wrap them)."""
+    if isinstance(state, dict):
+        interrupts = state.get("interrupts") or []
+    else:
+        interrupts = list(state.interrupts or [])
+    for intr in interrupts:
+        value = (
+            intr.get("value") if isinstance(intr, dict) else getattr(intr, "value", None)
+        )
+        if isinstance(value, dict):
+            return value
+    return None
 
 
 async def cmd_list(args) -> int:
@@ -213,9 +247,16 @@ def main() -> int:
     p.add_argument("thread_id")
     p.set_defaults(func=cmd_approve)
 
-    p = sub.add_parser("reject", help="reject the pending gate (note required)")
+    p = sub.add_parser(
+        "reject", help="reject the pending gate (note + destination required)"
+    )
     p.add_argument("thread_id")
     p.add_argument("--note", required=True, help="what the resumed agent must address")
+    p.add_argument(
+        "--target",
+        required=True,
+        help="the node the rejection goes to (one of the gate's preceding stages)",
+    )
     p.set_defaults(func=cmd_reject)
 
     p = sub.add_parser("list", help="list pipeline threads")

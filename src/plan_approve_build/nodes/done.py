@@ -16,6 +16,8 @@ everything goes).
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from langchain_core.runnables import RunnableLambda
 
 from plan_approve_build.nodes.agents import cleanup_branches, cleanup_worktrees
@@ -43,6 +45,11 @@ def make_done_node(services) -> RunnableLambda:
         updates, outcome = cleanup_worktrees(services, state)
         return {
             "status": "done",
+            # Terminal metadata (issue #35): when the pipeline reached its
+            # terminal status — the issue's "time taken" is
+            # ``completed_at - started_at``. EVERY writer of a terminal status
+            # records it, or the duration silently disappears on that path.
+            "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             **updates,
             "timeline": [
                 timeline_event(

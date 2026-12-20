@@ -218,7 +218,7 @@ with the server password). The stage kind fixes the server role:
   cloned into `workspace/<name>` at the first work stage that needs it (token
   from settings). A run without a repo fails loudly at the first work stage.
 - **Worktrees**: the first dev stage creates the issue's branch
-  (`<slug>-<number>`, deterministic from the issue number) and its worktree
+  (`issue/<slug>-<number>`, deterministic from the issue number) and its worktree
   on the dev server, and **publishes the branch to origin immediately** (the
   pipeline's one git push — required, so any topology finds it on origin);
   every dev stage reuses them. The **test stage gets its own worktree on the
@@ -258,9 +258,11 @@ with the server password). The stage kind fixes the server role:
   and so the session links — from other machines requires the OpenCode server
   to listen beyond loopback (`opencode serve --hostname 0.0.0.0`) with its
   port allowed through the firewall.
-- **Default model & timeouts**: agent stages resolve their model as
-  `work.model` → `pipeline/meta` / `default_model` (set on the dashboard's
-  Settings page) → the server's own default. Timeouts are global per stage
+- **Auto model & timeouts**: agent stages resolve their model as
+  `work.model` → (the `"auto"` sentinel: the system picks from the ORDERED
+  priority list in `pipeline/meta` / `models` — set on the dashboard's
+  Settings page; in-use + availability probes on the stage's server) → the
+  server's own default. Timeouts are global per stage
   kind (Settings page): agent stages wait for the MCP report up to
   `pipeline/meta` / `agent_timeout` (unset → 7200s = 2h); shell stages
   (verify/deploy) cap their command at `pipeline/meta` / `shell_timeout`

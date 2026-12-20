@@ -18,11 +18,9 @@ interface NodeDrawerProps {
   stage: StageConfig;
   /** Model list from the dev server (empty = free text only). */
   models: ModelOption[];
-  /** Stage ids BEFORE this one — the valid reject targets for a gate. */
-  precedingIds: string[];
-  /** Structure-locked config (the base pipeline): id / kind / optional /
-   * reject-target are fixed — everything that tunes how a stage
-   * RUNS (work settings, note_required, round cap) stays editable. */
+  /** Structure-locked config (the base pipeline): id / kind / optional are
+   * fixed — everything that tunes how a stage RUNS (work settings,
+   * note_required, round cap) stays editable. */
   lockStructure?: boolean;
   onSave: (stage: StageConfig) => void;
   onClose: () => void;
@@ -41,7 +39,6 @@ function numField(value: string): number | undefined {
 export function NodeDrawer({
   stage,
   models,
-  precedingIds,
   lockStructure = false,
   onSave,
   onClose,
@@ -67,7 +64,6 @@ export function NodeDrawer({
     stage.gate?.round_cap != null ? String(stage.gate.round_cap) : "",
   );
   const [optional, setOptional] = useState(stage.optional ?? false);
-  const [rejectTarget, setRejectTarget] = useState(stage.gate?.reject_target ?? "");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -106,7 +102,6 @@ export function NodeDrawer({
       const gate: Record<string, unknown> = { note_required: noteRequired };
       const cap = numField(roundCap);
       if (cap != null) gate.round_cap = cap;
-      if (rejectTarget) gate.reject_target = rejectTarget;
       next.gate = gate as StageConfig["gate"];
     }
     onSave(next);
@@ -195,23 +190,25 @@ export function NodeDrawer({
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
                   placeholder={
-                    models.length > 0 ? "empty = default model" : "provider/model-id"
+                    models.length > 0 ? "empty = server default, or auto" : "provider/model-id, or auto"
                   }
-                  list={models.length > 0 ? "nd-models" : undefined}
+                  list="nd-models"
                   spellCheck={false}
                   className={`${inputCls} font-mono`}
                 />
-                {models.length > 0 && (
-                  <datalist id="nd-models">
-                    {models.map((m) => (
-                      <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
-                        {m.name ?? ""}
-                      </option>
-                    ))}
-                  </datalist>
-                )}
+                <datalist id="nd-models">
+                  <option value="auto">
+                    system picks from the Settings priority list
+                  </option>
+                  {models.map((m) => (
+                    <option key={`${m.providerID}/${m.id}`} value={`${m.providerID}/${m.id}`}>
+                      {m.name ?? ""}
+                    </option>
+                  ))}
+                </datalist>
                 <p className="mt-1 text-xs text-muted-foreground/80">
-                  Empty = the default model (Settings page), then the server default.
+                  Empty = the server default. &apos;auto&apos; = the system picks
+                  from the Settings priority list.
                 </p>
               </div>
               <div>
@@ -395,33 +392,12 @@ export function NodeDrawer({
                   className={inputCls}
                 />
               </div>
-              <div>
-                <label htmlFor="nd-reject-target" className={labelCls}>
-                  Reject loops back to
-                </label>
-                <select
-                  id="nd-reject-target"
-                  value={rejectTarget}
-                  onChange={(e) => setRejectTarget(e.target.value)}
-                  disabled={lockStructure}
-                  className={`${inputCls} disabled:opacity-60`}
-                >
-                  <option value="">auto (nearest preceding implement)</option>
-                  {precedingIds.map((sid) => (
-                    <option key={sid} value={sid}>
-                      {sid}
-                    </option>
-                  ))}
-                </select>
-                <p className="mt-1 text-xs text-muted-foreground/80">
-                  Where a reject sends the issue. Empty = the compiler's automatic
-                  target (the nearest preceding implement stage).
-                </p>
-              </div>
               <p className="text-xs text-muted-foreground/80">
-                Two behaviors come from the topology, not settings: a gate
-                right after a pr stage merges the PR on approve, and a gate
-                before a deploy stage offers skip (deploy is always optional).
+                A reject&apos;s destination is chosen at reject time (the gate
+                offers every stage before it), not configured here. Two behaviors
+                come from the topology, not settings: a gate right after a pr
+                stage merges the PR on approve, and a gate before a deploy stage
+                offers skip (deploy is always optional).
               </p>
             </div>
           )}

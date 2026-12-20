@@ -24,7 +24,7 @@ import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconCheckCircle, IconInfo } from "@/components/icons";
 
 const CONFIGS_NS = ["pipeline", "configs"]; // key: config name
-const META_NS = ["pipeline", "meta"]; // key "default" -> {name}; "default_model" -> model ref
+const META_NS = ["pipeline", "meta"]; // key "default" -> {name}; "models" -> the ordered auto-model list
 const PINS_NS = ["pipeline", "pins"]; // key: thread_id -> {name, config?}
 const SERVERS_NS = ["pipeline", "servers"]; // key: role -> ServerInfo (for the model list)
 // Legacy (version-number era) namespaces — read for migration + old pins.
@@ -539,10 +539,20 @@ export default function PipelinePage() {
               await fetch(`/api/aegra/threads/${threadId}`, { method: "DELETE" });
               deleted += 1;
             } else {
+              // Terminal metadata (issue #35): EVERY writer of a terminal
+              // status records when it happened — or the issue's "time taken"
+              // silently disappears on that path (same invariant as the
+              // escalation's cancel branch and the thread page's direct
+              // close).
               await fetch(`/api/aegra/threads/${threadId}/state`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
-                body: JSON.stringify({ values: { status: "cancelled" } }),
+                body: JSON.stringify({
+                  values: {
+                    status: "cancelled",
+                    completed_at: new Date().toISOString(),
+                  },
+                }),
               });
               cancelled += 1;
             }
@@ -1034,11 +1044,6 @@ export default function PipelinePage() {
           stage={drawerStage}
           models={models}
           lockStructure={readOnly}
-          precedingIds={
-            drawerIndex != null && draft
-              ? draft.stages.slice(0, drawerIndex).map((s) => s.id)
-              : []
-          }
           onSave={onDrawerSave}
           onClose={() => setDrawerIndex(null)}
         />

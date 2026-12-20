@@ -179,23 +179,6 @@ def test_default_config_is_the_full_pipeline():
             {"name": "c", "stages": [{"id": "plan", "kind": "plan"}], "max_rounds": 0},
             "max_rounds",
         ),
-        # reject_target references a non-existent stage
-        (
-            {"name": "c", "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "g", "kind": "gate", "gate": {"reject_target": "nope"}},
-            ]},
-            "is not a stage id",
-        ),
-        # reject_target must be a PRECEDING stage (a reject loops back)
-        (
-            {"name": "c", "stages": [
-                {"id": "plan", "kind": "plan"},
-                {"id": "g", "kind": "gate", "gate": {"reject_target": "later"}},
-                {"id": "later", "kind": "plan"},
-            ]},
-            "must be a preceding stage",
-        ),
         # only work stages can be optional (a gate can't be skipped)
         (
             {"name": "c", "stages": [
@@ -232,6 +215,24 @@ def test_legacy_release_flag_is_ignored():
     # topology, not by the dead flag).
     services, _mock, _gh = mock_services()
     assert "merge" in build_graph(config=config, services=services).nodes
+
+
+def test_legacy_reject_target_is_ignored():
+    """The gate ``reject_target`` setting is GONE (a reject's destination is
+    the human's decision now, carried by the resume payload) — a stored config
+    that still carries it validates (pydantic ignores the unknown field) and
+    the stale value is inert: the gate node validates the DECISION's
+    destination against the gate's preceding stages, never the config."""
+    config = PipelineConfig.model_validate(
+        {
+            "name": "legacy-reject-target",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "g", "kind": "gate", "gate": {"reject_target": "plan"}},
+            ],
+        }
+    )
+    assert not hasattr(config.stages[1].gate, "reject_target")
 
 
 def test_work_settings_valid_per_kind():
@@ -378,7 +379,11 @@ def test_manual_rejects_are_unlimited():
     _run(g, _initial())  # round_cap = 2 on review_gate
 
     for _ in range(3):  # more rejects than the old cap allowed
-        result = _run(g, _initial(), resume={"action": "reject", "note": "again"})
+        result = _run(
+            g,
+            _initial(),
+            resume={"action": "reject", "note": "again", "reject_target": "build"},
+        )
         assert "__interrupt__" in result  # looped back, gate re-paused
     assert result["status"] == "awaiting_gate"
     assert result["gate_attempts"]["review_gate"] == 3
@@ -425,9 +430,14 @@ def test_timeline_accumulates_across_reject_loop():
     assert result["timeline"][1]["delta"]["status"] == "awaiting_gate"
     assert all(e["at"] for e in result["timeline"])
 
-    # Reject routes back to the stage before the gate ("build"), which reruns
-    # and re-pauses at the gate — the history keeps every hop.
-    result = _run(g, _initial(), resume={"action": "reject", "note": "first"})
+    # The reject goes to the stage the human CHOSE ("build" — the gate's
+    # preceding stage), which reruns and re-pauses at the gate — the history
+    # keeps every hop.
+    result = _run(
+        g,
+        _initial(),
+        resume={"action": "reject", "note": "first", "reject_target": "build"},
+    )
     assert [e["node"] for e in result["timeline"]] == [
         "plan",
         "build",
@@ -435,7 +445,11 @@ def test_timeline_accumulates_across_reject_loop():
         "build",
     ]
     gate_events = [e for e in result["timeline"] if "gate" in e["delta"]]
-    assert gate_events[0]["delta"]["gate"] == {"action": "reject", "note": "first"}
+    assert gate_events[0]["delta"]["gate"] == {
+        "action": "reject",
+        "note": "first",
+        "reject_target": "build",
+    }
 
 
 def test_default_config_graph_nodes():
@@ -571,9 +585,10 @@ def test_uncloned_repo_is_cloned_then_shell_worktree():
         {**_initial(), "repo": "fresh"}, {"configurable": {"thread_id": "clone"}}
     )
     assert result["status"] == "awaiting_gate"
-    # The shell worktree is named after the branch (<repo>--<branch>).
+    # The shell worktree is named after the branch (<repo>--<branch with the
+    # slash flattened>: fresh--issue-<slug>-<number>).
     assert result["worktree"].startswith(
-        "/repo/.worktrees/fresh--add-rate-limiting-to-api-build-"
+        "/repo/.worktrees/fresh--issue-add-rate-limiting-to-api-build-"
     )
     assert any("git clone" in s["command"] for s in mock.shells.values())
 
@@ -775,19 +790,28 @@ def test_services_empty_store():
     assert services.github is None
 
 
-def test_services_load_default_model():
-    """pipeline/meta -> default_model ({"model": ...}) becomes the services'
-    default model; blank/absent entries stay unset."""
+def test_services_load_auto_models():
+    """pipeline/meta -> models ({"models": [...]}) becomes the services'
+    ORDERED auto-model priority list (the order IS the priority — preserved);
+    blank/malformed entries degrade to empty (the resolver then resolves
+    "auto" to the server default — a store blip never fails a stage)."""
     store = FakeStore(
         {
-            (_ns(("pipeline", "meta")), "default_model"): {"model": "opencode/hy4-flash-free"},
+            (_ns(("pipeline", "meta")), "models"): {
+                "models": ["opencode/hy4-flash-free", "strata/qwen4"]
+            },
         }
     )
     services = asyncio.run(PipelineServices.from_store(store, "anonymous"))
-    assert services.default_model == "opencode/hy4-flash-free"
+    assert services.auto_models == ["opencode/hy4-flash-free", "strata/qwen4"]
 
-    blank = FakeStore({(_ns(("pipeline", "meta")), "default_model"): {"model": "   "}})
-    assert asyncio.run(PipelineServices.from_store(blank, "anonymous")).default_model is None
+    blank = FakeStore(
+        {(_ns(("pipeline", "meta")), "models"): {"models": ["   ", 42, None, ""]}}
+    )
+    assert asyncio.run(PipelineServices.from_store(blank, "anonymous")).auto_models == []
+
+    malformed = FakeStore({(_ns(("pipeline", "meta")), "models"): {"nope": True}})
+    assert asyncio.run(PipelineServices.from_store(malformed, "anonymous")).auto_models == []
 
 
 def test_services_load_default_timeout():
@@ -1087,7 +1111,10 @@ def test_agent_stage_writes_per_run_full_output():
 
     # Reject -> the gate archives run 1 (the entry carries run=1 + preview
     # metadata) -> plan re-runs -> run 2's full output lands under its own key.
-    result = g.invoke(Command(resume={"action": "reject", "note": "again"}), cfg)
+    result = g.invoke(
+        Command(resume={"action": "reject", "note": "again", "reject_target": "plan"}),
+        cfg,
+    )
     assert result["__interrupt__"][0].value["kind"] == "gate1"
     history = result["stage_history"]["plan"]
     assert len(history) == 1
