@@ -3,11 +3,9 @@
 import { RelativeTime } from "@/components/relative-time";
 import {
   durationBetween,
-  elapsedSince,
   formatAbsolute,
   formatDuration,
 } from "@/lib/duration";
-import { useMounted } from "@/lib/use-mounted";
 
 export interface RunTimingProps {
   /** When the run started (state ``started_at`` / the node's live marker). */
@@ -17,8 +15,6 @@ export interface RunTimingProps {
   /** A pre-computed duration in seconds (a ``node_runs`` entry's
    * ``duration_s``) — preferred over deriving it from the two instants. */
   durationS?: number | null;
-  /** The run is in flight (no completion yet): show live elapsed time. */
-  active?: boolean;
   /** Fallback instant when ``startedAt`` is missing (never-started rows:
    * drafts, queued issues, legacy threads). */
   fallbackAt?: string | null;
@@ -29,26 +25,24 @@ export interface RunTimingProps {
 
 /**
  * The run-timing cell (issue #35): "started <relative>" + "took <duration>"
- * when completed, or a live "running <elapsed>" while active. Absolute
- * timestamps live in the tooltips (created/completed alongside). Missing
- * ``startedAt`` falls back to ``fallbackAt`` (labeled) — legacy threads and
- * never-started rows — and renders an em dash when neither exists.
+ * when completed. Active runs intentionally show only their start timestamp —
+ * the status badge already says running, and a second elapsed-time line
+ * repeated the same information at a different precision. Absolute timestamps
+ * live in the tooltips. Missing ``startedAt`` falls back to ``fallbackAt``
+ * (labeled) — legacy threads and never-started rows — and renders an em dash
+ * when neither exists.
  *
- * Elapsed time is clock-dependent: it renders only after hydration
- * (``useMounted`` — the same discipline RelativeTime follows, no hydration
- * mismatch); the parent's poll cadence (2s detail / 10s list) is what keeps
- * it fresh.
+ * Relative time is clock-dependent; the parent's poll cadence (2s detail /
+ * 10s list) is what keeps it fresh.
  */
 export function RunTiming({
   startedAt,
   completedAt,
   durationS,
-  active = false,
   fallbackAt,
   fallbackLabel = "created",
   className,
 }: RunTimingProps) {
-  const mounted = useMounted();
   const started = startedAt || null;
 
   if (!started) {
@@ -84,12 +78,6 @@ export function RunTiming({
       ) : completedAt ? (
         <div className="whitespace-nowrap">
           done <RelativeTime iso={completedAt} />
-        </div>
-      ) : active ? (
-        <div className="whitespace-nowrap">
-          {mounted && elapsedSince(started) != null
-            ? `running ${formatDuration(elapsedSince(started) as number)}`
-            : "running…"}
         </div>
       ) : null}
     </div>

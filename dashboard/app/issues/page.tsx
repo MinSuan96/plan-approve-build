@@ -22,7 +22,6 @@ import {
 } from "@/components/issue-queue";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
-import { RUNNING_STATUSES } from "@/lib/queue";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
 import { IconAlertTriangle, IconPlus, IconTrash, IconX } from "@/components/icons";
@@ -1048,15 +1047,14 @@ export default function IssuesPage() {
                           <span className="text-muted-foreground">—</span>
                         )}
                       </td>
-                      {/* The timing cell (issue #35): started + took / live
-                          elapsed — replaces the old "Created" column. Rows
-                          that never started (draft/queued, legacy threads)
-                          fall back to the thread's created_at. */}
+                      {/* The timing cell (issue #35): started + took —
+                          replaces the old "Created" column. Rows that never
+                          started (draft/queued, legacy threads) fall back to
+                          the thread's created_at. */}
                       <td className="col-timing text-xs text-muted-foreground">
                         <RunTiming
                           startedAt={r.values?.started_at}
                           completedAt={r.values?.completed_at}
-                          active={RUNNING_STATUSES.has(r.values?.status ?? "")}
                           fallbackAt={r.created_at}
                           fallbackLabel="created"
                         />

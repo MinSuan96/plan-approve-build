@@ -17,7 +17,7 @@ import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storeGet, storePut, storeSearch, type StoreItem } from "@/lib/store";
-import { compareQueueOrder, isPausedMeta, RUNNING_STATUSES } from "@/lib/queue";
+import { compareQueueOrder, isPausedMeta } from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
@@ -1574,10 +1574,10 @@ export default function ThreadDetailPage() {
         </div>
       </div>
 
-      {/* Metadata strip (issue #35): created / started / took (or live
-          elapsed) / branch / model — flex-wrap, mobile-first. The pipeline's
-          timings come from the state (started_at/completed_at); created_at
-          from the thread row (one GET on mount, hidden on failure). */}
+      {/* Metadata strip (issue #35): created / started / took / branch /
+          model — flex-wrap, mobile-first. The pipeline's timings come from
+          the state (started_at/completed_at); created_at from the thread row
+          (one GET on mount, hidden on failure). */}
       {(createdAt ||
         values.started_at ||
         values.branch ||
@@ -1593,7 +1593,6 @@ export default function ThreadDetailPage() {
             <RunTiming
               startedAt={values.started_at}
               completedAt={values.completed_at}
-              active={RUNNING_STATUSES.has(values.status ?? "")}
               className="flex gap-x-4"
             />
           )}
