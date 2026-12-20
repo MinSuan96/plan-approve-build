@@ -38,3 +38,25 @@ export function defaultConfigName(metaItems: StorePinItem[]): string | null {
   };
   return val.name ?? null;
 }
+
+/** The KIND of one stage of a thread's pinned config — the badge labels a
+ * live stage by its kind (plan -> "planning", implement -> "implementing",
+ * ...). null when the pin or the stage is missing, or the marker names a
+ * compiler-internal node (merge/done/escalated): callers fall back to the
+ * raw stage id, then to the coarse status. */
+export function stageKindOf(
+  threadId: string,
+  stageId: string | undefined,
+  pins: StorePinItem[],
+): string | null {
+  if (!stageId) return null;
+  const pin = pins.find((p) => p.key === threadId);
+  const stages = (
+    (pin?.value ?? {}) as {
+      config?: { stages?: { id?: string; kind?: string }[] };
+    }
+  ).config?.stages;
+  if (!Array.isArray(stages)) return null;
+  const found = stages.find((s) => s && s.id === stageId);
+  return typeof found?.kind === "string" ? found.kind : null;
+}

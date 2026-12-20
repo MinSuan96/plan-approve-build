@@ -302,6 +302,21 @@ textarea:user-invalid {
   text-align: end;
 }
 
+/* Position column (the queue's dispatch rank): narrow, no wrapping — the
+   header ("Pos") must never break to a second line either. */
+.table-wrap thead th.col-position,
+.table-wrap td.col-position {
+  inline-size: 1%;
+  white-space: nowrap;
+}
+
+/* Thread column (the row header's cell): keep a floor width so the
+   "Thread" column header never breaks to a second line when the table is
+   squeezed by its wider neighbours. */
+.table-wrap tbody th.col-thread {
+  min-inline-size: 5rem;
+}
+
 /* Selection column: narrow; the checkbox sits centered. */
 .table-wrap thead th.col-select,
 .table-wrap tbody td.col-select {
@@ -388,6 +403,10 @@ textarea:user-invalid {
 
   .table-wrap td.col-issue::before {
     content: "Issue: ";
+  }
+  /* Queue section (components/issue-queue.tsx) — the dispatch rank. */
+  .table-wrap td.col-position::before {
+    content: "Position: ";
   }
   .table-wrap td.col-status::before {
     content: "Status: ";

@@ -16,12 +16,14 @@ import { RelativeTime } from "@/components/relative-time";
 import { RunTiming } from "@/components/timing";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
-import { ConfirmDialog } from "@/components/confirm-dialog";
 import { useToast } from "@/components/toast";
-import { storeDelete, storePut } from "@/lib/store";
+import { storeDelete, storeGet, storePut, storeSearch } from "@/lib/store";
 import {
   ACTIVE_STATUSES,
+  canStopRow,
   queueLabel,
+  type ActiveRow,
+  type DraftRow,
   type QueueRow,
   type QueueSnapshot,
 } from "@/lib/queue";
@@ -35,6 +37,16 @@ import { IconAlertTriangle, IconPause, IconPlus, IconTrash } from "@/components/
 const QUEUE_NS = ["pipeline", "queue"];
 const DRAFTS_NS = ["pipeline", "drafts"];
 const META_NS = ["pipeline", "meta"];
+// The thread mirror (worker: queue_worker.py's THREADS_NS) — Queue now
+// patches the item's status so the lists flip instantly (best effort).
+const THREADS_NS = ["pipeline", "threads"];
+// The live stage markers (nodes/timing.py: pipeline/nodes/<thread_id>/
+// <stage_id>, written on node ENTRY, deleted on return) — Stop now reads
+// them to name the stage the stop_request targets.
+const NODES_NS = ["pipeline", "nodes"];
+// The event bus (halt markers): a stop drops "halt" first so a node blocked
+// in a stage's wait loop bails at its next store-check read.
+const EVENTS_NS = ["pipeline", "events"];
 const PAUSED_KEY = "queue_paused";
 
 /** Toast title for a row: its display label (title, else first line). */
@@ -45,16 +57,31 @@ function rowLabel(r: { title?: string }): string {
 export interface IssueQueueController {
   snapshot: QueueSnapshot | null;
   error: string | null;
+  /** Waiting-in-queue selection (the bulk Start / Unqueue / Delete bar). */
   selected: Set<string>;
   setSelected: Dispatch<SetStateAction<Set<string>>>;
+  /** Holding-a-slot selection (the bulk Stop / Delete bar). */
+  activeSelected: Set<string>;
+  setActiveSelected: Dispatch<SetStateAction<Set<string>>>;
+  /** Not-in-queue selection (the bulk Queue / Delete bar). */
+  draftsSelected: Set<string>;
+  setDraftsSelected: Dispatch<SetStateAction<Set<string>>>;
   refresh: () => Promise<void>;
   acting: boolean;
-  bulkRemoveOpen: boolean;
-  setBulkRemoveOpen: Dispatch<SetStateAction<boolean>>;
   togglePaused: () => Promise<void>;
+  /** Queue a draft NOW: it joins the FIFO queue (the dispatcher starts it
+   * when a slot frees). One click — reversible via Unqueue/Delete. */
+  queueNow: (row: DraftRow) => Promise<void>;
+  /** Start a queued issue NOW: bypasses the queue (and the pause). */
   startNow: (row: QueueRow) => Promise<void>;
+  /** Stop a running issue NOW: interrupts its work and escalates it for the
+   * human decision point (the page owns the confirm dialog). */
+  stopNow: (row: ActiveRow) => Promise<void>;
   removeOne: (row: QueueRow) => Promise<void>;
-  confirmBulkRemove: () => Promise<void>;
+  bulkStartNow: () => Promise<void>;
+  bulkUnqueue: () => Promise<void>;
+  bulkQueueNow: () => Promise<void>;
+  bulkStopNow: () => Promise<void>;
 }
 
 interface UseIssueQueueOptions {
@@ -69,7 +96,11 @@ interface UseIssueQueueOptions {
 function useQueueState() {
   const [snapshot, setSnapshot] = useState<QueueSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Per-section selections (waiting items / holding-a-slot rows / drafts) —
+  // each drives its own bulk bar.
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [activeSelected, setActiveSelected] = useState<Set<string>>(new Set());
+  const [draftsSelected, setDraftsSelected] = useState<Set<string>>(new Set());
 
   const refresh = useCallback(async () => {
     try {
@@ -77,29 +108,53 @@ function useQueueState() {
       if (!res.ok) throw new Error(`queue fetch failed: ${res.status}`);
       const data = (await res.json()) as QueueSnapshot;
       setSnapshot(data);
-      // Drop selections whose item left the queue (dispatched/removed
+      // Drop selections whose item left its section (dispatched/removed
       // elsewhere) — the poll would otherwise keep a stale id selected.
-      setSelected((prev) => {
-        if (prev.size === 0) return prev;
-        const ids = new Set(data.items.map((r) => r.thread_id));
-        const next = new Set([...prev].filter((id) => ids.has(id)));
-        return next.size === prev.size ? prev : next;
-      });
+      setSelected((prev) => pruneSelection(prev, new Set(data.items.map((r) => r.thread_id))));
+      setActiveSelected((prev) => pruneSelection(prev, new Set(data.active.map((r) => r.thread_id))));
+      setDraftsSelected((prev) => pruneSelection(prev, new Set(data.drafts.map((r) => r.thread_id))));
       setError(null);
     } catch (e) {
       setError(String(e));
     }
   }, []);
 
-  return { snapshot, error, selected, setSelected, refresh };
+  return {
+    snapshot,
+    error,
+    selected,
+    setSelected,
+    activeSelected,
+    setActiveSelected,
+    draftsSelected,
+    setDraftsSelected,
+    refresh,
+  };
+}
+
+/** Drop selected ids that left their section (dispatched/removed elsewhere);
+ * returns `prev` unchanged when nothing was pruned so this never loops. */
+function pruneSelection(prev: Set<string>, ids: Set<string>): Set<string> {
+  if (prev.size === 0) return prev;
+  const next = new Set([...prev].filter((id) => ids.has(id)));
+  return next.size === prev.size ? prev : next;
 }
 
 export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueController {
   const { onQueueMutation } = options;
   const { toast } = useToast();
-  const { snapshot, error, selected, setSelected, refresh } = useQueueState();
+  const {
+    snapshot,
+    error,
+    selected,
+    setSelected,
+    activeSelected,
+    setActiveSelected,
+    draftsSelected,
+    setDraftsSelected,
+    refresh,
+  } = useQueueState();
   const [acting, setActing] = useState(false);
-  const [bulkRemoveOpen, setBulkRemoveOpen] = useState(false);
   // "Dispatcher started" toasts: the queue ids already seen. The first
   // snapshot seeds the set SILENTLY (a pre-existing queue must not toast);
   // every later one toasts the ids that LEFT the queue into the active
@@ -243,6 +298,224 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
     }
   }
 
+  /** Queue a DRAFT issue NOW (the "Not in queue" row's Queue now): the same
+   * sequence the thread page's Start runs — state FIRST, item LAST — the
+   * issue joins the FIFO queue and the dispatcher starts it when a slot
+   * frees. No run is created here. One click, no dialog: reversible via
+   * Unqueue / Delete. Resolves to the failure text (null = queued). */
+  async function enqueueRow(row: { thread_id: string }): Promise<string | null> {
+    // Guard: re-read the state — only a draft can be queued (belt and
+    // braces against a stale tab / a double press; the button only renders
+    // for drafts).
+    const cur = await fetch(`/api/aegra/threads/${row.thread_id}/state`);
+    if (!cur.ok) return `state fetch failed: ${cur.status}`;
+    const curStatus =
+      ((await cur.json()) as { values?: { status?: string } }).values?.status ?? "";
+    if (curStatus !== "draft") {
+      return `cannot queue: the issue's status is "${curStatus || "unknown"}", not draft`;
+    }
+    // 1. draft -> queued (the same direct state write the thread page uses).
+    const sRes = await fetch(`/api/aegra/threads/${row.thread_id}/state`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ values: { status: "queued" } }),
+    });
+    if (!sRes.ok) {
+      return `state update failed: ${sRes.status} ${(await sRes.text()).slice(0, 200)}`;
+    }
+    // 2. The queue item (FIFO key: enqueued_at = the moment Queue now was
+    //    pressed). On failure the status rolls back to draft — the user sees
+    //    the error and the button stays the retry.
+    try {
+      await storePut(QUEUE_NS, row.thread_id, {
+        enqueued_at: new Date().toISOString(),
+      });
+    } catch (e) {
+      try {
+        await fetch(`/api/aegra/threads/${row.thread_id}/state`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ values: { status: "draft" } }),
+        });
+      } catch {
+        /* best effort — the error below is what the user sees */
+      }
+      return `queue write failed: ${e} — rolled back to draft; press Queue now to retry`;
+    }
+    // 3. The issue is queued now, not a draft — drop it from the draft
+    //    index. Best effort: a lost delete self-heals because the worker's
+    //    reconcile sweep prunes index items whose thread is no longer draft.
+    try {
+      await storeDelete(DRAFTS_NS, row.thread_id);
+    } catch {
+      /* best effort — the sweep is the backstop */
+    }
+    // 4. Mirror the status flip (best effort): patch the EXISTING item so
+    //    the lists show it as queued without waiting for the reconcile;
+    //    `thread_updated_at: ""` forces its next-tick refresh. No item yet —
+    //    leave it to the reconcile's backfill.
+    try {
+      const curMirror = (await storeGet(THREADS_NS, row.thread_id)) as
+        | { values?: Record<string, unknown> }
+        | null;
+      if (curMirror && typeof curMirror === "object") {
+        await storePut(THREADS_NS, row.thread_id, {
+          ...curMirror,
+          values: { ...(curMirror.values ?? {}), status: "queued" },
+          thread_updated_at: "",
+          mirrored_at: new Date().toISOString(),
+        });
+      }
+    } catch {
+      /* best effort — the reconcile converges */
+    }
+    return null;
+  }
+
+  /** Queue now (row-level): enqueueRow behind one click + a toast. */
+  async function queueNow(row: DraftRow) {
+    setActing(true);
+    try {
+      const failure = await enqueueRow(row);
+      if (failure) {
+        toast({
+          variant: "error",
+          title: "Could not queue",
+          description: failure,
+        });
+      } else {
+        toast({
+          variant: "success",
+          title: "Queued",
+          description: `${rowLabel(row)} — the pipeline starts when a queue slot frees.`,
+        });
+      }
+    } catch (e) {
+      toast({
+        variant: "error",
+        title: "Could not queue",
+        description: String(e),
+      });
+    } finally {
+      setActing(false);
+      await refresh();
+      await onQueueMutation?.();
+    }
+  }
+
+  /** Stop a RUNNING issue (the "Holding a slot" row's Stop now): the thread
+   * page's node-stop sequence, row-level — halt marker, cancel the active
+   * run, then the follow-up stop run carrying ``stop_request`` for the
+   * live stage; the resumed work node bails (interrupting its agent session)
+   * and escalates with reason "stopped" — the same decision point every
+   * escalation uses. Resolves to the failure text (null = stopped). */
+  async function stopRow(
+    row: { thread_id: string; stage?: string },
+  ): Promise<string | null> {
+    // The stage to name: the row's live marker, else one more search (the
+    // snapshot may be a poll old).
+    let stageId = row.stage;
+    if (!stageId) {
+      try {
+        const markers = await storeSearch([...NODES_NS, row.thread_id], 10);
+        let best: { id: string; started: string } | null = null;
+        for (const m of markers) {
+          const started = String(
+            (m.value as { started_at?: string } | null)?.started_at ?? "",
+          );
+          if (!best || started >= best.started) {
+            best = { id: String(m.key), started };
+          }
+        }
+        stageId = best?.id;
+      } catch {
+        /* nothing resolvable — the failure below says so */
+      }
+    }
+    if (!stageId) {
+      return "no running stage to stop — open the issue's page";
+    }
+    // Halt marker FIRST (event bus): a node blocked in a stage's wait loop
+    // bails at its next store-check read. Best effort: the cancel + follow-up
+    // run below are the authoritative path.
+    try {
+      await storePut([...EVENTS_NS, row.thread_id], "halt", {
+        status: "stopped",
+        at: new Date().toISOString(),
+      });
+    } catch {
+      /* best effort — the stop below still runs */
+    }
+    // The run to cancel: the only active one on this thread.
+    const runsRes = await fetch(`/api/aegra/threads/${row.thread_id}/runs`);
+    if (!runsRes.ok) return `runs fetch failed: ${runsRes.status}`;
+    const runs = (await runsRes.json()) as { run_id: string; status: string }[];
+    const active = runs.find(
+      (r) => r.status === "running" || r.status === "pending",
+    );
+    if (active) {
+      const cancelRes = await fetch(
+        `/api/aegra/threads/${row.thread_id}/runs/${active.run_id}/cancel`,
+        { method: "POST" },
+      );
+      if (!cancelRes.ok && cancelRes.status !== 404) {
+        return `cancel failed: ${cancelRes.status}`;
+      }
+    }
+    // The stop run: a Command update RESUMES the run's pending task with the
+    // flag applied — the resumed work node sees it and bails into the
+    // escalation decision point. Aegra may still be finalizing the cancel —
+    // retry briefly on failure.
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(`/api/aegra/threads/${row.thread_id}/runs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          assistant_id: "pipeline",
+          command: { update: { stop_request: stageId } },
+        }),
+      });
+      if (res.ok) break;
+      if (attempt >= 3) {
+        return `stop run failed: ${res.status} ${(await res.text()).slice(0, 120)}`;
+      }
+      await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+    }
+    return null;
+  }
+
+  /** Stop now (row-level): stopRow behind the page's confirm dialog (the
+   * click handler opens it) + a toast. */
+  async function stopNow(row: ActiveRow) {
+    setActing(true);
+    try {
+      const failure = await stopRow(row);
+      if (failure) {
+        toast({
+          variant: "error",
+          title: "Stop now failed",
+          description: failure,
+        });
+      } else {
+        toast({
+          variant: "success",
+          title: "Stopped",
+          description: `${rowLabel(row)} — the issue escalates for your decision (retry / restart / cancel) on its page.`,
+        });
+      }
+    } catch (e) {
+      toast({
+        variant: "error",
+        title: "Stop now failed",
+        description: String(e),
+      });
+    } finally {
+      setActing(false);
+      await refresh();
+      await onQueueMutation?.();
+    }
+  }
+
   /** Remove a queued item (the thread page's Stop sequence): state
    * queued -> draft FIRST, item last, race check surfaced — the dispatcher
    * may have started the run in the tick window, and that is never claimed
@@ -315,6 +588,24 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
     } catch {
       /* best effort */
     }
+    // Mirror the demotion (best effort): patch the EXISTING item so the
+    // lists show it as draft without waiting for the reconcile — the same
+    // patch Queue now applies in the other direction.
+    try {
+      const curMirror = (await storeGet(THREADS_NS, row.thread_id)) as
+        | { values?: Record<string, unknown> }
+        | null;
+      if (curMirror && typeof curMirror === "object") {
+        await storePut(THREADS_NS, row.thread_id, {
+          ...curMirror,
+          values: { ...(curMirror.values ?? {}), status: "draft" },
+          thread_updated_at: "",
+          mirrored_at: new Date().toISOString(),
+        });
+      }
+    } catch {
+      /* best effort — the reconcile converges */
+    }
     // 3. Race check: the dispatcher may have slipped past the state guard
     //    and started the run. Surface it, never claim a clean stop.
     try {
@@ -337,7 +628,7 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
         variant: "success",
         title: "Unqueued",
         description:
-          "Back to draft — edit it or press Start on its page to queue it again.",
+          "Back to draft — edit it or press Queue now on its row to re-queue.",
       });
     }
     return {};
@@ -367,10 +658,10 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
     }
   }
 
-  /** Bulk remove: sequential per-item dequeue; failures counted and reported
-   * in one toast (the issues page's bulk pattern). */
-  async function confirmBulkRemove() {
-    setBulkRemoveOpen(false);
+  /** Bulk Unqueue N: sequential per-item dequeue back to draft (one click —
+   * reversible, no dialog); failures counted and reported in one toast (the
+   * issues page's bulk pattern). */
+  async function bulkUnqueue() {
     const rows = (snapshot?.items ?? []).filter((r) => selected.has(r.thread_id));
     setSelected(new Set());
     if (rows.length === 0) return;
@@ -393,16 +684,152 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
       failed > 0
         ? {
             variant: "error",
-            title: `Removed ${ok} of ${rows.length} item(s)`,
+            title: `Unqueued ${ok} of ${rows.length} issue(s)`,
             description:
               raced > 0
-                ? `${failed} could not be removed — ${raced} were started by the dispatcher just before the removal (stop them on their pages).`
-                : `${failed} could not be removed.`,
+                ? `${failed} could not be unqueued — ${raced} were started by the dispatcher just before the removal (stop them on their pages).`
+                : `${failed} could not be unqueued.`,
           }
         : {
             variant: "success",
-            title: `Removed ${rows.length} item(s) from the queue`,
-            description: "Back to draft — press Start on any of them to re-queue.",
+            title: `Unqueued ${rows.length} issue(s)`,
+            description: "Back to draft — press Queue now on any of them to re-queue.",
+          },
+    );
+    setActing(false);
+    await refresh();
+    await onQueueMutation?.();
+  }
+
+  /** Bulk Start N: sequential start-behind-nothing — each selected queued
+   * issue's run is created immediately (bypassing the queue, like the row's
+   * Start now); 409s are the dispatcher's race, not failures. One summary
+   * toast; the section's own "Started" toasts stay suppressed for these ids. */
+  async function bulkStartNow() {
+    const rows = (snapshot?.items ?? []).filter(
+      (r) => selected.has(r.thread_id) && !r.missing,
+    );
+    setSelected(new Set());
+    if (rows.length === 0) return;
+    setActing(true);
+    let failed = 0;
+    let already = 0;
+    for (const row of rows) {
+      selfActedRef.current.add(row.thread_id);
+      try {
+        try {
+          await storeDelete(QUEUE_NS, row.thread_id);
+        } catch {
+          /* best effort — the worker prunes stale entries anyway */
+        }
+        const res = await fetch(`/api/aegra/threads/${row.thread_id}/runs`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            assistant_id: "pipeline",
+            input: { status: "planning" },
+          }),
+        });
+        if (res.status === 409) already += 1;
+        else if (!res.ok) failed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    const started = rows.length - failed - already;
+    toast(
+      failed > 0
+        ? {
+            variant: "error",
+            title: `Started ${started} of ${rows.length} issue(s)`,
+            description:
+              already > 0
+                ? `${failed} could not be started; ${already} were already running.`
+                : `${failed} could not be started.`,
+          }
+        : {
+            variant: "success",
+            title: `Started ${started + already} issue(s)`,
+            description:
+              already > 0
+                ? `${started} started; ${already} were already running.`
+                : "The runs are in progress.",
+          },
+    );
+    setActing(false);
+    await refresh();
+    await onQueueMutation?.();
+  }
+
+  /** Bulk Queue N: sequential enqueueRow over the selected drafts (missing
+   * rows are skipped — there is nothing to queue); one summary toast. */
+  async function bulkQueueNow() {
+    const rows = (snapshot?.drafts ?? []).filter(
+      (r) => draftsSelected.has(r.thread_id) && !r.missing,
+    );
+    setDraftsSelected(new Set());
+    if (rows.length === 0) return;
+    setActing(true);
+    let failed = 0;
+    for (const row of rows) {
+      try {
+        const failure = await enqueueRow(row);
+        if (failure) failed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    const ok = rows.length - failed;
+    toast(
+      failed > 0
+        ? {
+            variant: "error",
+            title: `Queued ${ok} of ${rows.length} issue(s)`,
+            description: `${failed} could not be queued.`,
+          }
+        : {
+            variant: "success",
+            title: `Queued ${rows.length} issue(s)`,
+            description: "The pipeline starts them as queue slots free.",
+          },
+    );
+    setActing(false);
+    await refresh();
+    await onQueueMutation?.();
+  }
+
+  /** Bulk Stop N: sequential stopRow over the selected STOPPABLE rows (the
+   * page's dialog confirmed them — gate/escalation waits are not stoppable);
+   * failures counted, one summary toast. */
+  async function bulkStopNow() {
+    const rows = (snapshot?.active ?? []).filter(
+      (r) => activeSelected.has(r.thread_id) && canStopRow(r),
+    );
+    setActiveSelected(new Set());
+    if (rows.length === 0) return;
+    setActing(true);
+    let failed = 0;
+    for (const row of rows) {
+      try {
+        const failure = await stopRow(row);
+        if (failure) failed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    const ok = rows.length - failed;
+    toast(
+      failed > 0
+        ? {
+            variant: "error",
+            title: `Stopped ${ok} of ${rows.length} issue(s)`,
+            description: `${failed} could not be stopped.`,
+          }
+        : {
+            variant: "success",
+            title: `Stopped ${rows.length} issue(s)`,
+            description:
+              "Each escalates for your decision (retry / restart / cancel) on its page.",
           },
     );
     setActing(false);
@@ -415,14 +842,21 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
     error,
     selected,
     setSelected,
+    activeSelected,
+    setActiveSelected,
+    draftsSelected,
+    setDraftsSelected,
     refresh,
     acting,
-    bulkRemoveOpen,
-    setBulkRemoveOpen,
     togglePaused,
+    queueNow,
     startNow,
+    stopNow,
     removeOne,
-    confirmBulkRemove,
+    bulkStartNow,
+    bulkUnqueue,
+    bulkQueueNow,
+    bulkStopNow,
   };
 }
 
@@ -508,25 +942,44 @@ export function IssueQueueHeader({ queue }: { queue: IssueQueueController }) {
 
 interface IssueQueueSectionsProps {
   queue: IssueQueueController;
+  /** Row "Stop now" → the page opens its confirm dialog (stop is destructive:
+   * it interrupts live work). */
+  onStopRequest: (row: ActiveRow) => void;
+  /** Bulk "Stop N" → the page opens the bulk-stop confirm dialog. */
+  onBulkStopRequest: () => void;
+  /** Row 🗑 → the page opens the delete confirm dialog (delete is COMPLETELY
+   * destructive — thread, checkpoints, run history). */
+  onDeleteRequest: (row: { thread_id: string; title?: string }) => void;
+  /** Bulk "Delete N" (holding / waiting) → the page opens the bulk-delete
+   * dialog for that section's selection. */
+  onBulkDeleteRequest: (section: "active" | "items") => void;
 }
 
-export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
+export function IssueQueueSections({
+  queue,
+  onStopRequest,
+  onBulkStopRequest,
+  onDeleteRequest,
+  onBulkDeleteRequest,
+}: IssueQueueSectionsProps) {
   const router = useRouter();
   const {
     snapshot,
     error,
     selected,
     setSelected,
+    activeSelected,
+    setActiveSelected,
     acting,
-    bulkRemoveOpen,
-    setBulkRemoveOpen,
     startNow,
     removeOne,
-    confirmBulkRemove,
+    bulkStartNow,
+    bulkUnqueue,
   } = queue;
   const items = snapshot?.items ?? [];
   const active = snapshot?.active ?? [];
   const selectAllRef = useRef<HTMLInputElement>(null);
+  const selectAllActiveRef = useRef<HTMLInputElement>(null);
 
   // The sections render UNFILTERED — the issues page's toolbar belongs to
   // its All issues section (server-side now).
@@ -556,13 +1009,50 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
     });
   }
 
-  // The header checkbox shows the indeterminate (dash) state when only some
+  // --- multi-select over the holding rows -----------------------------------
+  const allActiveSelected =
+    active.length > 0 && active.every((r) => activeSelected.has(r.thread_id));
+  const someActiveSelected = active.some((r) => activeSelected.has(r.thread_id));
+  // Only rows whose LIVE stage is work are stoppable (gate/escalation waits
+  // are human decisions on the thread page) — the bulk bar counts those.
+  const stoppableSelected = active.filter(
+    (r) => activeSelected.has(r.thread_id) && canStopRow(r),
+  );
+
+  function toggleAllActive() {
+    setActiveSelected((prev) => {
+      const next = new Set(prev);
+      if (allActiveSelected) {
+        for (const r of active) next.delete(r.thread_id);
+      } else {
+        for (const r of active) next.add(r.thread_id);
+      }
+      return next;
+    });
+  }
+
+  function toggleOneActive(id: string) {
+    setActiveSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  // The header checkboxes show the indeterminate (dash) state when only some
   // rows are selected (set via the DOM property).
   useEffect(() => {
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = someItemsSelected && !allItemsSelected;
     }
   }, [someItemsSelected, allItemsSelected]);
+  useEffect(() => {
+    if (selectAllActiveRef.current) {
+      selectAllActiveRef.current.indeterminate =
+        someActiveSelected && !allActiveSelected;
+    }
+  }, [someActiveSelected, allActiveSelected]);
 
   // Whole-row click → thread page (the issues page's pattern: the thread-id
   // <Link> stays the accessible path; interactive targets keep theirs).
@@ -579,8 +1069,11 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
 
   return (
     <>
-      {/* Holding a slot: read-only context — per-issue stop stays on the
-          thread page. */}
+      {/* Holding a slot: the slot-holding issues (planning / running /
+          waiting / escalated / dead-error rows). The row actions: Stop now
+          (work stages only — gate/escalation waits are decided on the
+          thread page) and the complete-delete; the bulk bar mirrors the
+          waiting section's. */}
       <section aria-labelledby="active-heading" className="scroll-mt-24 space-y-3">
         <h2
           id="active-heading"
@@ -614,12 +1107,26 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
               </caption>
               <thead>
                 <tr>
+                  <th scope="col" className="col-select">
+                    <input
+                      ref={selectAllActiveRef}
+                      type="checkbox"
+                      checked={allActiveSelected}
+                      onChange={toggleAllActive}
+                      aria-label="Select all issues holding a slot"
+                      title="Select all"
+                      className="col-select-box size-3.5 cursor-pointer align-middle"
+                    />
+                  </th>
                   <th scope="col">Thread</th>
                   <th scope="col">Issue</th>
                   <th scope="col">Repo</th>
-                  <th scope="col">Config</th>
+                  <th scope="col">Pipeline</th>
                   <th scope="col">Status</th>
                   <th scope="col">Timing</th>
+                  <th scope="col">
+                    <span className="visually-hidden">Actions</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -628,7 +1135,16 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                     key={r.thread_id}
                     onClick={(e) => handleRowClick(e, r.thread_id)}
                   >
-                    <th scope="row">
+                    <td className="col-select">
+                      <input
+                        type="checkbox"
+                        checked={activeSelected.has(r.thread_id)}
+                        onChange={() => toggleOneActive(r.thread_id)}
+                        aria-label={`Select issue: ${rowLabel(r)}`}
+                        className="col-select-box size-3.5 cursor-pointer align-middle"
+                      />
+                    </td>
+                    <th scope="row" className="col-thread">
                       <Link
                         href={`/issues/${r.thread_id}`}
                         className="inline-block max-w-24 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
@@ -651,7 +1167,7 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                         <span className="text-muted-foreground">—</span>
                       )}
                     </td>
-                    <td className="col-config">
+                    <td className="col-pipeline">
                       {r.config ? (
                         <span className="font-mono text-xs">{r.config}</span>
                       ) : (
@@ -660,7 +1176,11 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                     </td>
                     <td className="col-status">
                       {r.status ? (
-                        <StatusBadge status={r.status} />
+                        <StatusBadge
+                          status={r.status}
+                          stage={r.stage}
+                          stageKind={r.stage_kind}
+                        />
                       ) : (
                         <span className="text-muted-foreground">—</span>
                       )}
@@ -676,10 +1196,84 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                         fallbackLabel="updated"
                       />
                     </td>
+                    <td className="col-actions">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onStopRequest(r)}
+                          disabled={acting || !canStopRow(r)}
+                          aria-label={`Stop now: ${rowLabel(r)}`}
+                          title={
+                            canStopRow(r)
+                              ? "Stop the running work now — it escalates for your decision (retry / restart / cancel) on its page"
+                              : "Nothing is running to stop — this issue is paused at a decision (gate/escalation) or its run has ended; resolve it on its page"
+                          }
+                          className="min-h-10 rounded border border-danger/60 px-2.5 py-1.5 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-40"
+                        >
+                          Stop now
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteRequest(r)}
+                          disabled={acting}
+                          aria-label={`Delete issue: ${rowLabel(r)}`}
+                          title="Delete the issue completely (thread, checkpoints, run history)"
+                          className="min-h-10 rounded p-1.5 text-muted-foreground hover:text-danger disabled:opacity-40"
+                        >
+                          <IconTrash size={14} />
+                        </button>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Bulk-action bar: shown while any holding row is selected, below
+            the table so the selection stays in view while scrolling it. */}
+        {activeSelected.size > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2"
+          >
+            <span className="text-sm">
+              <span className="font-medium">{activeSelected.size}</span> issue
+              {activeSelected.size === 1 ? "" : "s"} selected
+            </span>
+            <span className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveSelected(new Set())}
+                className="min-h-10 rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={onBulkStopRequest}
+                disabled={acting || stoppableSelected.length === 0}
+                title={
+                  stoppableSelected.length === 0
+                    ? "None of the selected issues has running work to stop"
+                    : undefined
+                }
+                className="min-h-10 rounded border border-danger/60 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-60"
+              >
+                Stop {stoppableSelected.length}
+              </button>
+              <button
+                type="button"
+                onClick={() => onBulkDeleteRequest("active")}
+                disabled={acting}
+                className="flex min-h-10 items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90 disabled:opacity-60"
+              >
+                <IconTrash size={12} />
+                Delete {activeSelected.size}
+              </button>
+            </span>
           </div>
         )}
       </section>
@@ -713,7 +1307,7 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
         {snapshot !== null && items.length === 0 && (
           <EmptyState
             title="The queue is empty"
-            description="Press Start on an issue to queue it — the pipeline starts it as a concurrency slot frees."
+            description="Queue an issue from the Not in queue list (or press Start on its page) — the pipeline starts it as a concurrency slot frees."
             action={
               <Link
                 href="/issues/new"
@@ -750,12 +1344,15 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                       className="col-select-box size-3.5 cursor-pointer align-middle"
                     />
                   </th>
-                  <th scope="col">Position</th>
+                  <th scope="col" className="col-position">
+                    Pos
+                  </th>
+                  <th scope="col">Thread</th>
                   <th scope="col">Issue</th>
                   <th scope="col">Repo</th>
-                  <th scope="col">Config</th>
-                  <th scope="col">Enqueued</th>
-                  <th scope="col">Attempts</th>
+                  <th scope="col">Pipeline</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Timing</th>
                   <th scope="col">
                     <span className="visually-hidden">Actions</span>
                   </th>
@@ -776,12 +1373,16 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                         className="col-select-box size-3.5 cursor-pointer align-middle"
                       />
                     </td>
-                    {/* Row header: the displayed rank + the thread link (the
-                        accessible navigation path). */}
-                    <th scope="row">
+                    {/* The displayed rank — what the dispatcher would start
+                        next is #1. */}
+                    <td className="col-position">
                       <span className="font-mono text-xs font-semibold">
                         #{r.position}
-                      </span>{" "}
+                      </span>
+                    </td>
+                    {/* Row header: the thread link (the accessible navigation
+                        path). */}
+                    <th scope="row" className="col-thread">
                       {r.missing ? (
                         <span
                           className="inline-block max-w-24 truncate font-mono text-xs text-muted-foreground"
@@ -817,30 +1418,32 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                         <span className="text-muted-foreground">—</span>
                       )}
                     </td>
-                    <td className="col-config">
+                    <td className="col-pipeline">
                       {r.config ? (
                         <span className="font-mono text-xs">{r.config}</span>
                       ) : (
                         <span className="text-muted-foreground">—</span>
                       )}
                     </td>
-                    <td className="col-enqueued text-xs text-muted-foreground">
-                      {r.enqueued_at ? (
-                        <RelativeTime iso={r.enqueued_at} />
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                    <td className="col-attempts">
-                      {r.attempts ? (
-                        <span
-                          className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-2 py-0.5 text-xs text-warning"
-                          title={r.last_error || "run creation failed"}
-                        >
-                          failed {r.attempts}×
-                        </span>
+                    {/* The status column (standardized across the sections):
+                        a queued item's own status — "queued" in the normal
+                        case, whatever the state says when the row is stale. */}
+                    <td className="col-status">
+                      {r.status ? (
+                        <StatusBadge status={r.status} />
                       ) : (
                         <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    {/* The timing cell: when it joined the queue (the FIFO
+                        order's key). */}
+                    <td className="col-timing text-xs text-muted-foreground">
+                      {r.enqueued_at ? (
+                        <span className="whitespace-nowrap">
+                          enqueued <RelativeTime iso={r.enqueued_at} />
+                        </span>
+                      ) : (
+                        "—"
                       )}
                     </td>
                     <td className="col-actions">
@@ -860,8 +1463,18 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                           type="button"
                           onClick={() => void removeOne(r)}
                           disabled={acting}
-                          aria-label={`Remove from queue: ${rowLabel(r)}`}
-                          title="Remove from the queue (back to draft — re-queueable via Start on its page)"
+                          aria-label={`Unqueue: ${rowLabel(r)}`}
+                          title="Remove from the queue — back to draft (re-queueable via Queue now)"
+                          className="min-h-10 rounded border border-border-strong px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                        >
+                          Unqueue
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteRequest(r)}
+                          disabled={acting}
+                          aria-label={`Delete issue: ${rowLabel(r)}`}
+                          title="Delete the issue completely (thread, checkpoints, run history)"
                           className="min-h-10 rounded p-1.5 text-muted-foreground hover:text-danger disabled:opacity-40"
                         >
                           <IconTrash size={14} />
@@ -876,7 +1489,8 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
         )}
 
         {/* Bulk-action bar: shown while any waiting item is selected, below
-            the table so the selection stays in view while scrolling it. */}
+            the table so the selection stays in view while scrolling it.
+            Start / Unqueue are one click (reversible); Delete confirms. */}
         {selected.size > 0 && (
           <div
             role="status"
@@ -897,40 +1511,33 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
               </button>
               <button
                 type="button"
-                onClick={() => setBulkRemoveOpen(true)}
+                onClick={() => void bulkStartNow()}
+                disabled={acting}
+                className="min-h-10 rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+              >
+                Start {selected.size}
+              </button>
+              <button
+                type="button"
+                onClick={() => void bulkUnqueue()}
+                disabled={acting}
+                className="min-h-10 rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+              >
+                Unqueue {selected.size}
+              </button>
+              <button
+                type="button"
+                onClick={() => onBulkDeleteRequest("items")}
                 disabled={acting}
                 className="flex min-h-10 items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90 disabled:opacity-60"
               >
                 <IconTrash size={12} />
-                Remove {selected.size} from queue
+                Delete {selected.size}
               </button>
             </span>
           </div>
         )}
       </section>
-
-      <ConfirmDialog
-        open={bulkRemoveOpen}
-        title={`Remove ${selected.size} item${selected.size === 1 ? "" : "s"} from the queue?`}
-        description="Nothing is deleted — the selected issues go back to draft. Press Start on any of them on its page to queue it again."
-        confirmLabel={`Remove ${selected.size}`}
-        onConfirm={() => void confirmBulkRemove()}
-        onClose={() => setBulkRemoveOpen(false)}
-      >
-        <ul className="mt-3 max-h-56 space-y-1 overflow-y-auto">
-          {items
-            .filter((r) => selected.has(r.thread_id))
-            .map((r) => (
-              <li
-                key={r.thread_id}
-                className="truncate rounded border border-border-strong px-2.5 py-1.5 text-left text-sm"
-                title={r.thread_id}
-              >
-                #{r.position} {rowLabel(r)}
-              </li>
-            ))}
-        </ul>
-      </ConfirmDialog>
     </>
   );
 }

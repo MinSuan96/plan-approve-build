@@ -7,7 +7,7 @@ import {
   type DraftRow,
   type QueueRow,
 } from "@/lib/queue";
-import { configNameOf, defaultConfigName } from "@/lib/pins";
+import { configNameOf, defaultConfigName, stageKindOf } from "@/lib/pins";
 
 // Batched queue snapshot: ONE request from the browser replaces the old
 // fan-out. Display fields come from the THREAD MIRROR (pipeline/threads —
@@ -171,12 +171,38 @@ function mirrorIndex(
   return m;
 }
 
+/** The LIVE stage markers: pipeline/nodes/<thread_id>/<stage_id> = {run,
+ * started_at} — the timing wrapper (nodes/timing.py) writes one per node on
+ * ENTRY and deletes it on return, so an item's presence means that stage is
+ * in flight RIGHT NOW (the thread page reads the same marker for its "started
+ * X ago"). A raised node's marker can linger (a zombie run) — the newest
+ * started_at wins. Degrades to empty (badges fall back to the coarse status):
+ * the search failure must not sink the whole snapshot. */
+function liveStageIndex(
+  items: { key: string; value: unknown; namespace: string[] }[],
+): Map<string, string> {
+  const best = new Map<string, { id: string; started: string }>();
+  for (const item of items) {
+    const ns = item.namespace ?? [];
+    const threadId = ns.length >= 3 ? String(ns[ns.length - 1] ?? "") : "";
+    const stageId = String(item.key ?? "");
+    if (!threadId || !stageId) continue;
+    const started = String(
+      (item.value as { started_at?: string } | null)?.started_at ?? "",
+    );
+    const cur = best.get(threadId);
+    if (!cur || started >= cur.started) best.set(threadId, { id: stageId, started });
+  }
+  return new Map([...best].map(([threadId, v]) => [threadId, v.id]));
+}
+
 export async function GET() {
   try {
     // 1. Everything the snapshot needs, in parallel: the queue items, the
     //    draft index, the thread mirror, the config pins, the meta settings,
-    //    and the FULL thread search (run statuses for the active-candidate
-    //    filter + membership for the missing check).
+    //    the FULL thread search (run statuses for the active-candidate
+    //    filter + membership for the missing check), and the LIVE stage
+    //    markers (the fine-grained status badges — degrades to empty).
     const [
       queueItems,
       draftItems,
@@ -184,6 +210,7 @@ export async function GET() {
       pins,
       metaItems,
       allThreads,
+      nodeItems,
     ] = await Promise.all([
       storeSearch(["pipeline", "queue"], SEARCH_LIMIT),
       storeSearch(["pipeline", "drafts"], SEARCH_LIMIT),
@@ -191,6 +218,7 @@ export async function GET() {
       storeSearch(["pipeline", "pins"], PINS_LIMIT),
       storeSearch(["pipeline", "meta"], META_LIMIT),
       threadSearch(),
+      storeSearch(["pipeline", "nodes"], SEARCH_LIMIT).catch(() => []),
     ]);
 
     // 2. Meta: the concurrency limit (worker's tolerance: missing/malformed
@@ -209,6 +237,7 @@ export async function GET() {
 
     const mirrors = mirrorIndex(mirrorItems);
     const known = new Set(allThreads.map((t) => String(t.thread_id)));
+    const liveStages = liveStageIndex(nodeItems);
 
     // 3. Active candidates FIRST (they decide part of the fallback set):
     //    the worker's candidate sets (busy/interrupted run statuses), most
@@ -296,6 +325,9 @@ export async function GET() {
       if (!status || !(ACTIVE_STATUSES.has(status) || status === "error")) {
         continue;
       }
+      // The live stage (if any): the raw marker id + its pin-resolved kind —
+      // the badge shows the stage-level label while a stage is in flight.
+      const stage = liveStages.get(tid);
       active.push({
         thread_id: tid,
         title: labelOf(values),
@@ -305,6 +337,8 @@ export async function GET() {
         updated_at: t.updated_at,
         started_at: values?.started_at,
         completed_at: values?.completed_at,
+        stage,
+        stage_kind: stageKindOf(tid, stage, pins),
       });
     }
 
