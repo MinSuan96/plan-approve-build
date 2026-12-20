@@ -449,6 +449,99 @@ def test_escalated_issue_releases_its_slot(stack):
 
 
 # --------------------------------------------------------------------------
+# 2d. The kind guard: a decision item whose action no longer FITS the
+#     thread's CURRENT pending interrupt (the interrupt was swapped while
+#     the item queued) is pruned loudly — never replayed onto the wrong
+#     interrupt (that would consume it, error the run, and brick the
+#     thread). The pause flag also holds decision items: the pause gate
+#     precedes dispatch for EVERY item kind.
+# --------------------------------------------------------------------------
+
+
+def test_kind_guard_prunes_a_stale_gate_decision_on_a_swapped_interrupt(stack):
+    """The race the worker's kind guard exists for, over the REAL graph:
+    a gate decision (approve) sits queued while the thread's pending
+    interrupt SWAPS to the escalation (the gate node's own ``escalate``
+    action — the same move the agent-error pass makes). Replaying the
+    stale ``approve`` onto the escalation interrupt must NEVER happen:
+    the tick prunes the item (loud server-side log), the thread keeps its
+    CURRENT escalation card, and no run is created. And while the queue
+    is PAUSED the mismatched item just WAITS — a queued decision honors
+    the stop like every other item."""
+    _drain(stack.client)  # no concurrency item -> default 1
+    a = _seed_draft(stack, "kindguard-a")
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _tick()
+    _wait_run(stack.client, a)
+    _wait_paused(stack.client, a)  # paused at gate1
+    assert stack.interrupt_kind(a) == "gate1"
+
+    # The swap: the gate's own escalate action moves the thread to the
+    # escalation decision point (the pattern test_restart_fresh uses).
+    stack.resume(a, {"action": "escalate", "note": None})
+    assert stack.state(a)["values"]["status"] == "escalated"
+    assert stack.interrupt_kind(a) == "escalation"
+    runs_after_swap = len(_runs(stack.client, a))  # the start + the escalate resume
+
+    # The STALE decision item — the decide() write shape for a gate
+    # approve that queued BEFORE the swap.
+    stack.store_put(
+        QUEUE_NS,
+        a,
+        {
+            "enqueued_at": "2026-01-01T00:00:09Z",
+            "order": 0,
+            "resume": {"action": "approve", "note": None},
+        },
+    )
+
+    # Paused: the mismatched item WAITS (the pause gate precedes dispatch
+    # for every item kind — a decision queued during a stop waits too).
+    stack.store_put(META_NS, "queue_paused", {"paused": True})
+    try:
+        _tick()
+        assert a in _queue_items(stack.client), (
+            "the pause flag must hold decision items too"
+        )
+        assert len(_runs(stack.client, a)) == runs_after_swap
+
+        # Cleared: the guard prunes the mismatch (approve does not fit the
+        # escalation interrupt) — NO resume run, the item gone, and the
+        # thread UNBRICKED: still escalated with its escalation card.
+        stack.store_put(META_NS, "queue_paused", {"paused": False})
+        _tick()
+        assert a not in _queue_items(stack.client), "the guard must prune the mismatch"
+        assert len(_runs(stack.client, a)) == runs_after_swap, (
+            "the stale gate decision must never reach the graph"
+        )
+        state = stack.state(a)
+        assert state["values"]["status"] == "escalated"
+        assert stack.interrupt_kind(a) == "escalation"
+    finally:
+        stack.client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": META_NS, "key": "queue_paused"},
+        )
+        rr = stack.client.get(f"{STACK}/threads/{a}/runs")
+        if rr.status_code < 300:
+            for run in rr.json():
+                stack.client.post(f"{STACK}/threads/{a}/runs/{run['run_id']}/cancel")
+        time.sleep(1)
+        stack.client.post(
+            f"{STACK}/threads/{a}/state", json={"values": {"status": "cancelled"}}
+        )
+        for ns in (QUEUE_NS, ["pipeline", "pins"]):
+            stack.client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": ns, "key": a}
+            )
+        try:
+            stack.client.delete(f"{STACK}/threads/{a}")
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+# --------------------------------------------------------------------------
 # 3. The concurrency setting is re-read from the REAL store
 # --------------------------------------------------------------------------
 
