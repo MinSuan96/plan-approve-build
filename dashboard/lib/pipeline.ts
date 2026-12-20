@@ -18,9 +18,8 @@ export type StageKind =
 export interface GateSettings {
   round_cap?: number;
   note_required?: boolean;
-  /** The stage a reject loops back to (a PRECEDING stage id). Unset = the
-   * compiler's automatic target (nearest preceding implement, else previous). */
-  reject_target?: string | null;
+  // A reject's destination is NOT a setting: the human chooses it at reject
+  // time (the decision carries ``reject_target`` — a stage before the gate).
 }
 
 export interface WorkSettings {
@@ -177,18 +176,9 @@ export function validatePipelineConfig(raw: unknown): ValidationResult {
         if (g.round_cap !== undefined && (typeof g.round_cap !== "number" || g.round_cap < 1)) {
           errors.push(`stages[${i}]: gate.round_cap must be an integer >= 1`);
         }
-        if (g.reject_target !== undefined && g.reject_target !== null) {
-          const target = g.reject_target;
-          if (typeof target !== "string" || !STAGE_ID_PATTERN.test(target)) {
-            errors.push(
-              `stages[${i}]: gate.reject_target '${String(target)}' is not a stage id`,
-            );
-          } else if (!ids.has(target) || target === id) {
-            errors.push(
-              `stages[${i}]: gate.reject_target '${target}' must be a preceding stage`,
-            );
-          }
-        }
+        // gate.reject_target is GONE (a reject's destination is the human's
+        // decision now, carried by the resume payload) — unknown fields are
+        // ignored, so a stored config still carrying it keeps validating.
       }
     } else if (s.gate !== undefined && s.gate !== null) {
       errors.push(`stages[${i}]: only gate stages can carry gate settings`);

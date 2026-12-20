@@ -100,7 +100,13 @@ def test_reject_cycle_persists_across_runs():
         await client.runs.wait(
             thread_id,
             ASSISTANT,
-            command={"resume": {"action": "reject", "note": "misses the retry path"}},
+            command={
+                "resume": {
+                    "action": "reject",
+                    "note": "misses the retry path",
+                    "reject_target": "plan",
+                }
+            },
         )
 
         state = await client.threads.get_state(thread_id)

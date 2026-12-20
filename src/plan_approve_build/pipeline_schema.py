@@ -77,11 +77,9 @@ class GateSettings(BaseModel):
     the global ``MAX_ROUNDS`` cap. Manual rejects are unlimited human
     decisions and never auto-escalate.
 
-    ``reject_target`` is the stage a reject loops back to (a stage id). Unset,
-    the compiler routes a reject to the nearest preceding implement stage (the
-    fix belongs in the code), falling back to the stage right before the gate
-    (e.g. gate 1 -> re-plan). Set it to override — e.g. send gate 2's reject
-    back to ``review`` instead of ``implement``.
+    A REJECT's destination is NOT a setting: the human chooses it at reject
+    time (the decision carries ``reject_target`` — one of the gate's
+    PRECEDING stages; mandatory for a reject, validated by the gate node).
 
     Two behaviors are TOPOLOGY-derived, not settings: a gate whose next stage
     is a ``deploy`` stage offers "skip" (deploy is always optional), and a gate
@@ -91,7 +89,6 @@ class GateSettings(BaseModel):
 
     round_cap: int = Field(default=MAX_ROUNDS, ge=1)
     note_required: bool = True  # README: "no 'no' without a note"
-    reject_target: str | None = None
 
 
 class WorkSettings(BaseModel):
@@ -206,17 +203,6 @@ class PipelineConfig(BaseModel):
                     f"stage '{stage.id}' (kind={stage.kind}) cannot be optional — "
                     "only work stages can be skipped"
                 )
-            if stage.kind == "gate" and stage.gate and stage.gate.reject_target:
-                target = stage.gate.reject_target
-                if target not in ids:
-                    raise ValueError(
-                        f"gate '{stage.id}' reject_target '{target}' is not a stage id"
-                    )
-                if ids.index(target) >= i:
-                    raise ValueError(
-                        f"gate '{stage.id}' reject_target '{target}' must be a "
-                        "preceding stage (a reject loops back)"
-                    )
             if stage.kind == "escalated" and i != len(self.stages) - 1:
                 raise ValueError("an 'escalated' stage must be the last stage")
         # The pr gate: the ONE gate that directly follows a pr stage merges the

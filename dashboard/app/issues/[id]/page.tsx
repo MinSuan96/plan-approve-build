@@ -68,7 +68,12 @@ interface ThreadState {
       active?: number;
       at?: string;
     } | null;
-    gate?: { action: string; note: string | null } | null;
+    gate?: {
+      action: string;
+      note: string | null;
+      /** For a reject: the node the human chose the rejection goes to. */
+      reject_target?: string;
+    } | null;
     feedback?: string | null;
     /** Merge-conflict context (set while the pr stage resolves a conflict;
      * cleared once the merge succeeds) — the pr panel warns on it. */
@@ -712,9 +717,10 @@ export default function ThreadDetailPage() {
   }, [threadId]);
 
   // One resume channel for both interrupt kinds: gate decisions
-  // ({action, note}) and escalation decisions ({action, feedback?, model?,
-  // command?}). ``command`` (a shell-stage retry override) passes through to
-  // the resume payload untouched — the backend consumes it from state.
+  // ({action, note, reject_target?}) and escalation decisions ({action,
+  // feedback?, model?, command?}). ``command`` (a shell-stage retry override)
+  // passes through to the resume payload untouched — the backend consumes it
+  // from state.
   async function decide(decision: {
     action: string;
     note?: string | null;
@@ -722,6 +728,7 @@ export default function ThreadDetailPage() {
     feedback?: string;
     model?: string;
     command?: string;
+    reject_target?: string | null;
   }) {
     setActing(true);
     actingRef.current = true;
@@ -1546,6 +1553,17 @@ export default function ThreadDetailPage() {
           gateDecision?.action === "skip"
             ? (gateDecision.skip ?? (gateNext?.optional ? gateNext.id : null))
             : null;
+        // A reject's destination candidates: every stage BEFORE this gate.
+        // The interrupt payload carries them (server truth); a checkpoint
+        // paused before the picker landed has no such field — derive the
+        // list from the resolved stage list (the page holds the thread's
+        // pinned topology).
+        const rejectCandidates =
+          stage.kind === "gate"
+            ? ((interrupt?.value as { reject_targets?: string[] } | undefined)
+                ?.reject_targets ??
+              stageList.slice(0, stageList.indexOf(stage)).map((s) => s.id))
+            : [];
         // Archived output exists for this stage (a rerun superseded it). While
         // the live field is empty, the panel shows a "rerunning" note instead
         // of a bare "(no output yet)" — the old output is collapsed below.
@@ -1843,13 +1861,15 @@ export default function ThreadDetailPage() {
                     (pending && interrupt ? (
                       <GateCard
                         interruptId={interrupt.id}
-                        payload={
-                          interrupt.value as {
+                        payload={{
+                          ...(interrupt.value as {
                             kind?: string;
                             after?: string;
                             skip?: string;
-                          }
-                        }
+                            reject_targets?: string[];
+                          }),
+                          reject_targets: rejectCandidates,
+                        }}
                         attempts={values.attempts}
                         currentModel={currentModel ?? undefined}
                         mergeOnApprove={
@@ -1865,6 +1885,13 @@ export default function ThreadDetailPage() {
                           <>
                             <strong>approve</strong> and skip{" "}
                             <strong>{skippedStage ?? "the optional stage"}</strong>
+                          </>
+                        ) : gateDecision.action === "reject" ? (
+                          <>
+                            <strong>reject</strong> →{" "}
+                            <strong>
+                              {gateDecision.reject_target ?? "the chosen node"}
+                            </strong>
                           </>
                         ) : (
                           <strong>{gateDecision.action}</strong>
@@ -1933,14 +1960,24 @@ function repoBasename(repo: string | undefined): string | null {
 function latestGateDecision(
   timeline: { node: string; delta: Record<string, unknown> }[] | undefined,
   gateId: string,
-): { action: string; note: string | null; skip?: string } | null {
+): {
+  action: string;
+  note: string | null;
+  skip?: string;
+  reject_target?: string;
+} | null {
   if (!timeline) return null;
   for (let i = timeline.length - 1; i >= 0; i--) {
     const ev = timeline[i];
     if (ev.node !== gateId) continue;
     const gate = ev.delta?.gate;
     if (gate && typeof gate === "object") {
-      return gate as { action: string; note: string | null; skip?: string };
+      return gate as {
+        action: string;
+        note: string | null;
+        skip?: string;
+        reject_target?: string;
+      };
     }
   }
   return null;

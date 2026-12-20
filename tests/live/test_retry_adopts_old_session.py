@@ -263,9 +263,13 @@ def test_gate_reject_after_new_session_retry_still_resumes(stack):
     # The retry ran in a NEW session (the broken one is gone from the trail).
     assert impl_session and impl_session != failed_session
 
-    # Reject at gate2: the bounce re-runs implement — the state session (the
-    # new one) is reused with the reject's note as continuation.
-    stack.resume(tid, {"action": "reject", "note": "simplify the limiter"})
+    # Reject at gate2 (the human chooses implement): the rerun uses implement
+    # — the state session (the new one) is reused with the reject's note as
+    # continuation.
+    stack.resume(
+        tid,
+        {"action": "reject", "note": "simplify the limiter", "reject_target": "implement"},
+    )
     assert stack.interrupt_kind(tid) == "gate2"
     after = stack.values(tid)
     assert after["sessions"]["implement"] == impl_session
