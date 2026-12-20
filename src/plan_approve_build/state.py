@@ -95,6 +95,35 @@ class PipelineState(TypedDict, total=False):
     # — it never lingers as the live output until the new run lands. Bounded
     # per entry (preview) and per stage (capped) so checkpoints stay lean.
     stage_history: dict[str, list[dict]]
+    # Run-timing metadata (issue #35). ``started_at``: when the pipeline's
+    # FIRST run entered its first node (ISO-8601 UTC, same format as the
+    # timeline events). ``completed_at``: when the pipeline reached a terminal
+    # status (done/cancelled) — the issue's "time taken" is
+    # ``completed_at - started_at`` (wall time; the per-node entries below let
+    # the UI show where the time went). ``config_name``: the resolved pipeline
+    # config's name, recorded at the first run — durable display identity even
+    # if the pin is edited later. Both are OPTIONAL: legacy threads have
+    # neither and every reader tolerates the absence (no migration).
+    started_at: str | None
+    completed_at: str | None
+    config_name: str | None
+    # Per-stage attempt log: stage_id -> [{"run": int, "started_at": str,
+    # "completed_at"?: str, "duration_s"?: float, "status"?: str,
+    # "model"?: str}, ...] (newest last). ``run`` is the 1-based attempt
+    # number — it joins with ``stage_history[].run`` and the "attempt N"
+    # labels (an archived entry with ``run: N`` was produced by attempt N).
+    # An entry without ``completed_at`` is the attempt IN FLIGHT (written on
+    # node entry, closed on return). Capped per stage (newest kept — entries
+    # carry their own run numbers, so capping is display-safe), like
+    # ``stage_history``. Written by the compiler's timing wrapper
+    # (nodes/timing.py) — the sole writer, the same discipline stage_history
+    # follows (the pipeline is linear: one node at a time).
+    node_runs: dict[str, list[dict]]
+    # Latest resolved model per AGENT stage: stage_id -> {"model": str,
+    # "at": str}. The CONCRETE model the stage's attempt actually ran on —
+    # after "auto" resolution (what "model chosen" means at run time; the
+    # pin's ``work.model`` is only the input). Shell stages have no model.
+    stage_models: dict[str, dict]
     gate: GateDecision | None  # last gate decision
     feedback: str | None  # note/error/findings fed into the next work stage
     # The latest human gate-REJECT note, on its own channel: ``feedback`` is

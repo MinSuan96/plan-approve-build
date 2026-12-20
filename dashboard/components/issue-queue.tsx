@@ -13,6 +13,7 @@ import {
 } from "react";
 import { StatusBadge } from "@/components/status-badge";
 import { RelativeTime } from "@/components/relative-time";
+import { RunTiming } from "@/components/timing";
 import { EmptyState } from "@/components/empty-state";
 import { Spinner } from "@/components/spinner";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -20,6 +21,7 @@ import { useToast } from "@/components/toast";
 import { storeDelete, storePut } from "@/lib/store";
 import {
   ACTIVE_STATUSES,
+  RUNNING_STATUSES,
   queueLabel,
   type QueueRow,
   type QueueSnapshot,
@@ -618,7 +620,7 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                   <th scope="col">Repo</th>
                   <th scope="col">Config</th>
                   <th scope="col">Status</th>
-                  <th scope="col">Updated</th>
+                  <th scope="col">Timing</th>
                 </tr>
               </thead>
               <tbody>
@@ -664,12 +666,18 @@ export function IssueQueueSections({ queue }: IssueQueueSectionsProps) {
                         <span className="text-muted-foreground">—</span>
                       )}
                     </td>
-                    <td className="col-updated text-xs text-muted-foreground">
-                      {r.updated_at ? (
-                        <RelativeTime iso={r.updated_at} />
-                      ) : (
-                        "—"
-                      )}
+                    {/* The timing cell (issue #35): started + took / live
+                        elapsed — replaces the old "Updated" column ("X
+                        minutes ago it was run"). Legacy rows without
+                        started_at fall back to the thread's updated_at. */}
+                    <td className="col-timing text-xs text-muted-foreground">
+                      <RunTiming
+                        startedAt={r.started_at}
+                        completedAt={r.completed_at}
+                        active={RUNNING_STATUSES.has(r.status ?? "")}
+                        fallbackAt={r.updated_at}
+                        fallbackLabel="updated"
+                      />
                     </td>
                   </tr>
                 ))}

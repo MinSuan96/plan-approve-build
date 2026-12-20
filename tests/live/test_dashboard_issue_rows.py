@@ -59,6 +59,11 @@ DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 ALPHA_TITLE = "IT rowclick alpha"
 GAMMA_TITLE = "IT rowclick gamma"
 
+# The timing-cell seed (issue #35): a completed run of exactly 42 minutes.
+TIMING_TITLE = "IT timing cell"
+STARTED_AT = "2026-01-01T00:00:00+00:00"
+COMPLETED_AT = "2026-01-01T00:42:00+00:00"
+
 
 def _row(tid: str) -> str:
     return (
@@ -108,6 +113,45 @@ def seeded(_client: httpx.Client) -> dict:
                 _client.delete(f"{STACK}/threads/{tid}")
             except Exception:  # noqa: BLE001 - teardown is best effort
                 pass
+
+
+@pytest.fixture(scope="module")
+def timing_thread(_client: httpx.Client) -> dict:
+    """A COMPLETED pipeline thread with run-timing metadata seeded (issue
+    #35): the timing cell's "started" + "took" render from the mirror's
+    fields (the gap fallback reads the live state — the IT stack runs no
+    resident worker). Teardown removes it."""
+    r = _client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    try:
+        s = _client.post(
+            f"{STACK}/threads/{tid}/state",
+            json={
+                "values": {
+                    "title": TIMING_TITLE,
+                    "issue": f"{TIMING_TITLE} — seeded for the timing-cell suite.",
+                    "repo": "demo",
+                    "plan": "",
+                    "gate": None,
+                    "feedback": None,
+                    "round": 1,
+                    "status": "done",
+                    "started_at": STARTED_AT,
+                    "completed_at": COMPLETED_AT,
+                }
+            },
+        )
+        assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
+        yield {"thread_id": tid}
+    finally:
+        try:
+            _client.delete(f"{STACK}/threads/{tid}")
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
 
 
 @pytest.fixture(scope="module")
@@ -360,3 +404,57 @@ def test_mobile_stacked_card_clicks_and_no_hscroll(page, seeded):
         assert page.url.rstrip("/").endswith("/issues"), f"navigated: {page.url}"
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
+
+
+# --------------------------------------------------------------------------
+# The timing cell (issue #35): started + took replace "Created" / "Updated"
+# --------------------------------------------------------------------------
+
+
+def test_timing_cell_replaces_the_created_column(page, timing_thread, seeded):
+    """Issue #35's explicit ask for the All issues table: the timing cell
+    shows time started and time taken (the seeded completed run renders
+    "started …" + "took 42m") instead of the old "Created" relative time —
+    and a row that never started falls back to the thread's created_at,
+    labeled "created"."""
+    _goto_issues(page)
+    # The column header is renamed (same column count — mobile-safe).
+    headers = [
+        t.strip()
+        for t in page.locator(
+            'section[aria-labelledby="all-issues-heading"] thead th'
+        ).all_inner_texts()
+    ]
+    assert "Timing" in headers, headers
+    assert "Created" not in headers, headers
+
+    row = _row(timing_thread["thread_id"])
+    cell = page.locator(f"{row} td.col-timing")
+    cell.wait_for(state="visible", timeout=20_000)
+    text = cell.inner_text()
+    assert "started" in text, text
+    assert "took 42m" in text, text
+
+    # A never-started row (the seeded threads carry no started_at) falls
+    # back to the thread's created_at, labeled "created".
+    fallback = page.locator(f'{_row(seeded["alpha"])} td.col-timing')
+    ftext = fallback.inner_text()
+    assert "created" in ftext, ftext
+
+
+def test_holding_a_slot_timing_cell(page, gated_thread):
+    """The queue section's timing cell: the slot-holding table shows the run's
+    started time (committed by the REAL run's first node) instead of the old
+    "Updated" relative time — the issue's "replace this with time started"
+    ask, on the section that holds live issues."""
+    _goto_issues(page)
+    section = page.locator('section[aria-labelledby="active-heading"]')
+    headers = [t.strip() for t in section.locator("thead th").all_inner_texts()]
+    assert "Timing" in headers, headers
+    assert "Updated" not in headers, headers
+
+    row = section.locator(f'tr:has(a[href="/issues/{gated_thread}"])')
+    cell = row.locator("td.col-timing")
+    cell.wait_for(state="visible", timeout=20_000)
+    text = cell.inner_text()
+    assert "started" in text, text

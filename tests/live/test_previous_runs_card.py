@@ -138,6 +138,20 @@ def agent_seed(_client: httpx.Client) -> dict:
                             },
                         ]
                     },
+                    # The attempt log (issue #35): the archived run-1 entry
+                    # joins with it by run number — its summary renders
+                    # "run 1 · <started> · took 5m".
+                    "node_runs": {
+                        "impl": [
+                            {
+                                "run": 1,
+                                "started_at": "2026-12-01T09:55:00+00:00",
+                                "completed_at": "2026-12-01T10:00:00+00:00",
+                                "duration_s": 300.0,
+                                "status": "running",
+                            },
+                        ]
+                    },
                     "timeline": [],
                 }
             },
@@ -291,6 +305,24 @@ def test_agent_kind_entry_renders_full_output_as_markdown(
     # No truncation marker on a current-shape item; the preview is gone.
     assert "(capped at 2MB)" not in text, text
     assert "impl run preview tail" not in text, text
+
+
+def test_previous_run_entry_joins_node_runs_for_run_number_and_duration(
+    browser_page, agent_seed
+):
+    """Issue #35's Previous-runs join: an archived entry whose ``run`` number
+    matches a ``node_runs`` entry renders "run N · <started> · took
+    <duration>" — the attempt's OWN timing (its start + how long it took),
+    not just the archive's timestamp. Entries with no join (legacy threads,
+    capped-out attempts) render their summary as before (pinned by the
+    stale-window tests' "latest completed run")."""
+    _open_thread(browser_page, agent_seed["thread_id"])
+    _open_panel(browser_page, "impl")
+    entries = _previous_run_entries(browser_page, "impl")
+    assert entries.count() == 1
+    summary = entries.first.locator("summary").inner_text()
+    assert "run 1" in summary, summary
+    assert "took 5m" in summary, summary
 
 
 # --------------------------------------------------------------------------

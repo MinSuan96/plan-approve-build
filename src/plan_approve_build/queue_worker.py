@@ -921,7 +921,10 @@ class QueueWorker:
         issue = values.get("issue")
         if isinstance(issue, str):
             item["values"]["issue"] = issue[:MIRROR_ISSUE_CAP]
-        for key in ("status", "round"):
+        # ``started_at``/``completed_at``: the run-timing metadata (issue
+        # #35) the issues list's timing cell renders — same omit-when-absent
+        # convention as the fields below (legacy threads carry neither).
+        for key in ("status", "round", "started_at", "completed_at"):
             if values.get(key) is not None:
                 item["values"][key] = values[key]
         return item
