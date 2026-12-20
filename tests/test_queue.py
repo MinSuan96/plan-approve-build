@@ -437,9 +437,12 @@ def test_equal_orders_tie_break_on_enqueued_at():
 
 
 def test_malformed_order_is_ignored():
-    # A non-integer ``order`` (string / bool / float) is NOT a rank — the
+    # A non-integer ``order`` (string / bool / float / null) is NOT a rank — the
     # item falls back to the FIFO block (the worker's malformed-value
-    # tolerance, same as the concurrency/pause settings).
+    # tolerance, same as the concurrency/pause settings). The dashboard's
+    # comparators mirror this EXACTLY (integer-only ranks — see
+    # tests/test_queue_order_parity.py): a float rank on one side only would
+    # sort the display order against the dispatch order.
     fake = FakeAegra()
     fake.set_concurrency(1)
     fake.add_thread("s", pipeline_status="queued")
@@ -458,6 +461,29 @@ def test_malformed_order_is_ignored():
     # If the bool were mistaken for a rank, "s" (order 1) would sort first;
     # malformed means BOTH are unordered and FIFO puts "f" first.
     assert started_ids(fake2) == ["f"]
+    fake3 = FakeAegra()
+    fake3.set_concurrency(1)
+    fake3.add_thread("fl", pipeline_status="queued")
+    fake3.add_thread("nl", pipeline_status="queued")
+    fake3.add_thread("f", pipeline_status="queued")
+    fake3.enqueue("fl", "2026-01-01T00:00:09Z", order=2.5)  # float — malformed
+    fake3.enqueue("nl", "2026-01-01T00:00:08Z", order=None)  # null — malformed
+    fake3.enqueue("f", "2026-01-01T00:00:01Z")  # FIFO — earliest anyway
+    tick(fake3)
+    # If 2.5/None were mistaken for ranks, "fl"/"nl" would sort into the
+    # ordered block ahead of "f"; malformed means ALL are unordered and FIFO
+    # puts "f" (the earliest enqueued_at) first.
+    assert started_ids(fake3) == ["f"]
+    # Control: a NEGATIVE integer IS a valid rank (integers sort by value —
+    # the block is not assumed to start at 0/1).
+    fake4 = FakeAegra()
+    fake4.set_concurrency(1)
+    fake4.add_thread("neg", pipeline_status="queued")
+    fake4.add_thread("zero", pipeline_status="queued")
+    fake4.enqueue("neg", "2026-01-01T00:00:09Z", order=-5)
+    fake4.enqueue("zero", "2026-01-01T00:00:01Z", order=0)
+    tick(fake4)
+    assert started_ids(fake4) == ["neg"]
 
 
 # --------------------------------------------------------------------------
@@ -512,6 +538,21 @@ def test_concurrency_defaults_and_clamping():
         fake.enqueue("b", "2026-01-01T00:00:02Z")
         tick(fake)
         assert started_ids(fake) == ["a"], f"concurrency {bad} must clamp to 1"
+
+    # Non-finite floats (NaN / Infinity — only a raw-API write can store one;
+    # JSON's own writers never produce it) are MALFORMED -> 1, never a raise:
+    # ``int(nan)`` / ``int(inf)`` throw, and the raise aborts the WHOLE tick —
+    # one corrupt settings item would wedge the dispatcher forever. The
+    # route's display read treats them the same way (Number.isFinite -> 1).
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        fake = FakeAegra()
+        fake.set_concurrency(bad)
+        fake.add_thread("a", pipeline_status="queued")
+        fake.add_thread("b", pipeline_status="queued")
+        fake.enqueue("a", "2026-01-01T00:00:01Z")
+        fake.enqueue("b", "2026-01-01T00:00:02Z")
+        tick(fake)  # must not raise
+        assert started_ids(fake) == ["a"], f"concurrency {bad} must read as 1"
 
 
 # --------------------------------------------------------------------------
@@ -594,6 +635,41 @@ def test_repeated_run_failure_dequeues_and_demotes(caplog):
         mirror = fake.store[(THREADS_NS, "poison")]
         assert mirror["values"]["status"] == "draft"
         assert mirror["thread_updated_at"] == ""
+
+
+def test_malformed_attempts_never_wedge_the_tick():
+    # A corrupt ``attempts`` value (a raw-API write, store corruption — the
+    # worker only ever writes an int) must not RAISE in the failure
+    # bookkeeping: the raise would abort the WHOLE tick (the run-loop catches
+    # it and retries), so one corrupt item would wedge the dispatcher forever
+    # — nothing after it in sort order would ever dispatch. Malformed -> the
+    # counter restarts from 0 (the settings-read tolerance), and the tick
+    # carries on with the rest of the queue.
+    fake = FakeAegra()
+    fake.add_thread("bad", thread_status="error", pipeline_status="queued")
+    fake.add_thread("good", pipeline_status="queued")
+    fake.run_status["bad"] = 500
+    # "bad" sorts FIRST (earlier enqueued_at): before the fix its malformed
+    # attempts raised mid-tick and "good" never dispatched.
+    fake.enqueue("bad", "2026-01-01T00:00:01Z", attempts="boom")
+    fake.enqueue("good", "2026-01-01T00:00:02Z")
+    tick(fake)  # must not raise
+    assert started_ids(fake) == ["good"]
+    assert fake.store[(QUEUE_NS, "bad")]["attempts"] == 1  # restarted from 0
+    # The normal poison-pill flow then completes from the repaired counter.
+    tick(fake)
+    assert fake.store[(QUEUE_NS, "bad")]["attempts"] == 2
+    tick(fake)
+    assert fake.queue_keys() == []
+    assert fake.state_updates == [("bad", {"status": "draft"})]
+    # A bool counter is malformed too (isinstance(bool, int) is True in
+    # Python — the guard excludes it explicitly, like the order check).
+    fake2 = FakeAegra()
+    fake2.add_thread("b", thread_status="error", pipeline_status="queued")
+    fake2.run_status["b"] = 500
+    fake2.enqueue("b", "2026-01-01T00:00:01Z", attempts=True)
+    tick(fake2)
+    assert fake2.store[(QUEUE_NS, "b")]["attempts"] == 1
 
 
 # --------------------------------------------------------------------------

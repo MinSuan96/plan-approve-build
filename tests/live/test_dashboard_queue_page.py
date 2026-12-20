@@ -449,6 +449,76 @@ def test_api_queue_snapshot_contract(page, seeded):
     assert BETA_REPO in data["repos"]
 
 
+def test_api_queue_malformed_order_is_not_a_rank(page, _client):
+    """The /api/queue row normalization matches the worker's INTEGER-only
+    rank tolerance (queue_worker.py's ``_queue_sort_key`` — and the shared
+    comparator's own check): a queue item whose ``order`` is a FLOAT is not a
+    rank — the row carries NO ``order`` and sorts with the FIFO block, exactly
+    where the dispatcher puts it. Before the fix the route normalized with
+    ``Number.isFinite`` and a fractional ``order`` (0.5) ranked AHEAD of a
+    valid rank 1 — the displayed order diverged from the dispatch order."""
+    valid = _seed_queued(_client, "IT queuepage ord-valid", "it-qp-ord", "2026-01-01T00:00:03Z")
+    malformed = _seed_queued(_client, "IT queuepage ord-bad", "it-qp-ord", "2026-01-01T00:00:01Z")
+    plain = _seed_queued(_client, "IT queuepage ord-plain", "it-qp-ord", "2026-01-01T00:00:02Z")
+    try:
+        # Give the seeded plain items their ``order`` values through the RAW
+        # store API (the dashboard's own writers only ever write integers —
+        # a fractional rank can only reach the store from outside).
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": valid,
+                "value": {"enqueued_at": "2026-01-01T00:00:03Z", "order": 1},
+            },
+        )
+        assert r.status_code < 300, r.text
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": malformed,
+                "value": {"enqueued_at": "2026-01-01T00:00:01Z", "order": 0.5},
+            },
+        )
+        assert r.status_code < 300, r.text
+        # The store holds the RAW malformed value — the route must not pass
+        # it through as a rank.
+        r = _client.get(
+            f"{STACK}/store/items",
+            params={"namespace": "pipeline.queue", "key": malformed},
+        )
+        assert r.status_code < 300, r.text
+        assert (r.json().get("value") or {}).get("order") == 0.5, "seed lost the malformed order"
+
+        resp = page.request.get(f"{DASHBOARD_URL}/api/queue")
+        assert resp.status == 200, resp.text()
+        rows = {row["thread_id"]: row for row in resp.json()["items"]}
+        v, m, p = rows[valid], rows[malformed], rows[plain]
+        # The integer rank is carried; the malformed item carries NO rank
+        # (normalized away — the worker never ranks it either).
+        assert v.get("order") == 1, v
+        assert m.get("order") is None, m
+        assert p.get("order") is None, p
+        # The ordered item sorts ahead of BOTH unordered ones, and the
+        # malformed item's FIFO position follows its enqueued_at (…01 before
+        # the plain item's …02) — never AHEAD of the rank-1 item (the
+        # pre-fix behavior: 0.5 < 1 ranked it first).
+        assert v["position"] < m["position"] < p["position"], (
+            v["position"],
+            m["position"],
+            p["position"],
+        )
+    finally:
+        for tid in (valid, malformed, plain):
+            try:
+                _client.request("DELETE", f"{STACK}/store/items",
+                                json={"namespace": QUEUE_NS, "key": tid})
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                pass
+            _drop_thread(_client, tid)
+
+
 def test_api_queue_flags_deleted_threads(page, _client):
     """A queue item whose thread is gone (deleted while queued) comes back
     as a ``missing`` row — the page offers a plain remove for those, and

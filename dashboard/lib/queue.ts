@@ -126,8 +126,15 @@ export function compareQueueOrder(
   aOrder?: number | null,
   bOrder?: number | null,
 ): number {
-  const aHas = typeof aOrder === "number" && Number.isFinite(aOrder);
-  const bHas = typeof bOrder === "number" && Number.isFinite(bOrder);
+  // INTEGER-only ranks — the worker's own tolerance (queue_worker.py's
+  // ``_queue_sort_key`` accepts ``isinstance(order, int)`` and nothing else):
+  // a malformed ``order`` (a float like 2.5, a string, a bool, null) is NOT a
+  // rank on EITHER side — the item falls back to the FIFO block everywhere,
+  // so the displayed order can never disagree with the dispatch order.
+  // ``Number.isInteger`` also excludes NaN/Infinity (the route's display
+  // tolerance) and non-numbers.
+  const aHas = typeof aOrder === "number" && Number.isInteger(aOrder);
+  const bHas = typeof bOrder === "number" && Number.isInteger(bOrder);
   if (aHas || bHas) {
     if (aHas && bHas) {
       if (aOrder !== bOrder) return (aOrder as number) < (bOrder as number) ? -1 : 1;

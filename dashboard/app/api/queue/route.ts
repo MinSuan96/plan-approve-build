@@ -260,7 +260,11 @@ export async function GET() {
           position: 0, // assigned below, after the sort
           enqueued_at: String(value.enqueued_at ?? ""),
           order:
-            typeof value.order === "number" && Number.isFinite(value.order)
+            // INTEGER-only — the worker's rank tolerance (queue_worker.py's
+            // ``_queue_sort_key``): a malformed ``order`` (float/string/
+            // bool/null) is not a rank; the row carries none and sorts with
+            // the FIFO block, exactly where the dispatcher puts it.
+            typeof value.order === "number" && Number.isInteger(value.order)
               ? value.order
               : undefined,
           resume:

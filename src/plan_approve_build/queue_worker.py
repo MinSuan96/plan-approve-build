@@ -106,6 +106,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -538,7 +539,18 @@ class QueueWorker:
         decision point instead: it is mid-flight, not a draft — the decision
         card on its page is the manual retry (a fresh decision re-queues)."""
         value = dict(item.get("value") or {})
-        attempts = int(value.get("attempts") or 0) + 1
+        # The counter is the worker's OWN bookkeeping (an int it writes) — a
+        # malformed stored value (a raw-API write, store corruption) must not
+        # raise here: an exception in this pass aborts the WHOLE tick (the
+        # run-loop catches it), so one corrupt item would wedge the dispatcher
+        # forever. Same tolerance as the settings reads: malformed -> start
+        # from 0.
+        raw_attempts = value.get("attempts")
+        attempts = (
+            raw_attempts
+            if isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool)
+            else 0
+        ) + 1
         value["attempts"] = attempts
         value["last_error"] = outcome
         if attempts < MAX_ATTEMPTS:
@@ -1170,6 +1182,13 @@ class QueueWorker:
             return 1
         n = value.get("concurrency")
         if isinstance(n, bool) or not isinstance(n, (int, float)):
+            return 1
+        # A non-finite float (NaN / Infinity — only a raw-API write can store
+        # one; JSON's own writers never produce it) would RAISE in ``int()``
+        # and abort the tick — the same wedge the whole tolerance exists to
+        # prevent. The route's display read treats them as malformed too
+        # (``Number.isFinite``); malformed -> 1, same as missing.
+        if isinstance(n, float) and not math.isfinite(n):
             return 1
         return max(1, int(n))
 

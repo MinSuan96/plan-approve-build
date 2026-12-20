@@ -121,6 +121,20 @@ export function EscalationCard({
   const [model, setModel] = useState("");
   const [feedback, setFeedback] = useState("");
   const [command, setCommand] = useState(sourceCommand ?? "");
+  // The source stage resolves from the pinned topology ASYNCHRONOUSLY — the
+  // thread state (and thus the card) usually lands BEFORE the resolver's
+  // per-item reads, so ``sourceCommand`` usually ARRIVES after the mount: a
+  // one-shot useState init silently loses the prefill (the input stays empty
+  // while the hint below shows the command), and on a thread switch (the page
+  // component stays mounted) the OUTGOING thread's edit leaks into the
+  // incoming thread's card. Adjust during render — React's documented
+  // prop-change reset pattern (no effect: no cascading commit) — keyed on the
+  // VALUE: a settled prop never re-triggers, so a user edit is never clobbered.
+  const [prefillSource, setPrefillSource] = useState(sourceCommand);
+  if (sourceCommand !== prefillSource) {
+    setPrefillSource(sourceCommand);
+    setCommand(sourceCommand ?? "");
+  }
 
   async function decide(action: EscalationAction) {
     setBusy(true);
