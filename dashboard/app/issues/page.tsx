@@ -22,6 +22,7 @@ import {
 } from "@/components/issue-queue";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
+import { canStopRow, type ActiveRow } from "@/lib/queue";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
 import { IconAlertTriangle, IconPlus, IconTrash, IconX } from "@/components/icons";
@@ -44,6 +45,14 @@ interface ThreadRow {
   interrupted?: boolean;
   /** Pinned pipeline config name (null/undefined = unresolvable). */
   config?: string | null;
+  /** The LIVE stage marker (pipeline/nodes/<thread_id>): the stage id the
+   * thread's running node named — present only while a stage is in flight.
+   * The badge shows the stage-level label (implementing / verifying / ...)
+   * then; the coarse status stays the filter's vocabulary. */
+  stage?: string;
+  /** The marker stage's kind (pin-resolved); null/undefined when the marker
+   * is gone or unresolvable — the badge falls back to ``status``. */
+  stage_kind?: string | null;
 }
 
 /** Title if set, else the description's first line, else an em dash. */
@@ -136,7 +145,23 @@ export default function IssuesPage() {
   // response would snap the table back to an older page's rows (visible
   // zig-zag) until the next poll corrected it, and could flash a stale error.
   const reqSeq = useRef(0);
-  const [deleteTarget, setDeleteTarget] = useState<ThreadRow | null>(null);
+  // The single-delete confirm target — generalized to every section's rows
+  // (queue rows carry their label directly; All issues derives it from the
+  // thread's values).
+  const [deleteTarget, setDeleteTarget] = useState<{
+    thread_id: string;
+    label: string;
+  } | null>(null);
+  // The bulk-delete confirm request — ONE dialog serves every section's
+  // selection (the rows resolve when the dialog opens).
+  const [bulkDelete, setBulkDelete] = useState<{
+    section: "all" | "active" | "items" | "drafts";
+    rows: { thread_id: string; label: string }[];
+  } | null>(null);
+  // The stop-now confirmations: stop interrupts live work, so it confirms
+  // like delete does (single + bulk).
+  const [stopTarget, setStopTarget] = useState<ActiveRow | null>(null);
+  const [bulkStopOpen, setBulkStopOpen] = useState(false);
   const [dismissed, setDismissed] = useState<DismissMap>({});
   // "New needs-attention" toasts: the attention thread ids already reported.
   // The FIRST successful fetch seeds the set silently (an existing backlog
@@ -162,11 +187,13 @@ export default function IssuesPage() {
   // names (no phantom options for deleted configs/repos).
   const [repoOptions, setRepoOptions] = useState<string[]>([]);
   const [configOptions, setConfigOptions] = useState<string[]>([]);
-  // Multi-select: thread ids checked in the table (survives filter changes);
-  // bulkDeleteOpen drives the confirm dialog for deleting them together.
+  // Multi-select: thread ids checked in the table (survives filter changes).
+  // The bulk bar's Delete button opens the shared bulk-delete dialog.
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const selectAllRef = useRef<HTMLInputElement>(null);
+  // The "Not in queue" table's select-all checkbox (its rows live in the
+  // queue hook's draftsSelected).
+  const draftSelectAllRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setDismissed(loadDismissed());
@@ -455,44 +482,44 @@ export default function IssuesPage() {
       toast({
         variant: "success",
         title: "Issue deleted",
-        description: labelOf(target.values),
+        description: target.label,
       });
       reportCleanupFailures(cleanup);
     } catch (e) {
       toast({ variant: "error", title: "Delete failed", description: String(e) });
     } finally {
       await refresh();
+      await queue.refresh();
     }
   }
 
-  /** Delete every selected issue (one dialog, many threads). Failures are
-   * counted and reported; selection clears regardless. */
+  /** Delete every selected issue of ANY section (one dialog, many threads).
+   * Failures are counted and reported; the section's selection clears. */
   async function confirmBulkDelete() {
-    setBulkDeleteOpen(false);
-    const ids = Array.from(selected);
-    setSelected(new Set());
-    if (ids.length === 0) return;
+    const req = bulkDelete;
+    setBulkDelete(null);
+    if (!req || req.rows.length === 0) return;
     let failed = 0;
     const cleanupFailures: CleanupResult["failed"] = [];
-    for (const id of ids) {
+    for (const row of req.rows) {
       try {
-        const cleanup = await deleteThreadSafely(id);
+        const cleanup = await deleteThreadSafely(row.thread_id);
         cleanupFailures.push(...(cleanup?.failed ?? []));
       } catch {
         failed += 1;
       }
     }
-    const ok = ids.length - failed;
+    const ok = req.rows.length - failed;
     toast(
       failed > 0
         ? {
             variant: "error",
-            title: `Deleted ${ok} of ${ids.length} issue(s)`,
+            title: `Deleted ${ok} of ${req.rows.length} issue(s)`,
             description: `${failed} could not be deleted.`,
           }
         : {
             variant: "success",
-            title: `Deleted ${ids.length} issue(s)`,
+            title: `Deleted ${req.rows.length} issue(s)`,
           },
     );
     // One combined toast for every worktree cleanup failure (a per-issue
@@ -500,7 +527,51 @@ export default function IssuesPage() {
     if (cleanupFailures.length > 0) {
       reportCleanupFailures({ removed: [], failed: cleanupFailures });
     }
+    // Clear the section the selection belonged to.
+    if (req.section === "all") setSelected(new Set());
+    else if (req.section === "active") queue.setActiveSelected(new Set());
+    else if (req.section === "items") queue.setSelected(new Set());
+    else queue.setDraftsSelected(new Set());
     await refresh();
+    await queue.refresh();
+  }
+
+  /** Open the bulk-delete dialog for a section's CURRENT selection (the
+   * rows resolve now — the dialog lists exactly what will be deleted). */
+  function requestBulkDelete(section: "all" | "active" | "items" | "drafts") {
+    let rows: { thread_id: string; label: string }[] = [];
+    if (section === "all") {
+      rows = filtered
+        .filter((r) => selected.has(r.thread_id))
+        .map((r) => ({ thread_id: r.thread_id, label: labelOf(r.values) }));
+    } else {
+      const snap = queue.snapshot;
+      if (snap) {
+        const source =
+          section === "active" ? snap.active : section === "items" ? snap.items : snap.drafts;
+        const sel =
+          section === "active"
+            ? queue.activeSelected
+            : section === "items"
+              ? queue.selected
+              : queue.draftsSelected;
+        rows = source
+          .filter((r) => sel.has(r.thread_id))
+          .map((r) => ({
+            thread_id: r.thread_id,
+            label: r.title?.trim() || r.thread_id,
+          }));
+      }
+    }
+    setBulkDelete({ section, rows });
+  }
+
+  /** Stop now (single): the dialog confirmed — run the stop sequence. */
+  async function confirmStop() {
+    const target = stopTarget;
+    setStopTarget(null);
+    if (!target) return;
+    await queue.stopNow(target);
   }
 
   // True while the displayed rows don't match the CURRENT fetch identity
@@ -548,6 +619,52 @@ export default function IssuesPage() {
     setConfigFilter("all");
     setPage(0);
   }
+
+  // --- multi-select over the "Not in queue" drafts -------------------------
+  // The selection lives in the queue hook — drafts come from the queue
+  // snapshot, and the poll prunes stale ids there.
+  const allDraftsSelected =
+    draftRows.length > 0 &&
+    draftRows.every((r) => queue.draftsSelected.has(r.thread_id));
+  const someDraftsSelected = draftRows.some((r) =>
+    queue.draftsSelected.has(r.thread_id),
+  );
+
+  function toggleAllDrafts() {
+    queue.setDraftsSelected((prev) => {
+      const next = new Set(prev);
+      if (allDraftsSelected) {
+        for (const r of draftRows) next.delete(r.thread_id);
+      } else {
+        for (const r of draftRows) next.add(r.thread_id);
+      }
+      return next;
+    });
+  }
+
+  function toggleOneDraft(id: string) {
+    queue.setDraftsSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  // The header checkbox shows the indeterminate (dash) state when only some
+  // rows are selected (set via the DOM property).
+  useEffect(() => {
+    if (draftSelectAllRef.current) {
+      draftSelectAllRef.current.indeterminate =
+        someDraftsSelected && !allDraftsSelected;
+    }
+  }, [someDraftsSelected, allDraftsSelected]);
+
+  // The stoppable rows behind the bulk-stop dialog: only rows with live WORK
+  // are stoppable (gate/escalation waits are decided on the thread page).
+  const bulkStopRows = (queue.snapshot?.active ?? []).filter(
+    (r) => queue.activeSelected.has(r.thread_id) && canStopRow(r),
+  );
 
   // Reveal/hide the lazy-loaded All issues section. Revealing clears the
   // rows: whatever the hidden page last loaded is stale by definition —
@@ -696,7 +813,18 @@ export default function IssuesPage() {
         </section>
       )}
 
-      <IssueQueueSections queue={queue} />
+      <IssueQueueSections
+        queue={queue}
+        onStopRequest={(r) => setStopTarget(r)}
+        onBulkStopRequest={() => setBulkStopOpen(true)}
+        onDeleteRequest={(r) =>
+          setDeleteTarget({
+            thread_id: r.thread_id,
+            label: r.title?.trim() || r.thread_id,
+          })
+        }
+        onBulkDeleteRequest={(section) => requestBulkDelete(section)}
+      />
 
       {/* Not in queue: the EXHAUSTIVE draft list from the queue snapshot's
           draft index (pipeline/drafts) — unfiltered (the toolbar belongs to
@@ -750,11 +878,26 @@ export default function IssuesPage() {
               </caption>
               <thead>
                 <tr>
+                  <th scope="col" className="col-select">
+                    <input
+                      ref={draftSelectAllRef}
+                      type="checkbox"
+                      checked={allDraftsSelected}
+                      onChange={toggleAllDrafts}
+                      aria-label="Select all drafts"
+                      title="Select all"
+                      className="col-select-box size-3.5 cursor-pointer align-middle"
+                    />
+                  </th>
                   <th scope="col">Thread</th>
                   <th scope="col">Issue</th>
                   <th scope="col">Repo</th>
                   <th scope="col">Pipeline</th>
-                  <th scope="col">Draft since</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Timing</th>
+                  <th scope="col">
+                    <span className="visually-hidden">Actions</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -763,7 +906,16 @@ export default function IssuesPage() {
                     key={r.thread_id}
                     onClick={(e) => handleRowClick(e, r.thread_id)}
                   >
-                    <th scope="row">
+                    <td className="col-select">
+                      <input
+                        type="checkbox"
+                        checked={queue.draftsSelected.has(r.thread_id)}
+                        onChange={() => toggleOneDraft(r.thread_id)}
+                        aria-label={`Select draft: ${r.title?.trim() || r.thread_id}`}
+                        className="col-select-box size-3.5 cursor-pointer align-middle"
+                      />
+                    </td>
+                    <th scope="row" className="col-thread">
                       <Link
                         href={`/issues/${r.thread_id}`}
                         className="inline-block max-w-24 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
@@ -789,17 +941,101 @@ export default function IssuesPage() {
                         <span className="text-muted-foreground">—</span>
                       )}
                     </td>
-                    <td className="col-created text-xs text-muted-foreground">
+                    {/* The status column (standardized across the sections):
+                        a draft's own status — "draft" in the normal case,
+                        whatever the state says when the row is stale. */}
+                    <td className="col-status">
+                      {r.status ? (
+                        <StatusBadge status={r.status} />
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    {/* The timing cell: when it became a draft (the draft
+                        index's draft_since). */}
+                    <td className="col-timing text-xs text-muted-foreground">
                       {r.draft_since ? (
-                        <RelativeTime iso={r.draft_since} />
+                        <span className="whitespace-nowrap">
+                          draft since <RelativeTime iso={r.draft_since} />
+                        </span>
                       ) : (
                         "—"
                       )}
+                    </td>
+                    <td className="col-actions">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void queue.queueNow(r)}
+                          disabled={queue.acting || r.missing}
+                          aria-label={`Queue now: ${r.title?.trim() || r.thread_id}`}
+                          title="Queue this issue now — it joins the waiting queue; the dispatcher starts it when a slot frees"
+                          className="min-h-10 rounded border border-border-strong px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                        >
+                          Queue now
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDeleteTarget({
+                              thread_id: r.thread_id,
+                              label: r.title?.trim() || r.thread_id,
+                            })
+                          }
+                          disabled={queue.acting}
+                          aria-label={`Delete issue: ${r.title?.trim() || r.thread_id}`}
+                          title="Delete the issue completely (thread, checkpoints, run history)"
+                          className="min-h-10 rounded p-1.5 text-muted-foreground hover:text-danger disabled:opacity-40"
+                        >
+                          <IconTrash size={14} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Bulk-action bar: shown while any draft is selected. Queue is one
+            click (reversible via Unqueue); Delete confirms. */}
+        {queue.draftsSelected.size > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-2"
+          >
+            <span className="text-sm">
+              <span className="font-medium">{queue.draftsSelected.size}</span>{" "}
+              draft{queue.draftsSelected.size === 1 ? "" : "s"} selected
+            </span>
+            <span className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => queue.setDraftsSelected(new Set())}
+                className="min-h-10 rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                onClick={() => void queue.bulkQueueNow()}
+                disabled={queue.acting}
+                className="min-h-10 rounded border border-border-strong px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-60"
+              >
+                Queue {queue.draftsSelected.size}
+              </button>
+              <button
+                type="button"
+                onClick={() => requestBulkDelete("drafts")}
+                disabled={queue.acting}
+                className="flex min-h-10 items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90 disabled:opacity-60"
+              >
+                <IconTrash size={12} />
+                Delete {queue.draftsSelected.size}
+              </button>
+            </span>
           </div>
         )}
       </section>
@@ -995,8 +1231,8 @@ export default function IssuesPage() {
                     <th scope="col">Thread</th>
                     <th scope="col">Issue</th>
                     <th scope="col">Repo</th>
-                    <th scope="col">Status</th>
                     <th scope="col">Pipeline</th>
+                    <th scope="col">Status</th>
                     <th scope="col">Timing</th>
                     <th scope="col">
                       <span className="visually-hidden">Actions</span>
@@ -1018,7 +1254,7 @@ export default function IssuesPage() {
                           className="col-select-box size-3.5 cursor-pointer align-middle"
                         />
                       </td>
-                      <th scope="row">
+                      <th scope="row" className="col-thread">
                         <Link
                           href={`/issues/${r.thread_id}`}
                           className="inline-block max-w-24 truncate font-mono text-xs text-accent underline-offset-2 hover:underline"
@@ -1037,15 +1273,23 @@ export default function IssuesPage() {
                           <span className="text-muted-foreground">—</span>
                         )}
                       </td>
-                      <td className="col-status">
-                        <StatusBadge status={rowStatus(r)} />
-                      </td>
                       <td className="col-pipeline">
                         {r.config ? (
                           <span className="font-mono text-xs">{r.config}</span>
                         ) : (
                           <span className="text-muted-foreground">—</span>
                         )}
+                      </td>
+                      <td className="col-status">
+                        {/* The live-stage join (the API routes' marker
+                            lookup): the badge shows the stage-level label
+                            (implementing / verifying / ...) while a stage is
+                            in flight, the coarse status otherwise. */}
+                        <StatusBadge
+                          status={rowStatus(r)}
+                          stage={r.stage}
+                          stageKind={r.stage_kind}
+                        />
                       </td>
                       {/* The timing cell (issue #35): started + took —
                           replaces the old "Created" column. Rows that never
@@ -1062,10 +1306,15 @@ export default function IssuesPage() {
                       <td className="col-actions">
                         <button
                           type="button"
-                          onClick={() => setDeleteTarget(r)}
+                          onClick={() =>
+                            setDeleteTarget({
+                              thread_id: r.thread_id,
+                              label: labelOf(r.values),
+                            })
+                          }
                           aria-label={`Delete issue: ${labelOf(r.values)}`}
-                          title="Delete issue"
-                          className="rounded p-1.5 text-muted-foreground hover:text-danger"
+                          title="Delete the issue completely (thread, checkpoints, run history)"
+                          className="min-h-10 rounded p-1.5 text-muted-foreground hover:text-danger"
                         >
                           <IconTrash size={14} />
                         </button>
@@ -1141,8 +1390,8 @@ export default function IssuesPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setBulkDeleteOpen(true)}
-                  className="flex items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90"
+                  onClick={() => requestBulkDelete("all")}
+                  className="flex min-h-10 items-center gap-1 rounded bg-danger px-2.5 py-1 text-xs font-medium text-danger-foreground hover:opacity-90"
                 >
                   <IconTrash size={12} />
                   Delete {selected.size}
@@ -1172,7 +1421,7 @@ export default function IssuesPage() {
         title="Delete issue?"
         description={
           deleteTarget
-            ? `Permanently delete “${labelOf(deleteTarget.values)}”? The thread, its checkpoints and run history will be gone.`
+            ? `Permanently delete "${deleteTarget.label}"? The thread, its checkpoints and run history will be gone.`
             : undefined
         }
         confirmLabel="Delete"
@@ -1181,26 +1430,67 @@ export default function IssuesPage() {
       />
 
       <ConfirmDialog
-        open={bulkDeleteOpen}
+        open={bulkDelete !== null}
         destructive
-        title={`Delete ${selected.size} issue${selected.size === 1 ? "" : "s"}?`}
-        description="The selected threads, their checkpoints, run history, and pins will be permanently deleted."
-        confirmLabel={`Delete ${selected.size}`}
+        title={`Delete ${bulkDelete?.rows.length ?? 0} issue${bulkDelete?.rows.length === 1 ? "" : "s"}?`}
+        description="The selected threads, their checkpoints, run history, and pins will be permanently deleted. Running work is halted first."
+        confirmLabel={`Delete ${bulkDelete?.rows.length ?? 0}`}
         onConfirm={() => void confirmBulkDelete()}
-        onClose={() => setBulkDeleteOpen(false)}
+        onClose={() => setBulkDelete(null)}
       >
         <ul className="mt-3 max-h-56 space-y-1 overflow-y-auto">
-          {(rows ?? [])
-            .filter((r) => selected.has(r.thread_id))
-            .map((r) => (
-              <li
-                key={r.thread_id}
-                className="truncate rounded border border-border-strong px-2.5 py-1.5 text-left text-sm"
-                title={r.thread_id}
-              >
-                {labelOf(r.values)}
-              </li>
-            ))}
+          {(bulkDelete?.rows ?? []).map((r) => (
+            <li
+              key={r.thread_id}
+              className="truncate rounded border border-border-strong px-2.5 py-1.5 text-left text-sm"
+              title={r.thread_id}
+            >
+              {r.label}
+            </li>
+          ))}
+        </ul>
+      </ConfirmDialog>
+
+      {/* Stop now (single): interrupts the live work and escalates the issue
+          for the human decision point on its page. */}
+      <ConfirmDialog
+        open={stopTarget !== null}
+        destructive
+        title="Stop issue?"
+        description={
+          stopTarget
+            ? `The running work of "${stopTarget.title?.trim() || stopTarget.thread_id}" is interrupted and the issue escalates for your decision — retry, restart or cancel — on its page.`
+            : undefined
+        }
+        confirmLabel="Stop"
+        onConfirm={() => void confirmStop()}
+        onClose={() => setStopTarget(null)}
+      />
+
+      {/* Stop N (bulk): the same stop sequence per selected issue — only the
+          rows with live work are stoppable (the count reflects those). */}
+      <ConfirmDialog
+        open={bulkStopOpen}
+        destructive
+        title={`Stop ${bulkStopRows.length} issue${bulkStopRows.length === 1 ? "" : "s"}?`}
+        description="Each issue's running work is interrupted and escalates for your decision (retry / restart / cancel) on its page."
+        confirmLabel={`Stop ${bulkStopRows.length}`}
+        onConfirm={() => {
+          setBulkStopOpen(false);
+          void queue.bulkStopNow();
+        }}
+        onClose={() => setBulkStopOpen(false)}
+      >
+        <ul className="mt-3 max-h-56 space-y-1 overflow-y-auto">
+          {bulkStopRows.map((r) => (
+            <li
+              key={r.thread_id}
+              className="truncate rounded border border-border-strong px-2.5 py-1.5 text-left text-sm"
+              title={r.thread_id}
+            >
+              {r.title?.trim() || r.thread_id}
+            </li>
+          ))}
         </ul>
       </ConfirmDialog>
     </div>

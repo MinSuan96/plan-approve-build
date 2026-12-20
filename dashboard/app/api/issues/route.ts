@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { configNameOf, defaultConfigName } from "@/lib/pins";
+import { configNameOf, defaultConfigName, stageKindOf } from "@/lib/pins";
 
 // Batched issues list: ONE request from the browser replaces the old N+1
 // pattern.
@@ -113,6 +113,14 @@ interface IssueRow {
   /** Pinned pipeline config name (null/undefined = unresolvable). Resolved
    * per request, never mirrored (a cached pin can go stale). */
   config?: string | null;
+  /** The LIVE stage marker (pipeline/nodes/<thread_id>): the stage id the
+   * thread's running node named — present only while a stage is in flight.
+   * The badge shows the stage-level label (implementing / verifying / ...)
+   * then; the coarse status stays the filter's vocabulary. */
+  stage?: string;
+  /** The marker stage's kind (pin-resolved); null when unresolvable — the
+   * badge falls back to the raw id, then the coarse status. */
+  stage_kind?: string | null;
 }
 
 /** A row needs attention when its pipeline state is paused at a gate,
@@ -185,6 +193,31 @@ function mirrorIndex(
     }
   }
   return m;
+}
+
+/** The LIVE stage markers: pipeline/nodes/<thread_id>/<stage_id> = {run,
+ * started_at} — the timing wrapper writes one per node on ENTRY and deletes
+ * it on return, so an item's presence means that stage is in flight RIGHT
+ * NOW (mirrors /api/queue's copy — the two routes have always carried their
+ * own helpers). A raised node's marker can linger (a zombie run) — the
+ * newest started_at wins. Degrades to empty (badges fall back to the coarse
+ * status): the search failure must not sink the list. */
+function liveStageIndex(
+  items: { key: string; value: unknown; namespace: string[] }[],
+): Map<string, string> {
+  const best = new Map<string, { id: string; started: string }>();
+  for (const item of items) {
+    const ns = item.namespace ?? [];
+    const threadId = ns.length >= 3 ? String(ns[ns.length - 1] ?? "") : "";
+    const stageId = String(item.key ?? "");
+    if (!threadId || !stageId) continue;
+    const started = String(
+      (item.value as { started_at?: string } | null)?.started_at ?? "",
+    );
+    const cur = best.get(threadId);
+    if (!cur || started >= cur.started) best.set(threadId, { id: stageId, started });
+  }
+  return new Map([...best].map(([threadId, v]) => [threadId, v.id]));
 }
 
 interface GapState {
@@ -324,18 +357,23 @@ export async function GET(req: NextRequest) {
   const mode = sp.get("mode") === "attention" ? "attention" : "full";
   try {
     // 1. Everything at once: the thread search (run statuses + ordering),
-    //    the display mirror, the config pins and the meta settings. The
-    //    pins/meta/mirror reads degrade gracefully (no config names;
-    //    values-less rows) — the thread search is the primary payload.
-    const [threads, mirrorItems, pins, metaItems] = await Promise.all([
-      threadSearch(),
-      storeSearch(THREADS_NS, MIRROR_LIMIT).catch(() => []),
-      storeSearch(["pipeline", "pins"], PINS_LIMIT).catch(() => []),
-      storeSearch(["pipeline", "meta"], META_LIMIT).catch(() => []),
-    ]);
+    //    the display mirror, the config pins, the meta settings and the LIVE
+    //    stage markers (the fine-grained status badges). The
+    //    pins/meta/mirror/nodes reads degrade gracefully (no config names;
+    //    values-less rows; coarse badges) — the thread search is the
+    //    primary payload.
+    const [threads, mirrorItems, pins, metaItems, nodeItems] =
+      await Promise.all([
+        threadSearch(),
+        storeSearch(THREADS_NS, MIRROR_LIMIT).catch(() => []),
+        storeSearch(["pipeline", "pins"], PINS_LIMIT).catch(() => []),
+        storeSearch(["pipeline", "meta"], META_LIMIT).catch(() => []),
+        storeSearch(["pipeline", "nodes"], ID_SEARCH_LIMIT).catch(() => []),
+      ]);
     const defaultName = defaultConfigName(metaItems);
     threads.sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
     const mirrors = mirrorIndex(mirrorItems);
+    const liveStages = liveStageIndex(nodeItems);
 
     // 2. The attention list (BOTH modes — the section is always visible;
     //    detection is search-driven, so it is fresh on every poll).
@@ -367,7 +405,15 @@ export async function GET(req: NextRequest) {
         base.values === undefined && g?.values
           ? { ...base, values: g.values, interrupted: g.interrupted }
           : base;
-      return { ...filled, config: configNameOf(t.thread_id, pins, defaultName) };
+      // The live stage join (if any): the raw marker id + its pin-resolved
+      // kind — the badge shows the stage-level label while a stage runs.
+      const stage = liveStages.get(String(t.thread_id));
+      return {
+        ...filled,
+        config: configNameOf(t.thread_id, pins, defaultName),
+        stage,
+        stage_kind: stageKindOf(String(t.thread_id), stage, pins),
+      };
     });
     const repos = new Set<string>();
     const configs = new Set<string>();

@@ -75,6 +75,45 @@ export interface ActiveRow {
    * the section's timing cell renders them (legacy threads carry neither). */
   started_at?: string;
   completed_at?: string;
+  /** The LIVE stage marker (pipeline/nodes/<thread_id>): the stage id the
+   * thread's running node named — the timing wrapper writes it on node
+   * ENTRY and deletes it on return, so its presence means a stage is in
+   * flight right now. Undefined when nothing is running (or the marker is
+   * gone); the badge falls back to the coarse status then. */
+  stage?: string;
+  /** The marker stage's KIND (plan/implement/verify/... resolved from the
+   * thread's pin); null when the marker names a compiler-internal node
+   * (merge/done/escalated) or the pin is gone — the badge then tries the
+   * raw stage id before falling back to the coarse status. */
+  stage_kind?: string | null;
+}
+
+/** The stage kinds that run real work — a mirror of WORK_KINDS in
+ * pipeline_schema.py. Only these are "Stop now"-able: gate/escalation waits
+ * are human decisions (resolved on the thread page), not stoppable work. */
+export const WORK_STAGE_KINDS = new Set([
+  "plan",
+  "implement",
+  "verify",
+  "test",
+  "review",
+  "pr",
+  "deploy",
+]);
+
+/** Whether a row's live stage is stoppable work (the Holding a slot
+ * section's "Stop now" gate): the marker must name a WORK kind AND the
+ * coarse status must still say the run is in flight — a dead "error" run
+ * keeps its raised node's marker until recovery, and gate/escalation waits
+ * are human decisions (resolved on the thread page), not stoppable work. */
+export function canStopRow(row: {
+  stage_kind?: string | null;
+  status?: string;
+}): boolean {
+  return (
+    WORK_STAGE_KINDS.has(row.stage_kind ?? "") &&
+    (row.status === "planning" || row.status === "running")
+  );
 }
 
 /** One row of the DRAFT INDEX (``pipeline/drafts``): a draft thread joined
