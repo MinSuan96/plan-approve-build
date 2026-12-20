@@ -296,3 +296,149 @@ def test_node_runs_capped_per_stage_with_run_numbers_intact():
     # The run numbers continue from the newest seeded run (11) — the cap is
     # display-safe: entries carry their own numbers.
     assert [e["run"] for e in gate_runs] == list(range(11 - NODE_RUNS_KEEP + 1, 12))
+
+
+# --------------------------------------------------------------------------
+# The model recording on BOTH run_stage_agent return sites
+# --------------------------------------------------------------------------
+
+
+def test_crash_recovery_path_records_the_stage_model():
+    """The FIRST return site of ``run_stage_agent`` — the crash-recovery
+    signal wait (the intent marker names this run's already-landed prompt;
+    the result is picked up from the signal, never re-sent) — records the
+    resolved model too. The normal-return site is covered by
+    :func:`test_stage_models_record_the_resolved_model`; this pins that the
+    recovery path feeds ``stage_models`` the same way (both sites return
+    ``{"sessions": ..., "stage_models": ..., ...}``)."""
+    from mock_opencode import FakeStore
+
+    from plan_approve_build.nodes.agents import run_stage_agent
+
+    services, mock, gh = mock_services()
+    # A fresh store so the swapped-in one is unambiguous (the SignalBus
+    # resolves through ``services.store`` per report).
+    store = FakeStore()
+    services.store = store
+    sessions_ns = ("users", "anonymous", "pipeline", "sessions")
+    services.sessions_ns = sessions_ns
+    client = services.client_for("dev")
+    # The crashed run's session — created on the model under test (the
+    # recovery's model-match check must PASS or the session recreates and
+    # the recovery path never runs).
+    session_id = client.create_session(title="plan", model="test/model-1")
+    # Registered (the bus resolves the report through it) and tracked with
+    # the intent (run "run-1", prompt message "msg-1") — exactly the state
+    # a crash leaves behind.
+    store.put(
+        services.mcp_registry_ns,
+        session_id,
+        {
+            "session": session_id,
+            "thread_id": "tid-crash-model",
+            "stage_id": "plan",
+            "stage_key": "plan",
+            "kind": "plan",
+            "role": "dev",
+            "run_id": "run-1",
+        },
+    )
+    # The prompt landed BEFORE the crash (the mock's bus converts the reply
+    # into the stage's signal through the registry above).
+    client.send_prompt(session_id, "PLANNING stage: write the plan", message_id="msg-1")
+    store.put(
+        sessions_ns + ("tid-crash-model",),
+        "plan",
+        {"session": session_id, "role": "dev", "run_id": "run-1", "message_id": "msg-1"},
+    )
+
+    state = {"sessions": {}}  # the crash never committed the session id
+    text, _signal, updates = run_stage_agent(
+        state,
+        services,
+        role="dev",
+        stage_id="plan",
+        prompt="PLANNING stage: write the plan",
+        model="test/model-1",
+        thread_id="tid-crash-model",
+        run_id="run-1",
+    )
+    # Recovered from the in-flight signal: the report came back and NO
+    # second prompt was sent (the recovery contract).
+    assert text
+    assert len(mock.prompts_for(session_id)) == 1
+    # ...and the recovery return site recorded the model like the normal one.
+    assert updates["stage_models"]["plan"]["model"] == "test/model-1"
+    _parse(updates["stage_models"]["plan"]["at"])
+
+
+def test_unset_model_records_nothing():
+    """A stage with NO model (the server default) records NOTHING into
+    ``stage_models`` — never a blank clobber (record_stage_model's contract:
+    the previous entry stays). The attempt is still logged (timing is
+    independent of the model), but carries no ``model`` key — the UI's
+    "model the stage ran on" only ever shows concrete models."""
+    config = PipelineConfig.model_validate(
+        {
+            "name": "no-model",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
+    graph, cfg, mock, gh = _new_graph("meta-nomodel", config=config)
+    result = graph.invoke(_initial(), cfg)
+
+    assert "__interrupt__" in result
+    assert not (result.get("stage_models") or {}).get("plan")
+    entry = result["node_runs"]["plan"][-1]
+    assert entry["run"] == 1 and entry["completed_at"]
+    assert "model" not in entry
+
+
+def test_config_name_is_recorded_once_at_the_first_run():
+    """``config_name`` is the resolved config's name recorded at the FIRST
+    run — durable display identity even if the pin is edited later (the
+    factory then builds the graph from the EDITED config; the record stands)."""
+    services, mock, gh = mock_services()
+    saver = MemorySaver()
+    thread_id = "meta-cfgname"
+    cfg = {"configurable": {"thread_id": thread_id}}
+
+    graph_a = build_graph(
+        checkpointer=saver, config=_minimal_config("cfg-a"), services=services
+    )
+    result = graph_a.invoke(_initial(), cfg)
+    assert result["config_name"] == "cfg-a"
+
+    # The pin is "edited later": the same thread resumes under a graph built
+    # from a DIFFERENT config name — the first-run record is not overwritten.
+    graph_b = build_graph(
+        checkpointer=saver, config=_minimal_config("cfg-b"), services=services
+    )
+    result = graph_b.invoke(Command(resume={"action": "approve", "note": None}), cfg)
+    assert "__interrupt__" not in result
+    assert result["config_name"] == "cfg-a"
+
+
+def test_legacy_attempts_seed_the_run_numbers():
+    """A legacy thread (checkpointed before ``node_runs`` existed) keeps its
+    run numbers JOINING with stage_history: the log's first entry continues
+    from the committed ``attempts`` counter (attempt 3 of the plan stage ->
+    run 3), not from 1."""
+    graph, cfg, mock, gh = _new_graph("meta-seed")
+    result = graph.invoke(
+        {
+            **_initial(),
+            # The legacy shape: the attempts counter says the plan stage
+            # already ran twice; there is no node_runs log.
+            "attempts": {"plan": 2},
+        },
+        cfg,
+    )
+    assert "__interrupt__" in result
+    plan_runs = result["node_runs"]["plan"]
+    assert len(plan_runs) == 1
+    assert plan_runs[0]["run"] == 3, plan_runs
+    assert plan_runs[0]["started_at"] and plan_runs[0]["completed_at"]

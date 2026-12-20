@@ -16,6 +16,12 @@ What only a RUNNING system proves (the unit suite cannot see any of this):
   state only commits when the node RETURNS), and deletes it when the node
   returns; the completed attempt lands in ``node_runs`` with its duration
   and the pipeline's ``completed_at`` (the done node) closes the run.
+- the Run activity rows render each event's timestamp (the timeline
+  component's issue-#35 change — the data was always checkpointed, never
+  shown);
+- the dashboard's OWN terminal writer (``closeIssueDirectly`` — the
+  stranded-thread fallback) records ``completed_at`` like the graph's
+  terminal branches: a stranded escalation cancel through the real UI.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from the checkout under test::
@@ -355,6 +361,246 @@ def test_running_node_shows_started_and_the_marker_lifecycle(stack, browser_page
                 )
             except Exception:  # noqa: BLE001 - teardown is best effort
                 pass
+        try:
+            stack.client.delete(f"{STACK}/threads/{tid}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# --------------------------------------------------------------------------
+# 3. Mobile: the new header meta strip stays phone-safe (AGENTS.md rule)
+# --------------------------------------------------------------------------
+
+
+def test_detail_page_meta_strip_mobile_no_hscroll(browser_page, seeded):
+    """The header meta strip (issue #35: created / started / took / branch /
+    model) is NEW UI on the detail page — at 360 px the page must keep NO
+    horizontal scroll (the dashboard's AGENTS.md mobile rule): the strip's
+    items wrap (flex-wrap), the branch span truncates. The seeded thread
+    carries the worst case (timing + branch selections + a long model
+    string)."""
+    page = browser_page
+    page.set_viewport_size({"width": 360, "height": 844})
+    try:
+        _open_thread(page, seeded["thread_id"])
+        # created lands after the thread GET resolves (the strip is rendered).
+        page.wait_for_selector("text=created", timeout=20_000)
+        scroll = page.evaluate(
+            "() => ({w: document.documentElement.scrollWidth, "
+            "c: document.documentElement.clientWidth})"
+        )
+        assert scroll["w"] <= scroll["c"] + 1, (
+            f"horizontal page scroll at 360px with the meta strip: {scroll}"
+        )
+    finally:
+        page.set_viewport_size({"width": 1280, "height": 800})
+
+
+# --------------------------------------------------------------------------
+# 4. Run activity: the event timestamps (the timeline component's change)
+# --------------------------------------------------------------------------
+
+
+def test_timeline_rows_render_event_timestamps(_client, browser_page):
+    """Issue #35's Run activity change: each timeline event's ``at`` renders
+    as a relative time (the absolute instant in the hover title) — the data
+    was always checkpointed, the component just never showed it. An event
+    WITHOUT ``at`` renders no timestamp (the conditional branch)."""
+    ev1 = "2026-01-01T00:00:00+00:00"
+    ev2 = "2026-01-01T00:05:00+00:00"
+    r = _client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    try:
+        s = _client.post(
+            f"{STACK}/threads/{tid}/state",
+            json={
+                "values": {
+                    "title": f"{TITLE} — timeline",
+                    "issue": "Seeded for the Run activity timestamp probe.",
+                    "repo": "demo",
+                    "plan": "",
+                    "gate": None,
+                    "feedback": None,
+                    "round": 1,
+                    "status": "done",
+                    "timeline": [
+                        {"node": "plan", "at": ev1, "delta": {"status": "awaiting_gate"}},
+                        {
+                            "node": "gate1",
+                            "at": ev2,
+                            "delta": {"gate": {"action": "approve", "note": None}},
+                        },
+                        {"node": "done", "delta": {"status": "done"}},
+                    ],
+                }
+            },
+        )
+        assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
+
+        page = browser_page
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.locator('h3:text-is("Run activity")').wait_for(timeout=20_000)
+        rows = page.locator('h3:text-is("Run activity") + ol > li')
+        rows.first.wait_for(timeout=20_000)
+        assert rows.count() == 3, f"expected the 3 seeded events, got {rows.count()}"
+        # The events carrying ``at`` render their instant as a <time> element
+        # (RelativeTime's hydration-safe rendering — the exact dateTime is
+        # the assertion, not the relative string).
+        for iso in (ev1, ev2):
+            stamps = page.locator(
+                f'h3:text-is("Run activity") + ol time[datetime="{iso}"]'
+            )
+            assert stamps.count() == 1, f"no timestamp rendered for {iso}"
+        # The event WITHOUT ``at`` renders no timestamp (the conditional).
+        no_at = rows.filter(has_text="done")
+        assert no_at.count() == 1, f"the ``at``-less event row missing: {no_at.count()}"
+        assert no_at.locator("time").count() == 0, "the ``at``-less event rendered a timestamp"
+    finally:
+        try:
+            _client.delete(f"{STACK}/threads/{tid}")
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+# --------------------------------------------------------------------------
+# 5. The dashboard's OWN terminal writer: closeIssueDirectly's completed_at
+# --------------------------------------------------------------------------
+
+
+def test_close_issue_directly_records_completed_at(stack, browser_page):
+    """The stranded-thread fallback (the dashboard's closeIssueDirectly —
+    the ONE terminal-status writer outside the graph) must record
+    ``completed_at`` like the graph's terminal branches, or the issue's
+    "time taken" silently disappears on that path.
+
+    End to end through the real UI: run to a gate pause, escalate to the
+    escalation decision point, fail a resume (the node raises on the invalid
+    action — the platform then STRANDS the thread: Aegra refuses every
+    subsequent resume while the checkpoint still carries the interrupt),
+    then click Cancel issue on the stranded escalation card. The resume
+    comes back 400 "cannot resume", the stranded handler closes the issue
+    directly — and the state must carry status=cancelled + a parseable
+    completed_at."""
+    config_name = "it-detail-timing-stranded"
+    config = {
+        "name": config_name,
+        "stages": [
+            {"id": "plan", "kind": "plan"},
+            {"id": "gate1", "kind": "gate"},
+        ],
+    }
+    r = stack.client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    page = browser_page
+    try:
+        pin = stack.client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": ["pipeline", "pins"],
+                "key": tid,
+                "value": {"name": config_name, "config": config},
+            },
+        )
+        assert pin.status_code < 300, f"pin put failed: {pin.status_code} {pin.text}"
+
+        stack.start(
+            tid,
+            "Stranded-cancel seed.",
+            title=f"{TITLE} — stranded",
+            config_name=config_name,
+            config=config,
+        )
+        assert stack.interrupt_kind(tid) == "gate1"
+        # The Aegra factory resolved the pin: the REAL run records the
+        # config's name in the state (the durable display identity, issue
+        # #35) — the factory -> compile -> wrapper -> state chain.
+        assert stack.values(tid).get("config_name") == config_name
+        # Escalate -> the escalation decision point interrupts.
+        stack.resume(tid, {"action": "escalate"})
+        assert stack.interrupt_kind(tid) == "escalation"
+
+        # A failed resume: the node raises on the invalid action. The
+        # platform strands the thread (the documented pattern: Aegra refuses
+        # every subsequent resume while the checkpoint keeps the interrupt).
+        def _resume(action: str) -> httpx.Response:
+            return stack.client.post(
+                f"{STACK}/threads/{tid}/runs/wait",
+                json={"assistant_id": "pipeline", "command": {"resume": {"action": action}}},
+                timeout=120,
+            )
+
+        bad = _resume("bogus")
+        assert bad.status_code >= 400 or "__error__" in bad.text, (
+            f"the invalid action must fail loudly: {bad.status_code} {bad.text[:300]!r}"
+        )
+        # The stranding probe — ANOTHER invalid action: on a healthy platform
+        # the node raises again (no mutation); on a stranded one the platform
+        # refuses BEFORE the node runs (400 "cannot resume"). The probe can
+        # never cancel the thread.
+        probe = _resume("bogus")
+        assert probe.status_code == 400 and "cannot resume" in probe.text.lower(), (
+            "the thread must be stranded after the failed resume: "
+            f"{probe.status_code} {probe.text[:200]!r}"
+        )
+
+        # --- THE UI: the stranded escalation card -> Cancel issue ----------
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        cancel_btn = page.get_by_role("button", name="Cancel issue")
+        cancel_btn.wait_for(timeout=30_000)
+        cancel_btn.click()
+        confirm = page.get_by_role("button", name="Yes, cancel")
+        confirm.wait_for(timeout=10_000)
+        confirm.click()
+
+        # The close lands (the page refreshes into the cancelled state)...
+        page.wait_for_selector("text=the pipeline is closed", timeout=30_000)
+        # ...and the state carries the terminal metadata like the graph's
+        # terminal branches do.
+        deadline = time.monotonic() + 20
+        values: dict = {}
+        while time.monotonic() < deadline:
+            values = stack.values(tid)
+            if values.get("status") == "cancelled":
+                break
+            time.sleep(0.5)
+        assert values.get("status") == "cancelled", values.get("status")
+        completed = values.get("completed_at")
+        assert completed, "closeIssueDirectly did not record completed_at"
+        from datetime import datetime
+
+        stamp = datetime.fromisoformat(completed)
+        started = values.get("started_at")
+        assert started, "the run never recorded started_at"
+        assert stamp >= datetime.fromisoformat(started), (
+            f"completed_at {completed} precedes started_at {started}"
+        )
+        assert values.get("escalation_choice") == "cancel"
+    finally:
+        try:
+            stack.client.delete(
+                f"{STACK}/store/items",
+                json={"namespace": ["pipeline", "pins"], "key": tid},
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+        # Cancel any live/interrupted run first (a run can block the delete).
+        try:
+            rr = stack.client.get(f"{STACK}/threads/{tid}/runs")
+            if rr.status_code < 300:
+                for run in rr.json():
+                    stack.client.post(
+                        f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel"
+                    )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
         try:
             stack.client.delete(f"{STACK}/threads/{tid}")
         except Exception:  # noqa: BLE001

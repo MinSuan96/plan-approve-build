@@ -64,6 +64,54 @@ TIMING_TITLE = "IT timing cell"
 STARTED_AT = "2026-01-01T00:00:00+00:00"
 COMPLETED_AT = "2026-01-01T00:42:00+00:00"
 
+# The running-row seed (issue #35): a thread whose state says RUNNING with a
+# recent started_at — the timing cell's live "running <elapsed>" line.
+RUNNING_TITLE = "IT timing running cell"
+
+
+@pytest.fixture(scope="module")
+def running_thread(_client: httpx.Client) -> dict:
+    """A thread whose state says ``running`` with a started_at ~10 minutes
+    old (issue #35): the timing cell's live elapsed line — the CURRENT
+    round's in-flight timing while it is NOT complete. The instant is
+    computed at fixture time (the elapsed string is clock-dependent; the
+    assertions pin its SHAPE, not its value). Teardown removes it."""
+    from datetime import datetime, timedelta, timezone
+
+    started = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(
+        timespec="seconds"
+    )
+    r = _client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    try:
+        s = _client.post(
+            f"{STACK}/threads/{tid}/state",
+            json={
+                "values": {
+                    "title": RUNNING_TITLE,
+                    "issue": f"{RUNNING_TITLE} — seeded for the live-elapsed probe.",
+                    "repo": "demo",
+                    "plan": "",
+                    "gate": None,
+                    "feedback": None,
+                    "round": 1,
+                    "status": "running",
+                    "started_at": started,
+                }
+            },
+        )
+        assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
+        yield {"thread_id": tid}
+    finally:
+        try:
+            _client.delete(f"{STACK}/threads/{tid}")
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
 
 def _row(tid: str) -> str:
     return (
@@ -440,6 +488,33 @@ def test_timing_cell_replaces_the_created_column(page, timing_thread, seeded):
     fallback = page.locator(f'{_row(seeded["alpha"])} td.col-timing')
     ftext = fallback.inner_text()
     assert "created" in ftext, ftext
+
+
+def test_timing_cell_shows_live_elapsed_for_a_running_thread(page, running_thread):
+    """The CURRENT round's in-flight timing (issue #35: "current round needs
+    to have time started, time taken when complete"): a thread whose state
+    says ``running`` renders the live "running <elapsed>" line under
+    "started" — NOT "took" (the completion line belongs to completed runs).
+    The elapsed string is clock-dependent (and renders only after
+    hydration), so the assertion pins its SHAPE — "running" + a duration —
+    via wait_for_function, not its value."""
+    _goto_issues(page)
+    cell_sel = f'{_row(running_thread["thread_id"])} td.col-timing'
+    cell = page.locator(cell_sel)
+    cell.wait_for(state="visible", timeout=20_000)
+    # The live line appears once the cell hydrates (pre-hydration it is the
+    # "running…" placeholder — no elapsed yet).
+    page.wait_for_function(
+        """(sel) => {
+            const el = document.querySelector(sel);
+            return !!el && /running\\s+\\d/.test(el.textContent || "");
+        }""",
+        arg=cell_sel,
+        timeout=20_000,
+    )
+    text = cell.inner_text()
+    assert "started" in text, text
+    assert "took" not in text, f"a running row must not show a completion line: {text}"
 
 
 def test_holding_a_slot_timing_cell(page, gated_thread):
