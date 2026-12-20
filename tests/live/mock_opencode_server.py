@@ -236,6 +236,7 @@ class MockServerApp:
             "remote_branches": sorted(m.remote_branches),
             "worktrees": list(m.worktrees),
             "worktree_branches": dict(m.worktree_branches),
+            "worktree_names": list(m.worktree_names),
             "shells": {
                 shid: {
                     "command": s.get("command"),
@@ -265,6 +266,7 @@ class MockServerApp:
         m.prompt_messages = {}
         m.worktrees = []
         m.worktree_branches = {}
+        m.worktree_names = []
         m.removed_worktrees = []
         m.removed_branches = []
         m.branches = set()
