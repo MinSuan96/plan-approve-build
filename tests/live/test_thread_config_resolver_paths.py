@@ -29,7 +29,11 @@ EXIST as strings; only a running system proves they RENDER:
 - the curated ``pipeline/meta`` -> ``models`` list reaches the gate card's
   model picker (the "auto" option + the curated models) — and the pin
   snapshot's ``work.model`` renders as the picker's "(current)" model (the
-  store default is gone — the pin is the only source).
+  store default is gone — the pin is the only source);
+- issue #32: with NO ``work.model`` on the pin's agent stages the picker's
+  default option renders EMPTY (the old "Keep current config" label is
+  gone) and the curated list shows AS-IS — on the thread page AND on the
+  create-issue page, which never passes a current model.
 
 Boots per :mod:`tests.live.conftest` (isolated Postgres, mock OpenCode,
 ``aegra serve``, dashboard from the checkout under test). Run with the live
@@ -500,3 +504,187 @@ def test_pin_model_is_the_pickers_current_model(page, stack, _client):
         if tid:
             _delete_thread(_client, tid)
         _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_gate_card_picker_is_empty_without_a_pinned_model(page, stack, _client):
+    """Issue #32 on the thread page: when the pin carries NO agent-stage
+    ``work.model``, the gate card picker's default option renders EMPTY —
+    the old "Keep current config" label is gone — and the curated list
+    shows AS-IS (there is no current model to filter out or duplicate)."""
+    config_name = "it-res-gate-nomodel"
+    tid = None
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        tid = _run_to_gate(
+            stack,
+            config_name,
+            [
+                {"id": "nomodelplan", "kind": "plan"},
+                {"id": "nomodelgate", "kind": "gate"},
+            ],
+            "no-model",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # The curated option renders once the store read lands — that same
+        # render carries the LOADED default option ("Loading…" is gone).
+        # (wait_for_function, not wait_for_selector: an <option> inside a
+        # CLOSED select is never "visible" — the DOM query is the check.)
+        page.wait_for_function(
+            """() => !!document.querySelector('#gate-model option[value="acme/curated-x"]')""",
+            timeout=30_000,
+        )
+        # The default (value="") option is EMPTY — issue #32: "when no
+        # selected config, show empty".
+        default_text = page.evaluate(
+            """() => document.querySelector('#gate-model option[value=""]').textContent"""
+        )
+        assert default_text.strip() == "", f"default option text: {default_text!r}"
+        # ... and the misleading copy appears nowhere in the picker.
+        picker_text = page.evaluate(
+            """() => document.querySelector('#gate-model').textContent"""
+        )
+        assert "Keep current config" not in picker_text, picker_text
+        # No current model -> nothing is filtered from the curated list,
+        # "auto" is still offered, and the select sits on the empty option
+        # (value "" = follow the issue's config).
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#gate-model option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
+        select_value = page.evaluate(
+            """() => document.querySelector('#gate-model').value"""
+        )
+        assert select_value == "", select_value
+    finally:
+        if tid:
+            _delete_thread(_client, tid)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, config_name)
+
+
+def test_new_issue_page_picker_default_is_empty(page, _client):
+    """Issue #32 on the create-issue page — the call site that NEVER passes
+    ``currentModel`` (a brand-new issue has no model yet): the Model picker's
+    default option renders EMPTY (the old "Keep current config" label is
+    gone), the select sits on it (empty = follow the config), and the
+    curated list + "auto" still render."""
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
+    try:
+        page.goto(f"{DASHBOARD_URL}/issues/new")
+        page.wait_for_selector("#model-choice", timeout=30_000)
+        # The curated option renders once the store read lands (DOM query —
+        # an <option> inside a CLOSED select is never "visible").
+        page.wait_for_function(
+            """() => !!document.querySelector('#model-choice option[value="acme/curated-x"]')""",
+            timeout=30_000,
+        )
+        default_text = page.evaluate(
+            """() => document.querySelector('#model-choice option[value=""]').textContent"""
+        )
+        assert default_text.strip() == "", f"default option text: {default_text!r}"
+        picker_text = page.evaluate(
+            """() => document.querySelector('#model-choice').textContent"""
+        )
+        assert "Keep current config" not in picker_text, picker_text
+        option_values = page.evaluate(
+            """() => Array.from(document.querySelectorAll('#model-choice option')).map((o) => o.value)"""
+        )
+        assert option_values == ["", "auto", "acme/curated-x", "acme/curated-y"], option_values
+        select_value = page.evaluate(
+            """() => document.querySelector('#model-choice').value"""
+        )
+        assert select_value == "", select_value
+    finally:
+        _delete(_client, META_NS, "models")
+
+
+def test_gate_decision_model_contract_through_the_picker(page, stack, _client):
+    """Issue #32's contract AROUND the changed label — the picker's VALUES
+    still drive the decision chain: an UNTOUCHED picker (value "") means NO
+    override (the pin is left alone and the post-gate agent stage's session
+    carries no model), while picking a curated model rewrites the pin's
+    agent stages BEFORE the resume — the post-gate stage's session records
+    it. (The label change must never touch this load-bearing contract.)"""
+    stages = [
+        {"id": "decplan", "kind": "plan"},
+        {"id": "decgate", "kind": "gate"},
+        {"id": "decimpl", "kind": "implement"},
+    ]
+    tids: list[str] = []
+    _put(_client, META_NS, "models", {"models": ["acme/curated-x"]})
+    try:
+        # -- Phase A: the untouched picker (value "") = no override ----------
+        tid_a = _run_to_gate(stack, "it-res-dec-a", stages, "decide-no-model")
+        tids.append(tid_a)
+        before = set(stack.mock_state()["sessions"])
+        page.goto(f"{DASHBOARD_URL}/issues/{tid_a}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        # Leave the picker on its empty default and approve.
+        page.get_by_role("button", name="Approve", exact=True).click()
+        # The post-gate agent stage starts a NEW session — model-less.
+        new_sid: str | None = None
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            sessions = stack.mock_state()["sessions"]
+            fresh = set(sessions) - before
+            if fresh:
+                new_sid = fresh.pop()
+                break
+            time.sleep(0.5)
+        assert new_sid is not None, "the post-gate stage never started a session"
+        # The client converts the stage's "provider/model-id" into a Model.Ref
+        # ({"providerID", "id"}) at session creation — no override means NO
+        # model ref at all (the server default).
+        assert stack.mock_state()["sessions"][new_sid]["model"] is None, (
+            "the no-override decision must leave the stage model-less: "
+            f"{stack.mock_state()['sessions'][new_sid]!r}"
+        )
+        # ... and the pin is untouched (no work.model on any stage).
+        pin_a = _pin_value(_client, tid_a)
+        for s in (pin_a.get("config") or {}).get("stages", []):
+            assert not (s.get("work") or {}).get("model"), pin_a
+
+        # -- Phase B: a picked model rewrites the pin before the resume -----
+        tid_b = _run_to_gate(stack, "it-res-dec-b", stages, "decide-model")
+        tids.append(tid_b)
+        page.goto(f"{DASHBOARD_URL}/issues/{tid_b}")
+        page.wait_for_selector("#gate-model", timeout=30_000)
+        page.wait_for_function(
+            """() => !!document.querySelector('#gate-model option[value="acme/curated-x"]')""",
+            timeout=30_000,
+        )
+        page.select_option("#gate-model", "acme/curated-x")
+        page.get_by_role("button", name="Approve", exact=True).click()
+        # The pin's agent stages carry the chosen model (the rewrite happens
+        # BEFORE the resume; the gate stage itself is untouched) ...
+        pin_b: dict | None = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            pin_b = _pin_value(_client, tid_b)
+            by_id = {s.get("id"): s for s in (pin_b or {}).get("config", {}).get("stages", [])}
+            if (by_id.get("decimpl", {}).get("work") or {}).get("model") == "acme/curated-x":
+                break
+            time.sleep(0.5)
+        by_id = {s.get("id"): s for s in (pin_b or {}).get("config", {}).get("stages", [])}
+        assert (by_id.get("decimpl", {}).get("work") or {}).get("model") == "acme/curated-x", pin_b
+        assert not (by_id.get("decgate", {}).get("work") or {}).get("model"), pin_b
+        # ... and the post-gate stage's session records the chosen model —
+        # as a Model.Ref ({"providerID", "id"}), the shape the client sends
+        # at session creation (client.py's model-ref conversion).
+        chosen_ref = {"providerID": "acme", "id": "curated-x"}
+        deadline = time.time() + 60
+        hit = False
+        while time.time() < deadline:
+            sessions = stack.mock_state()["sessions"]
+            if any(s.get("model") == chosen_ref for s in sessions.values()):
+                hit = True
+                break
+            time.sleep(0.5)
+        assert hit, "the post-gate stage never ran on the chosen model"
+    finally:
+        for t in tids:
+            _delete_thread(_client, t)
+        _delete(_client, META_NS, "models")
+        _delete(_client, CONFIGS_NS, "it-res-dec-a")
+        _delete(_client, CONFIGS_NS, "it-res-dec-b")

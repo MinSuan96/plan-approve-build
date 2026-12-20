@@ -93,7 +93,8 @@ export function GateCard({
       // The gate re-pauses for the next round with the same card mounted —
       // clear the note so the next rejection starts from an empty field. The
       // model reset is safe too: a chosen model was already written to the
-      // issue's pinned config, so "Keep current config" now means it.
+      // issue's pinned config, so leaving the picker at its default now
+      // means it.
       setNote("");
       setModel("");
     } catch (e) {

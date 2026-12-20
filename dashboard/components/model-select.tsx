@@ -57,8 +57,8 @@ interface CuratedModelSelectProps {
   disabled?: boolean;
   /** The model currently in use. Shown as the default option
    * ("provider/model-id (current)") and filtered out of the curated list so
-   * it never appears twice. Unset -> the default option reads "Keep current
-   * config" and the curated list is shown as-is. "auto" is shown as-is (the
+   * it never appears twice. Unset -> the default option is empty (nothing
+   * selected) and the curated list is shown as-is. "auto" is shown as-is (the
    * system picks from the Settings priority list) and the extra "Auto"
    * option is skipped (the default option already represents it). */
   currentModel?: string;
@@ -111,7 +111,7 @@ export function CuratedModelSelect({
           {loaded
             ? currentModel
               ? `${currentModel} (${suffix})`
-              : "Keep current config"
+              : ""
             : "Loading…"}
         </option>
         {showAuto && <option value={AUTO_MODEL}>Auto — system picks</option>}
