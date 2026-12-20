@@ -12,6 +12,9 @@ the other dashboard changes are protected (see
 - ``model-select.tsx``: the "Auto — system picks" option is gated on a
   NON-EMPTY curated list (issue point 8) and skipped when the current model
   already IS "auto"; ``AUTO_MODEL`` is exported;
+- ``model-select.tsx`` (issue #32): the default (empty-value) option shows
+  the selected model/config when there is one and renders EMPTY otherwise —
+  the misleading "Keep current config" label is gone;
 - create page + thread page: no ``default_model`` store reads remain (the
   store default is dead — D3);
 - thread page: ``ThreadState.values`` carries ``model_warning`` and the
@@ -81,6 +84,26 @@ def test_model_select_auto_option_gating() -> None:
     # The hint copy points at the renamed Settings section.
     assert "Auto model priority" in source
     assert "Issue model picker" not in source
+
+
+def test_model_select_default_option_is_empty_without_a_current_model() -> None:
+    """Issue #32: an untouched picker shows the SELECTED config/model when
+    one exists and EMPTY otherwise — the misleading "Keep current config"
+    label is gone. The ``value=""`` option itself stays (empty = follow the
+    issue's pinned config at all three call sites), and the selected-model
+    branch (``${currentModel} (${suffix})``) is unchanged."""
+    source = _MODEL_SELECT.read_text(encoding="utf-8")
+    # The misleading label is gone entirely ...
+    assert "Keep current config" not in source, (
+        "issue #32: the default option must not offer 'Keep current config'"
+    )
+    # ... the empty-value option remains, showing the selected model when
+    # set ...
+    assert '<option value="">' in source
+    assert "${currentModel} (${suffix})" in source
+    # ... and an EMPTY label when no current model is selected (issue: "when
+    # no selected config, show empty") — the ternary's other branch.
+    assert ': ""' in source
 
 
 def test_create_and_thread_pages_drop_the_store_default_read() -> None:
