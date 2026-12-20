@@ -148,19 +148,39 @@ def test_multiple_idle_first_usable_in_priority_order_wins():
     assert sorted(mock.model_probes) == ["opencode/a", "opencode/b", "opencode/c"]
 
 
-def test_busy_top_priority_skipped_single_idle_wins_without_probe():
+def test_busy_top_priority_skipped_single_idle_probed_and_wins():
     """The top-priority model is busy (a foreign running session) -> the
-    next idle model wins; when EXACTLY ONE model remains idle it is returned
-    with NO availability probe (only one available)."""
+    next idle model wins. The idle set is probed even when it holds EXACTLY
+    ONE model (the probe result decides whether the resolution is healthy —
+    usable -> it wins, no note / warning banner)."""
     services, mock, gh = mock_services()
     services.auto_models = ["opencode/a", "opencode/b"]
     _foreign_running(mock, "ses_busy", "opencode", "a")
     model, note = resolve_auto_model(services, "dev")
     assert model == "opencode/b"
     assert note is None
-    # The in-use probe DID run; the availability probe did NOT.
+    # The in-use probe ran AND the availability probe ran on the single
+    # idle model (it is usable — no warning).
     assert any("/api/session/active" in r for r in mock.requests)
-    assert mock.model_probes == []
+    assert mock.model_probes == ["opencode/b"]
+
+
+def test_single_idle_model_unusable_falls_back_with_note():
+    """The sole idle model's availability probe FAILS -> the resolution is
+    degraded: the even-split fallback fires (fewest active sessions — the
+    idle model itself, zero sessions) and the note carries
+    reason="idle_unavailable" — the thread page's warning banner. The probe
+    on the single idle model is what bought the warning."""
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/a", "opencode/b"]
+    _foreign_running(mock, "ses_busy", "opencode", "a")  # a in use
+    mock.set_unusable("opencode/b")  # b idle but its probe fails
+    model, note = resolve_auto_model(services, "dev")
+    # b has zero active sessions (the fewest) -> it wins the fallback ...
+    assert model == "opencode/b"
+    # ... WITH the degraded note (the banner the healthy path never shows).
+    assert note == {"reason": "idle_unavailable", "model": "opencode/b", "active": 0}
+    assert mock.model_probes == ["opencode/b"]
 
 
 def test_sessions_without_a_model_are_not_attributed():
@@ -397,8 +417,9 @@ def test_auto_session_recreation_on_model_change():
     assert "PLANNING stage" not in resumed
 
     # The load shifts: model-a gets a foreign running session -> the retry's
-    # auto resolution lands on model-b (the only idle one — no probe) and the
-    # stale session is REPLACED.
+    # auto resolution lands on model-b (the only idle one — the single-idle
+    # availability probe confirms it usable) and the stale session is
+    # REPLACED.
     _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
     result = g.invoke(Command(resume={"action": "reject", "note": "redo"}), cfg)
     second = result["sessions"]["plan"]

@@ -195,7 +195,8 @@ def test_auto_skips_the_busy_model_on_retry(stack, _client, cleanup):
     top-priority model; a FOREIGN session marked RUNNING on it (the
     ``/_mock/active`` control) makes the gate-reject retry's resolution
     skip the busy model — the retry's plan session lands on the second
-    model (the only idle one: no availability probe needed)."""
+    model (the only idle one — the single-idle availability probe confirms
+    it usable, so no warning)."""
     threads, items = cleanup
     _seed_models(_client)
     items.append((META_NS, "models"))
@@ -217,8 +218,8 @@ def test_auto_skips_the_busy_model_on_retry(stack, _client, cleanup):
     assert second != first
     state = stack.mock_state()
     # The retry's session was RECREATED on the idle second model (the busy
-    # one was skipped by the in-use probe — exactly one idle -> no
-    # availability probe in this round).
+    # one was skipped by the in-use probe; the single idle model's
+    # availability probe confirmed it usable — no warning).
     assert state["sessions"][second]["model"] == {"providerID": "acme", "id": "auto-b"}
     prompts = state["sessions"][second]["prompts"]
     assert prompts and "PLANNING stage" in prompts[0]  # the FULL template
@@ -298,3 +299,46 @@ def test_warning_banner_when_every_model_is_busy(stack, _client, cleanup, page):
     assert "every model on the server is busy" in text
     assert "stage plan" in text
     assert MODEL_A in text
+
+
+def test_warning_banner_when_the_sole_idle_model_is_unusable(stack, _client, cleanup, page):
+    """The single-idle probe rule end to end: the top model is RUNNING (in
+    use) and the SOLE idle model is scripted UNUSABLE -> the availability
+    probe on that one idle model fails -> the even-split fallback carries
+    the warning (idle_unavailable — the idle model wins it with zero active
+    sessions) and the thread page shows the banner with the idle_unavailable
+    copy. Without the single-idle probe this would have been a silent,
+    healthy-looking resolution on a broken model."""
+    threads, items = cleanup
+    _seed_models(_client)
+    items.append((META_NS, "models"))
+    _mock_active(_client, {"ses_foreign_a": {"providerID": "acme", "id": "auto-a"}})
+    _mock_probe(_client, [MODEL_B])  # the sole idle model's probe fails
+    config_name = "it-auto-model-banner-single"
+    config = stack.put_config(config_name, _auto_config(config_name)["stages"])
+    tid = stack.create_thread()
+    threads.append(tid)
+
+    stack.start(
+        tid, "Auto model banner when the idle one is unusable",
+        config_name=config_name, config=config,
+    )
+    assert stack.interrupt_kind(tid) == "gate1"
+
+    values = stack.values(tid)
+    warning = values.get("model_warning")
+    assert warning is not None, values
+    assert warning["node"] == "plan"
+    assert warning["reason"] == "idle_unavailable"
+    # The idle model itself wins the fallback (zero active sessions — the
+    # fewest); the probe is what turned the resolution into a WARNING.
+    assert warning["model"] == MODEL_B
+    assert warning["active"] == 0
+
+    page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+    banner = page.locator("p[role='status']", has_text="Auto model selection")
+    banner.wait_for(state="visible", timeout=30_000)
+    text = banner.inner_text() or ""
+    assert "no idle model is usable right now" in text
+    assert "stage plan" in text
+    assert MODEL_B in text

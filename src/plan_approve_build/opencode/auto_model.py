@@ -16,14 +16,18 @@ most used):
       BUSY. Sessions without an explicit model are not attributed (a
       server-default session cannot be assigned to a model — documented
       limitation).
-   b. Idle models (no running session):
-      - exactly one -> it (NO availability probe — only one available);
-      - more than one -> AVAILABILITY probe on THOSE models CONCURRENTLY
-        (``POST /api/experimental/generate/text`` with a tiny prompt —
-        ``GET /api/model`` lists REGISTERED models, which does NOT mean
-        usable): the FIRST usable model in priority order wins.
-      - none usable (every idle model's probe failed) -> even-split
-        fallback below.
+   b. Idle models (no running session): AVAILABILITY probe on the idle set
+       (``POST /api/experimental/generate/text`` with a tiny prompt —
+       ``GET /api/model`` lists REGISTERED models, which does NOT mean
+       usable). The probe runs whenever the idle set is NON-EMPTY — even
+       for EXACTLY ONE idle model: the probe result decides whether the
+       resolution is healthy (usable -> it wins, no note) or degraded
+       (unusable -> the even-split fallback below, whose note is the
+       warning banner the thread page shows):
+       - more than one idle -> probed CONCURRENTLY; the FIRST usable model
+         in priority order wins.
+       - none usable (every idle model's probe failed) -> even-split
+         fallback below.
    c. EVEN-SPLIT fallback (no usable idle model — every model in use, or
       every idle model unavailable): the model with the FEWEST active
       sessions wins, ties broken by priority order (issue point 10 —
@@ -133,7 +137,11 @@ def _probe_one(client: Any, model: str) -> bool:
 def _usable_in_priority_order(client: Any, idle: list[str]) -> list[str]:
     """Availability-probe the idle candidates CONCURRENTLY (wall time is ~one
     probe, not N — the ``run_parallel`` pattern) and return the USABLE ones
-    in PRIORITY order (the caller takes the first)."""
+    in PRIORITY order (the caller takes the first). Exactly one candidate:
+    probed inline (nothing to parallelize) — the probe result is what decides
+    whether the single-idle resolution is healthy or degraded (warning note)."""
+    if len(idle) == 1:
+        return list(idle) if _probe_one(client, idle[0]) else []
     with ThreadPoolExecutor(max_workers=len(idle)) as executor:
         futures = {model: executor.submit(_probe_one, client, model) for model in idle}
         return [model for model in idle if futures[model].result()]
@@ -161,19 +169,24 @@ def resolve_auto_model(services: Any, role: str) -> tuple[str | None, dict | Non
     # (a) In-use probe: which curated models have running sessions HERE.
     counts = _in_use_counts(client, ordered)
     idle = [m for m in ordered if m not in counts]
-    if len(idle) == 1:
-        # Exactly one available model — no availability probe needed.
-        return idle[0], None
-    if len(idle) > 1:
-        # More than one idle: probe THOSE concurrently (registered != usable);
-        # the first usable in priority order wins.
+    if idle:
+        # (b) Availability probe on the idle set (registered != usable). It
+        # runs whenever the idle set is NON-EMPTY — even for EXACTLY ONE idle
+        # model: the probe result decides whether the resolution is healthy
+        # (usable -> it wins, no note) or degraded (unusable -> the fallback
+        # below carries the warning note the thread page shows). More than
+        # one idle: probed CONCURRENTLY; the first usable in priority order
+        # wins.
         usable = _usable_in_priority_order(client, idle)
         if usable:
             return usable[0], None
-    # (e) Even-split fallback: no usable idle model — every model in use
+    # (c) Even-split fallback: no usable idle model — every model in use
     # (idle empty -> "all_in_use") or every idle model's probe failed
     # ("idle_unavailable"). Fewest active sessions wins, ties broken by
-    # priority order (issue point 10). No availability probe here.
+    # priority order (issue point 10). No availability probe here. With
+    # exactly one (unusable) idle model it wins the fallback too (zero
+    # active sessions — the fewest): the model does not change, the WARNING
+    # is what the probe bought.
     chosen = min(ordered, key=lambda m: (counts.get(m, 0), ordered.index(m)))
     note = {
         "reason": "all_in_use" if not idle else "idle_unavailable",
