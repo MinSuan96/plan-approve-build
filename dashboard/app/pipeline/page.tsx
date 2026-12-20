@@ -539,10 +539,20 @@ export default function PipelinePage() {
               await fetch(`/api/aegra/threads/${threadId}`, { method: "DELETE" });
               deleted += 1;
             } else {
+              // Terminal metadata (issue #35): EVERY writer of a terminal
+              // status records when it happened — or the issue's "time taken"
+              // silently disappears on that path (same invariant as the
+              // escalation's cancel branch and the thread page's direct
+              // close).
               await fetch(`/api/aegra/threads/${threadId}/state`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
-                body: JSON.stringify({ values: { status: "cancelled" } }),
+                body: JSON.stringify({
+                  values: {
+                    status: "cancelled",
+                    completed_at: new Date().toISOString(),
+                  },
+                }),
               });
               cancelled += 1;
             }
