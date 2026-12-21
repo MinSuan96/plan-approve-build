@@ -101,15 +101,14 @@ class WorkSettings(BaseModel):
     # (pipeline/meta -> models — opencode/auto_model.py); unset = the
     # server's own default.
     model: str | dict | None = None
-    # Agent stages: prompt override — replaces the hardcoded template.
-    # Variables ({issue}, {branch}, ...) are still interpolated when present;
-    # an override that drops them changes what the agent sees (review/test:
-    # the REPORTING contract must be kept — an override that drops the tool
-    # contract leaves the agent unable to report, and the stage fails safe to
-    # its timeout escalation).
-    # The override applies to the stage's FIRST round only: a retry resumes
-    # the session with the built-in continuation prompt (just what is new —
-    # the feedback / code change), not a re-brief.
+    # Agent stages: prompt override — replaces the hardcoded template. The
+    # node supplies each template's documented variables (for example PR:
+    # issue/plan/implement_summary/title/branch refs/evidence/feedback_section;
+    # TEST adds feedback_section and previous_failures_section). They interpolate
+    # when present; an override that drops the reporting tool contract leaves the
+    # agent unable to report. The override applies to the first session send only:
+    # resumed retries use the built-in continuation prompt, while a model-change
+    # recreation receives the full rendered prompt.
     prompt: str | None = None
     # verify: the CI command (default "make test"); deploy: the deploy
     # command (placeholder until configured); test: the boot command (unset =

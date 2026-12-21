@@ -143,6 +143,9 @@ def make_pr_node(
             cut_ref = issue_start_ref(
                 dev_client, services, resolved, repo_dir(services, "dev", state)
             )
+            feedback_section = prompts.feedback_section(
+                state.get("feedback"), "feedback to address"
+            )
 
             # The unified retry prompt — a worktree left mid-rebase/mid-merge
             # (the run died during the previous resolution turn) FINISHES the
@@ -150,11 +153,19 @@ def make_pr_node(
             in_progress = _git_op_in_progress(dev_client, worktree)
             prompt = (
                 prompts.FINISH_INTERRUPTED.format(
-                    operation=in_progress, target_ref=target_ref, branch=branch
+                    operation=in_progress,
+                    target_ref=target_ref,
+                    branch=branch,
+                    feedback_section=feedback_section,
                 )
                 if in_progress
                 else prompts.render(
-                    None, prompts.REDO_SYNC, base_ref=cut_ref, target_ref=target_ref, branch=branch
+                    None,
+                    prompts.REDO_SYNC,
+                    base_ref=cut_ref,
+                    target_ref=target_ref,
+                    branch=branch,
+                    feedback_section=feedback_section,
                 )
             )
             # The resolution agent STILL reports through the signal bus (its
@@ -195,33 +206,56 @@ def make_pr_node(
         cut_ref = issue_start_ref(
             dev_client, services, resolved, repo_dir(services, "dev", state)
         )
+        title = (state.get("title") or "").strip()
+        if not title:
+            title = next(
+                (line.strip() for line in (state.get("issue") or "").splitlines() if line.strip()),
+                "",
+            )
 
-        diffstat_code, diffstat = dev_client.run_shell_command(
-            f"git diff --stat {target_ref}...HEAD", cwd=worktree
+        verify_command = (state.get("verify_command") or "").strip()
+        verify_exit = state.get("verify_exit")
+        verify_detail = " — ".join(
+            part
+            for part in (verify_command, f"exit {verify_exit}" if verify_exit is not None else "")
+            if part
         )
-        if diffstat_code != 0:
-            diffstat = f"(diffstat unavailable: exit {diffstat_code})"
+        verify_status = (state.get("verify_status") or "").strip()
+        if verify_status == "pass":
+            verify_summary = f"passed ({verify_detail})" if verify_detail else "passed"
+        elif verify_status in ("fail", "fail_capped"):
+            verify_summary = f"failed ({verify_detail})" if verify_detail else "failed"
+        else:
+            verify_summary = "not run"
 
-        verify_summary = (
-            "CI passed" if state.get("verify_status") == "pass" else "see CI output"
-        )
         findings = state.get("review_findings") or []
-        review_summary = "clean" if not findings else f"{len(findings)} findings addressed"
-        test_summary = "see test report" if state.get("test_output") else "not run"
+        review_status = (state.get("review_status") or "").strip()
+        if review_status == "clean":
+            review_summary = "clean"
+        elif findings or review_status in ("findings", "findings_capped"):
+            review_summary = f"{len(findings)} findings reported" if findings else "findings reported"
+        else:
+            review_summary = "not run"
 
-        # A (re)created session has no history to lean on: when feedback is
-        # set (an opencode-class escalation retry, a model change), the PR
-        # template has NO feedback variable — append it so a FRESH session
-        # still sees the guidance. A resumed session gets the CONTINUE
-        # continuation instead (below), so the append only matters for fresh
-        # sends. CRASH RECOVERY: a worktree left mid-rebase/mid-merge gets
-        # the FINISH prompt instead of the template — the agent completes
-        # the interrupted operation first (the template would re-brief a
-        # rebase/merge that is ALREADY half-done in the worktree); a resumed
-        # session gets it too (retry_prompt).
+        test_status = (state.get("test_status") or "").strip()
+        if test_status == "pass":
+            test_summary = "passed"
+        elif test_status in ("fail", "fail_capped"):
+            test_summary = "failed"
+        else:
+            test_summary = "not run"
+
+        feedback_section = prompts.feedback_section(
+            state.get("feedback"), "feedback to address"
+        )
+        # Crash recovery finishes the interrupted operation; every other fresh
+        # session receives the full template. Both paths carry feedback.
         if in_progress:
             prompt = prompts.FINISH_INTERRUPTED.format(
-                operation=in_progress, target_ref=target_ref, branch=branch
+                operation=in_progress,
+                target_ref=target_ref,
+                branch=branch,
+                feedback_section=feedback_section,
             )
             retry_prompt = prompt
         else:
@@ -231,21 +265,18 @@ def make_pr_node(
                 issue=state.get("issue", ""),
                 plan=state.get("plan", ""),
                 implement_summary=state.get("implement_summary") or "(no implement summary)",
-                diffstat=diffstat,
+                title=title,
                 verify_summary=verify_summary,
                 review_summary=review_summary,
                 test_summary=test_summary,
                 base_ref=cut_ref,
                 target_ref=target_ref,
                 branch=branch,
+                feedback_section=feedback_section,
             )
-            prompt += prompts.feedback_section(state.get("feedback"), "feedback to address")
-            # A retry RESUMES the session (it already carries the brief) —
-            # only the feedback is new. A (re)created session still gets the
-            # full prompt.
             retry_prompt = prompts.continue_prompt(
                 "your pull-request was sent back",
-                prompts.feedback_section(state.get("feedback"), "feedback to address"),
+                feedback_section,
             )
         body, signal, sess = run_stage_agent(
             state,

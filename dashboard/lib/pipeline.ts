@@ -27,8 +27,10 @@ export interface WorkSettings {
    * SYSTEM pick from the Settings priority list (pipeline/meta -> models);
    * unset = the server's own default. */
   model?: string | { providerID?: string; id?: string };
-  /** Agent stages: prompt override — replaces the hardcoded template.
-   * Variables ({issue}, {branch}, ...) still interpolate when present. */
+  /** Agent stages: prompt override — replaces the hardcoded template. The
+   * node supplies that stage's documented variables (including PR title/
+   * feedback_section and TEST feedback/previous findings); they interpolate
+   * when present. Keep the stage's reporting-tool contract. */
   prompt?: string;
   /** verify: CI command; deploy: deploy command; test: boot command. */
   command?: string;

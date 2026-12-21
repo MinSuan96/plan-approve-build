@@ -108,6 +108,12 @@ def make_test_node(
         if boot_command:
             command_section = f"\n<boot_command>\nRun: {boot_command}\n</boot_command>\n"
 
+        feedback = prompts.feedback_section(
+            state.get("feedback"), "feedback to address"
+        )
+        previous_failures = prompts.list_section(
+            "Previous failures", "previous_failures", state.get("test_findings")
+        )
         prompt = prompts.render(
             work.prompt,
             prompts.TEST,
@@ -121,25 +127,13 @@ def make_test_node(
             ci_evidence_section=_ci_evidence_section(
                 state, services, thread_id, verify_stage_id
             ),
+            feedback_section=feedback,
+            previous_failures_section=previous_failures,
         )
-        # A retry RESUMES the session (it already carries the brief) — what is
-        # new: the implement stage fixed the code since the last round, and
-        # the previous round's failed checks (still live in state; the rerun
-        # archive clears them only in the RETURNED updates). A (re)created
-        # session still gets the full prompt.
-        prev_failures = state.get("test_findings") or []
-        injected = ""
-        if prev_failures:
-            injected = (
-                "\n<previous_failures>\n"
-                + "\n".join(prev_failures)
-                + "\n</previous_failures>\n"
-            )
+        # Both the fresh and resumed test prompts carry the same new inputs.
         retry_prompt = prompts.continue_prompt(
-            "the implement stage fixed the code since your last round — "
-            "re-run the ENTIRE live suite and your checklist against the new "
-            "head, and confirm each previous finding is addressed",
-            injected,
+            "re-run against the current head and address the attached findings or feedback",
+            feedback + previous_failures,
         )
         _text, signal, sess = run_stage_agent(
             state,
