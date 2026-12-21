@@ -26,14 +26,19 @@ running from the checkout under test:
 - the thread page's "position N of M" banner agrees with the Issues page's
   ranks (the shared ``lib/queue.ts`` comparator);
 - issue #24: the ↑/↓ reorder controls persist the materialized ``order``
-  through the REAL store and the ranks follow; the In flight section LISTS
-  a human-waiting (gate-paused) issue without counting it as a slot holder;
-  and a DECISION item (a paused issue's queued decision) renders the
-  "Decision: …" registered badge in its Status column (not beside the issue
-  title), whose "Resume now" resumes the real graph with the decision;
-  a malformed resume payload falls back to the ordinary status badge, and the
-  longest decision label stays inside the 360/430 px stacked cards without
-  page-level horizontal scroll.
+  through the REAL store and the ranks follow; and a DECISION item (a paused
+  issue's queued decision) renders the "Decision: …" registered badge in its
+  Status column (not beside the issue title), whose "Resume now" resumes the
+  real graph with the decision; a malformed resume payload falls back to the
+  ordinary status badge, and the longest decision label stays inside the
+  360/430 px stacked cards without page-level horizontal scroll.
+- issue #48: the lifecycle sections never double-place an issue — a
+  human-waiting (gate-paused) issue renders under "Not in queue" (never
+  under "In flight"; it holds no slot either way), and once its decision is
+  registered it appears EXACTLY ONCE, under "Waiting in queue" with its
+  decision badge. The in-flight summary paragraphs ("… waiting for a human
+  decision …" / "… registered decision … waiting for a free slot …") are
+  gone.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the
@@ -826,12 +831,13 @@ def test_mobile_stacked_card_pipeline_label_matches_desktop_header(page, seeded)
 
 
 # --------------------------------------------------------------------------
-# Issue #24: manual queue ordering (the ↑/↓ controls), the In flight
-# section's slot accounting (a human-waiting issue holds NO slot), and the
-# DECISION rows (a paused issue's queued decision: the marker + the
-# "Resume now" override). All tolerate leftover stack state from earlier
-# live modules — the reorder assertions are relative (the swap is with the
-# NEIGHBOR), never absolute ranks.
+# Issue #24: manual queue ordering (the ↑/↓ controls), the DECISION rows
+# (a paused issue's queued decision: the marker + the "Resume now"
+# override), and — issue #48 — the lifecycle sections' placement of a
+# human-waiting issue (it holds NO slot and is NOT "In flight"). All
+# tolerate leftover stack state from earlier live modules — the reorder
+# assertions are relative (the swap is with the NEIGHBOR), never absolute
+# ranks.
 # --------------------------------------------------------------------------
 
 
@@ -1015,12 +1021,15 @@ def _seed_paused_decision(
     return tid
 
 
-def test_in_flight_lists_human_waiting_without_counting_slots(page, seeded, stack, _client):
-    """Issue #24's display contract: a human-waiting issue (gate pause) is
-    LISTED in the In flight section (the issues needing attention stay where
-    the queue page surfaces them) but holds NO slot — the header's
-    slots-used count follows the SLOT_STATUSES set, self-consistently with
-    the live snapshot (the old display-set count would run one higher)."""
+def test_human_waiting_issue_moves_to_not_in_queue(page, seeded, stack, _client):
+    """Issue #48's display contract: a human-waiting issue (gate pause) is
+    NOT in flight — it holds no slot and waits for a human, so it renders
+    under "Not in queue" (it has no queue item) and NEVER under the In
+    flight table or the waiting list. The old in-flight summary paragraphs
+    are gone; the header's slots-used count still follows the SLOT_STATUSES
+    set, self-consistently with the live snapshot; and the snapshot keeps
+    listing the row among its broad active candidates (the API shape is
+    unchanged)."""
     config = stack.put_config("it-qp-inflight", [PLAN_STAGE, GATE1])
     tid = _seed_paused_at_gate(
         _client, stack, "IT queuepage inflight", "it-qp-inflight",
@@ -1028,14 +1037,24 @@ def test_in_flight_lists_human_waiting_without_counting_slots(page, seeded, stac
     )
     try:
         _goto_queue(page)
-        # The row is LISTED under the heading...
-        active_link = page.locator(
-            f'section[aria-labelledby="active-heading"] a[href="/issues/{tid}"]'
+        # The row is LISTED under "Not in queue"...
+        draft_link = page.locator(
+            f'section[aria-labelledby="draft-heading"] a[href="/issues/{tid}"]'
         )
-        active_link.first.wait_for(timeout=20_000)
-        # ...with the human-waiting note under it...
-        assert page.get_by_text("waiting for a human decision").count() >= 1
-        # ...and the header's slots-used count does NOT include it.
+        draft_link.first.wait_for(timeout=20_000)
+        # ...but NOT under In flight and NOT in the waiting list.
+        assert page.locator(
+            f'section[aria-labelledby="active-heading"] a[href="/issues/{tid}"]'
+        ).count() == 0, "a human-waiting issue must not render under In flight"
+        assert page.locator(
+            f'section[aria-labelledby="waiting-heading"] a[href="/issues/{tid}"]'
+        ).count() == 0, "the issue has no queue item — it is not waiting"
+        # The old in-flight summary paragraphs never render.
+        assert page.get_by_text("waiting for a human decision").count() == 0
+        assert page.get_by_text("waiting for a free slot").count() == 0
+        # The snapshot still carries the row among its broad active
+        # candidates (the API shape is unchanged), and the header's
+        # slots-used count does NOT include it (it holds no slot).
         data = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
         assert any(
             r["thread_id"] == tid for r in data["active"]
@@ -1192,14 +1211,22 @@ def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client)
         row = page.locator(_waiting_row(tid))
         row.wait_for(timeout=20_000)
         # The decision is the row's STATUS, not an extra badge under the
-        # issue title. The In flight table (the paused thread is also listed
-        # there while it waits for a slot) follows the same rule.
+        # issue title.
         assert row.locator("td.col-status").get_by_text("Decision: Approve").count() == 1
         assert row.locator("td.col-issue").get_by_text("Decision: Approve").count() == 0
-        active_row = page.locator(
-            f'section[aria-labelledby="active-heading"] tbody tr:has(a[href="/issues/{tid}"])'
-        )
-        assert active_row.locator("td.col-status").get_by_text("Decision: Approve").count() == 1
+        # Issue #48: the registered decision lives in EXACTLY ONE lifecycle
+        # section — "Waiting in queue". The paused thread is NOT in flight
+        # (it holds no slot) and NOT under "Not in queue" (its queue item
+        # exists), and the old in-flight summary paragraph never renders.
+        assert page.locator(
+            f'section[aria-labelledby="active-heading"] '
+            f'tbody tr:has(a[href="/issues/{tid}"])'
+        ).count() == 0, "a registered decision's row must not render under In flight"
+        assert page.locator(
+            f'section[aria-labelledby="draft-heading"] '
+            f'tbody tr:has(a[href="/issues/{tid}"])'
+        ).count() == 0, "a registered decision's row must not render under Not in queue"
+        assert page.get_by_text("waiting for a free slot").count() == 0
 
         # The lazy-loaded All issues table shows the same registered decision
         # rather than the underlying awaiting_gate status.

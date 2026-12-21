@@ -4,7 +4,10 @@ The live suite (``tests/live/test_dashboard_queue_page.py``) proves the
 rendered queue and All issues tables against a running stack. These source
 pins keep the presentation contract from drifting when that gate is closed:
 
-- every /issues table uses the same parsed queued-decision lookup;
+- the queue tables that CAN carry a registered decision (Waiting in queue +
+  All issues) share the one parsed queued-decision lookup — the In flight
+  table renders no decision badge anymore (issue #48: a human-waiting issue
+  is not in flight; a registered decision lives under "Waiting in queue");
 - a Waiting-in-queue DECISION row shows its badge in the Status column, not
   beside the issue title;
 - the lazy-loaded All issues table gives the registered decision precedence
@@ -39,7 +42,11 @@ def test_queue_tables_share_one_decision_lookup() -> None:
     assert "export function queuedDecisionByThread(" in lib
     assert "queuedDecisionFromResume(item.resume)" in lib
     assert "const decisionByThread = queuedDecisionByThread(items)" in component
-    assert component.count("decisionByThread.get(r.thread_id)") == 2
+    # ONE lookup site in the queue component: the Waiting-in-queue table.
+    # The In flight table renders no decision badge (issue #48: its rows are
+    # working/error only — a registered decision's row lives under
+    # "Waiting in queue").
+    assert component.count("decisionByThread.get(r.thread_id)") == 1
 
 
 def test_waiting_decision_badge_is_the_status_not_the_issue() -> None:

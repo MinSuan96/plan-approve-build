@@ -22,7 +22,13 @@ import {
 } from "@/components/issue-queue";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
-import { canStopRow, queuedDecisionByThread, type ActiveRow } from "@/lib/queue";
+import {
+  canStopRow,
+  isHumanWaitingStatus,
+  queuedDecisionByThread,
+  type ActiveRow,
+  type DraftRow,
+} from "@/lib/queue";
 import { QueuedDecisionBadge } from "@/components/decision-registered";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
@@ -55,6 +61,16 @@ interface ThreadRow {
    * is gone or unresolvable — the badge falls back to ``status``. */
   stage_kind?: string | null;
 }
+
+/** One row of the "Not in queue" table (issue #48): a draft-index entry OR
+ * an unqueued human-waiting issue (a gate pause / escalation with NO queue
+ * item — once its decision is registered the DECISION item puts it under
+ * "Waiting in queue" and the row leaves this section). The union keeps each
+ * kind's own timing field: ``draft_since`` for drafts, the thread's
+ * ``updated_at`` for decision rows. */
+type NotInQueueRow =
+  | ({ kind: "draft" } & DraftRow)
+  | ({ kind: "decision" } & ActiveRow);
 
 /** Title if set, else the description's first line, else an em dash. */
 function labelOf(values?: { title?: string; issue?: string }): string {
@@ -610,13 +626,37 @@ export default function IssuesPage() {
   // /api/issues full mode applies q/status/repo/config across EVERY issue
   // before paginating). `filtered` stays the table/selection's row set.
   const filtered = rows ?? [];
-  // "Not in queue" is the EXHAUSTIVE draft list, sourced from the queue
-  // snapshot's draft index (pipeline/drafts) — not the current page's slice.
-  // Drafts are a bounded set, so /api/queue lists them without a
-  // full-thread fan-out. The section renders UNFILTERED (the toolbar
-  // belongs to the All issues section); the hidden All issues list still
-  // contains every draft and every other issue.
-  const draftRows = queue.snapshot?.drafts ?? [];
+  // "Not in queue" (issue #48): every issue that holds NO queue item and is
+  // not being worked — the draft index (pipeline/drafts) PLUS the unqueued
+  // human-waiting rows (a gate pause / escalation whose decision has NOT
+  // been registered yet; a registered DECISION item joins snapshot.items and
+  // the row leaves this section for "Waiting in queue"). One union so both
+  // row kinds share the table markup; the timing fields stay their own
+  // (draft_since vs the thread's updated_at). The section renders UNFILTERED
+  // (the toolbar belongs to the All issues section); the hidden All issues
+  // list still contains every draft and every other issue.
+  const snapshot = queue.snapshot;
+  const draftRows = snapshot?.drafts ?? [];
+  // The thread ids that HAVE a queue item — a paused issue whose decision
+  // is registered lives under "Waiting in queue", never here.
+  const queuedThreadIds = new Set(
+    (snapshot?.items ?? []).map((r) => r.thread_id),
+  );
+  const decisionRows = (snapshot?.active ?? [])
+    .filter(
+      (r) => isHumanWaitingStatus(r.status) && !queuedThreadIds.has(r.thread_id),
+    )
+    .map((row) => ({ kind: "decision" as const, ...row }));
+  const decisionThreadIds = new Set(decisionRows.map((r) => r.thread_id));
+  const notInQueueRows: NotInQueueRow[] = [
+    // A stale draft-index item whose thread already paused mid-pipeline
+    // loses to the decision row (the index lags the state until the worker's
+    // next reconcile sweep) — one row per thread, always.
+    ...draftRows
+      .filter((row) => !decisionThreadIds.has(row.thread_id))
+      .map((row) => ({ kind: "draft" as const, ...row })),
+    ...decisionRows,
+  ];
 
   function clearFilters() {
     setSearch("");
@@ -628,7 +668,10 @@ export default function IssuesPage() {
 
   // --- multi-select over the "Not in queue" drafts -------------------------
   // The selection lives in the queue hook — drafts come from the queue
-  // snapshot, and the poll prunes stale ids there.
+  // snapshot, and the poll prunes stale ids there. Only DRAFT rows are
+  // selectable: a human-waiting decision row is not queueable, so it never
+  // joins the selection ("Queue N" must never silently skip a selected
+  // item); its row offers Open decision + Delete instead.
   const allDraftsSelected =
     draftRows.length > 0 &&
     draftRows.every((r) => queue.draftsSelected.has(r.thread_id));
@@ -832,33 +875,35 @@ export default function IssuesPage() {
         onBulkDeleteRequest={(section) => requestBulkDelete(section)}
       />
 
-      {/* Not in queue: the EXHAUSTIVE draft list from the queue snapshot's
-          draft index (pipeline/drafts) — unfiltered (the toolbar belongs to
-          the All issues section). The hidden All issues list still contains
-          every draft and every other issue. */}
+      {/* Not in queue: every issue that holds NO queue item and is not being
+          worked — the draft index (pipeline/drafts) PLUS the unqueued
+          human-waiting rows (a gate pause / escalation whose decision has
+          not been registered yet; issue #48). Unfiltered (the toolbar
+          belongs to the All issues section); the hidden All issues list
+          still contains every draft and every other issue. */}
       <section aria-labelledby="draft-heading" className="scroll-mt-24 space-y-3">
         <h2
           id="draft-heading"
           aria-live="polite"
           className="text-sm font-semibold text-muted-foreground"
         >
-          Not in queue ({queue.snapshot === null ? "…" : `${draftRows.length} drafts`})
+          Not in queue ({queue.snapshot === null ? "…" : notInQueueRows.length})
         </h2>
 
         {queue.snapshot === null && !queue.error && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
-            <Spinner label="Loading drafts" />
-            Loading drafts…
+            <Spinner label="Loading issues" />
+            Loading issues…
           </div>
         )}
 
-        {/* Truly empty: no drafts — the section is UNFILTERED, so there is
-            exactly ONE empty state (the heading never renders without a
-            body). */}
-        {queue.snapshot !== null && draftRows.length === 0 && (
+        {/* Truly empty: nothing outside the queue — the section is UNFILTERED,
+            so there is exactly ONE empty state (the heading never renders
+            without a body). */}
+        {queue.snapshot !== null && notInQueueRows.length === 0 && (
             <EmptyState
-              title="No drafts"
-              description="Draft issues are not in the queue. Create one when you're ready to start it."
+              title="No drafts or pending decisions"
+              description="Draft issues and issues paused at a gate or escalation (awaiting a human decision) appear here. Create an issue when you're ready to start it."
               action={
                 <Link
                   href="/issues/new"
@@ -871,16 +916,17 @@ export default function IssuesPage() {
             />
           )}
 
-        {draftRows.length > 0 && (
+        {notInQueueRows.length > 0 && (
           <div
             className="table-wrap"
             tabIndex={0}
             role="region"
-            aria-label="Draft issues not in the queue"
+            aria-label="Issues not in the queue"
           >
             <table>
               <caption className="visually-hidden">
-                Draft issues that are not in the queue
+                Issues not in the queue — drafts and issues paused for a human
+                decision
               </caption>
               <thead>
                 <tr>
@@ -890,8 +936,9 @@ export default function IssuesPage() {
                       type="checkbox"
                       checked={allDraftsSelected}
                       onChange={toggleAllDrafts}
+                      disabled={draftRows.length === 0}
                       aria-label="Select all drafts"
-                      title="Select all"
+                      title="Select all drafts"
                       className="col-select-box size-3.5 cursor-pointer align-middle"
                     />
                   </th>
@@ -907,19 +954,24 @@ export default function IssuesPage() {
                 </tr>
               </thead>
               <tbody>
-                {draftRows.map((r) => (
+                {notInQueueRows.map((r) => (
                   <tr
                     key={r.thread_id}
                     onClick={(e) => handleRowClick(e, r.thread_id)}
                   >
                     <td className="col-select">
-                      <input
-                        type="checkbox"
-                        checked={queue.draftsSelected.has(r.thread_id)}
-                        onChange={() => toggleOneDraft(r.thread_id)}
-                        aria-label={`Select draft: ${r.title?.trim() || r.thread_id}`}
-                        className="col-select-box size-3.5 cursor-pointer align-middle"
-                      />
+                      {/* Only drafts are selectable (the bulk Queue flow);
+                          a decision row is not queueable — it offers Open
+                          decision + Delete instead. */}
+                      {r.kind === "draft" ? (
+                        <input
+                          type="checkbox"
+                          checked={queue.draftsSelected.has(r.thread_id)}
+                          onChange={() => toggleOneDraft(r.thread_id)}
+                          aria-label={`Select draft: ${r.title?.trim() || r.thread_id}`}
+                          className="col-select-box size-3.5 cursor-pointer align-middle"
+                        />
+                      ) : null}
                     </td>
                     <th scope="row" className="col-thread">
                       <Link
@@ -948,8 +1000,10 @@ export default function IssuesPage() {
                       )}
                     </td>
                     {/* The status column (standardized across the sections):
-                        a draft's own status — "draft" in the normal case,
-                        whatever the state says when the row is stale. */}
+                        the row's own status — "draft" for a draft row, the
+                        pause it waits at ("waiting" / "escalated") for a
+                        human-waiting one, whatever the state says when the
+                        row is stale. */}
                     <td className="col-status">
                       {r.status ? (
                         <StatusBadge status={r.status} />
@@ -958,28 +1012,48 @@ export default function IssuesPage() {
                       )}
                     </td>
                     {/* The timing cell: when it became a draft (the draft
-                        index's draft_since). */}
+                        index's draft_since); for a human-waiting row the
+                        thread's updated_at (the pause's last touch) — an em
+                        dash when neither exists. */}
                     <td className="col-timing text-xs text-muted-foreground">
-                      {r.draft_since ? (
-                        <span className="whitespace-nowrap">
-                          draft since <RelativeTime iso={r.draft_since} />
-                        </span>
-                      ) : (
-                        "—"
-                      )}
+                      {(() => {
+                        const at =
+                          r.kind === "draft" ? r.draft_since : r.updated_at;
+                        const label =
+                          r.kind === "draft" ? "draft since" : "updated";
+                        return at ? (
+                          <span className="whitespace-nowrap">
+                            {label} <RelativeTime iso={at} />
+                          </span>
+                        ) : (
+                          "—"
+                        );
+                      })()}
                     </td>
                     <td className="col-actions">
                       <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void queue.queueNow(r)}
-                          disabled={queue.acting || r.missing}
-                          aria-label={`Queue now: ${r.title?.trim() || r.thread_id}`}
-                          title="Queue this issue now — it joins the waiting queue; the dispatcher starts it when a slot frees"
-                          className="min-h-10 rounded border border-border-strong px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
-                        >
-                          Queue now
-                        </button>
+                        {r.kind === "draft" ? (
+                          <button
+                            type="button"
+                            onClick={() => void queue.queueNow(r)}
+                            disabled={queue.acting || r.missing}
+                            aria-label={`Queue now: ${r.title?.trim() || r.thread_id}`}
+                            title="Queue this issue now — it joins the waiting queue; the dispatcher starts it when a slot frees"
+                            className="min-h-10 rounded border border-border-strong px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground disabled:opacity-40"
+                          >
+                            Queue now
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => router.push(`/issues/${r.thread_id}`)}
+                            aria-label={`Open decision: ${r.title?.trim() || r.thread_id}`}
+                            title="Open the issue's page — its decision card (gate / escalation) is there"
+                            className="min-h-10 rounded border border-border-strong px-2.5 py-1.5 text-xs text-muted-foreground hover:text-foreground"
+                          >
+                            Open decision
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() =>

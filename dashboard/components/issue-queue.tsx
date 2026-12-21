@@ -21,6 +21,7 @@ import { storeDelete, storeGet, storePut, storeSearch } from "@/lib/store";
 import {
   SLOT_STATUSES,
   canStopRow,
+  isInFlightStatus,
   queueLabel,
   queuedDecisionByThread,
   type ActiveRow,
@@ -62,7 +63,7 @@ export interface IssueQueueController {
   /** Waiting-in-queue selection (the bulk Start / Unqueue / Delete bar). */
   selected: Set<string>;
   setSelected: Dispatch<SetStateAction<Set<string>>>;
-  /** Holding-a-slot selection (the bulk Stop / Delete bar). */
+  /** In-flight selection (the bulk Stop / Delete bar). */
   activeSelected: Set<string>;
   setActiveSelected: Dispatch<SetStateAction<Set<string>>>;
   /** Not-in-queue selection (the bulk Queue / Delete bar). */
@@ -101,7 +102,7 @@ interface UseIssueQueueOptions {
 function useQueueState() {
   const [snapshot, setSnapshot] = useState<QueueSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Per-section selections (waiting items / holding-a-slot rows / drafts) —
+  // Per-section selections (waiting items / in-flight rows / drafts) —
   // each drives its own bulk bar.
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeSelected, setActiveSelected] = useState<Set<string>>(new Set());
@@ -115,8 +116,20 @@ function useQueueState() {
       setSnapshot(data);
       // Drop selections whose item left its section (dispatched/removed
       // elsewhere) — the poll would otherwise keep a stale id selected.
+      // The in-flight prune reads the RENDERED set (isInFlightStatus): a
+      // row that moves sections (a gate pause leaves for "Not in queue")
+      // must not stay selected invisibly.
       setSelected((prev) => pruneSelection(prev, new Set(data.items.map((r) => r.thread_id))));
-      setActiveSelected((prev) => pruneSelection(prev, new Set(data.active.map((r) => r.thread_id))));
+      setActiveSelected((prev) =>
+        pruneSelection(
+          prev,
+          new Set(
+            data.active
+              .filter((r) => isInFlightStatus(r.status))
+              .map((r) => r.thread_id),
+          ),
+        ),
+      );
       setDraftsSelected((prev) => pruneSelection(prev, new Set(data.drafts.map((r) => r.thread_id))));
       setError(null);
     } catch (e) {
@@ -873,8 +886,9 @@ export function useIssueQueue(options: UseIssueQueueOptions = {}): IssueQueueCon
   }
 
   /** Bulk Stop N: sequential stopRow over the selected STOPPABLE rows (the
-   * page's dialog confirmed them — gate/escalation waits are not stoppable);
-   * failures counted, one summary toast. */
+   * page's dialog confirmed them — only rows with live WORK are stoppable;
+   * a dead "error" run has nothing to stop); failures counted, one summary
+   * toast. */
   async function bulkStopNow() {
     const rows = (snapshot?.active ?? []).filter(
       (r) => activeSelected.has(r.thread_id) && canStopRow(r),
@@ -1059,15 +1073,15 @@ export function IssueQueueSections({
   const active = snapshot?.active ?? [];
   // Queued decisions joined onto their rows: once a human has decided, the
   // issue is no longer "waiting for a human" — it is registered and waiting
-  // for a concurrency slot. The Status column names that decision.
+  // for a concurrency slot. The Waiting-in-queue table's Status column names
+  // that decision (the row itself lives there, never in "In flight").
   const decisionByThread = queuedDecisionByThread(items);
-  const humanRows = active.filter(
-    (r) => r.status === "awaiting_gate" || r.status === "escalated",
-  );
-  const waitingForHuman = humanRows.filter(
-    (r) => !decisionByThread.has(r.thread_id),
-  ).length;
-  const decisionsRegistered = humanRows.length - waitingForHuman;
+  // The RENDERED in-flight rows: the issues ACTUALLY doing work (plus the
+  // dead "error" runs kept visible). A human-waiting issue (gate pause /
+  // escalation) is NOT in flight — it holds no slot and waits for a human,
+  // so it renders under "Not in queue" until its decision is registered
+  // (the DECISION item then shows it under "Waiting in queue"; issue #48).
+  const inFlight = active.filter((r) => isInFlightStatus(r.status));
   const selectAllRef = useRef<HTMLInputElement>(null);
   const selectAllActiveRef = useRef<HTMLInputElement>(null);
 
@@ -1099,13 +1113,13 @@ export function IssueQueueSections({
     });
   }
 
-  // --- multi-select over the holding rows -----------------------------------
+  // --- multi-select over the in-flight rows ----------------------------------
   const allActiveSelected =
-    active.length > 0 && active.every((r) => activeSelected.has(r.thread_id));
-  const someActiveSelected = active.some((r) => activeSelected.has(r.thread_id));
+    inFlight.length > 0 && inFlight.every((r) => activeSelected.has(r.thread_id));
+  const someActiveSelected = inFlight.some((r) => activeSelected.has(r.thread_id));
   // Only rows whose LIVE stage is work are stoppable (gate/escalation waits
   // are human decisions on the thread page) — the bulk bar counts those.
-  const stoppableSelected = active.filter(
+  const stoppableSelected = inFlight.filter(
     (r) => activeSelected.has(r.thread_id) && canStopRow(r),
   );
 
@@ -1113,9 +1127,9 @@ export function IssueQueueSections({
     setActiveSelected((prev) => {
       const next = new Set(prev);
       if (allActiveSelected) {
-        for (const r of active) next.delete(r.thread_id);
+        for (const r of inFlight) next.delete(r.thread_id);
       } else {
-        for (const r of active) next.add(r.thread_id);
+        for (const r of inFlight) next.add(r.thread_id);
       }
       return next;
     });
@@ -1159,57 +1173,46 @@ export function IssueQueueSections({
 
   return (
     <>
-      {/* In flight: the DISPLAY SET — every in-flight issue (working plus the
-          human-waiting ones, which hold no slot). A waiting issue whose
-          decision has already been registered is no longer counted as waiting
-          for human action; its row carries the decision receipt instead. The
-          row actions: Stop now (work stages only — gate/escalation waits are
-          decided on the thread page) and the complete-delete; the bulk bar
-          mirrors the waiting section's. */}
+      {/* In flight: the issues ACTUALLY doing work — the SLOT_STATUSES
+          statuses plus the dead "error" runs kept visible. A human-waiting
+          issue (gate pause / escalation) is NOT here: it holds no slot and
+          waits for a human, so it renders under "Not in queue" until its
+          decision is registered (the DECISION item then shows it under
+          "Waiting in queue" — issue #48). The row actions: Stop now (work
+          stages only — a dead run's page is the recovery path) and the
+          complete-delete; the bulk bar mirrors the waiting section's. */}
       <section aria-labelledby="active-heading" className="scroll-mt-24 space-y-3">
         <h2
           id="active-heading"
           aria-live="polite"
           className="text-sm font-semibold text-muted-foreground"
         >
-          In flight ({active.length})
+          In flight ({inFlight.length})
         </h2>
-        {waitingForHuman > 0 && (
-          <p className="text-xs text-muted-foreground">
-            {waitingForHuman} waiting for a human decision — they hold no
-            concurrency slot; the queue keeps flowing while you decide.
-          </p>
-        )}
-        {decisionsRegistered > 0 && (
-          <p className="text-xs text-muted-foreground">
-            {decisionsRegistered} registered{" "}
-            {decisionsRegistered === 1 ? "decision is" : "decisions are"} queued
-            and waiting for a free slot — no human action is pending.
-          </p>
-        )}
         {loading && (
           <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card py-10 text-sm text-muted-foreground">
             <Spinner label="Loading queue" />
             Loading…
           </div>
         )}
-        {snapshot !== null && active.length === 0 && (
+        {snapshot !== null && inFlight.length === 0 && (
           <p className="rounded-lg border border-dashed border-border-strong bg-card/50 px-4 py-6 text-center text-sm text-muted-foreground">
             Nothing is running — the dispatcher starts queued issues as slots
             free.
           </p>
         )}
-        {active.length > 0 && (
+        {inFlight.length > 0 && (
           <div
             className="table-wrap"
             tabIndex={0}
             role="region"
-            aria-label="Issues in flight (working or waiting for a decision)"
+            aria-label="Issues in flight (working or failed)"
           >
             <table>
               <caption className="visually-hidden">
-                Pipeline issues in flight — working or waiting for a human
-                decision (the human-waiting ones hold no concurrency slot)
+                Pipeline issues in flight — actually working, or a dead run
+                kept visible; an issue paused for a human decision waits
+                elsewhere (Not in queue / Waiting in queue)
               </caption>
               <thead>
                 <tr>
@@ -1219,7 +1222,7 @@ export function IssueQueueSections({
                       type="checkbox"
                       checked={allActiveSelected}
                       onChange={toggleAllActive}
-                      aria-label="Select all issues holding a slot"
+                      aria-label="Select all in-flight issues"
                       title="Select all"
                       className="col-select-box size-3.5 cursor-pointer align-middle"
                     />
@@ -1236,7 +1239,7 @@ export function IssueQueueSections({
                 </tr>
               </thead>
               <tbody>
-                {active.map((r) => (
+                {inFlight.map((r) => (
                   <tr
                     key={r.thread_id}
                     onClick={(e) => handleRowClick(e, r.thread_id)}
@@ -1280,22 +1283,20 @@ export function IssueQueueSections({
                         <span className="text-muted-foreground">—</span>
                       )}
                     </td>
+                    {/* The status cell: the row's own badge — an in-flight
+                        row is WORK (or a dead run), never a registered
+                        decision (those rows live under "Waiting in
+                        queue"). */}
                     <td className="col-status">
-                      {(() => {
-                        const decision = decisionByThread.get(r.thread_id);
-                        if (decision) {
-                          return <QueuedDecisionBadge decision={decision} />;
-                        }
-                        return r.status ? (
-                          <StatusBadge
-                            status={r.status}
-                            stage={r.stage}
-                            stageKind={r.stage_kind}
-                          />
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        );
-                      })()}
+                      {r.status ? (
+                        <StatusBadge
+                          status={r.status}
+                          stage={r.stage}
+                          stageKind={r.stage_kind}
+                        />
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </td>
                     {/* The timing cell (issue #35): started + took — replaces
                         the old "Updated" column. Legacy rows without
@@ -1318,7 +1319,7 @@ export function IssueQueueSections({
                           title={
                             canStopRow(r)
                               ? "Stop the running work now — it escalates for your decision (retry / restart / cancel) on its page"
-                              : "Nothing is running to stop — this issue is paused at a decision (gate/escalation) or its run has ended; resolve it on its page"
+                              : "Nothing is running to stop — this issue has no live work stage (its run has ended or is between stages); resolve it on its page"
                           }
                           className="min-h-10 rounded border border-danger/60 px-2.5 py-1.5 text-xs font-medium text-danger hover:bg-danger/10 disabled:opacity-40"
                         >
@@ -1343,7 +1344,7 @@ export function IssueQueueSections({
           </div>
         )}
 
-        {/* Bulk-action bar: shown while any holding row is selected, below
+        {/* Bulk-action bar: shown while any in-flight row is selected, below
             the table so the selection stays in view while scrolling it. */}
         {activeSelected.size > 0 && (
           <div

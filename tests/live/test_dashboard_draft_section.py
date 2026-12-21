@@ -22,6 +22,12 @@ stack and the dashboard running from the checkout under test:
 - the toolbar's title search narrows the All issues table (server-side,
   across EVERY issue) and clear-filters restores it.
 
+Issue #48 widened the section: "Not in queue" now ALSO lists the unqueued
+human-waiting rows (a gate pause / escalation with no queue item — a
+registered decision puts the row under "Waiting in queue" instead). The
+draft/queued separation below is unchanged by that; the queue-page module
+pins the decision-row half of the contract.
+
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout, pointed at the
 SAME stack::
@@ -137,12 +143,14 @@ def seeded(_client: httpx.Client) -> dict:
                 assert q.status_code < 300, f"queue item write failed: {q.status_code} {q.text}"
             elif status == "draft":
                 # A draft is indexed in pipeline/drafts — the source of the
-                # "Not in queue" list. Every production path that makes a
-                # thread a draft (the dashboard's create/demote flows, the
-                # worker's poison-pill demote) writes this item alongside the
-                # state; the reconcile sweep only PRUNES stale items, it never
-                # creates missing ones, so seeding the state alone would leave
-                # the thread out of the exhaustive draft list.
+                # "Not in queue" list's draft half (issue #48 added the
+                # unqueued human-waiting rows beside it). Every production
+                # path that makes a thread a draft (the dashboard's
+                # create/demote flows, the worker's poison-pill demote)
+                # writes this item alongside the state; the reconcile sweep
+                # only PRUNES stale items, it never creates missing ones, so
+                # seeding the state alone would leave the thread out of the
+                # exhaustive draft list.
                 d = _client.put(
                     f"{STACK}/store/items",
                     json={
