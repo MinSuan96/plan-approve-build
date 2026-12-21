@@ -510,8 +510,8 @@ def test_timing_cell_running_row_shows_started_without_a_completion_line(page, r
     assert "took" not in text, f"a running row must not show a completion line: {text}"
 
 
-def test_holding_a_slot_timing_cell(page, gated_thread):
-    """The queue section's timing cell: the slot-holding table shows the run's
+def test_timing_cell_gated_row_shows_started(page, gated_thread):
+    """The queue section's timing cell: the In flight table shows the run's
     started time (committed by the REAL run's first node) instead of the old
     "Updated" relative time — the issue's "replace this with time started"
     ask, on the section that holds live issues."""

@@ -2238,7 +2238,14 @@ export default function ThreadDetailPage() {
                     ))}
                   {stage.kind === "gate" &&
                     (pending && interrupt ? (
+                      // Same explicit thread-switch reset contract as the
+                      // EscalationCard above (full rationale in its comment):
+                      // the typed note / model / reject destination must never
+                      // ride a switch into another issue; within one thread the
+                      // key never changes, so the card's own post-decide clear
+                      // still serves the gate's next round.
                       <GateCard
+                        key={threadId}
                         interruptId={interrupt.id}
                         payload={{
                           ...(interrupt.value as {

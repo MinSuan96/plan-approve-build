@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -34,7 +34,13 @@ export function ConfirmDialog({
   onClose,
 }: ConfirmDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
-  const titleId = useRef(`confirm-title-${Math.random().toString(36).slice(2)}`);
+  // useId, not Math.random: a random id differs between the server render and
+  // hydration and trips React's mismatch check on every aria-labelledby/id
+  // attribute; useId gives a stable per-instance id (Next guide
+  // preserving-ui-state: "useId generates a stable unique ID for each
+  // instance").
+  const uid = useId();
+  const titleId = `confirm-title-${uid}`;
 
   useEffect(() => {
     const dlg = ref.current;
@@ -46,7 +52,7 @@ export function ConfirmDialog({
   return (
     <dialog
       ref={ref}
-      aria-labelledby={titleId.current}
+      aria-labelledby={titleId}
       onClose={() => {
         const result = ref.current?.returnValue;
         if (ref.current) ref.current.returnValue = "";
@@ -54,7 +60,7 @@ export function ConfirmDialog({
         if (result === "confirm") onConfirm();
       }}
     >
-      <h2 id={titleId.current} className="text-base font-semibold tracking-tight">
+      <h2 id={titleId} className="text-base font-semibold tracking-tight">
         {title}
       </h2>
       {description && (
