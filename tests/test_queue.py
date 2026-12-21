@@ -86,6 +86,16 @@ class FakeAegra:
         # envelope (fault injection: the watchdog's GET fallback must
         # supply the checkpoint id for the resume run).
         self.state_post_no_checkpoint: set[str] = set()
+        # thread_ids whose state POST answers 500 WITHOUT applying the
+        # write (fault injection: the repair write's raise_for_status
+        # failure — the per-thread guard must catch it, log, and the scan
+        # must continue to the next thread).
+        self.state_post_errors: set[str] = set()
+        # thread_ids whose state GET OMITS the checkpoint id (fault
+        # injection: response-shape drift on BOTH the POST envelope and
+        # the GET fallback — the repair must start no run on a guessed
+        # id: a loud log + the manual-start fallback).
+        self.state_get_no_checkpoint_id: set[str] = set()
         # Threads DELETED via the API (the zombie sweep's finalization).
         self.deleted_threads: list[str] = []
         # Every state GET the fake ANSWERED, in order (thread_id) — the
@@ -236,17 +246,23 @@ class FakeAegra:
                 t = self.threads.get(thread_id)
                 if t is None:
                     return _json({"detail": "not found"}, 404)
-                return _json(
-                    {
-                        "values": t["values"],
-                        "next": t.get("next") or [],
-                        "interrupts": t.get("interrupts") or [],
-                        # The real ThreadState carries the current
-                        # checkpoint id (the watchdog repair's fallback).
-                        "checkpoint_id": f"ckpt-{thread_id}-current",
-                    }
-                )
+                payload = {
+                    "values": t["values"],
+                    "next": t.get("next") or [],
+                    "interrupts": t.get("interrupts") or [],
+                }
+                # The real ThreadState carries the current checkpoint id
+                # (the watchdog repair's fallback) — unless the drift fault
+                # is armed for this thread.
+                if thread_id not in self.state_get_no_checkpoint_id:
+                    payload["checkpoint_id"] = f"ckpt-{thread_id}-current"
+                return _json(payload)
             if method == "POST":
+                if thread_id in self.state_post_errors:
+                    # Fault injection: the write FAILS — nothing applied,
+                    # nothing recorded; the worker's raise_for_status
+                    # raises into the per-thread guard.
+                    return _json({"detail": "boom"}, 500)
                 self.mutations.append(("POST", path, body))
                 self.state_updates.append((thread_id, body.get("values") or {}))
                 self.state_posts.append((thread_id, body))
@@ -1435,6 +1451,22 @@ def test_watchdog_generic_error_text_when_the_kill_text_is_unavailable():
     assert values["platform_kill"]["run_id"] is None
 
 
+def test_watchdog_pending_path_proceeds_when_the_runs_fetch_fails():
+    # The runs fetch serves BOTH zombie shapes (it moved ahead of the
+    # pending/next-less branch): a 500 there leaves the kill's text and
+    # run id unknown — the pending-task path still repairs, on its
+    # default text, and the recovery run still starts.
+    fake = FakeAegra()
+    _zombie(fake)
+    fake.runs_errors.add("z1")
+    tick(fake)
+    values = fake.state_updates[0][1]
+    assert values["escalation"]["error"] == _DEFAULT_KILL_ERROR
+    assert values["stage_error"]["error"] == _DEFAULT_KILL_ERROR
+    assert values["platform_kill"]["run_id"] is None
+    assert started_ids(fake) == ["z1"]
+
+
 def test_watchdog_skips_non_zombie_error_threads():
     # Error threads whose state does NOT claim an in-flight stage are not
     # zombies: terminal/queued statuses and value-less states. A next-less
@@ -1900,6 +1932,106 @@ def test_watchdog_nextless_falls_back_to_the_state_get_for_the_checkpoint_id():
             },
         )
     ]
+
+
+def test_watchdog_nextless_state_post_failure_does_not_block_the_scan():
+    # The repair write's raise_for_status failure propagates to the
+    # per-thread guard: the bad thread is logged and skipped (nothing
+    # applied), the scan continues to the good one — one bad thread never
+    # blocks the rest, on the next-less path too.
+    fake = FakeAegra()
+    fake.state_post_errors.add("bad")
+    _nextless_zombie(
+        fake,
+        "bad",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    _nextless_zombie(
+        fake,
+        "good",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    tick(fake)
+    # The bad thread: the fake answers 500 BEFORE any mutation — no write,
+    # no run. The good one still got the full repair.
+    assert [tid for tid, _ in fake.state_posts] == ["good"]
+    assert fake.state_posts[0][1]["as_node"] == "pr"
+    assert fake.runs == [
+        (
+            "good",
+            {
+                "assistant_id": "pipeline",
+                "checkpoint": {"checkpoint_id": "ckpt-good-1"},
+            },
+        )
+    ]
+
+
+def test_watchdog_nextless_without_any_checkpoint_id_writes_but_starts_no_run():
+    # Response-shape drift on BOTH sources — the POST envelope gone AND
+    # the GET fallback's id gone (drift must not strand the repair with a
+    # GUESSED id): the escalation state still lands (the status flip takes
+    # the thread out of the zombie set), but NO run is started — a loud
+    # log + the manual-start fallback is the contract.
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n12",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    fake.state_post_no_checkpoint.add("n12")
+    fake.state_get_no_checkpoint_id.add("n12")
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    assert fake.state_updates[0][1]["status"] == "escalated"
+    assert fake.runs == []
+    assert fake.started == []
+    # The next tick leaves the thread alone (the status flipped).
+    tick(fake)
+    assert len(fake.state_updates) == 1
+
+
+def test_watchdog_nextless_proceeds_when_the_runs_list_is_empty():
+    # An errored row with NO runs at all: the latest status stays unknown
+    # (the thread-row search already filtered to error rows) — the repair
+    # proceeds on the path's default text, with a FRESH context (no
+    # escalation context anywhere to preserve).
+    fake = FakeAegra()
+    _nextless_zombie(fake, "n13", stage_error={"node": "pr", "error": "boom"})
+    fake.run_history["n13"] = []
+    tick(fake)
+    values = fake.state_updates[0][1]
+    assert values["escalation"]["error"] == _DEFAULT_LOST_ERROR
+    assert fake.state_posts[0][1]["as_node"] == "pr"
+    assert len(fake.runs) == 1
+
+
+def test_watchdog_nextless_preserve_variant_adds_a_missing_stage_error():
+    # The escalation context SURVIVED but stage_error did NOT (the
+    # stage/stop/watchdog paths always write the pair together — but the
+    # repair must not TRUST that): the write adds stage_error back,
+    # because the as_node router routes to "escalated" ONLY on its
+    # truthiness — without it the repair would recompute next to the
+    # FOLLOWING stage instead of the decision point.
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n14",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+    )
+    tick(fake)
+    values = fake.state_updates[0][1]
+    assert values["status"] == "escalated"
+    assert values["stage_error"] == {"node": "pr", "error": _CRASH_ERROR}
+    # The surviving escalation context is NOT overwritten (PRESERVED —
+    # the write carries only the flip, the defensive stage_error, and
+    # the breadcrumb).
+    assert "escalation" not in values
+    assert fake.state_posts[0][1]["as_node"] == "pr"
+    assert len(fake.runs) == 1
 
 
 # --------------------------------------------------------------------------
