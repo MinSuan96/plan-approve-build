@@ -124,6 +124,23 @@ export function EscalationCard({
   const [model, setModel] = useState("");
   const [feedback, setFeedback] = useState("");
   const [command, setCommand] = useState(sourceCommand ?? "");
+  // The source stage resolves from the pinned topology ASYNCHRONOUSLY — the
+  // thread state (and thus the card) usually lands BEFORE the resolver's
+  // per-item reads, so ``sourceCommand`` usually ARRIVES after the mount: a
+  // one-shot useState init silently loses the prefill (the input stays empty
+  // while the hint below shows the command). Adjust during render — React's
+  // documented prop-change reset pattern (no effect: no cascading commit) —
+  // keyed on the VALUE: a settled prop never re-triggers, so a user edit is
+  // never clobbered. The sync is the LATE-ARRIVAL handler within one mount;
+  // the THREAD-SWITCH reset is the call site's ``key={threadId}`` remount's
+  // job — a value-keyed reset alone only fires when the two threads'
+  // commands DIFFER (the common same-repo case is equal), and never touches
+  // the model/feedback fields.
+  const [prefillSource, setPrefillSource] = useState(sourceCommand);
+  if (sourceCommand !== prefillSource) {
+    setPrefillSource(sourceCommand);
+    setCommand(sourceCommand ?? "");
+  }
 
   async function decide(action: EscalationAction) {
     setBusy(true);

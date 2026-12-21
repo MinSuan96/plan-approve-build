@@ -8,7 +8,10 @@ over the API; these prove the UI a user actually touches:
   gate (fed by the interrupt payload's ``reject_targets``);
 - a reject WITHOUT a destination is blocked client-side ("Choose where the
   rejection goes.") — no resume leaves the browser;
-- a reject WITH a destination rides the resume channel: the pipeline routes
+- a reject WITH a destination rides the queue's DECISION channel (issue
+  #24 — the paused thread holds no slot, so the decision re-queues the
+  thread at the top): the test drives one dispatch pass of the real
+  worker (the IT stack runs no resident worker), and the pipeline routes
   to the chosen node, Run activity shows "gate: reject → <node>", and the
   gate panel's decision line names the chosen node;
 - a single-candidate gate preselects the only option (the decision still
@@ -31,6 +34,7 @@ the live gate open::
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -40,6 +44,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import STACK_URL as STACK, dashboard_gate
 
 DASHBOARD_URL = os.environ.get("PAB_DASHBOARD_URL", "http://localhost:3123")
@@ -157,6 +162,40 @@ def _default_base() -> dict:
     return json.loads(DEFAULT_PIPELINE_JSON.read_text(encoding="utf-8"))
 
 
+def _tick() -> None:
+    """One dispatch pass of the REAL worker against the REAL stack. The
+    gate card's reject decision no longer resumes the run directly
+    (issue #24 — the paused thread holds no slot): it re-queues the thread
+    AT THE TOP, and the dispatcher is what resumes it. The IT stack runs
+    no resident worker, so the test drives the pass itself (the
+    ``test_attention_sound`` / ``test_agent_error_escalation`` pattern).
+
+    ``asyncio.run`` needs NO loop on the calling thread — and the browser
+    module's Playwright sync API keeps one RUNNING there (its greenlet
+    bridge drives the async side on the thread's loop), so when a loop is
+    already running the pass goes to a fresh loop in a worker thread
+    instead. Both call shapes behave identically."""
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
+            await QueueWorker(client, "anonymous").tick()
+
+    if asyncio.events._get_running_loop() is not None:
+        import concurrent.futures
+
+        def _fresh_loop() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(_run())
+            finally:
+                loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(_fresh_loop).result()
+    else:
+        asyncio.run(_run())
+
+
 # --------------------------------------------------------------------------
 # fixtures
 # --------------------------------------------------------------------------
@@ -243,15 +282,26 @@ def test_gate_card_picker_blocks_without_destination_and_sends_the_choice(
     error.wait_for(timeout=10_000)
     assert "Choose where the rejection goes." in (error.inner_text() or "")
     time.sleep(2)  # give a stray resume a chance to land — it must NOT
+    # Under the decision queue (issue #24) a stray decision would SIT IN
+    # THE QUEUE instead of resuming directly — drive one dispatch pass so
+    # a stray QUEUED decision would also have to land to break the
+    # assertions below (none should exist: the block is client-side).
+    _tick()
     assert stack.interrupt_kind(tid) == "gate2"
     # The recorded decision is untouched (still the fixture's gate1 approve).
     assert stack.values(tid)["gate"]["action"] == "approve"
 
     # Now choose the destination and reject: implement re-runs, gate2
     # re-pauses (the SAME kind — the recorded decision is the completion
-    # signal), and Run activity names the chosen node.
+    # signal), and Run activity names the chosen node. The reject RE-QUEUES
+    # the thread at the top (issue #24 — a paused thread holds no slot);
+    # the queued banner proves the DECISION item landed, then one dispatch
+    # pass of the real worker resumes it (no resident worker on the IT
+    # stack — the test_attention_sound pattern).
     picker.select_option("implement")
     page.get_by_role("button", name="Reject", exact=True).click()
+    page.wait_for_selector("text=Decision queued", timeout=20_000)
+    _tick()
     _wait_recorded(stack, tid, "implement")
     # The card re-renders for the next round once the resume lands (the
     # busy "Working…" button is gone) before the next interaction.
@@ -269,9 +319,12 @@ def test_gate_card_picker_blocks_without_destination_and_sends_the_choice(
 
     # Second reject — this time to PLAN: the loop goes back to plan, gate1
     # re-pauses, and gate2's panel shows the decision line naming the node.
+    # (Queued-decision dispatch, as above: banner, then one worker pass.)
     page.fill("#gate-note", "rethink the approach from scratch")
     picker.select_option("plan")
     page.get_by_role("button", name="Reject", exact=True).click()
+    page.wait_for_selector("text=Decision queued", timeout=20_000)
+    _tick()
     _wait_interrupt(stack, tid, "gate1")
 
     # The decision line (gate2 is no longer pending): "reject → plan".
@@ -309,6 +362,11 @@ def test_single_candidate_gate_preselects_the_destination(page, stack, cleanup):
 
     page.fill("#gate-note", "add the retry path")
     page.get_by_role("button", name="Reject", exact=True).click()
+    # Queued-decision dispatch (as above): the preselection rides the
+    # queued DECISION item; the banner proves it landed, then one worker
+    # pass resumes the thread (issue #24).
+    page.wait_for_selector("text=Decision queued", timeout=20_000)
+    _tick()
     # The gate re-pauses at the SAME kind (gate1) — the recorded decision
     # is the completion signal, not the interrupt kind.
     _wait_recorded(stack, tid, "plan")

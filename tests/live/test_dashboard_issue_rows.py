@@ -65,17 +65,19 @@ STARTED_AT = "2026-01-01T00:00:00+00:00"
 COMPLETED_AT = "2026-01-01T00:42:00+00:00"
 
 # The running-row seed (issue #35): a thread whose state says RUNNING with a
-# recent started_at — the timing cell's live "running <elapsed>" line.
+# recent started_at — the timing cell's running row ("started", no completion
+# line; the live elapsed line went away with the run-timing simplification).
 RUNNING_TITLE = "IT timing running cell"
 
 
 @pytest.fixture(scope="module")
 def running_thread(_client: httpx.Client) -> dict:
     """A thread whose state says ``running`` with a started_at ~10 minutes
-    old (issue #35): the timing cell's live elapsed line — the CURRENT
-    round's in-flight timing while it is NOT complete. The instant is
-    computed at fixture time (the elapsed string is clock-dependent; the
-    assertions pin its SHAPE, not its value). Teardown removes it."""
+    old (issue #35): the timing cell's RUNNING row — "started <relative>"
+    with no completion line (the run-timing simplification removed the
+    live elapsed line: it duplicated the status badge). The instant is
+    computed at fixture time so the started row renders a real relative
+    value. Teardown removes it."""
     from datetime import datetime, timedelta, timezone
 
     started = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(
@@ -490,35 +492,26 @@ def test_timing_cell_replaces_the_created_column(page, timing_thread, seeded):
     assert "created" in ftext, ftext
 
 
-def test_timing_cell_shows_live_elapsed_for_a_running_thread(page, running_thread):
-    """The CURRENT round's in-flight timing (issue #35: "current round needs
-    to have time started, time taken when complete"): a thread whose state
-    says ``running`` renders the live "running <elapsed>" line under
-    "started" — NOT "took" (the completion line belongs to completed runs).
-    The elapsed string is clock-dependent (and renders only after
-    hydration), so the assertion pins its SHAPE — "running" + a duration —
-    via wait_for_function, not its value."""
+def test_timing_cell_running_row_shows_started_without_a_completion_line(page, running_thread):
+    """The CURRENT round's in-flight timing (issue #35, as simplified by the
+    run-timing cleanup): a thread whose state says ``running`` renders its
+    "started <relative>" line and NO completion line — "took"/"done" belong
+    to completed runs. The live "running <elapsed>" line the original
+    coverage pinned was REMOVED by the simplification: it duplicated the
+    status badge's "running" at a different precision (the component's
+    contract — an active run intentionally shows only its start timestamp).
+    The started line is server-rendered, so no hydration wait is needed."""
     _goto_issues(page)
     cell_sel = f'{_row(running_thread["thread_id"])} td.col-timing'
     cell = page.locator(cell_sel)
     cell.wait_for(state="visible", timeout=20_000)
-    # The live line appears once the cell hydrates (pre-hydration it is the
-    # "running…" placeholder — no elapsed yet).
-    page.wait_for_function(
-        """(sel) => {
-            const el = document.querySelector(sel);
-            return !!el && /running\\s+\\d/.test(el.textContent || "");
-        }""",
-        arg=cell_sel,
-        timeout=20_000,
-    )
     text = cell.inner_text()
     assert "started" in text, text
     assert "took" not in text, f"a running row must not show a completion line: {text}"
 
 
-def test_holding_a_slot_timing_cell(page, gated_thread):
-    """The queue section's timing cell: the slot-holding table shows the run's
+def test_timing_cell_gated_row_shows_started(page, gated_thread):
+    """The queue section's timing cell: the In flight table shows the run's
     started time (committed by the REAL run's first node) instead of the old
     "Updated" relative time — the issue's "replace this with time started"
     ask, on the section that holds live issues."""

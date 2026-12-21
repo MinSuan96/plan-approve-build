@@ -1,17 +1,28 @@
 // Shared queue types + the client mirror of the queue worker's dispatch
 // order (src/plan_approve_build/queue_worker.py). The worker sorts queue
-// items by enqueued_at (the moment Start was pressed), tie-break thread id;
-// the consolidated Issues page's displayed queue ranks and the thread page's "position N of
-// M" banner BOTH come from here — the one place the order is defined, so
-// the page's "#1" always matches what the dispatcher starts next.
+// items by an optional integer ``order`` FIRST (the queue page's manual
+// ↑/↓ reorder; a decision re-queued at the top carries order 0), then FIFO
+// by enqueued_at (the moment Start was pressed) among the items without
+// one, tie-break thread id; the consolidated Issues page's displayed queue ranks
+// and the thread page's "position N of M" banner BOTH come from here — the
+// one place the order is defined, so the page's "#1" always matches what
+// the dispatcher starts/resumes next.
 //
 // Plain module (no "use client"): imported by the /api/queue route handler
 // AND by client components.
 
 /** The pipeline statuses that HOLD a concurrency slot — a mirror of
- * ACTIVE_STATUSES in queue_worker.py (an issue in progress, gate pauses and
- * escalations included; done/cancelled free theirs, error threads never
- * held one). */
+ * SLOT_STATUSES in queue_worker.py: the issue is actively working. A
+ * human-waiting issue (awaiting_gate / escalated) does NOT hold one — it
+ * consumes zero compute while a human decides (the dashboard's slots-used
+ * counter reads this set; the in-flight SECTION below shows the display
+ * set instead, so the waiting issues stay visible). */
+export const SLOT_STATUSES = new Set(["planning", "running"]);
+
+/** The pipeline statuses of the issues the in-flight section SHOWS —
+ * issues in progress plus the human-waiting ones (gate pauses and
+ * escalations; done/cancelled free theirs, error threads never held one).
+ * Display only: the slots-used accounting reads SLOT_STATUSES. */
 export const ACTIVE_STATUSES = new Set([
   "planning",
   "running",
@@ -27,6 +38,16 @@ export interface QueueRow {
    * stored). */
   position: number;
   enqueued_at: string;
+  /** The manual/top rank (the item's ``order`` field) — undefined for the
+   * FIFO block (never manually ordered). */
+  order?: number;
+  /** The queued decision's payload (the item's ``resume`` field) — set
+   * when the item is a DECISION item (a gate/escalation decision waiting
+   * for a slot); undefined for a plain queued item. */
+  resume?: Record<string, unknown>;
+  /** True when the item carries a ``resume`` payload (a decision waiting
+   * for a slot) — the row's Start now resumes it instead of starting. */
+  resume_queued?: boolean;
   /** Poison-pill counter while a dispatch is failing (attempts >= 1). */
   attempts?: number;
   last_error?: string;
@@ -120,8 +141,9 @@ export interface DraftRow {
 export interface QueueSnapshot {
   /** Waiting items, in dispatch order (ranks 1..N). */
   items: QueueRow[];
-  /** Slot-holding issues (statuses ACTIVE_STATUSES, plus dead "error" runs
-   * for visibility — those hold no slot). */
+  /** The in-flight issues (statuses ACTIVE_STATUSES — in progress PLUS the
+   * human-waiting ones, plus dead "error" runs for visibility — the waiting
+   * ones hold no slot; SLOT_STATUSES decides the slots-used count). */
   active: ActiveRow[];
   /** Draft threads (the ``pipeline/drafts`` index), newest first — the
    * exhaustive "Not in queue" list. */
@@ -133,15 +155,42 @@ export interface QueueSnapshot {
   configs: string[];
 }
 
-/** The worker's comparator, verbatim: FIFO by enqueued_at (the moment Start
- * was pressed); on a tie, numeric thread ids sort numerically ("9" before
- * "10") and anything else falls back to the lexicographic id compare. */
+/** The worker's comparator, verbatim (mirror of queue_worker.py's
+ * ``_queue_sort_key``): items WITH an integer ``order`` sort first, by
+ * ``order`` (the manual/top rank); items WITHOUT it follow, FIFO by
+ * ``enqueued_at`` (the moment Start was pressed); on a tie anywhere,
+ * numeric thread ids sort numerically ("9" before "10") and anything else
+ * falls back to the lexicographic id compare. */
 export function compareQueueOrder(
   aEnqueuedAt: string,
   aId: string,
   bEnqueuedAt: string,
   bId: string,
+  aOrder?: number | null,
+  bOrder?: number | null,
 ): number {
+  // INTEGER ranks — the worker's own tolerance (queue_worker.py's
+  // ``_queue_sort_key`` accepts integers AND integer-valued floats): JSON
+  // has a SINGLE Number type, so a raw-written 2.0 arrives at the Python
+  // worker as float 2.0 but JS's JSON.parse collapses it to the integer 2 —
+  // the worker accepts integer-valued floats so the two sides rank the same
+  // items. A malformed ``order`` (a non-integer float like 2.5, a string, a
+  // bool, null, NaN/Infinity) is NOT a rank on EITHER side — the item falls
+  // back to the FIFO block everywhere, so the displayed order can never
+  // disagree with the dispatch order. ``Number.isInteger`` is exactly the
+  // JS-side half of that rule (it also excludes NaN/Infinity and
+  // non-numbers).
+  const aHas = typeof aOrder === "number" && Number.isInteger(aOrder);
+  const bHas = typeof bOrder === "number" && Number.isInteger(bOrder);
+  if (aHas || bHas) {
+    if (aHas && bHas) {
+      if (aOrder !== bOrder) return (aOrder as number) < (bOrder as number) ? -1 : 1;
+    } else if (aHas) {
+      return -1; // ordered items sort ahead of the FIFO block
+    } else {
+      return 1;
+    }
+  }
   const byTime = aEnqueuedAt.localeCompare(bEnqueuedAt);
   if (byTime !== 0) return byTime;
   if (/^\d+$/.test(aId) && /^\d+$/.test(bId)) {

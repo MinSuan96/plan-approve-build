@@ -81,7 +81,9 @@ def test_globals_css_stacked_labels_match_desktop_headers() -> None:
     )
     # The consolidated page's queue sections moved onto the same hook and
     # label as the All issues table (their desktop headers read "Pipeline",
-    # so their mobile cards must too) — the col-config pairing is retired.
+    # so their mobile cards must too) — the col-config pairing is retired:
+    # no component carries the hook, and globals.css no longer has its
+    # stacked-card rule.
     queue = _QUEUE_COMPONENT.read_text(encoding="utf-8")
     assert 'className="col-pipeline"' in queue, (
         "the queue sections' cells must carry the col-pipeline hook"
@@ -93,4 +95,8 @@ def test_globals_css_stacked_labels_match_desktop_headers() -> None:
     )
     assert '<th scope="col">Pipeline</th>' in queue, (
         "the queue sections' desktop headers read Pipeline"
+    )
+    assert "col-config" not in css, (
+        "globals.css must not keep the col-config stacked-card rule — the "
+        "queue sections moved to col-pipeline"
     )

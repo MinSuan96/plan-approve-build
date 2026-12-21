@@ -53,12 +53,14 @@ gate open::
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 
 import httpx
 import pytest
 
+from plan_approve_build.queue_worker import QueueWorker
 from tests.live.conftest import STACK_URL as STACK
 from tests.live.conftest import dashboard_gate
 
@@ -162,6 +164,40 @@ def _wait_chip(page, name: str) -> None:
 def _wait_panels(page, stage_ids: list[str]) -> None:
     for sid in stage_ids:
         page.wait_for_selector(f"#panel-{sid}", timeout=20_000)
+
+
+def _tick() -> None:
+    """One dispatch pass of the REAL worker against the REAL stack. The
+    card decisions these tests click no longer resume the run directly
+    (issue #24 — the paused thread holds no slot): they re-queue the thread
+    AT THE TOP, and the dispatcher is what resumes it. The IT stack runs
+    no resident worker, so the test drives the pass itself (the
+    ``test_attention_sound`` / ``test_agent_error_escalation`` pattern).
+
+    ``asyncio.run`` needs NO loop on the calling thread — and the browser
+    module's Playwright sync API keeps one RUNNING there (its greenlet
+    bridge drives the async side on the thread's loop), so when a loop is
+    already running the pass goes to a fresh loop in a worker thread
+    instead. Both call shapes behave identically."""
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(base_url=STACK, timeout=60) as client:
+            await QueueWorker(client, "anonymous").tick()
+
+    if asyncio.events._get_running_loop() is not None:
+        import concurrent.futures
+
+        def _fresh_loop() -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(_run())
+            finally:
+                loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(_fresh_loop).result()
+    else:
+        asyncio.run(_run())
 
 
 # --------------------------------------------------------------------------
@@ -595,7 +631,14 @@ def test_escalation_card_shows_the_issue_model_as_current(page, stack, _client):
         page.wait_for_selector("#gate-model", timeout=30_000)
         # Hand the issue to the escalation decision point (the gate card's
         # Escalate button — the manual escalation path; no note required).
+        # The decision RE-QUEUES the thread at the top (issue #24 — the
+        # paused thread holds no slot): the queued banner proves the
+        # DECISION item landed, then one dispatch pass of the real worker
+        # resumes it (no resident worker on the IT stack — the
+        # test_attention_sound pattern).
         page.get_by_role("button", name="Escalate", exact=True).click()
+        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        _tick()
         # The resumed run lands at the escalation interrupt; the thread
         # page's poller swaps the GateCard for the EscalationCard.
         page.wait_for_selector("#esc-model", timeout=30_000)
@@ -745,8 +788,14 @@ def test_gate_decision_model_contract_through_the_picker(page, stack, _client):
         before = set(stack.mock_state()["sessions"])
         page.goto(f"{DASHBOARD_URL}/issues/{tid_a}")
         page.wait_for_selector("#gate-model", timeout=30_000)
-        # Leave the picker on its empty default and approve.
+        # Leave the picker on its empty default and approve. The decision
+        # RE-QUEUES the thread at the top (issue #24): the queued banner
+        # proves the DECISION item landed, then one dispatch pass of the
+        # real worker resumes it (no resident worker on the IT stack — the
+        # test_attention_sound pattern).
         page.get_by_role("button", name="Approve", exact=True).click()
+        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        _tick()
         # The post-gate agent stage starts a NEW session — model-less.
         new_sid: str | None = None
         deadline = time.time() + 60
@@ -780,7 +829,13 @@ def test_gate_decision_model_contract_through_the_picker(page, stack, _client):
             timeout=30_000,
         )
         page.select_option("#gate-model", "acme/curated-x")
+        # Queued-decision dispatch (as in phase A): the model rewrite lands
+        # in the pin BEFORE the queue write, so the pin check below holds
+        # the moment the banner lands; the tick is what gets the post-gate
+        # stage running on the chosen model.
         page.get_by_role("button", name="Approve", exact=True).click()
+        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        _tick()
         # The pin's agent stages carry the chosen model (the rewrite happens
         # BEFORE the resume; the gate stage itself is untouched) ...
         pin_b: dict | None = None

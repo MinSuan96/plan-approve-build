@@ -247,7 +247,7 @@ def _goto_issues(page) -> None:
 
 
 def test_remove_refreshes_draft_section_without_reload(page, seeded, _client):
-    """Remove (waiting -> draft) must surface in the "Not in queue" section of
+    """Unqueue (waiting -> draft) must surface in the "Not in queue" section of
     the SAME page view: the queue hook's onQueueMutation callback refreshes
     the issue list. The two pollers are independent (queue 10 s, issues 10 s) —
     without the callback the demoted issue would only reappear after the next
@@ -260,7 +260,7 @@ def test_remove_refreshes_draft_section_without_reload(page, seeded, _client):
         _goto_issues(page)
         row = page.locator(_waiting_row(tid))
         row.wait_for(timeout=20_000)
-        row.get_by_role("button", name=f"Remove from queue: IT consolidation gamma").click()
+        row.get_by_role("button", name=f"Unqueue: IT consolidation gamma").click()
         page.wait_for_selector("text=Unqueued", timeout=15_000)
         # The row left the waiting list (the queue hook's snapshot refresh
         # landed — the toast fires BEFORE the refresh, so wait it out) ...

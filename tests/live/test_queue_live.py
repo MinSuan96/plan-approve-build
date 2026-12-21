@@ -12,9 +12,12 @@ factory, real run execution — with the dashboard's exact call shapes:
 - dispatch: ``QueueWorker.tick()`` over real HTTP creating the OLD Start
   button's run (``assistant_id: "pipeline"``, ``input: {"status":
   "planning"}``) and deleting the queue item;
-- FIFO by ``enqueued_at`` + slot holding: a gate-paused issue holds its
-  slot, the oldest WAITING issue starts when it frees — later-created
-  issues included;
+- FIFO by ``enqueued_at`` + slot accounting: a gate-paused issue RELEASES
+  its slot (issue #24 — the oldest waiting issue starts while it is still
+  paused); a decision queued on a paused issue (order 0 + the resume
+  payload — the dashboard's decide() write) is resumed by the dispatcher
+  AT THE TOP, before a FIFO item enqueued earlier, with concurrency
+  respected;
 - the concurrency setting re-read through the REAL store GET
   (``pipeline/meta`` -> ``queue_concurrency``);
 - the pause flag re-read through the REAL store (``pipeline/meta`` ->
@@ -156,13 +159,6 @@ def _enqueue(client: httpx.Client, tid: str, enqueued_at: str) -> None:
     assert r.status_code < 300, f"queue item write failed: {r.status_code} {r.text}"
 
 
-def _close(client: httpx.Client, tid: str) -> None:
-    """Direct close (a terminal path): the state flips to cancelled, which
-    frees the issue's slot."""
-    r = client.post(f"{STACK}/threads/{tid}/state", json={"values": {"status": "cancelled"}})
-    assert r.status_code < 300, r.text
-
-
 def _queue_items(client: httpx.Client) -> dict[str, dict]:
     r = client.post(
         f"{STACK}/store/items/search",
@@ -257,21 +253,26 @@ def test_start_enqueues_and_worker_dispatches(stack):
     assert tid not in _queue_items(stack.client)
 
     # The run executes the real pipeline and pauses at the first gate —
-    # the issue now HOLDS a slot (awaiting_gate).
+    # the issue now RELEASES its slot (awaiting_gate holds no slot; issue
+    # #24 — the queue keeps flowing while a human decides).
     state = _wait_paused(stack.client, tid)
     assert state["values"]["status"] == "awaiting_gate"
     assert stack.interrupt_kind(tid) == "gate1"
 
 
 # --------------------------------------------------------------------------
-# 2. FIFO by enqueued_at; a gate-paused issue holds its slot
+# 2. FIFO by enqueued_at; a gate-paused issue RELEASES its slot (issue #24)
 # --------------------------------------------------------------------------
 
 
-def test_fifo_order_and_gate_holds_the_slot(stack):
+def test_fifo_order_and_gate_pause_releases_the_slot(stack):
+    """Issue #24's contract flip: a gate-paused issue holds NO slot — the
+    oldest WAITING issue starts while it is still paused, and the FIFO
+    order among the waiting issues is untouched (b, enqueued before c,
+    starts first)."""
     _drain(stack.client)  # no concurrency item -> default 1
 
-    # First issue: dispatched, pauses at gate1, holds the only slot.
+    # First issue: dispatched, pauses at gate1 — it holds NO slot.
     a = _seed_draft(stack, "fifo-a")
     _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
     _tick()
@@ -285,15 +286,8 @@ def test_fifo_order_and_gate_holds_the_slot(stack):
     _enqueue(stack.client, b, "2026-01-01T00:00:00Z")
     _enqueue(stack.client, c, "2026-01-01T00:00:02Z")
 
-    # Slot held -> nothing starts, both items wait.
-    _tick()
-    assert _runs(stack.client, b) == []
-    assert _runs(stack.client, c) == []
-    assert {b, c} <= set(_queue_items(stack.client))
-
-    # a closes -> the slot frees -> the OLDEST waiting issue (b) starts,
-    # c keeps waiting (still one slot).
-    _close(stack.client, a)
+    # a's gate pause released the slot -> the OLDEST waiting issue (b)
+    # starts even though a is STILL paused; c waits (b is in flight now).
     _tick()
     _wait_run(stack.client, b)
     assert b not in _queue_items(stack.client)
@@ -301,11 +295,250 @@ def test_fifo_order_and_gate_holds_the_slot(stack):
     assert c in _queue_items(stack.client)
     _wait_paused(stack.client, b)
 
-    # b closes -> c starts (the queue drains in start order).
-    _close(stack.client, b)
+    # b's pause released the slot too -> c starts (the queue drains while
+    # the paused issues hold nothing).
     _tick()
     _wait_run(stack.client, c)
     assert c not in _queue_items(stack.client)
+
+
+# --------------------------------------------------------------------------
+# 2b. A decision queued on a paused issue (the dashboard's decide() write:
+#     order 0 + the resume payload) is resumed by the dispatcher AT THE TOP
+#     — before a FIFO item enqueued EARLIER — with concurrency respected
+# --------------------------------------------------------------------------
+
+
+def test_decision_item_resumes_a_paused_issue_at_the_top(stack):
+    _drain(stack.client)
+    config = stack.put_config("it-queue-resume", [PLAN_STAGE, GATE1])
+    a = _seed_draft(stack, "resume-a")
+    stack.store_put(
+        ["pipeline", "pins"], a, {"name": config["name"], "config": config}
+    )
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _tick()
+    _wait_run(stack.client, a)
+    _wait_paused(stack.client, a)  # paused at gate1 — slot RELEASED
+    assert stack.interrupt_kind(a) == "gate1"
+
+    # A FIFO issue queued BEFORE the decision item's enqueued_at: without
+    # the top position it would dispatch first.
+    d = _seed_draft(stack, "resume-d")
+    _enqueue(stack.client, d, "2026-01-01T00:00:00Z")
+
+    # The dashboard's decide() write, verbatim: order 0 + the resume
+    # payload (the decision minus the model — the model rides the pin).
+    r = stack.client.put(
+        f"{STACK}/store/items",
+        json={
+            "namespace": QUEUE_NS,
+            "key": a,
+            "value": {
+                "enqueued_at": "2026-01-01T00:00:09Z",
+                "order": 0,
+                "resume": {"action": "approve", "note": None},
+            },
+        },
+    )
+    assert r.status_code < 300, r.text
+
+    runs_before = {run["run_id"] for run in _runs(stack.client, a)}
+    # One slot: the dispatcher resumes the DECISION item first (the top
+    # position beats the earlier enqueued_at) — and d keeps waiting, so
+    # concurrency is respected.
+    _tick()
+    new_run = None
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        fresh = [
+            run
+            for run in _runs(stack.client, a)
+            if run["run_id"] not in runs_before
+        ]
+        if fresh:
+            new_run = fresh[0]
+            break
+        time.sleep(1)
+    assert new_run is not None, "the dispatcher never resumed the decision"
+    assert a not in _queue_items(stack.client), "the decision item is consumed"
+    assert d in _queue_items(stack.client), (
+        "the older FIFO item must wait — the resume took the only slot"
+    )
+    # The graph consumed the decision: `a` is out of its gate pause (a
+    # malformed resume would leave it paused or error the run).
+    status = ""
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        r = stack.client.get(f"{STACK}/threads/{a}/state")
+        assert r.status_code < 300, r.text
+        status = ((r.json().get("values") or {}).get("status")) or ""
+        if status not in ("awaiting_gate", "escalated"):
+            break
+        time.sleep(1)
+    assert status not in ("awaiting_gate", "escalated"), (
+        f"the resumed run never consumed the decision (status {status!r})"
+    )
+
+
+# --------------------------------------------------------------------------
+# 2c. An ESCALATED issue releases its slot too (issue #24's other half —
+#     the gate half is pinned by test_fifo_order_and_gate_pause_releases_the_slot)
+# --------------------------------------------------------------------------
+
+
+def test_escalated_issue_releases_its_slot(stack):
+    """A thread escalated over the REAL graph (its stage's agent prompt
+    dies -> stage_error escalation) holds NO slot: an issue queued AFTER
+    it starts on the next tick while the escalation is still pending —
+    under the old contract (escalated held a slot) the second issue would
+    wait behind the pending human decision."""
+    _drain(stack.client)  # no concurrency item -> default 1
+    # Arm BEFORE the dispatch: the plan stage's agent prompt dies like a
+    # crashed server -> stage_error escalation -> the run pauses at the
+    # escalation decision point (interrupt kind "escalation").
+    stack.mock_fail(prompts=1)
+    a = _seed_draft(stack, "esc-a")
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _tick()
+    _wait_run(stack.client, a)
+    state = _wait_paused(stack.client, a)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert stack.interrupt_kind(a) == "escalation"
+
+    # A second issue queued AFTER the escalation: the paused thread released
+    # its slot, so this one starts now — the queue keeps flowing while a
+    # human decides.
+    b = _seed_draft(stack, "esc-b")
+    _enqueue(stack.client, b, "2026-01-01T00:00:02Z")
+    _tick()
+    _wait_run(stack.client, b)
+    assert b not in _queue_items(stack.client)
+
+    # a is STILL escalated (nothing decided — its decision card is the
+    # retry path) and holds no slot: the second issue's start above is
+    # the proof.
+    r = stack.client.get(f"{STACK}/threads/{a}/state")
+    assert r.status_code < 300, r.text
+    assert ((r.json().get("values") or {}).get("status")) == "escalated"
+
+    # Teardown: cancel any in-flight run first (a run can block the
+    # thread delete), terminal-status both threads, drop their queue/pin
+    # items, delete the threads (a leaked escalated thread would poison
+    # the modules that follow).
+    for tid in (a, b):
+        rr = stack.client.get(f"{STACK}/threads/{tid}/runs")
+        if rr.status_code < 300:
+            for run in rr.json():
+                stack.client.post(
+                    f"{STACK}/threads/{tid}/runs/{run['run_id']}/cancel"
+                )
+        time.sleep(1)
+        stack.client.post(
+            f"{STACK}/threads/{tid}/state",
+            json={"values": {"status": "cancelled"}},
+        )
+        for ns in (QUEUE_NS, ["pipeline", "pins"]):
+            stack.client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": ns, "key": tid}
+            )
+        try:
+            stack.client.delete(f"{STACK}/threads/{tid}")
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+# --------------------------------------------------------------------------
+# 2d. The kind guard: a decision item whose action no longer FITS the
+#     thread's CURRENT pending interrupt (the interrupt was swapped while
+#     the item queued) is pruned loudly — never replayed onto the wrong
+#     interrupt (that would consume it, error the run, and brick the
+#     thread). The pause flag also holds decision items: the pause gate
+#     precedes dispatch for EVERY item kind.
+# --------------------------------------------------------------------------
+
+
+def test_kind_guard_prunes_a_stale_gate_decision_on_a_swapped_interrupt(stack):
+    """The race the worker's kind guard exists for, over the REAL graph:
+    a gate decision (approve) sits queued while the thread's pending
+    interrupt SWAPS to the escalation (the gate node's own ``escalate``
+    action — the same move the agent-error pass makes). Replaying the
+    stale ``approve`` onto the escalation interrupt must NEVER happen:
+    the tick prunes the item (loud server-side log), the thread keeps its
+    CURRENT escalation card, and no run is created. And while the queue
+    is PAUSED the mismatched item just WAITS — a queued decision honors
+    the stop like every other item."""
+    _drain(stack.client)  # no concurrency item -> default 1
+    a = _seed_draft(stack, "kindguard-a")
+    _enqueue(stack.client, a, "2026-01-01T00:00:01Z")
+    _tick()
+    _wait_run(stack.client, a)
+    _wait_paused(stack.client, a)  # paused at gate1
+    assert stack.interrupt_kind(a) == "gate1"
+
+    # The swap: the gate's own escalate action moves the thread to the
+    # escalation decision point (the pattern test_restart_fresh uses).
+    stack.resume(a, {"action": "escalate", "note": None})
+    assert stack.state(a)["values"]["status"] == "escalated"
+    assert stack.interrupt_kind(a) == "escalation"
+    runs_after_swap = len(_runs(stack.client, a))  # the start + the escalate resume
+
+    # The STALE decision item — the decide() write shape for a gate
+    # approve that queued BEFORE the swap.
+    stack.store_put(
+        QUEUE_NS,
+        a,
+        {
+            "enqueued_at": "2026-01-01T00:00:09Z",
+            "order": 0,
+            "resume": {"action": "approve", "note": None},
+        },
+    )
+
+    # Paused: the mismatched item WAITS (the pause gate precedes dispatch
+    # for every item kind — a decision queued during a stop waits too).
+    stack.store_put(META_NS, "queue_paused", {"paused": True})
+    try:
+        _tick()
+        assert a in _queue_items(stack.client), (
+            "the pause flag must hold decision items too"
+        )
+        assert len(_runs(stack.client, a)) == runs_after_swap
+
+        # Cleared: the guard prunes the mismatch (approve does not fit the
+        # escalation interrupt) — NO resume run, the item gone, and the
+        # thread UNBRICKED: still escalated with its escalation card.
+        stack.store_put(META_NS, "queue_paused", {"paused": False})
+        _tick()
+        assert a not in _queue_items(stack.client), "the guard must prune the mismatch"
+        assert len(_runs(stack.client, a)) == runs_after_swap, (
+            "the stale gate decision must never reach the graph"
+        )
+        state = stack.state(a)
+        assert state["values"]["status"] == "escalated"
+        assert stack.interrupt_kind(a) == "escalation"
+    finally:
+        stack.client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": META_NS, "key": "queue_paused"},
+        )
+        rr = stack.client.get(f"{STACK}/threads/{a}/runs")
+        if rr.status_code < 300:
+            for run in rr.json():
+                stack.client.post(f"{STACK}/threads/{a}/runs/{run['run_id']}/cancel")
+        time.sleep(1)
+        stack.client.post(
+            f"{STACK}/threads/{a}/state", json={"values": {"status": "cancelled"}}
+        )
+        for ns in (QUEUE_NS, ["pipeline", "pins"]):
+            stack.client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": ns, "key": a}
+            )
+        try:
+            stack.client.delete(f"{STACK}/threads/{a}")
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -331,13 +564,21 @@ def test_concurrency_setting_allows_two(stack):
         _wait_paused(stack.client, d)
         _wait_paused(stack.client, e)
 
-        # Lower it back to 1: with d+e holding slots, a new issue WAITS.
+        # Lower it back to 1 BEFORE a fresh pair queues: only ONE of them
+        # starts on the tick — the setting is re-read every tick, and
+        # lowering it just pauses starts. (The gate-paused d+e hold NO
+        # slot any more — issue #24 — so they never block a new issue;
+        # the slot accounting itself is pinned by the unit suite.)
         stack.store_put(META_NS, "queue_concurrency", {"concurrency": 1})
         f = _seed_draft(stack, "conc-f")
+        g = _seed_draft(stack, "conc-g")
         _enqueue(stack.client, f, "2026-01-01T00:00:09Z")
+        _enqueue(stack.client, g, "2026-01-01T00:00:10Z")
         _tick()
-        assert _runs(stack.client, f) == []
-        assert f in _queue_items(stack.client)
+        _wait_run(stack.client, f)
+        assert f not in _queue_items(stack.client)
+        assert _runs(stack.client, g) == [], "concurrency 1: g must wait"
+        assert g in _queue_items(stack.client)
     finally:
         stack.client.request(
             "DELETE",

@@ -18,13 +18,19 @@ running from the checkout under test:
   fields, the paused/concurrency settings, derived filter options, and
   ``missing`` rows for queue items whose thread was deleted;
 - the consolidated page's queue MANAGEMENT actions against the real store: per-row
-  Remove (queued -> draft, item gone), bulk remove via select-all +
-  confirm dialog, Start now (creates the run immediately, bypassing the
-  queue), the status filter's hides-the-waiting hint, and the
-  "Started: <issue>" toast when the dispatcher starts an item between
-  polls;
+  Unqueue (queued -> draft, item gone), bulk Unqueue via the per-row
+  checkboxes + the selection bar (one click — unqueue is reversible),
+  Start now (creates the run immediately, bypassing the queue), the
+  status filter's hides-the-waiting hint, and the "Started: <issue>"
+  toast when the dispatcher starts an item between polls;
 - the thread page's "position N of M" banner agrees with the Issues page's
-  ranks (the shared ``lib/queue.ts`` comparator).
+  ranks (the shared ``lib/queue.ts`` comparator);
+- issue #24: the ↑/↓ reorder controls persist the materialized ``order``
+  through the REAL store and the ranks follow; the In flight section LISTS
+  a human-waiting (gate-paused) issue without counting it as a slot holder;
+  and a DECISION item (a paused issue's queued decision) renders the
+  "resume queued" marker whose "Resume now" resumes the real graph with the
+  decision.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the
@@ -183,13 +189,13 @@ def _goto_queue(page) -> None:
 
 
 def _row_rank(page, tid: str) -> int:
-    """The rank label (#N) rendered on a waiting row, or -1. The rank span
-    comes first in the row header, so the FIRST ``#N`` in its text is the
-    rank (thread ids are hex — they carry no '#'')."""
+    """The rank label (#N) rendered on a waiting row, or -1. The rank lives
+    in its own col-position cell (the queue actions expansion split it out
+    of the row header); the thread ids are hex — they carry no '#'."""
     row = page.locator(_waiting_row(tid))
     if row.count() == 0:
         return -1
-    m = re.search(r"#(\d+)", row.locator("th").inner_text())
+    m = re.search(r"#(\d+)", row.locator("td.col-position").inner_text())
     return int(m.group(1)) if m else -1
 
 
@@ -443,6 +449,134 @@ def test_api_queue_snapshot_contract(page, seeded):
     assert BETA_REPO in data["repos"]
 
 
+def test_api_queue_malformed_order_is_not_a_rank(page, _client):
+    """The /api/queue row normalization matches the worker's integer-VALUE
+    rank tolerance (queue_worker.py's ``_queue_sort_key`` — and the shared
+    comparator's own check): a queue item whose ``order`` is a non-integer-
+    valued FLOAT is not a rank — the row carries NO ``order`` and sorts with
+    the FIFO block, exactly where the dispatcher puts it. (An integer-valued
+    float IS a rank on both sides — the companion test below pins that.)
+    Before the fix the route normalized with ``Number.isFinite`` and a
+    fractional ``order`` (0.5) ranked AHEAD of a valid rank 1 — the displayed
+    order diverged from the dispatch order."""
+    valid = _seed_queued(_client, "IT queuepage ord-valid", "it-qp-ord", "2026-01-01T00:00:03Z")
+    malformed = _seed_queued(_client, "IT queuepage ord-bad", "it-qp-ord", "2026-01-01T00:00:01Z")
+    plain = _seed_queued(_client, "IT queuepage ord-plain", "it-qp-ord", "2026-01-01T00:00:02Z")
+    try:
+        # Give the seeded plain items their ``order`` values through the RAW
+        # store API (the dashboard's own writers only ever write integers —
+        # a fractional rank can only reach the store from outside).
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": valid,
+                "value": {"enqueued_at": "2026-01-01T00:00:03Z", "order": 1},
+            },
+        )
+        assert r.status_code < 300, r.text
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": malformed,
+                "value": {"enqueued_at": "2026-01-01T00:00:01Z", "order": 0.5},
+            },
+        )
+        assert r.status_code < 300, r.text
+        # The store holds the RAW malformed value — the route must not pass
+        # it through as a rank.
+        r = _client.get(
+            f"{STACK}/store/items",
+            params={"namespace": "pipeline.queue", "key": malformed},
+        )
+        assert r.status_code < 300, r.text
+        assert (r.json().get("value") or {}).get("order") == 0.5, "seed lost the malformed order"
+
+        resp = page.request.get(f"{DASHBOARD_URL}/api/queue")
+        assert resp.status == 200, resp.text()
+        rows = {row["thread_id"]: row for row in resp.json()["items"]}
+        v, m, p = rows[valid], rows[malformed], rows[plain]
+        # The integer rank is carried; the malformed item carries NO rank
+        # (normalized away — the worker never ranks it either).
+        assert v.get("order") == 1, v
+        assert m.get("order") is None, m
+        assert p.get("order") is None, p
+        # The ordered item sorts ahead of BOTH unordered ones, and the
+        # malformed item's FIFO position follows its enqueued_at (…01 before
+        # the plain item's …02) — never AHEAD of the rank-1 item (the
+        # pre-fix behavior: 0.5 < 1 ranked it first).
+        assert v["position"] < m["position"] < p["position"], (
+            v["position"],
+            m["position"],
+            p["position"],
+        )
+    finally:
+        for tid in (valid, malformed, plain):
+            try:
+                _client.request("DELETE", f"{STACK}/store/items",
+                                json={"namespace": QUEUE_NS, "key": tid})
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                pass
+            _drop_thread(_client, tid)
+
+
+def test_api_queue_integer_valued_float_order_is_a_rank(page, _client):
+    """The flip side of the malformed-order contract: an INTEGER-VALUED float
+    ``order`` (2.0 — reachable only via a raw store write; the dashboard's JS
+    writers can never emit it, JSON.stringify(2.0) === "2") IS a rank on both
+    sides. JSON has a single Number type: the store preserves the float, the
+    route's JS sees ``JSON.parse("2.0") === 2`` and RANKS it — so the worker
+    (queue_worker.py's ``_queue_sort_key``) accepts integer-valued floats
+    too, or the displayed order would disagree with the dispatch order. The
+    unit parity test (tests/test_queue_order_parity.py) pins the two
+    comparators together on 2.0; this pins the route's end of the store →
+    JS → rank path over the REAL store."""
+    ranked = _seed_queued(_client, "IT queuepage fltint", "it-qp-flt", "2026-01-01T00:00:03Z")
+    fifo = _seed_queued(_client, "IT queuepage fltfifo", "it-qp-flt", "2026-01-01T00:00:01Z")
+    try:
+        # The raw write stores the FLOAT (2.0) — httpx's json= sends it
+        # verbatim and the store preserves the decimal point.
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": ranked,
+                "value": {"enqueued_at": "2026-01-01T00:00:03Z", "order": 2.0},
+            },
+        )
+        assert r.status_code < 300, r.text
+        r = _client.get(
+            f"{STACK}/store/items",
+            params={"namespace": "pipeline.queue", "key": ranked},
+        )
+        assert r.status_code < 300, r.text
+        raw_order = (r.json().get("value") or {}).get("order")
+        assert isinstance(raw_order, float) and raw_order == 2.0, (
+            f"the store must preserve the float rank: {raw_order!r}"
+        )
+
+        resp = page.request.get(f"{DASHBOARD_URL}/api/queue")
+        assert resp.status == 200, resp.text()
+        rows = {row["thread_id"]: row for row in resp.json()["items"]}
+        rk, ff = rows[ranked], rows[fifo]
+        # The route ranks it (JS's JSON.parse collapsed 2.0 to the integer 2)
+        # — ahead of the FIFO item enqueued EARLIER: the ordered block beats
+        # the FIFO block, exactly where the worker's key (which accepts the
+        # same float) places it.
+        assert rk.get("order") == 2, rk
+        assert ff.get("order") is None, ff
+        assert rk["position"] < ff["position"], (rk["position"], ff["position"])
+    finally:
+        for tid in (ranked, fifo):
+            try:
+                _client.request("DELETE", f"{STACK}/store/items",
+                                json={"namespace": QUEUE_NS, "key": tid})
+            except Exception:  # noqa: BLE001 - teardown is best effort
+                pass
+            _drop_thread(_client, tid)
+
+
 def test_api_queue_flags_deleted_threads(page, _client):
     """A queue item whose thread is gone (deleted while queued) comes back
     as a ``missing`` row — the page offers a plain remove for those, and
@@ -488,7 +622,7 @@ def test_thread_page_banner_agrees_with_queue_ranks(page, seeded):
 
 
 def test_remove_row_unqueues_back_to_draft(page, seeded, _client):
-    """The per-row Remove (the thread page's Stop sequence): state queued ->
+    """The per-row Unqueue (the thread page's Stop sequence): state queued ->
     draft FIRST, item last — the row leaves the waiting list and the store
     reflects a re-queueable draft."""
     tid = _seed_queued(_client, "IT queuepage gamma", "it-qp-gamma",
@@ -497,7 +631,7 @@ def test_remove_row_unqueues_back_to_draft(page, seeded, _client):
         _goto_queue(page)
         row = page.locator(_waiting_row(tid))
         assert row.count() == 1, "gamma not in the waiting list"
-        row.get_by_role("button", name="Remove from queue: IT queuepage gamma").click()
+        row.get_by_role("button", name="Unqueue: IT queuepage gamma").click()
         page.wait_for_selector("text=Unqueued", timeout=15_000)
         page.wait_for_selector(_waiting_row(tid), state="detached", timeout=15_000)
         # Store truth: back to draft, queue item gone.
@@ -511,11 +645,13 @@ def test_remove_row_unqueues_back_to_draft(page, seeded, _client):
         _drop_thread(_client, tid)
 
 
-def test_bulk_remove_select_rows_and_confirm(page, seeded, _client):
-    """Bulk remove: CHECK the two seeded rows (per-row checkboxes — the
+def test_bulk_unqueue_select_rows_and_unqueue(page, seeded, _client):
+    """Bulk Unqueue: CHECK the two seeded rows (per-row checkboxes — the
     toolbar no longer filters the waiting list, and leftover stack rows must
-    NOT be swept by a select-all), confirm through the dialog — both issues
-    go back to draft, reported in one toast (the issues-page bulk pattern)."""
+    NOT be swept by a select-all), then the selection bar's one-click
+    Unqueue — both issues go back to draft, reported in one toast. No
+    dialog: unqueue is reversible (the queue actions expansion replaced the
+    confirm dialog with the one-click bulk bar)."""
     delta = _seed_queued(_client, "IT queuepage bulk delta", "it-qp-delta",
                          "2026-01-01T00:00:04Z")
     epsilon = _seed_queued(_client, "IT queuepage bulk epsilon", "it-qp-epsilon",
@@ -530,13 +666,9 @@ def test_bulk_remove_select_rows_and_confirm(page, seeded, _client):
         page.get_by_role(
             "checkbox", name="Select queued issue: IT queuepage bulk epsilon"
         ).check()
-        page.get_by_role("button", name="Remove 2 from queue").click()
-        dialog = page.locator("dialog[open]")
-        dialog.wait_for(state="visible", timeout=10_000)
-        assert "Remove 2 items from the queue?" in dialog.inner_text()
-        dialog.get_by_role("button", name="Remove 2").click()
+        page.get_by_role("button", name="Unqueue 2").click()
         page.wait_for_selector(
-            "text=Removed 2 item(s) from the queue", timeout=15_000
+            "text=Unqueued 2 issue(s)", timeout=15_000
         )
         # Store truth: both back to draft, both queue items gone.
         assert _thread_status(_client, delta) == "draft"
@@ -555,7 +687,7 @@ def test_bulk_remove_select_rows_and_confirm(page, seeded, _client):
 def test_start_now_creates_run_and_leaves_queue(page, seeded, stack, _client):
     """Start now (the row + header action): creates the run IMMEDIATELY
     (bypassing concurrency and the pause), removes the queue item, and the
-    real pipeline pauses at its gate — the issue holds its slot."""
+    real pipeline pauses at its gate — which holds NO slot (issue #24)."""
     config = stack.put_config(
         "it-qp-startnow", [PLAN_STAGE, GATE1]
     )
@@ -576,13 +708,13 @@ def test_start_now_creates_run_and_leaves_queue(page, seeded, stack, _client):
         assert run["input"] == {"status": "planning"}, run["input"]
         assert tid not in _queue_keys(_client)
         # The run executes the real pipeline (mock OpenCode) and pauses at
-        # the gate — the slot-holding state.
+        # the gate — the no-slot-holding state (issue #24).
         state = _wait_paused(_client, tid)
         assert state["values"]["status"] == "awaiting_gate"
         interrupts = state.get("interrupts") or []
         assert (interrupts[0].get("value") or {}).get("kind") == "gate1"
     finally:
-        # Free the slot, then tear the thread down (best effort).
+        # Tear the thread down (best effort).
         _client.post(
             f"{STACK}/threads/{tid}/state",
             json={"values": {"status": "cancelled"}},
@@ -688,3 +820,389 @@ def test_mobile_stacked_card_pipeline_label_matches_desktop_header(page, seeded)
         )
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
+
+
+# --------------------------------------------------------------------------
+# Issue #24: manual queue ordering (the ↑/↓ controls), the In flight
+# section's slot accounting (a human-waiting issue holds NO slot), and the
+# DECISION rows (a paused issue's queued decision: the marker + the
+# "Resume now" override). All tolerate leftover stack state from earlier
+# live modules — the reorder assertions are relative (the swap is with the
+# NEIGHBOR), never absolute ranks.
+# --------------------------------------------------------------------------
+
+
+def _snapshot_order(page) -> list[str]:
+    """The /api/queue snapshot's displayed order (thread ids, rank 1..N)."""
+    data = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
+    return [r["thread_id"] for r in data["items"]]
+
+
+def _queue_values(client: httpx.Client) -> dict[str, dict]:
+    r = client.post(
+        f"{STACK}/store/items/search",
+        json={"namespace_prefix": QUEUE_NS, "limit": 500},
+    )
+    assert r.status_code < 300, r.text
+    return {i["key"]: i["value"] for i in r.json().get("items", [])}
+
+
+def _wait_snapshot_order(page, tid: str, idx: int, timeout: float = 15.0) -> list[str]:
+    """Poll the snapshot until ``tid`` sits at display index ``idx``."""
+    deadline = time.time() + timeout
+    order = _snapshot_order(page)
+    while time.time() < deadline:
+        order = _snapshot_order(page)
+        if len(order) > idx and order[idx] == tid:
+            return order
+        page.wait_for_timeout(500)
+    raise AssertionError(f"{tid} never reached snapshot index {idx}: {order}")
+
+
+def test_move_buttons_reorder_the_queue(page, seeded, _client):
+    """The ↑/↓ controls (the pipeline config's move pattern): a row's ↑
+    swaps it with the neighbor above and persists the materialized 1..N
+    order — the ranks follow immediately, every other item field rides
+    along untouched, and ↓ swaps back."""
+    _goto_queue(page)
+    alpha_sel = _waiting_row(seeded["alpha"])
+    beta_sel = _waiting_row(seeded["beta"])
+    page.locator(alpha_sel).wait_for(timeout=20_000)
+    page.locator(beta_sel).wait_for(timeout=20_000)
+
+    # FIFO first: alpha (enqueued earlier) above beta — so beta is never
+    # first and its ↑ is enabled; the neighbor above is the swap target.
+    order = _snapshot_order(page)
+    assert order.index(seeded["alpha"]) < order.index(seeded["beta"])
+    beta_idx = order.index(seeded["beta"])
+    neighbor = order[beta_idx - 1]
+
+    # ↑ on beta: swap with the neighbor above.
+    page.get_by_role("button", name="Move IT queuepage beta up").click()
+    # The store: the materialized order — beta takes the neighbor's rank,
+    # the neighbor takes beta's; enqueued_at rides along untouched.
+    deadline = time.time() + 15
+    values: dict[str, dict] = {}
+    while time.time() < deadline:
+        values = _queue_values(_client)
+        if (values.get(seeded["beta"]) or {}).get("order") == beta_idx:
+            break
+        page.wait_for_timeout(500)
+    beta_val = values.get(seeded["beta"]) or {}
+    assert beta_val.get("order") == beta_idx, beta_val
+    assert beta_val.get("enqueued_at") == BETA_AT, beta_val
+    neighbor_val = values.get(neighbor) or {}
+    assert neighbor_val.get("order") == beta_idx + 1, neighbor_val
+    # The ranks follow: beta sits directly above the neighbor.
+    order_after = _wait_snapshot_order(page, seeded["beta"], beta_idx - 1)
+    assert order_after.index(neighbor) == beta_idx
+
+    # ↓ on beta: swap back with the row below (the old neighbor) — the
+    # original relative order returns, the materialized orders flip back.
+    page.get_by_role("button", name="Move IT queuepage beta down").click()
+    order_back = _wait_snapshot_order(page, seeded["beta"], beta_idx)
+    assert order_back.index(neighbor) == beta_idx - 1
+    values = _queue_values(_client)
+    assert (values.get(seeded["beta"]) or {}).get("order") == beta_idx + 1
+    assert (values.get(neighbor) or {}).get("order") == beta_idx
+
+
+def _seed_paused_at_gate(
+    client: httpx.Client, stack, title: str, repo: str, config_name: str, config: dict
+) -> str:
+    """A thread run to its gate1 pause over the REAL pipeline — the state
+    the issue #24 contract is about (paused, holding no slot). No queue
+    item: the decision items are written by the tests themselves."""
+    r = client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, r.text
+    tid = r.json()["thread_id"]
+    s = client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={
+            "values": {
+                "title": title,
+                "issue": f"{title} — seeded for the queue-page suite.",
+                "repo": repo,
+                "plan": "",
+                "gate": None,
+                "feedback": None,
+                "round": 0,
+                "status": "draft",
+            }
+        },
+    )
+    assert s.status_code < 300, s.text
+    stack.store_put(["pipeline", "pins"], tid, {"name": config_name, "config": config})
+    r = client.post(
+        f"{STACK}/threads/{tid}/runs",
+        json={"assistant_id": "pipeline", "input": {"status": "planning"}},
+        timeout=120,
+    )
+    assert r.status_code < 300, r.text
+    state = _wait_paused(client, tid)
+    assert state["values"]["status"] == "awaiting_gate"
+    assert (state.get("interrupts") or [{}])[0].get("value", {}).get("kind") == "gate1"
+    return tid
+
+
+def _teardown_paused(client: httpx.Client, stack, tid: str) -> None:
+    client.post(f"{STACK}/threads/{tid}/state", json={"values": {"status": "cancelled"}})
+    try:
+        _drop_thread(client, tid)
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
+    for ns in (QUEUE_NS, ["pipeline", "pins"]):
+        try:
+            client.request(
+                "DELETE", f"{STACK}/store/items", json={"namespace": ns, "key": tid}
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+
+
+def test_in_flight_lists_human_waiting_without_counting_slots(page, seeded, stack, _client):
+    """Issue #24's display contract: a human-waiting issue (gate pause) is
+    LISTED in the In flight section (the issues needing attention stay where
+    the queue page surfaces them) but holds NO slot — the header's
+    slots-used count follows the SLOT_STATUSES set, self-consistently with
+    the live snapshot (the old display-set count would run one higher)."""
+    config = stack.put_config("it-qp-inflight", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage inflight", "it-qp-inflight",
+        "it-qp-inflight", config,
+    )
+    try:
+        _goto_queue(page)
+        # The row is LISTED under the heading...
+        active_link = page.locator(
+            f'section[aria-labelledby="active-heading"] a[href="/issues/{tid}"]'
+        )
+        active_link.first.wait_for(timeout=20_000)
+        # ...with the human-waiting note under it...
+        assert page.get_by_text("waiting for a human decision").count() >= 1
+        # ...and the header's slots-used count does NOT include it.
+        data = page.request.get(f"{DASHBOARD_URL}/api/queue").json()
+        assert any(
+            r["thread_id"] == tid for r in data["active"]
+        ), "the paused issue must stay listed in the snapshot's active rows"
+        slot_rows = [r for r in data["active"] if r["status"] in ("planning", "running")]
+        page.wait_for_selector(
+            f"text={len(slot_rows)}/{data['concurrency']} slots used", timeout=15_000
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_escalation_decision_writes_a_queue_item_not_a_run(page, seeded, stack, _client):
+    """Issue #24's thread-page contract: a NON-TERMINAL decision on a
+    paused issue no longer resumes the run directly — "Retry" on an
+    escalated issue writes a DECISION item to the queue (order 0 + the
+    resume payload; NO new run is created) and the page shows the
+    decision-queued banner. The dispatcher's resume half is pinned by the
+    queue live suite (``test_decision_item_resumes_a_paused_issue_at_the_top``)."""
+    config = stack.put_config("it-qp-esc", [PLAN_STAGE, GATE1])
+    # Arm BEFORE the start: the plan stage's agent prompt dies like a
+    # crashed server -> stage_error escalation -> the run pauses at the
+    # escalation decision point (runs/wait returns on the interrupt).
+    stack.mock_fail(prompts=1)
+    tid = stack.create_thread()
+    stack.start(tid, "Escalation decision queues", config_name=config["name"], config=config)
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert stack.interrupt_kind(tid) == "escalation"
+    try:
+        runs_before = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        # The thread page: the escalation card is up; "Retry" decides.
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.get_by_role("button", name="Retry", exact=True).click()
+        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        # The decision went to the QUEUE — order 0 + the resume payload...
+        values = _queue_values(_client)
+        item = values.get(tid)
+        assert item is not None, "Retry never wrote the decision's queue item"
+        assert item.get("order") == 0, item
+        assert item.get("resume") == {"action": "continue"}, item
+        # ...and NO new run was created directly (the dispatcher resumes).
+        runs_after = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        assert runs_after == runs_before, (
+            "a non-terminal decision must not create a run directly"
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_terminal_decision_resumes_immediately_without_queueing(page, seeded, stack, _client):
+    """Issue #24's terminal-decision carve-out: escalation cancel/done keep
+    the IMMEDIATE stream (closing an issue must never wait behind a full
+    queue). "Cancel issue" on an escalated thread creates the resume run
+    right away — NO dispatcher tick happens in this test, so a run appearing
+    at all proves the immediate path — writes NO queue item, and the thread
+    leaves its escalation for the terminal ``cancelled`` status."""
+    config = stack.put_config("it-qp-esc-terminal", [PLAN_STAGE, GATE1])
+    # Arm BEFORE the start: the plan stage's agent prompt dies like a
+    # crashed server -> stage_error escalation -> the run pauses at the
+    # escalation decision point.
+    stack.mock_fail(prompts=1)
+    tid = stack.create_thread()
+    stack.start(
+        tid, "Terminal decision stays immediate",
+        config_name=config["name"], config=config,
+    )
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    assert stack.interrupt_kind(tid) == "escalation"
+    try:
+        runs_before = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        # The thread page: the escalation card's cancel sequence (confirm
+        # step first — no nested modals).
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.get_by_role("button", name="Cancel issue").click()
+        page.get_by_role("button", name="Yes, cancel").click()
+        # No tick in this test: the resume run MUST appear without one.
+        deadline = time.time() + 90
+        status = ""
+        while time.time() < deadline:
+            status = _thread_status(_client, tid)
+            if status == "cancelled":
+                break
+            time.sleep(1)
+        assert status == "cancelled", (
+            f"the terminal decision never completed (status {status!r}) — "
+            "a queued terminal decision would sit here until a tick"
+        )
+        # ...and the decision never touched the queue at any point (no
+        # dispatcher runs in this test — a written item would still be here).
+        assert tid not in _queue_values(_client), (
+            "a terminal decision must never be queued — closing waits for nothing"
+        )
+        runs_after = {
+            run["run_id"] for run in _client.get(f"{STACK}/threads/{tid}/runs").json()
+        }
+        assert runs_after - runs_before, (
+            "no resume run was created for the terminal decision"
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client):
+    """A DECISION item (a paused issue's queued decision — the thread
+    page's decide() write: order 0 + the resume payload) renders as a
+    waiting row with the "resume queued" marker, and its "Resume now"
+    override resumes the thread with the decision (the dispatcher's exact
+    command shape) instead of starting a fresh pipeline — the graph
+    consumes it and the thread leaves its pause."""
+    config = stack.put_config("it-qp-resume", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage resume", "it-qp-resume",
+        "it-qp-resume", config,
+    )
+    try:
+        # The dashboard's decide() write, verbatim: a DECISION item at the
+        # top (the plain item never existed — the thread paused on its own).
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": tid,
+                "value": {
+                    "enqueued_at": "2026-01-01T00:00:09Z",
+                    "order": 0,
+                    "resume": {"action": "approve", "note": None},
+                },
+            },
+        )
+        assert r.status_code < 300, r.text
+        r = _client.get(f"{STACK}/threads/{tid}/runs")
+        runs_before = {run["run_id"] for run in r.json()}
+
+        _goto_queue(page)
+        row = page.locator(_waiting_row(tid))
+        row.wait_for(timeout=20_000)
+        # The marker + the resume-flavored override.
+        assert row.get_by_text("resume queued").count() == 1
+        row.get_by_role("button", name="Resume now").click()
+        page.wait_for_selector("text=Resumed now", timeout=15_000)
+        # The item is gone the moment the resume is made...
+        assert tid not in _queue_keys(_client)
+        # ...and a NEW run appeared carrying the decision — the graph
+        # consumes it: the thread leaves its gate pause.
+        new_run = None
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            r = _client.get(f"{STACK}/threads/{tid}/runs")
+            assert r.status_code < 300, r.text
+            fresh = [run for run in r.json() if run["run_id"] not in runs_before]
+            if fresh:
+                new_run = fresh[0]
+                break
+            time.sleep(1)
+        assert new_run is not None, "Resume now never created the resume run"
+        status = ""
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            status = _thread_status(_client, tid)
+            if status not in ("awaiting_gate", "escalated"):
+                break
+            time.sleep(1)
+        assert status not in ("awaiting_gate", "escalated"), (
+            f"the resumed run never consumed the decision (status {status!r})"
+        )
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_remove_on_a_decision_row_is_a_plain_drop(page, seeded, stack, _client):
+    """Issue #24's remove contract for DECISION rows: removing a queued
+    decision is a PLAIN item drop — the item leaves the queue, but the
+    thread stays PAUSED at its decision point (no draft demote, no draft
+    index entry): the decision card on its page is the retry path, and a
+    fresh decision simply re-queues."""
+    config = stack.put_config("it-qp-resume-drop", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage resume drop", "it-qp-resume-drop",
+        "it-qp-resume-drop", config,
+    )
+    try:
+        # The dashboard's decide() write, verbatim: a DECISION item at the
+        # top (the thread paused on its own — the plain item never existed).
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": tid,
+                "value": {
+                    "enqueued_at": "2026-01-01T00:00:09Z",
+                    "order": 0,
+                    "resume": {"action": "approve", "note": None},
+                },
+            },
+        )
+        assert r.status_code < 300, r.text
+        _goto_queue(page)
+        row = page.locator(_waiting_row(tid))
+        row.wait_for(timeout=20_000)
+        row.get_by_role(
+            "button", name="Unqueue: IT queuepage resume drop"
+        ).click()
+        page.wait_for_selector("text=Queue item removed", timeout=15_000)
+        page.wait_for_selector(_waiting_row(tid), state="detached", timeout=15_000)
+        # Store truth: the item is gone, the thread STAYS paused (a demote
+        # would have flipped it to draft), and no draft index entry landed.
+        assert tid not in _queue_keys(_client)
+        assert _thread_status(_client, tid) == "awaiting_gate", (
+            "a decision row's Unqueue must not demote the paused thread"
+        )
+        drafts = {i["key"] for i in stack.store_search(["pipeline", "drafts"])}
+        assert tid not in drafts, "a decision row's Unqueue must not index a draft"
+    finally:
+        _teardown_paused(_client, stack, tid)

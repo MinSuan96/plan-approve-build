@@ -146,9 +146,12 @@ const FALLBACK_STAGES: StageConfig[] = [{ id: "plan", kind: "plan" }];
 // merge/done are internal, none of them stoppable).
 const PINS_NS = ["pipeline", "pins"];
 const CONFIGS_NS = ["pipeline", "configs"];
-// The FIFO issue queue: one item per queued thread, keyed by thread id,
-// value {"enqueued_at": ISO-8601} — the moment Start was pressed. The
-// queue worker (src/plan_approve_build/queue_worker.py) dispatches them.
+// The issue queue: one item per queued thread, keyed by thread id, value
+// {"enqueued_at": ISO-8601} — the moment Start was pressed — plus the
+// optional "order" (manual/top rank; sorts first) and "resume" (a
+// DECISION item: a paused thread's queued decision, dispatched as a resume
+// run). The queue worker (src/plan_approve_build/queue_worker.py)
+// dispatches them; decide() below writes the decision items.
 const QUEUE_NS = ["pipeline", "queue"];
 // The draft index (pipeline/drafts): one item per draft thread, value
 // {"draft_since": ISO-8601}. The Issues page's "Not in queue" list is built
@@ -243,6 +246,22 @@ function rejectionText(rejection: { status: number; body: string }): string {
   return rejection.body.slice(0, 200) || `HTTP ${rejection.status}`;
 }
 
+/** The stranded-thread guidance: an earlier run errored while its interrupt
+ * stayed pending, so Aegra refuses every resume ("Cannot resume") — the
+ * graph can never receive a decision for this thread again, yet the
+ * checkpoint still carries the interrupt so the decision card renders. The
+ * way out is the direct close (the escalation card's cancel/done bypass the
+ * graph) or Delete. Shared by decide()'s stranded pre-check (non-terminal
+ * decisions, which never stream) — the signpost the old immediate-resume 400
+ * used to surface on-page. */
+function strandedGuidance(action: string): string {
+  return `This issue's pipeline is stranded (an earlier run errored while it was paused), so it can no longer accept decisions. ${
+    action === "continue" || action === "restart"
+      ? "Cancel issue or Mark done close it directly; Delete removes it."
+      : "Delete the issue to remove it."
+  }`;
+}
+
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -293,6 +312,21 @@ export default function ThreadDetailPage() {
     position: number;
     total: number;
   } | null>(null);
+  // Decision queued: the issue is PAUSED at a decision point (escalated /
+  // awaiting_gate) and its human decision re-entered the queue at the top
+  // (a queue item carrying the resume payload — the thread released its
+  // slot when it paused, so the dispatcher resumes it when a slot frees).
+  // The banner says so and the poller stays alive until the dispatcher
+  // picks the item up.
+  const [decisionQueued, setDecisionQueued] = useState<{
+    position: number;
+    total: number;
+  } | null>(null);
+  // The same flag as a REF: the poll interval's callback can't see state
+  // commits, and a decision-queued thread must keep the poller alive (its
+  // pending interrupt would otherwise freeze it) so the banner flips live
+  // when the dispatcher resumes it.
+  const decisionQueuedRef = useRef(false);
   // Whether the QUEUE is stopped (pipeline/meta -> queue_paused — the same
   // flag the worker reads and the Issues page's Stop button writes): the queued banner
   // must say the issue won't start until the queue is resumed, not promise a
@@ -371,6 +405,7 @@ export default function ThreadDetailPage() {
         const curStatus = cur?.values?.status ?? "";
         const running =
           actingRef.current ||
+          decisionQueuedRef.current ||
           (cur &&
             cur.next.length > 0 &&
             cur.interrupts.length === 0 &&
@@ -386,41 +421,51 @@ export default function ThreadDetailPage() {
     };
   }, [refresh]);
 
-  // Queue position + pause state: fetch pipeline/meta for BOTH the queued and
-  // the draft banner (the queue_paused flag warns on either — a draft's Start
-  // queues into the same queue), and the queue items ONLY while queued (the
-  // position banner). The queue is sorted with the SHARED comparator
-  // (lib/queue.ts — the queue worker's dispatch order, so the banner's
+  // Queue position + pause state: fetch pipeline/meta for the queued, the
+  // draft, AND the decision-queued banner (the queue_paused flag warns on
+  // all of them — a draft's Start queues into the same queue, and a
+  // decision's resume waits for the same slots), and the queue items while
+  // queued (the position banner) or paused at a decision point (the
+  // decision-queued banner). The queue is sorted with the SHARED comparator
+  // (lib/queue.ts — the queue worker's dispatch order, so the banners'
   // "position N of M" always matches the Issues page's queue ranks) and this
-  // thread's spot found. Anything else (stale state from a thread switch, or
-  // a status without a queue/draft banner) shows the defaults.
+  // thread's spot found. A decision-queued thread's banner shows only while
+  // its queue item carries a resume payload (the dispatcher deletes the
+  // item the moment it resumes the thread). Anything else (stale state from
+  // a thread switch, or a status without a banner) shows the defaults.
   useEffect(() => {
     const st = state?.values?.status ?? "";
+    const isQueued = st === "queued";
+    const isDeciding = st === "escalated" || st === "awaiting_gate";
     if (
       stateThreadRef.current !== threadId ||
-      (st !== "queued" && st !== "draft")
+      (!isQueued && st !== "draft" && !isDeciding)
     ) {
       setQueuePosition(null);
       setQueuePaused(false);
+      setDecisionQueued(null);
+      decisionQueuedRef.current = false;
       return;
     }
     let cancelled = false;
+    const clear = () => {
+      setQueuePosition(null);
+      setQueuePaused(false);
+      setDecisionQueued(null);
+      decisionQueuedRef.current = false;
+    };
     (async () => {
       try {
-        // Meta for both banner statuses; queue items only while queued (a
-        // draft has no position to show).
+        // Meta for every banner status; queue items only while queued or
+        // paused at a decision point (a draft has no position to show).
         const [items, metaItems] = await Promise.all([
-          st === "queued"
+          isQueued || isDeciding
             ? storeSearch(QUEUE_NS, 500)
             : Promise.resolve([] as StoreItem[]),
           storeSearch(META_NS, 100),
         ]);
         if (cancelled) return;
         setQueuePaused(isPausedMeta(metaItems));
-        if (st !== "queued") {
-          setQueuePosition(null);
-          return;
-        }
         const ordered = [...items].sort((a, b) =>
           compareQueueOrder(
             String(
@@ -431,17 +476,41 @@ export default function ThreadDetailPage() {
               (b.value as { enqueued_at?: string } | null)?.enqueued_at ?? "",
             ),
             b.key,
+            (a.value as { order?: number } | null)?.order,
+            (b.value as { order?: number } | null)?.order,
           ),
         );
         const idx = ordered.findIndex((i) => i.key === threadId);
-        setQueuePosition(idx >= 0 ? { position: idx + 1, total: ordered.length } : null);
+        const spot =
+          idx >= 0 ? { position: idx + 1, total: ordered.length } : null;
+        if (isQueued) {
+          setQueuePosition(spot);
+          setDecisionQueued(null);
+          decisionQueuedRef.current = false;
+          return;
+        }
+        if (!isDeciding) {
+          // A draft: the pause flag alone drives its banner.
+          setQueuePosition(null);
+          setDecisionQueued(null);
+          decisionQueuedRef.current = false;
+          return;
+        }
+        // Paused at a decision point: the banner shows ONLY while the item
+        // carries a resume payload (a stray plain item there is garbage the
+        // worker prunes — the card stays the only path).
+        const found = idx >= 0 ? ordered[idx] : null;
+        const hasResume = !!(
+          found?.value &&
+          typeof found.value === "object" &&
+          (found.value as { resume?: unknown }).resume
+        );
+        setDecisionQueued(hasResume ? spot : null);
+        decisionQueuedRef.current = hasResume && spot !== null;
       } catch {
         // A store blip defaults to not paused — the worker's own tolerance
         // (missing/malformed flag = dispatch normally).
-        if (!cancelled) {
-          setQueuePosition(null);
-          setQueuePaused(false);
-        }
+        if (!cancelled) clear();
       }
     })();
     return () => {
@@ -770,11 +839,42 @@ export default function ThreadDetailPage() {
     };
   }, [threadId]);
 
-  // One resume channel for both interrupt kinds: gate decisions
-  // ({action, note, reject_target?}) and escalation decisions ({action,
-  // feedback?, model?, command?}). ``command`` (a shell-stage retry override)
-  // passes through to the resume payload untouched — the backend consumes it
-  // from state.
+  // The stranded shape (see ``strandedGuidance``): an earlier run ERRORED
+  // while its interrupt stayed pending, so Aegra refuses every resume. The
+  // latest run being "error" IS the shape (Aegra orders runs newest-first);
+  // the resume gate it trips is ``thread.status == "interrupted"`` (a run
+  // that errored finalizes the thread to "error"). A failed fetch degrades
+  // to "not stranded" — the queue + the worker's stranded prune (a loud
+  // server-side log) remain the backstop.
+  async function threadIsStranded(): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/aegra/threads/${threadId}/runs`);
+      if (!res.ok) return false;
+      const runs = (await res.json()) as { status?: string }[];
+      return runs[0]?.status === "error";
+    } catch {
+      return false;
+    }
+  }
+
+  // One decision channel for both interrupt kinds: gate decisions
+  // ({action, note, reject_target?}) and escalation decisions ({action, feedback?, model?,
+  // command?}). ``command`` (a shell-stage retry override) passes through to
+  // the resume payload untouched — the backend consumes it from state.
+  //
+  // NON-TERMINAL decisions (gate approve/reject/skip/escalate; escalation
+  // continue/restart) no longer resume the run directly: the paused thread
+  // RELEASED its slot the moment it interrupted (a human decision must not
+  // hold one), so an immediate resume could push active work past the
+  // concurrency limit. The decision instead RE-QUEUES the thread AT THE TOP
+  // (order 0 + the resume payload — a DECISION item) and the queue worker
+  // resumes it when a slot frees — concurrency respected. Re-deciding just
+  // overwrites the item (same key; last decision wins).
+  //
+  // TERMINAL decisions (escalation cancel / done) keep the immediate
+  // stream: closing an issue must never wait behind a full queue, and
+  // their resume run only cleans up (no agent compute — terminal at the
+  // end, never slot-counted).
   async function decide(decision: {
     action: string;
     note?: string | null;
@@ -794,11 +894,17 @@ export default function ThreadDetailPage() {
     // mid-stream is the normal disconnect noise the state poll absorbs (the
     // run's outcome renders from the checkpointed state, not this stream).
     let rejection: { status: number; body: string } | null = null;
+    // The stranded pre-check caught the shape BEFORE queueing (no item
+    // written, no banner to revert) — the guidance is set after the
+    // finally's refresh (which clears the error banner on success).
+    let strandedPre = false;
+    const terminal = decision.action === "cancel" || decision.action === "done";
     try {
       // Model override on escalation: rewrite this thread's pinned config
-      // snapshot (agent stages' work.model) BEFORE resuming — the factory
-      // reads the pin each run, and reused sessions reconcile to the new
-      // model. The decision itself carries no model (already applied).
+      // snapshot (agent stages' work.model) BEFORE re-queueing/resuming —
+      // the factory reads the pin each run, and reused sessions reconcile
+      // to the new model. The decision itself carries no model (already
+      // applied).
       const { model, ...resumeDecision } = decision;
       if (model) {
         try {
@@ -807,7 +913,7 @@ export default function ThreadDetailPage() {
           rejection = { status: 0, body: `Model override failed: ${e}` };
         }
       }
-      if (!rejection) {
+      if (!rejection && terminal) {
         // Drain the resumed run's stream: liveness + early error surfacing.
         // Run activity itself comes from the checkpointed state timeline
         // (the poller refreshes while ``actingRef`` is set), so the history
@@ -818,6 +924,30 @@ export default function ThreadDetailPage() {
           controller.signal,
         )) {
           // intentionally empty — state polling renders the activity
+        }
+      } else if (!rejection) {
+        // Stranded pre-check: queueing a decision on a stranded thread
+        // would only bounce — the worker's resume gets the 400 "Cannot
+        // resume", the item is pruned with a server-side log, and the
+        // banner silently reverts with no on-page explanation. Check
+        // FIRST and show the guidance instead (the signpost the old
+        // immediate-resume 400 used to surface).
+        if (await threadIsStranded()) {
+          strandedPre = true;
+        } else {
+          // Queue at the top: one DECISION item (order 0 + the resume
+          // payload — the exact shape the worker dispatches). The thread's
+          // status stays at its decision point until the dispatcher resumes
+          // it; the decision-queued banner takes over from here.
+          try {
+            await storePut(QUEUE_NS, threadId, {
+              enqueued_at: new Date().toISOString(),
+              order: 0,
+              resume: resumeDecision,
+            });
+          } catch (e) {
+            rejection = { status: 0, body: `queue write failed: ${e}` };
+          }
         }
       }
     } catch (e) {
@@ -834,19 +964,37 @@ export default function ThreadDetailPage() {
       // AFTER it (below), so a failed decision is never silently swallowed.
       await refresh();
     }
-    if (!rejection) return;
+    if (strandedPre) {
+      // The pre-check caught the stranded shape BEFORE queueing — no item
+      // was written and no banner will revert. Show the guidance (after
+      // the finally's refresh, which clears the error banner on success).
+      setError(strandedGuidance(decision.action));
+      return;
+    }
+    if (!rejection) {
+      if (!terminal) {
+        toast({
+          variant: "success",
+          title: "Decision queued",
+          description:
+            "The pipeline resumes at the next free slot — the issue re-entered the queue at the top.",
+        });
+      }
+      return;
+    }
     if (rejection.status === 0) {
-      // Pre-flight failure (the model override) — the run was never sent.
+      // Pre-flight failure (the model override or the queue write) — the
+      // decision never reached the pipeline.
       setError(rejection.body);
       return;
     }
     // Stranded thread: an earlier run errored while its interrupt stayed
-    // pending, so the thread is no longer "interrupted" and Aegra refuses
-    // every resume ("Cannot resume: thread is not in interrupted state") —
-    // yet the checkpoint still carries the interrupt, so the decision card
-    // renders. The graph can never receive a decision for this thread:
-    // terminal escalation decisions (cancel / done) are honoured directly
-    // instead; anything else surfaces the rejection with guidance.
+    // pending, so Aegra refuses every resume ("Cannot resume: thread is
+    // not in interrupted state"). NON-TERMINAL decisions never reach here
+    // — decide() pre-checks the stranded shape BEFORE queueing (above)
+    // and shows the guidance there. This is the TERMINAL leftover:
+    // cancel/done keep the immediate stream, and the 400 there is honoured
+    // by closing the issue directly.
     const stranded = rejection.status === 400 && /cannot resume/i.test(rejection.body);
     if (
       stranded &&
@@ -855,15 +1003,7 @@ export default function ThreadDetailPage() {
       await closeIssueDirectly(decision.action);
       return;
     }
-    setError(
-      stranded
-        ? `Decision refused: ${rejectionText(rejection)} — this issue's pipeline is stranded (an earlier run errored while it was paused), so it can no longer accept decisions. ${
-            decision.action === "continue" || decision.action === "restart"
-              ? "Cancel issue or Mark done close it directly; Delete removes it."
-              : "Delete the issue to remove it."
-          }`
-        : `Decision rejected (${rejection.status}): ${rejectionText(rejection)}`,
-    );
+    setError(`Decision rejected (${rejection.status}): ${rejectionText(rejection)}`);
   }
 
   /** Close the issue WITHOUT the graph — the stranded-thread fallback for
@@ -1660,6 +1800,7 @@ export default function ThreadDetailPage() {
         queued={status === "queued"}
         queuePosition={queuePosition}
         queuePaused={queuePaused}
+        decisionQueued={decisionQueued}
         onStopQueue={() => void dequeueThread()}
         onStartNow={() => void startThreadNow()}
       />
@@ -1674,10 +1815,23 @@ export default function ThreadDetailPage() {
 
       {/* Escalation decision point: the pipeline paused waiting for the
           human's call (retry / restart / edit+restart / mark done /
-          cancel). */}
+          cancel).
+          KEYED ON THE THREAD: the card's typed state (feedback/model/
+          command, the confirm steps, the error line) must never ride a
+          thread switch — A's edits landing in B's Retry decision is a
+          data-integrity path (several issues waiting on a human decision
+          is the queue feature's headline scenario). The current Next
+          version remounts this page on a dynamic-param switch anyway
+          (verified against dev AND prod builds), so the key is the
+          EXPLICIT contract rather than a framework dependency: a future
+          version that re-renders without remounting still resets the card.
+          (The interrupt id is NOT the discriminator — langgraph derives it
+          from the checkpoint namespace: structural, shared across threads
+          and nodes.) */}
       {interrupt &&
         (interrupt.value as { kind?: string }).kind === "escalation" && (
           <EscalationCard
+            key={threadId}
             interruptId={interrupt.id}
             payload={interrupt.value as {
               gate?: string;
@@ -2084,7 +2238,14 @@ export default function ThreadDetailPage() {
                     ))}
                   {stage.kind === "gate" &&
                     (pending && interrupt ? (
+                      // Same explicit thread-switch reset contract as the
+                      // EscalationCard above (full rationale in its comment):
+                      // the typed note / model / reject destination must never
+                      // ride a switch into another issue; within one thread the
+                      // key never changes, so the card's own post-decide clear
+                      // still serves the gate's next round.
                       <GateCard
+                        key={threadId}
                         interruptId={interrupt.id}
                         payload={{
                           ...(interrupt.value as {
@@ -2744,9 +2905,12 @@ function ModelWarningBanner({
  * so the description and pipeline config are still editable. A QUEUED issue
  * carries its queue position, a Stop button that unqueues it back to draft,
  * and a "Start now" override that begins the run immediately, bypassing the
- * concurrency limit. When the QUEUE is stopped (queue_paused), both banners
- * say the issue won't start until the queue is resumed — the queued one
- * switches to the warning palette and links to the Issues page's queue section.
+ * concurrency limit. A DECISION-QUEUED issue (paused at a gate/escalation
+ * with its decision re-queued at the top) carries the decision's queue
+ * position — the dispatcher resumes it when a slot frees. When the QUEUE is
+ * stopped (queue_paused), every waiting banner says the issue won't start
+ * until the queue is resumed — they switch to the warning palette and link
+ * to the Issues page's queue section.
  */
 function StageIndicator({
   values,
@@ -2761,6 +2925,7 @@ function StageIndicator({
   queued,
   queuePosition,
   queuePaused,
+  decisionQueued,
   onStopQueue,
   onStartNow,
 }: {
@@ -2778,6 +2943,9 @@ function StageIndicator({
   /** The QUEUE is stopped (pipeline/meta -> queue_paused): the banners must
    * say nothing starts until the queue is resumed. */
   queuePaused: boolean;
+  /** A decision on this PAUSED issue is queued at the top (its resume
+   * payload waits for a slot): the interrupt banners carry its position. */
+  decisionQueued: { position: number; total: number } | null;
   onStopQueue: () => void;
   onStartNow: () => void;
 }) {
@@ -2891,21 +3059,45 @@ function StageIndicator({
 
   if (interrupts.length > 0) {
     const kind = (interrupts[0].value as { kind?: string }).kind ?? "gate";
+    // A decision on this paused issue is queued at the top (its resume
+    // payload waits for a slot): the banner carries the decision's queue
+    // position instead of the plain "awaiting" line. The card below stays
+    // mounted — deciding again overwrites the queued item.
+    const queuedSuffix = decisionQueued
+      ? ` — position ${decisionQueued.position} of ${decisionQueued.total}`
+      : "";
+    const pausedSuffix = queuePaused
+      ? " The queue is stopped, so nothing resumes until you resume the queue."
+      : "";
     if (kind === "escalation") {
       // The escalation card renders right below with the actions.
       return (
         <div className="flex items-center gap-2 rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger">
           <IconAlertTriangle size={14} />
-          <span>Escalated — choose how to proceed below.</span>
+          <span className="min-w-0">
+            {decisionQueued
+              ? `Decision queued${queuedSuffix} — the pipeline resumes at the next free slot.${pausedSuffix} Decide again below to change it.`
+              : "Escalated — choose how to proceed below."}
+          </span>
         </div>
       );
     }
     return (
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
         <IconPause size={14} />
-        <span>
-          Current stage: <span className="font-mono text-xs">{kind}</span> — awaiting
-          your decision.
+        <span className="min-w-0">
+          {decisionQueued ? (
+            <>
+              Current stage: <span className="font-mono text-xs">{kind}</span>{" "}
+              — decision queued{queuedSuffix}; the pipeline resumes at the next
+              free slot.{pausedSuffix}
+            </>
+          ) : (
+            <>
+              Current stage: <span className="font-mono text-xs">{kind}</span> —
+              awaiting your decision.
+            </>
+          )}
         </span>
         <button
           type="button"
