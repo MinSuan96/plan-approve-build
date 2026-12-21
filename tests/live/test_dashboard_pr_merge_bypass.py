@@ -36,6 +36,7 @@ DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 
 QUEUE_NS = ["pipeline", "queue"]
 PINS_NS = ["pipeline", "pins"]
+META_NS = ["pipeline", "meta"]
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 PR_STAGE = {"id": "pr", "kind": "pr"}
@@ -232,7 +233,8 @@ def _seed_pr_gate(
 def test_pr_gate_approve_resumes_immediately_and_clears_stale_queue_item(
     page, stack
 ) -> None:
-    """Approve at the PR gate makes one immediate resume request, removes the
+    """Changing a registered PR-gate decision to Approve requires the queue
+    stop (issue #46), then makes one immediate resume request, removes the
     stale decision item, and never shows a queued-decision receipt."""
     tid = stack.create_thread()
     try:
@@ -243,6 +245,12 @@ def test_pr_gate_approve_resumes_immediately_and_clears_stale_queue_item(
         try:
             page.goto(f"{DASHBOARD_URL}/issues/{tid}")
             page.wait_for_selector("text=Decision registered: Reject", timeout=20_000)
+            # Issue #46: Approve overwrites the registered Reject decision,
+            # so the pause-first gate requires the queue stop before the
+            # immediate merge branch may delete the stale item and resume.
+            stop = page.get_by_role("button", name="Stop queue", exact=True)
+            stop.click()
+            page.wait_for_selector("text=Start queue", timeout=20_000)
             approve = page.get_by_role("button", name="Approve & deploy", exact=True)
             approve.wait_for(state="visible", timeout=20_000)
             assert approve.get_attribute("title") == (
@@ -273,6 +281,13 @@ def test_pr_gate_approve_resumes_immediately_and_clears_stale_queue_item(
     finally:
         for route in routes:
             page.unroute(route)
+        # This test stops the queue to satisfy issue #46's pause-first gate;
+        # leave the shared stack running for the next module.
+        stack.client.request(
+            "DELETE",
+            f"{STACK}/store/items",
+            json={"namespace": META_NS, "key": "queue_paused"},
+        )
         _cleanup(stack, tid)
 
 
