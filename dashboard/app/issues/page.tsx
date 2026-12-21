@@ -420,13 +420,14 @@ export default function IssuesPage() {
     } catch {
       /* best effort */
     }
-    // Session/output/signal/halt/node-marker items live at <ns>/<thread_id>
-    // with the stage (or "halt") as the KEY — delete via the item's own
-    // (full) namespace, not the bare prefix (the bare prefix + key would
-    // delete the wrong item or nothing).
+    // Session/output/warning-dismissal/signal/halt/node-marker items live at
+    // <ns>/<thread_id> with the stage (or "halt") as the KEY — delete via the
+    // item's own (full) namespace, not the bare prefix (the bare prefix + key
+    // would delete the wrong item or nothing).
     for (const ns of [
       ["pipeline", "sessions"],
       ["pipeline", "outputs"],
+      ["pipeline", "model_warnings"],
       ["pipeline", "mcp", "signals"],
       ["pipeline", "events"],
       ["pipeline", "nodes"],

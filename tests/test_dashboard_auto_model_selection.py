@@ -34,6 +34,7 @@ the other dashboard changes are protected (see
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
@@ -42,6 +43,7 @@ _MODEL_SELECT = _DASHBOARD / "components" / "model-select.tsx"
 _GATE_CARD = _DASHBOARD / "components" / "gate-card.tsx"
 _ESCALATION_CARD = _DASHBOARD / "components" / "escalation-card.tsx"
 _CREATE_PAGE = _DASHBOARD / "app" / "issues" / "new" / "page.tsx"
+_ISSUES_PAGE = _DASHBOARD / "app" / "issues" / "page.tsx"
 _THREAD_PAGE = _DASHBOARD / "app" / "issues" / "[id]" / "page.tsx"
 _NODE_DRAWER = _DASHBOARD / "components" / "node-drawer.tsx"
 _STAGE_SESSIONS = _DASHBOARD / "components" / "stage-sessions.tsx"
@@ -212,6 +214,25 @@ def test_thread_page_dismisses_and_rechecks_the_model_warning() -> None:
     # picker carries an aria-label (no visible label in the control row).
     assert '"Apply & dismiss"' in page
     assert 'ariaLabel="Model to apply to this issue\'s agent stages"' in page
+
+
+def test_issues_page_delete_sweeps_the_model_warning_dismissal() -> None:
+    """The consolidated /issues page deletes threads through its own
+    ``deleteThreadSafely`` (single + bulk paths), so its side-item sweep must
+    include ``pipeline/model_warnings`` too — otherwise list-page deletions
+    orphan the dismissal item."""
+    source = _ISSUES_PAGE.read_text(encoding="utf-8")
+    start = source.index("async function deleteThreadSafely")
+    end = source.index("async function confirmDelete", start)
+    segment = source[start:end]
+    assert re.search(
+        r'\[\s*"pipeline",\s*"model_warnings"\s*\]', segment
+    ), segment
+    # The existing per-thread namespaces stay in the same sweep.
+    for namespace in ("sessions", "outputs", "events", "nodes"):
+        assert re.search(
+            rf'\[\s*"pipeline",\s*"{namespace}"\s*\]', segment
+        ), namespace
 
 
 def test_thread_page_model_metadata_merges_live_tracking() -> None:
