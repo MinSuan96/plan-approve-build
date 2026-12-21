@@ -22,8 +22,11 @@ item). The protocol this module proves over the REAL stack:
    item carries the NEW action.
 6. "Start queue" resumes dispatching; ONE dispatch pass of the real worker
    (the IT stack runs no resident worker) resumes the thread with the NEW
-   decision — the routing evidence: escalate moves the thread to the
-   escalation decision point.
+   decision — the routing evidence: approve at the final gate completes the
+   pipeline (status "done"). The change vehicle is a QUEUED action: gate
+   escalate resumes IMMEDIATELY since issue #53 (its own semantics are
+   covered by tests/live/test_dashboard_escalate_bypass.py), so it cannot
+   stand in for one.
 7. The ESCALATION CARD's decision channel rides the SAME gate (one decide()
    choke point): its first decision needs no pause, its change while the
    queue runs is refused (guidance, item untouched), and with the queue
@@ -78,8 +81,9 @@ THREADS_NS = ["pipeline", "threads"]  # the thread mirror — _tick()'s reconcil
 # IT stack runs no resident worker, so nothing else ever prunes it).
 
 # The minimal shape: plan -> gate1. gate1's reject destination offers the
-# single candidate "plan" (preselected); the escalate action needs no form
-# input — the protocol's second click.
+# single candidate "plan" (preselected); Escalate and Approve need no form
+# input — Escalate is the change the queue-running refusal proves (step 2),
+# Approve the QUEUED change that lands once the queue is stopped (step 4).
 STAGES = [
     {"id": "plan", "kind": "plan"},
     {"id": "gate1", "kind": "gate"},
@@ -181,20 +185,17 @@ def _tick() -> None:
         asyncio.run(_run())
 
 
-def _wait_escalated(stack, tid: str, timeout: float = 60.0) -> None:
-    """Poll until the thread sits at the ESCALATION decision point — the
-    escalate decision's routing evidence (the gate node records the
-    escalation + status "escalated"; the router lands on the escalation
-    node's interrupt)."""
+def _wait_status(stack, tid: str, status: str, timeout: float = 60.0) -> None:
+    """Poll until the thread's state carries ``status`` — the dispatched
+    decision's routing evidence (the resume run completes asynchronously
+    after the test's _tick(); the IT stack runs no resident worker)."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if stack.interrupt_kind(tid) == "escalation":
-            if stack.values(tid).get("status") == "escalated":
-                return
+        if stack.values(tid).get("status") == status:
+            return
         time.sleep(0.5)
     raise AssertionError(
-        f"the thread never reached the escalation decision point "
-        f"(interrupt: {stack.interrupt_kind(tid)!r}, status: "
+        f"the thread never reached status {status!r} (got "
         f"{stack.values(tid).get('status')!r})"
     )
 
@@ -261,7 +262,10 @@ def test_decision_change_requires_queue_stop(page, stack, _client, cleanup):
     item verifiably untouched); the banner's Stop queue flips the literal-true
     meta flag; the change then lands ("Decision changed", the item carries
     the new action); one dispatch pass of the real worker resumes the thread
-    with the NEW decision (the escalate routing evidence)."""
+    with the NEW decision — the routing evidence: approve at the final gate
+    completes the pipeline. The change vehicle is a QUEUED action: gate
+    escalate resumes immediately since issue #53, so it cannot stand in for
+    one."""
     threads, _items = cleanup
     tid = _run_to_gate(stack, "it-decision-pause-a", "protocol")
     threads.append(tid)
@@ -308,19 +312,25 @@ def test_decision_change_requires_queue_stop(page, stack, _client, cleanup):
         page.wait_for_selector("text=/queue is stopped/i", timeout=20_000)
 
         # 4. With the queue stopped the change LANDS: "Decision changed"
-        #    toast; the item carries the NEW action.
-        page.get_by_role("button", name="Escalate", exact=True).click()
+        #    toast; the item carries the NEW action. The vehicle is Approve —
+        #    still QUEUED at this plain gate (the PR-merge bypass needs a pr
+        #    stage before the gate; gate1 has none). Gate Escalate cannot
+        #    serve here: since issue #53 it resumes IMMEDIATELY (no item ever
+        #    exists) — its own semantics live in
+        #    tests/live/test_dashboard_escalate_bypass.py.
+        page.get_by_role("button", name="Approve", exact=True).click()
         page.wait_for_selector("text=Decision changed:", timeout=20_000)
         item = _get(_client, QUEUE_NS, tid)
         assert item is not None, "the changed decision's item must exist"
-        assert item["resume"]["action"] == "escalate", (
+        assert item["resume"]["action"] == "approve", (
             f"the item must carry the NEW action, got {item!r}"
         )
 
         # 5. Resume the queue (the toggle's other direction), then ONE
         #    dispatch pass of the real worker resumes the thread with the
-        #    NEW decision — the routing evidence: the escalate decision
-        #    moves the thread to the escalation decision point.
+        #    NEW decision — the routing evidence: approve at the FINAL gate
+        #    completes the pipeline (status "done"; the stale reject item
+        #    would have bounced the thread back to plan instead).
         page.get_by_role("button", name="Start queue", exact=True).click()
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -330,7 +340,7 @@ def test_decision_change_requires_queue_stop(page, stack, _client, cleanup):
         else:
             pytest.fail("the Start queue toggle must clear the pause flag")
         _tick()
-        _wait_escalated(stack, tid)
+        _wait_status(stack, tid, "done")
     finally:
         _clear_paused(_client)
 

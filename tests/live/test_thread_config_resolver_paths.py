@@ -613,7 +613,8 @@ def test_escalation_card_shows_the_issue_model_as_current(page, stack, _client):
     option ``<model> (current)``, and the select sits on "" (no override —
     the issue keeps its current model). Reached through the REAL decision
     path: the gate card's Escalate button hands the issue to the escalation
-    decision point, and the thread page swaps the cards on the poll."""
+    decision point IMMEDIATELY (issue #53 — no queue wait), and the thread
+    page swaps the cards on the poll."""
     config_name = "it-res-esc-model"
     tid = None
     _put(_client, META_NS, "models", {"models": ["acme/curated-x", "acme/curated-y"]})
@@ -631,16 +632,15 @@ def test_escalation_card_shows_the_issue_model_as_current(page, stack, _client):
         page.wait_for_selector("#gate-model", timeout=30_000)
         # Hand the issue to the escalation decision point (the gate card's
         # Escalate button — the manual escalation path; no note required).
-        # The decision RE-QUEUES the thread at the top (issue #24 — the
-        # paused thread holds no slot): the queued banner proves the
-        # DECISION item landed, then one dispatch pass of the real worker
-        # resumes it (no resident worker on the IT stack — the
-        # test_attention_sound pattern).
+        # The decision resumes IMMEDIATELY (issue #53 — the resume carries no
+        # agent compute, so it never waits for a dispatcher slot): the toast
+        # proves the immediate resume, NO queue item is written, and no
+        # dispatch pass is needed.
         page.get_by_role("button", name="Escalate", exact=True).click()
-        page.wait_for_selector("text=Decision registered:", timeout=20_000)
-        _tick()
-        # The resumed run lands at the escalation interrupt; the thread
-        # page's poller swaps the GateCard for the EscalationCard.
+        page.wait_for_selector("text=Escalated immediately", timeout=20_000)
+        # The deterministic gate node lands the thread at the escalation
+        # interrupt; the thread page's poller swaps the GateCard for the
+        # EscalationCard.
         page.wait_for_selector("#esc-model", timeout=30_000)
         # The escalation picker's default option carries the issue's model
         # once the curated list loads ("Loading…" -> "<model> (current)").
