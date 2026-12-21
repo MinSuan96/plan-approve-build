@@ -15,8 +15,25 @@ import { RunTiming } from "@/components/timing";
 import { durationBetween, formatDuration } from "@/lib/duration";
 import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
-import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
+import {
+  AUTO_MODEL,
+  CuratedModelSelect,
+} from "@/components/model-select";
+import {
+  StageSessionLinks,
+  useThreadSessions,
+  type SessionTracking,
+} from "@/components/stage-sessions";
 import { storeDelete, storeGet, storePut, storeSearch, type StoreItem } from "@/lib/store";
+import {
+  dismissModelWarning,
+  isWarningDismissed,
+  loadModelWarningDismissal,
+  MODEL_RECHECK_INTERVAL_MS,
+  MODEL_WARNING_NS,
+  type ModelWarningDismissal,
+  type ModelWarningRecord,
+} from "@/lib/model-warning";
 import {
   compareQueueOrder,
   decisionActionLabel,
@@ -66,9 +83,10 @@ interface ThreadState {
     /** The latest auto-model resolution's degraded-load warning: set when an
      * "auto" resolution hit the even-split fallback (no usable idle model —
      * every model in use, or every idle model's availability probe failed);
-     * cleared by the next healthy auto resolution (a non-auto stage leaves
-     * it untouched). Display-only — drives the warning banner; the graph
-     * never reads it. */
+     * the state field is cleared by the next healthy auto resolution (a
+     * non-auto stage leaves it untouched). The dashboard adds a separate
+     * store-backed DISPLAY dismissal for a manual model choice or an idle-
+     * load re-check; the graph never reads either field. */
     model_warning?: {
       node?: string;
       reason?: string;
@@ -268,6 +286,54 @@ function strandedGuidance(action: string): string {
   }`;
 }
 
+interface StageModelSource {
+  stage: string;
+  model: string;
+  at?: string;
+  /** True when the model came from the live store tracking item (written
+   *  before the stage waits), false when it came from completed state. */
+  live: boolean;
+}
+
+/** Merge the two model-metadata sources by their ISO-seconds ``at``: the live
+ *  ``pipeline/sessions`` tracking item exposes an in-flight execution's
+ *  resolution within the sessions tick, while ``stage_models`` commits only
+ *  when the node returns. The newest wins; on an exact tie the live record
+ *  wins (the completed record cannot be newer than the tracking write for the
+ *  same execution). */
+function mergeLatestStageModel(
+  completed: ThreadState["values"]["stage_models"],
+  tracked: Record<string, SessionTracking>,
+): StageModelSource | null {
+  const candidates: StageModelSource[] = [];
+  for (const [stage, rec] of Object.entries(completed ?? {})) {
+    if (rec && typeof rec.model === "string" && rec.model) {
+      candidates.push({ stage, model: rec.model, at: rec.at, live: false });
+    }
+  }
+  for (const [key, rec] of Object.entries(tracked)) {
+    if (rec && typeof rec.model === "string" && rec.model) {
+      // Parallel reviewers use ``<stage>:<reviewer>`` keys; the metadata row
+      // is per stage, so both collapse to the same stage label.
+      candidates.push({
+        stage: key.split(":")[0],
+        model: rec.model,
+        at: rec.at,
+        live: true,
+      });
+    }
+  }
+  let best: StageModelSource | null = null;
+  for (const candidate of candidates) {
+    const at = candidate.at ?? "";
+    const bestAt = best?.at ?? "";
+    if (!best || at > bestAt || (at === bestAt && candidate.live && !best.live)) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -288,6 +354,10 @@ export default function ThreadDetailPage() {
   // override, else the store default) — drives the gate/escalation model
   // pickers so they show the current model, not a generic label.
   const [currentModel, setCurrentModel] = useState<string | null>(null);
+  // Display-only dismissal of the latest auto-model warning (store-backed, so
+  // it survives a reload). Keyed by the warning's ``at`` in the loader below.
+  const [warningDismissal, setWarningDismissal] =
+    useState<ModelWarningDismissal | null>(null);
   // Delete-issue flow: a two-step confirm, then the thread + its pin + side
   // items are removed for good.
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -926,6 +996,21 @@ export default function ThreadDetailPage() {
       if (model) {
         try {
           await applyModelToPin(model);
+          // A manual model choice answers the degraded-load warning: record
+          // its dismissal (display-level; the state warning itself stays
+          // keyed by ``at`` so a LATER auto warning still re-surfaces).
+          // Best effort — losing the dismissal must not fail the decision.
+          try {
+            const dismissed = await dismissModelWarning(
+              threadId,
+              state?.values?.model_warning,
+              model,
+              "user_choice",
+            );
+            setWarningDismissal(dismissed);
+          } catch {
+            // best effort
+          }
         } catch (e) {
           rejection = { status: 0, body: `Model override failed: ${e}` };
         }
@@ -1354,6 +1439,8 @@ export default function ThreadDetailPage() {
       }
       await removeSideItems(SESSIONS_NS);
       await removeSideItems(OUTPUTS_NS);
+      // The display-only model-warning dismissal (else it accumulates).
+      await removeSideItems([...MODEL_WARNING_NS]);
       // The timing wrapper's live start markers (else they accumulate).
       await removeSideItems(NODES_NS);
       // The pipeline MCP bus items for this thread (else they accumulate):
@@ -1387,23 +1474,25 @@ export default function ThreadDetailPage() {
   const terminal = values.status === "done" || values.status === "cancelled";
   const interrupts = terminal ? [] : (state?.interrupts ?? []);
   const interrupt = interrupts[0];
+  const modelWarning: ModelWarningRecord | null = terminal
+    ? null
+    : (values.model_warning ?? null);
+  const modelWarningAt =
+    typeof modelWarning?.at === "string" ? modelWarning.at : "";
+  const modelWarningReason =
+    typeof modelWarning?.reason === "string" ? modelWarning.reason : "";
+  const modelWarningModel =
+    typeof modelWarning?.model === "string" ? modelWarning.model : undefined;
 
-  // The LATEST model an agent stage actually RAN on (stage_models — after
-  // "auto" resolution); until the first agent stage completes, the pin's
-  // configured model (what the pickers show) stands in.
-  const latestStageModel = (() => {
-    const models = values.stage_models;
-    if (!models) return null;
-    let best: { stage: string; model: string; at?: string } | null = null;
-    for (const [stage, rec] of Object.entries(models)) {
-      if (rec && typeof rec.model === "string" && rec.model) {
-        if (!best || (rec.at ?? "") >= (best.at ?? "")) {
-          best = { stage, model: rec.model, at: rec.at };
-        }
-      }
-    }
-    return best;
-  })();
+  // The model currently in use: merge the LIVE store-tracked resolutions
+  // (written before each agent execution waits) with the completed
+  // ``stage_models`` state (committed when a node returns), newest ``at``
+  // wins. Until the first agent stage resolves, the pin's configured model
+  // (what the pickers show) stands in.
+  const latestStageModel = mergeLatestStageModel(
+    values.stage_models,
+    sessionData.sessions,
+  );
 
   // Panel highlighting, derived before the early return so the auto-open
   // effect below can run unconditionally:
@@ -1460,6 +1549,133 @@ export default function ThreadDetailPage() {
     runningId && stageList.some((s) => s.id === runningId && WORK_STAGE_KINDS.has(s.kind))
       ? runningId
       : null;
+
+  // The warning's server: prefer the tracked session's role (the stage that
+  // actually warned), else derive it from the stage kind (only ``test`` runs
+  // on the test server; every agent warning stage otherwise uses dev).
+  const warningNode = modelWarning?.node ?? "";
+  const warnedStage = stageList.find((s) => s.id === warningNode);
+  const warnedRole =
+    sessionData.sessions[warningNode]?.role ??
+    (warnedStage?.kind === "test" ? "test" : "dev");
+  const warnedServer = sessionData.servers[warnedRole];
+  const warnedUrl = warnedServer?.url;
+  const warnedPassword = warnedServer?.password;
+  const warningDismissed = isWarningDismissed(modelWarning, warningDismissal);
+
+  // Load the store-backed dismissal whenever the warned resolution changes.
+  // A missing item means "not dismissed"; a store failure degrades to visible
+  // (never hide a warning because the dismissal read failed).
+  useEffect(() => {
+    // No warning: nothing to load. Leaving the previous record in state is
+    // harmless (the banner is not rendered) and the next warning reloads by
+    // its own ``at``; this keeps the effect free of synchronous renders.
+    if (!modelWarningAt) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const dismissal = await loadModelWarningDismissal(threadId);
+        if (!cancelled) setWarningDismissal(dismissal);
+      } catch {
+        if (!cancelled) setWarningDismissal(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [threadId, modelWarningAt]);
+
+  // Re-check the warning while it is on screen: ACTIVE check only (the
+  // OpenCode server's running-session listing — no model generation, no
+  // prompt-cache cost). When an ``all_in_use`` warning has an idle curated
+  // model again, dismiss it; ``idle_unavailable`` would need the expensive
+  // availability probe, so it clears on the next resolution or user choice.
+  useEffect(() => {
+    if (
+      !modelWarningAt ||
+      modelWarningReason !== "all_in_use" ||
+      warningDismissed ||
+      terminal ||
+      !warnedUrl ||
+      warnedPassword === undefined
+    ) {
+      return;
+    }
+    let cancelled = false;
+    let timeout: number | undefined;
+
+    const recheck = async () => {
+      try {
+        const [probeRes, metaValue] = await Promise.all([
+          fetch("/api/servers/active-sessions", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              url: warnedUrl,
+              password: warnedPassword,
+            }),
+          }),
+          storeGet(META_NS, "models"),
+        ]);
+        if (!probeRes.ok) return; // cannot probe — leave the warning honest
+        const payload = (await probeRes.json()) as {
+          sessions?: { model?: string | null }[];
+        };
+        const meta = metaValue as { models?: unknown } | null;
+        const curated = Array.isArray(meta?.models)
+          ? meta.models.filter((m): m is string => typeof m === "string" && m !== "")
+          : [];
+        if (curated.length === 0) return;
+        const counts: Record<string, number> = {};
+        for (const session of payload.sessions ?? []) {
+          if (session && typeof session.model === "string" && session.model) {
+            counts[session.model] = (counts[session.model] ?? 0) + 1;
+          }
+        }
+        const hasIdleModel = curated.some((model) => !counts[model]);
+        if (!hasIdleModel || cancelled) return;
+        const dismissal = await dismissModelWarning(
+          threadId,
+          {
+            node: warningNode,
+            reason: modelWarningReason,
+            model: modelWarningModel,
+            at: modelWarningAt,
+          },
+          undefined,
+          "recheck_cleared",
+        );
+        if (!cancelled) setWarningDismissal(dismissal);
+      } catch {
+        // best effort — a failed probe must never dismiss the warning
+      }
+    };
+
+    // A short first delay avoids probing the instant the banner lands, then
+    // a steady cadence. Recursive scheduling keeps slow probes from stacking.
+    const schedule = (delay: number) => {
+      timeout = window.setTimeout(async () => {
+        await recheck();
+        if (!cancelled) schedule(MODEL_RECHECK_INTERVAL_MS);
+      }, delay);
+    };
+    schedule(10_000);
+    return () => {
+      cancelled = true;
+      if (timeout !== undefined) window.clearTimeout(timeout);
+    };
+  }, [
+    threadId,
+    modelWarningAt,
+    warningNode,
+    modelWarningReason,
+    modelWarningModel,
+    warningDismissed,
+    terminal,
+    warnedRole,
+    warnedUrl,
+    warnedPassword,
+  ]);
 
   // The thread's created_at (the Aegra thread row — the issue's CREATION
   // time): ONE GET on mount for the header meta strip; hidden on failure
@@ -1782,7 +1998,9 @@ export default function ThreadDetailPage() {
               className="whitespace-nowrap"
               title={
                 latestStageModel
-                  ? `Model the ${latestStageModel.stage} stage actually ran on`
+                  ? latestStageModel.live
+                    ? `Model the ${latestStageModel.stage} stage is running on`
+                    : `Model the ${latestStageModel.stage} stage actually ran on`
                   : "Model configured for this issue's agent stages"
               }
             >
@@ -1840,10 +2058,36 @@ export default function ThreadDetailPage() {
 
       {/* The degraded-load warning: the thread's LATEST auto-model
           resolution hit the even-split fallback (no usable idle model), so
-          the named stage was placed on the lightest-load model anyway. A
-          live indicator — it appears/disappears with values.model_warning. */}
-      {values.model_warning && (
-        <ModelWarningBanner warning={values.model_warning} />
+          the named stage was placed on the lightest-load model anyway. Live
+          indicator: the store-backed dismissal hides it after a model choice
+          or an idle-load re-check; a NEW warning (new ``at``) re-surfaces. */}
+      {modelWarning && !warningDismissed && (
+        <ModelWarningBanner
+          warning={modelWarning}
+          currentModel={currentModel ?? undefined}
+          onApply={async (model) => {
+            await applyModelToPin(model);
+            try {
+              const dismissal = await dismissModelWarning(
+                threadId,
+                modelWarning,
+                model,
+                "user_choice",
+              );
+              setWarningDismissal(dismissal);
+            } catch {
+              // The pin changed even if the dismissal store write failed —
+              // hide it for this page view rather than contradict the
+              // user's explicit choice.
+              setWarningDismissal({
+                dismissed_warning_at: modelWarning.at ?? "",
+                model,
+                reason: "user_choice",
+                dismissed_at: new Date().toISOString(),
+              });
+            }
+          }}
+        />
       )}
 
       {/* Escalation decision point: the pipeline paused waiting for the
@@ -2910,45 +3154,93 @@ function ShellOutputToggle({
  * The degraded-load warning banner: the thread's LATEST auto-model
  * resolution hit the even-split fallback (no usable idle model — every
  * model in use, or every idle model's availability check failed), so the
- * named stage was placed on the lightest-load model anyway. A LIVE
- * indicator, not a log: it appears/disappears with ``values.model_warning``
- * (the next healthy auto resolution clears it; a non-auto stage leaves it
- * untouched). Warning palette like the queue-paused banner; wraps at 360px.
+ * named stage was placed on the lightest-load model anyway. A LIVE indicator,
+ * not a log: the caller hides it through the store-backed dismissal after a
+ * manual model choice or an idle-load re-check, while a NEW warning (new
+ * ``at``) re-surfaces. The picker applies to the issue's agent stages; the
+ * running stage keeps its pinned model until its next execution recreates it.
+ * Warning palette like the queue-paused banner; controls wrap at 360px.
  */
 function ModelWarningBanner({
   warning,
+  currentModel,
+  onApply,
 }: {
   warning: NonNullable<ThreadState["values"]["model_warning"]>;
+  currentModel?: string;
+  onApply: (model: string) => Promise<void>;
 }) {
+  const [selected, setSelected] = useState("");
+  const [applying, setApplying] = useState(false);
   const node = warning.node ? `stage ${warning.node}` : "the stage";
   const active =
     typeof warning.active === "number"
       ? `, ${warning.active} active session${warning.active === 1 ? "" : "s"}`
       : "";
+  const canApply = selected !== "" && selected !== AUTO_MODEL;
+
+  async function apply() {
+    if (!canApply || applying) return;
+    setApplying(true);
+    try {
+      await onApply(selected);
+      setSelected("");
+    } catch {
+      // The caller surfaces pin-write failures; keep the choice so the user
+      // can retry without picking again.
+    } finally {
+      setApplying(false);
+    }
+  }
+
   return (
-    <p
-      role="status"
-      className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-sm text-warning"
-    >
-      <IconAlertTriangle size={14} className="shrink-0" />
-      <span className="min-w-0">
-        {warning.reason === "all_in_use" ? (
-          <>
-            Auto model selection: every model on the server is busy — {node}{" "}
-            was placed on{" "}
-            <span className="font-mono text-xs">{warning.model}</span> (lightest
-            load{active}). It rebalances automatically as models free up.
-          </>
-        ) : (
-          <>
-            Auto model selection: no idle model is usable right now
-            (availability checks failed) — {node} was placed on{" "}
-            <span className="font-mono text-xs">{warning.model}</span> (lightest
-            load). The next session re-checks.
-          </>
-        )}
-      </span>
-    </p>
+    <div className="rounded-lg border border-warning/40 bg-warning/5 px-3 py-2 text-sm text-warning">
+      <p role="status" className="flex items-center gap-2">
+        <IconAlertTriangle size={14} className="shrink-0" />
+        <span className="min-w-0">
+          {warning.reason === "all_in_use" ? (
+            <>
+              Auto model selection: every model on the server is busy — {node}{" "}
+              was placed on{" "}
+              <span className="font-mono text-xs">{warning.model}</span> (lightest
+              load{active}). It rebalances automatically as models free up.
+            </>
+          ) : (
+            <>
+              Auto model selection: no idle model is usable right now
+              (availability checks failed) — {node} was placed on{" "}
+              <span className="font-mono text-xs">{warning.model}</span> (lightest
+              load). The next session re-checks.
+            </>
+          )}
+        </span>
+      </p>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <div className="min-w-0 flex-1 sm:max-w-sm">
+          <CuratedModelSelect
+            id="model-warning-choice"
+            value={selected}
+            onChange={setSelected}
+            disabled={applying}
+            currentModel={currentModel}
+            ariaLabel="Model to apply to this issue's agent stages"
+            selectClassName="min-h-10 w-full rounded border border-warning/40 bg-background px-2.5 py-1.5 font-mono text-xs focus:border-accent focus:outline-none disabled:opacity-60"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => void apply()}
+          disabled={!canApply || applying}
+          className="min-h-10 rounded border border-warning/50 px-3 py-1.5 text-xs font-medium hover:bg-warning/10 disabled:opacity-60"
+        >
+          {applying ? "Applying…" : "Apply & dismiss"}
+        </button>
+        <span className="min-w-0 text-xs">
+          Applies to the agent stages of this issue; the running stage switches
+          when it next executes.
+        </span>
+      </div>
+    </div>
   );
 }
 

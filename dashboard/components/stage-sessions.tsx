@@ -11,6 +11,11 @@ import { IconCheck, IconCopy } from "./icons";
 export interface SessionTracking {
   session: string;
   role: string;
+  /** The concrete model this agent execution resolved to (agent stages only;
+   *  shell sessions and server-default resolutions carry none). */
+  model?: string;
+  /** When ``model`` was resolved (ISO-8601 seconds). */
+  at?: string;
 }
 
 /** Role -> server entry (``pipeline/servers``). */
@@ -77,7 +82,10 @@ export function useThreadSessions(threadId: string, running: boolean): ThreadSes
 
         const nextSessions: Record<string, SessionTracking> = {};
         for (const item of sessionItems) {
-          const v = item.value as { session?: unknown; role?: unknown } | null | undefined;
+          const v = item.value as
+            | { session?: unknown; role?: unknown; model?: unknown; at?: unknown }
+            | null
+            | undefined;
           if (
             v &&
             typeof v.session === "string" &&
@@ -85,7 +93,14 @@ export function useThreadSessions(threadId: string, running: boolean): ThreadSes
             typeof v.role === "string" &&
             v.role !== ""
           ) {
-            nextSessions[item.key] = { session: v.session, role: v.role };
+            nextSessions[item.key] = {
+              session: v.session,
+              role: v.role,
+              ...(typeof v.model === "string" && v.model !== ""
+                ? { model: v.model }
+                : {}),
+              ...(typeof v.at === "string" && v.at !== "" ? { at: v.at } : {}),
+            };
           }
         }
         const nextServers: Record<string, ServerEntry> = {};

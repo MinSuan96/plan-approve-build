@@ -2204,6 +2204,8 @@ def _track_session(
     role: str,
     run_id: str | None = None,
     message_id: str | None = None,
+    *,
+    model: str | None = None,
 ) -> None:
     """Record a stage's session id in the store the moment it exists.
 
@@ -2222,6 +2224,12 @@ def _track_session(
     :func:`run_stage_agent` / :func:`run_stage_shell`. Omitting ``run_id``
     (re)writes the item WITHOUT the intent fields — that is also how a run
     consumes its marker once the work is in hand.
+
+    ``model`` is the concrete model this agent execution resolved to (the
+    dashboard's live "model in use" metadata reads it from the same best-
+    effort item). A missing/empty model records nothing, mirroring
+    :func:`record_stage_model`: a server-default resolution must never
+    clobber a previously resolved model with a blank.
     Best-effort: a store failure never breaks the agent run.
     """
     store = getattr(services, "store", None)
@@ -2232,6 +2240,9 @@ def _track_session(
     if run_id:
         value["run_id"] = run_id
         value["message_id"] = message_id
+    if isinstance(model, str) and model.strip():
+        value["model"] = model
+        value["at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
         store.put(tuple(ns) + (str(thread_id),), stage_key, value)
     except Exception:  # noqa: BLE001 — best effort
@@ -2564,8 +2575,9 @@ def run_stage_agent(
                 services, thread_id, key, wait_secs, stage_id=stage_id, role=role
             )
             # The marker is consumed: a later round of the SAME run must send
-            # its own prompt, not recover this one.
-            _track_session(services, thread_id, key, session_id, role)
+            # its own prompt, not recover this one. The resolved model stays
+            # on the tracking item for the dashboard's live metadata.
+            _track_session(services, thread_id, key, session_id, role, model=model)
             output, payload = _finish_signal(payload)
             return output, payload, {
                 "sessions": sessions,
@@ -2593,6 +2605,7 @@ def run_stage_agent(
         role,
         run_id=run_id,
         message_id=prompt_message_id,
+        model=model if isinstance(model, str) else None,
     )
     client.send_prompt(
         session_id,
@@ -2607,8 +2620,9 @@ def run_stage_agent(
         services, thread_id, key, wait_secs, stage_id=stage_id, role=role
     )
     if run_id:
-        # The work is in hand: clear the intent marker (see above).
-        _track_session(services, thread_id, key, session_id, role)
+        # The work is in hand: clear the intent marker (see above), keeping
+        # the resolved model for live display until the next execution.
+        _track_session(services, thread_id, key, session_id, role, model=model)
     output, payload = _finish_signal(payload)
     return output, payload, {
         "sessions": sessions,

@@ -34,6 +34,7 @@ the other dashboard changes are protected (see
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _DASHBOARD = Path(__file__).resolve().parents[1] / "dashboard"
@@ -42,8 +43,14 @@ _MODEL_SELECT = _DASHBOARD / "components" / "model-select.tsx"
 _GATE_CARD = _DASHBOARD / "components" / "gate-card.tsx"
 _ESCALATION_CARD = _DASHBOARD / "components" / "escalation-card.tsx"
 _CREATE_PAGE = _DASHBOARD / "app" / "issues" / "new" / "page.tsx"
+_ISSUES_PAGE = _DASHBOARD / "app" / "issues" / "page.tsx"
 _THREAD_PAGE = _DASHBOARD / "app" / "issues" / "[id]" / "page.tsx"
 _NODE_DRAWER = _DASHBOARD / "components" / "node-drawer.tsx"
+_STAGE_SESSIONS = _DASHBOARD / "components" / "stage-sessions.tsx"
+_MODEL_WARNING = _DASHBOARD / "lib" / "model-warning.ts"
+_ACTIVE_SESSIONS_ROUTE = (
+    _DASHBOARD / "app" / "api" / "servers" / "active-sessions" / "route.ts"
+)
 
 
 def test_settings_default_model_select_is_gone() -> None:
@@ -188,6 +195,89 @@ def test_thread_page_model_warning_banner() -> None:
     assert "every model on the server is busy" in page
     assert "no idle model is usable right now" in page
     assert "all_in_use" in page
+
+
+def test_thread_page_dismisses_and_rechecks_the_model_warning() -> None:
+    """Issue #45: a manual model choice and the interval re-check both write
+    the store-backed dismissal; the re-check is ACTIVE-check only and never
+    calls a model-generation endpoint."""
+    page = _THREAD_PAGE.read_text(encoding="utf-8")
+    assert "dismissModelWarning(" in page
+    assert "MODEL_RECHECK_INTERVAL_MS" in page
+    assert "/api/servers/active-sessions" in page
+    assert '"user_choice"' in page
+    assert '"recheck_cleared"' in page
+    assert "MODEL_WARNING_NS" in page
+    assert "removeSideItems([...MODEL_WARNING_NS])" in page
+    # The banner's controls are human- AND machine-readable: the button's
+    # visible text is a literal ampersand (not a JSX entity) and the compact
+    # picker carries an aria-label (no visible label in the control row).
+    assert '"Apply & dismiss"' in page
+    assert 'ariaLabel="Model to apply to this issue\'s agent stages"' in page
+
+
+def test_issues_page_delete_sweeps_the_model_warning_dismissal() -> None:
+    """The consolidated /issues page deletes threads through its own
+    ``deleteThreadSafely`` (single + bulk paths), so its side-item sweep must
+    include ``pipeline/model_warnings`` too — otherwise list-page deletions
+    orphan the dismissal item."""
+    source = _ISSUES_PAGE.read_text(encoding="utf-8")
+    start = source.index("async function deleteThreadSafely")
+    end = source.index("async function confirmDelete", start)
+    segment = source[start:end]
+    assert re.search(
+        r'\[\s*"pipeline",\s*"model_warnings"\s*\]', segment
+    ), segment
+    # The existing per-thread namespaces stay in the same sweep.
+    for namespace in ("sessions", "outputs", "events", "nodes"):
+        assert re.search(
+            rf'\[\s*"pipeline",\s*"{namespace}"\s*\]', segment
+        ), namespace
+
+
+def test_thread_page_model_metadata_merges_live_tracking() -> None:
+    """The metadata row merges the live ``pipeline/sessions`` model with the
+    completed ``stage_models`` state, newest ``at`` wins."""
+    page = _THREAD_PAGE.read_text(encoding="utf-8")
+    assert "mergeLatestStageModel(" in page
+    assert "sessionData.sessions" in page
+    assert "values.stage_models" in page
+
+
+def test_model_select_supports_an_aria_label() -> None:
+    source = _MODEL_SELECT.read_text(encoding="utf-8")
+    assert "ariaLabel?: string" in source
+    assert "aria-label={ariaLabel}" in source
+
+
+def test_active_sessions_route_uses_basic_auth_and_session_routes_only() -> None:
+    """The re-check proxy authenticates with HTTP Basic and lists active
+    sessions (+ each session's pinned model). It must NEVER expose the
+    expensive availability probe — that stays backend-only and idle-gated."""
+    source = _ACTIVE_SESSIONS_ROUTE.read_text(encoding="utf-8")
+    assert "Basic ${Buffer.from(`opencode:${password}`)" in source
+    assert "/api/session/active" in source
+    assert "/api/session/" in source
+    assert "AbortSignal.timeout(8000)" in source
+    assert "cache: \"no-store\"" in source
+    assert "generate/text" not in source
+    assert "experimental" not in source
+
+
+def test_model_warning_helper_is_keyed_by_warning_at() -> None:
+    source = _MODEL_WARNING.read_text(encoding="utf-8")
+    assert "MODEL_WARNING_NS" in source
+    assert "dismissed_warning_at" in source
+    assert "warningAt === dismissedAt" in source
+    assert "storePut(" in source
+
+
+def test_stage_sessions_parse_the_live_model() -> None:
+    source = _STAGE_SESSIONS.read_text(encoding="utf-8")
+    assert "model?: string" in source
+    assert "at?: string" in source
+    assert "typeof v.model === \"string\"" in source
+    assert "typeof v.at === \"string\"" in source
 
 
 def test_node_drawer_offers_auto_in_the_model_datalist() -> None:

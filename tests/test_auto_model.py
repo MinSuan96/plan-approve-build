@@ -14,6 +14,8 @@ URLs are distinct (``http://mock-dev`` / ``http://mock-test`` /
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import httpx
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -317,6 +319,14 @@ def test_auto_with_empty_list_sends_no_ref():
     result = g.invoke(_initial(), {"configurable": {"thread_id": "auto-empty"}})
     session = mock.sessions[result["sessions"]["plan"]]
     assert session["model"] is None  # server default
+    # The live tracking item records the session but NO model field: a server-
+    # default resolution must never clobber the dashboard's model metadata.
+    tracked = services.store.get(
+        tuple(services.sessions_ns) + ("auto-empty",), "plan"
+    )
+    assert tracked is not None
+    assert tracked.value["session"] == result["sessions"]["plan"]
+    assert "model" not in tracked.value
     # No probes at all (the graph's own plumbing requests are expected —
     # only the resolver's two probe routes must be absent).
     assert not any("/api/session/active" in r for r in mock.requests)
@@ -334,6 +344,68 @@ def test_auto_plan_session_carries_the_resolved_model():
     session = mock.sessions[result["sessions"]["plan"]]
     assert session["model"] == {"providerID": "opencode", "id": "model-a"}
     assert result.get("model_warning") is None  # healthy resolution
+
+
+def test_auto_resolution_rides_the_live_session_tracking():
+    """The store tracking item written before the wait carries the resolved
+    model + timestamp, so the dashboard's "model in use" metadata is live
+    instead of waiting for the node to return."""
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/model-a", "opencode/model-b"]
+    g = build_graph(checkpointer=MemorySaver(), config=_auto_config(), services=services)
+    cfg = {"configurable": {"thread_id": "auto-tracked"}}
+    result = g.invoke(_initial(), cfg)
+
+    tracked = services.store.get(
+        tuple(services.sessions_ns) + ("auto-tracked",), "plan"
+    )
+    assert tracked is not None
+    assert tracked.value["session"] == result["sessions"]["plan"]
+    assert tracked.value["model"] == "opencode/model-a"
+    datetime.fromisoformat(tracked.value["at"])  # parseable ISO-8601
+
+
+def test_auto_rechecks_before_every_stage_prompt():
+    """Per-execution resolution contract: plan runs on A while both models
+    are idle; a foreign session then makes A busy; the gate-approved
+    implement stage re-resolves BEFORE its prompt and lands on B (the plan
+    session stays on A)."""
+    services, mock, gh = mock_services()
+    services.auto_models = ["opencode/model-a", "opencode/model-b"]
+    config = PipelineConfig.model_validate(
+        {
+            "name": "auto-recheck-stages",
+            "stages": [
+                {"id": "plan", "kind": "plan", "work": {"model": "auto"}},
+                {"id": "gate1", "kind": "gate"},
+                {"id": "implement", "kind": "implement", "work": {"model": "auto"}},
+            ],
+        }
+    )
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "auto-recheck-stages"}}
+    first = g.invoke(_initial(), cfg)
+    assert "__interrupt__" in first
+    plan_session = first["sessions"]["plan"]
+    assert mock.sessions[plan_session]["model"] == {
+        "providerID": "opencode",
+        "id": "model-a",
+    }
+
+    _foreign_running(mock, "ses_busy_a", "opencode", "model-a")
+    result = g.invoke(Command(resume={"action": "approve", "note": None}), cfg)
+    implement_session = result["sessions"]["implement"]
+    assert mock.sessions[implement_session]["model"] == {
+        "providerID": "opencode",
+        "id": "model-b",
+    }
+    # The earlier stage keeps its own session/model; only the NEW execution
+    # re-resolves and recreates when its resolved model changes.
+    assert result["sessions"]["plan"] == plan_session
+    assert mock.sessions[plan_session]["model"] == {
+        "providerID": "opencode",
+        "id": "model-a",
+    }
 
 
 def test_warning_channel_set_then_cleared():

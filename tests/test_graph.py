@@ -3149,6 +3149,10 @@ def test_verify_runs_its_command_in_a_tracked_session():
     session_id = result["sessions"]["verify"]
     item = store.items.get((SESSIONS_NS + ("ses-verify",), "verify"))
     assert item == {"session": session_id, "role": "dev"}
+    # Shell stages carry NO model metadata (nothing is prompted; the live
+    # model row must not invent one).
+    assert "model" not in item
+    assert "at" not in item
     # Tracked BEFORE the command ran (the snapshot was taken mid-command).
     assert seen["items"].get((SESSIONS_NS + ("ses-verify",), "verify")) == item
     # The command ran through the SESSION-scoped route — in the worktree (the
