@@ -29,7 +29,7 @@ running from the checkout under test:
   through the REAL store and the ranks follow; the In flight section LISTS
   a human-waiting (gate-paused) issue without counting it as a slot holder;
   and a DECISION item (a paused issue's queued decision) renders the
-  "resume queued" marker whose "Resume now" resumes the real graph with the
+  "Decision: …" registered badge whose "Resume now" resumes the real graph with the
   decision.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
@@ -1020,7 +1020,18 @@ def test_escalation_decision_writes_a_queue_item_not_a_run(page, seeded, stack, 
         # The thread page: the escalation card is up; "Retry" decides.
         page.goto(f"{DASHBOARD_URL}/issues/{tid}")
         page.get_by_role("button", name="Retry", exact=True).click()
-        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        page.wait_for_selector("text=Decision registered:", timeout=20_000)
+        # A registered decision is no longer awaiting human input: the global
+        # attention list must drop the issue even though its pipeline status is
+        # still ``escalated`` while the decision waits for a slot.
+        attention = page.request.get(f"{DASHBOARD_URL}/api/issues?mode=attention")
+        assert attention.ok, attention.text()
+        attention_ids = {
+            row["thread_id"] for row in attention.json().get("attention", [])
+        }
+        assert tid not in attention_ids, (
+            "a queued decision must leave the needs-attention list"
+        )
         # The decision went to the QUEUE — order 0 + the resume payload...
         values = _queue_values(_client)
         item = values.get(tid)
@@ -1097,7 +1108,7 @@ def test_terminal_decision_resumes_immediately_without_queueing(page, seeded, st
 def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client):
     """A DECISION item (a paused issue's queued decision — the thread
     page's decide() write: order 0 + the resume payload) renders as a
-    waiting row with the "resume queued" marker, and its "Resume now"
+    waiting row with the "Decision: …" registered badge, and its "Resume now"
     override resumes the thread with the decision (the dispatcher's exact
     command shape) instead of starting a fresh pipeline — the graph
     consumes it and the thread leaves its pause."""
@@ -1129,7 +1140,7 @@ def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client)
         row = page.locator(_waiting_row(tid))
         row.wait_for(timeout=20_000)
         # The marker + the resume-flavored override.
-        assert row.get_by_text("resume queued").count() == 1
+        assert row.get_by_text("Decision: Approve").count() == 1
         row.get_by_role("button", name="Resume now").click()
         page.wait_for_selector("text=Resumed now", timeout=15_000)
         # The item is gone the moment the resume is made...

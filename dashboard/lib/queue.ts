@@ -30,6 +30,49 @@ export const ACTIVE_STATUSES = new Set([
   "escalated",
 ]);
 
+/** A queued human decision (the queue item's ``resume`` payload). The dashboard
+ * only needs the action to render a receipt; the worker owns validation and
+ * consumption of the remaining fields. */
+export interface QueuedDecision {
+  action: string;
+}
+
+/** Parse a queue item's ``resume`` payload into the small shape the dashboard
+ * renders. Anything malformed (a non-object, a missing/non-string action) is
+ * NOT a decision receipt — the worker prunes those items on its next tick. */
+export function queuedDecisionFromResume(resume: unknown): QueuedDecision | null {
+  if (!resume || typeof resume !== "object" || Array.isArray(resume)) return null;
+  const action = (resume as { action?: unknown }).action;
+  if (typeof action !== "string" || !action.trim()) return null;
+  return { action };
+}
+
+/** Human-readable decision labels. These match the decision buttons on the
+ * thread page's gate/escalation cards, so a receipt names the same action the
+ * user clicked. */
+export function decisionActionLabel(action: string): string {
+  switch (action) {
+    case "approve":
+      return "Approve";
+    case "skip":
+      return "Skip";
+    case "reject":
+      return "Reject";
+    case "escalate":
+      return "Escalate";
+    case "continue":
+      return "Retry";
+    case "restart":
+      return "Restart pipeline";
+    case "cancel":
+      return "Cancel issue";
+    case "done":
+      return "Mark done";
+    default:
+      return action.charAt(0).toUpperCase() + action.slice(1);
+  }
+}
+
 /** One row of the /api/queue batch response: a queue item
  * (pipeline/queue/<thread_id>) joined with its thread's display fields. */
 export interface QueueRow {

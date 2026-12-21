@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { IconAlertTriangle } from "./icons";
 import { CuratedModelSelect } from "./model-select";
+import { DecisionRegisteredNote, type QueuedDecisionPosition } from "./decision-registered";
+import type { QueuedDecision } from "@/lib/queue";
 
 interface InterruptPayload {
   kind?: string;
@@ -31,6 +33,11 @@ interface GateCardProps {
    * "auto" sentinel: the system picks from the Settings priority list) —
    * shown as the picker's default option. */
   currentModel?: string;
+  /** A decision already registered for this gate and waiting for a queue
+   * slot. When present, the card drops its warning treatment and names the
+   * registered action; the buttons stay available so the decision can still
+   * be changed before the dispatcher resumes the issue. */
+  queuedDecision?: (QueuedDecisionPosition & { decision: QueuedDecision }) | null;
   /** The gate DIRECTLY FOLLOWS a pr stage (the pr gate): approve merges the
    * PR (the compiler's merge node), then continues to the gate's next stage.
    * Derived from the pinned topology by the issues page. */
@@ -73,6 +80,7 @@ export function GateCard({
   payload,
   attempts,
   currentModel,
+  queuedDecision = null,
   mergeOnApprove = false,
   skipIsDeploy = false,
   onDecide,
@@ -129,15 +137,27 @@ export function GateCard({
 
   return (
     <div
-      className="entry-rise rounded-lg border border-warning/50 bg-card p-4"
+      className={`entry-rise rounded-lg border bg-card p-4 ${
+        queuedDecision ? "border-border" : "border-warning/50"
+      }`}
       data-interrupt-id={interruptId}
     >
-      <h2 className="mb-3 text-sm font-semibold text-warning">
+      <h2
+        className={`mb-3 text-sm font-semibold ${
+          queuedDecision ? "text-foreground" : "text-warning"
+        }`}
+      >
         Gate: {payload.after ?? payload.kind ?? "approval"}
         {typeof subjectAttempts === "number" && subjectAttempts > 0
           ? ` — attempt ${subjectAttempts}`
           : ""}
       </h2>
+
+      {queuedDecision && (
+        <div className="mb-3">
+          <DecisionRegisteredNote {...queuedDecision} />
+        </div>
+      )}
 
       <div className="space-y-2">
         <label htmlFor="gate-note" className="block text-xs font-medium text-muted-foreground">

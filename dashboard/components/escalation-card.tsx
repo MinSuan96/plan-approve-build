@@ -1,8 +1,10 @@
 "use client";
 
 import { useState } from "react";
-import { IconAlertTriangle } from "./icons";
+import { IconAlertTriangle, IconCheckCircle } from "./icons";
 import { CuratedModelSelect } from "./model-select";
+import { DecisionRegisteredNote, type QueuedDecisionPosition } from "./decision-registered";
+import type { QueuedDecision } from "@/lib/queue";
 
 export type EscalationAction = "continue" | "restart" | "cancel" | "done";
 
@@ -24,6 +26,11 @@ interface EscalationCardProps {
    * "auto" sentinel: the system picks from the Settings priority list) —
    * shown as the picker's default option. */
   currentModel?: string;
+  /** A decision already registered for this escalation and waiting for a
+   * queue slot. When present, the card drops its danger treatment and names
+   * the registered action; the controls stay available so the decision can
+   * still be changed before the dispatcher resumes the issue. */
+  queuedDecision?: (QueuedDecisionPosition & { decision: QueuedDecision }) | null;
   /** Kind of the stage the escalation came from (verify/deploy get the
    * shell-retry UI; agent stages keep the model + feedback block). */
   sourceKind?: string;
@@ -99,6 +106,7 @@ export function EscalationCard({
   payload,
   attempts,
   currentModel,
+  queuedDecision = null,
   sourceKind,
   sourceCommand,
   onDecide,
@@ -173,12 +181,22 @@ export function EscalationCard({
 
   return (
     <div
-      className="entry-rise rounded-lg border border-danger/50 bg-card p-4"
+      className={`entry-rise rounded-lg border bg-card p-4 ${
+        queuedDecision ? "border-border" : "border-danger/50"
+      }`}
       data-interrupt-id={interruptId}
     >
-      <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold text-danger">
-        <IconAlertTriangle size={15} />
-        Escalated — your call
+      <h2
+        className={`mb-1 flex items-center gap-2 text-sm font-semibold ${
+          queuedDecision ? "text-foreground" : "text-danger"
+        }`}
+      >
+        {queuedDecision ? (
+          <IconCheckCircle size={15} className="text-success" aria-hidden="true" />
+        ) : (
+          <IconAlertTriangle size={15} />
+        )}
+        {queuedDecision ? "Escalation decision registered" : "Escalated — your call"}
       </h2>
       <p className="mb-1 text-xs text-muted-foreground">
         Escalated from{" "}
@@ -188,10 +206,23 @@ export function EscalationCard({
         {typeof attemptCount === "number" && attemptCount > 0
           ? `, after ${attemptCount} ${attemptCount === 1 ? "attempt" : "attempts"}`
           : ""}.
-        The pipeline is paused until you choose.
+        {queuedDecision
+          ? " Your decision is registered; the pipeline resumes when a slot frees."
+          : " The pipeline is paused until you choose."}
       </p>
       {reasonText(payload) && (
-        <p className="mb-3 text-xs font-medium text-danger">{reasonText(payload)}</p>
+        <p
+          className={`mb-3 text-xs font-medium ${
+            queuedDecision ? "text-muted-foreground" : "text-danger"
+          }`}
+        >
+          {reasonText(payload)}
+        </p>
+      )}
+      {queuedDecision && (
+        <div className="mb-3">
+          <DecisionRegisteredNote {...queuedDecision} />
+        </div>
       )}
 
       {/* Retry settings: shell sources (verify/deploy) get a command

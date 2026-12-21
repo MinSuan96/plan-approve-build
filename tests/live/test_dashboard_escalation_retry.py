@@ -5,7 +5,7 @@ the retried stage consumes the override.
 The card's rendering is pinned elsewhere (the prefill suite —
 ``test_dashboard_escalation_card_prefill.py``; the cap suite —
 ``test_retry_cap_boundary.py``) and the decide() write shape by the
-queue-page suite (the "resume queued" marker). What only a RUNNING system
+queue-page suite (the "Decision: …" registered badge). What only a RUNNING system
 proves — and what this module pins — is the FULL loop the issue names
 ("escalation card retry and more"), across every component it touches:
 

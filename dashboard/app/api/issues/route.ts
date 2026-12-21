@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { configNameOf, defaultConfigName, stageKindOf } from "@/lib/pins";
+import { queuedDecisionFromResume } from "@/lib/queue";
 
 // Batched issues list: ONE request from the browser replaces the old N+1
 // pattern.
@@ -38,7 +39,8 @@ import { configNameOf, defaultConfigName, stageKindOf } from "@/lib/pins";
 // a values-less row (the table lists it; the reconcile fills the gap).
 // Detection never waits on the mirror (candidates are found by the fresh
 // search payload): a PAUSED candidate is an attention item unless its
-// status says the issue is terminal (the zombie class the sweep deletes);
+// status says the issue is terminal (the zombie class the sweep deletes) or
+// its decision is already queued (it waits for a slot, not for the human);
 // a DEAD candidate gets the live refinement the mirror cannot make
 // instantly (an interrupt can outlive its run), with the state reads
 // capped.
@@ -72,6 +74,30 @@ const META_LIMIT = 100;
 // The thread mirror namespace (worker: queue_worker.py's THREADS_NS — the
 // server auto-scopes store namespaces to the requesting user).
 const THREADS_NS = ["pipeline", "threads"];
+// The issue queue: its DECISION items (a ``resume`` payload) mean a paused
+// thread's human action has already been taken — the issue waits for a slot,
+// not for the user, so it leaves the attention list.
+const QUEUE_NS = ["pipeline", "queue"];
+
+/** Thread ids whose queue item carries a parsable decision. A failed queue
+ * search degrades to the empty set: an undecided issue must never disappear
+ * from attention because of a store blip. */
+function queuedDecisionIds(
+  items: { key: string; value: unknown }[],
+): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    const value = item.value;
+    if (
+      value &&
+      typeof value === "object" &&
+      queuedDecisionFromResume((value as { resume?: unknown }).resume)
+    ) {
+      ids.add(String(item.key));
+    }
+  }
+  return ids;
+}
 
 interface ThreadRef {
   thread_id: string;
@@ -297,6 +323,7 @@ async function attentionFor(
   mirrors: Map<string, MirrorItem>,
   pins: { key: string; value: unknown }[],
   defaultName: string | null,
+  decidedQueueIds: Set<string>,
 ): Promise<IssueRow[]> {
   const candidates = threads
     .filter((t) => t.status === "interrupted" || t.status === "error")
@@ -317,14 +344,23 @@ async function attentionFor(
       };
       const st = row.values?.status;
       const keep = paused
-        ? st !== "done" && st !== "cancelled"
-        : needsAttention(row);
+        ? st !== "done" &&
+          st !== "cancelled" &&
+          !decidedQueueIds.has(String(t.thread_id))
+        : needsAttention(row) &&
+          !decidedQueueIds.has(String(t.thread_id));
       if (keep) out.push(row);
       continue;
     }
     if (paused) {
       const st = mirrored.values?.status;
-      if (st !== "done" && st !== "cancelled") out.push(rowFor(t, mirrors));
+      if (
+        st !== "done" &&
+        st !== "cancelled" &&
+        !decidedQueueIds.has(String(t.thread_id))
+      ) {
+        out.push(rowFor(t, mirrors));
+      }
       continue;
     }
     // An error-run candidate: the stranded refinement needs the LIVE state.
@@ -338,13 +374,23 @@ async function attentionFor(
           values: live.values,
           interrupted: live.interrupted,
         };
-        if (needsAttention(row)) out.push(row);
+        if (
+          needsAttention(row) &&
+          !decidedQueueIds.has(String(t.thread_id))
+        ) {
+          out.push(row);
+        }
         continue;
       }
       // A failed read degrades to the mirror's judgment below.
     }
     const mirroredRow = rowFor(t, mirrors);
-    if (needsAttention(mirroredRow)) out.push(mirroredRow);
+    if (
+      needsAttention(mirroredRow) &&
+      !decidedQueueIds.has(String(t.thread_id))
+    ) {
+      out.push(mirroredRow);
+    }
   }
   return out.map((r) => ({
     ...r,
@@ -362,22 +408,26 @@ export async function GET(req: NextRequest) {
     //    pins/meta/mirror/nodes reads degrade gracefully (no config names;
     //    values-less rows; coarse badges) — the thread search is the
     //    primary payload.
-    const [threads, mirrorItems, pins, metaItems, nodeItems] =
+    const [threads, mirrorItems, pins, metaItems, nodeItems, queueItems] =
       await Promise.all([
         threadSearch(),
         storeSearch(THREADS_NS, MIRROR_LIMIT).catch(() => []),
         storeSearch(["pipeline", "pins"], PINS_LIMIT).catch(() => []),
         storeSearch(["pipeline", "meta"], META_LIMIT).catch(() => []),
         storeSearch(["pipeline", "nodes"], ID_SEARCH_LIMIT).catch(() => []),
+        storeSearch(QUEUE_NS, ID_SEARCH_LIMIT).catch(() => []),
       ]);
     const defaultName = defaultConfigName(metaItems);
     threads.sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
     const mirrors = mirrorIndex(mirrorItems);
     const liveStages = liveStageIndex(nodeItems);
+    const decided = queuedDecisionIds(queueItems);
 
     // 2. The attention list (BOTH modes — the section is always visible;
-    //    detection is search-driven, so it is fresh on every poll).
-    const attention = await attentionFor(threads, mirrors, pins, defaultName);
+    //    detection is search-driven, so it is fresh on every poll). A paused
+    //    thread whose decision is already queued is NOT awaiting human input:
+    //    it waits for a concurrency slot, so it leaves this list.
+    const attention = await attentionFor(threads, mirrors, pins, defaultName, decided);
 
     // 3. Attention-only mode: the page load / hidden-section poll needs
     //    NOTHING else — no rows, no options, no pagination.

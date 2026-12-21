@@ -22,11 +22,14 @@ import {
   SLOT_STATUSES,
   canStopRow,
   queueLabel,
+  queuedDecisionFromResume,
   type ActiveRow,
   type DraftRow,
   type QueueRow,
   type QueueSnapshot,
+  type QueuedDecision,
 } from "@/lib/queue";
+import { QueuedDecisionBadge } from "@/components/decision-registered";
 import { IconAlertTriangle, IconPause, IconPlus, IconTrash } from "@/components/icons";
 
 // Store namespaces (the server auto-scopes to the user) — the same items the
@@ -1055,11 +1058,21 @@ export function IssueQueueSections({
   } = queue;
   const items = snapshot?.items ?? [];
   const active = snapshot?.active ?? [];
-  // The in-flight rows waiting for a HUMAN decision (gate / escalation):
-  // they hold no concurrency slot — the note under the heading says so.
-  const waitingForHuman = active.filter(
+  // Queued decisions joined onto their in-flight rows: once a human has
+  // decided, the issue is no longer "waiting for a human" — it is registered
+  // and waiting for a concurrency slot.
+  const queuedDecisionByThread = new Map<string, QueuedDecision>();
+  for (const r of items) {
+    const decision = queuedDecisionFromResume(r.resume);
+    if (decision) queuedDecisionByThread.set(r.thread_id, decision);
+  }
+  const humanRows = active.filter(
     (r) => r.status === "awaiting_gate" || r.status === "escalated",
+  );
+  const waitingForHuman = humanRows.filter(
+    (r) => !queuedDecisionByThread.has(r.thread_id),
   ).length;
+  const decisionsRegistered = humanRows.length - waitingForHuman;
   const selectAllRef = useRef<HTMLInputElement>(null);
   const selectAllActiveRef = useRef<HTMLInputElement>(null);
 
@@ -1151,11 +1164,13 @@ export function IssueQueueSections({
 
   return (
     <>
-      {/* In flight: the DISPLAY SET — every in-flight issue (working plus
-          the human-waiting ones, which hold no slot); the header's count
-          is the slot count. The row actions: Stop now (work stages only —
-          gate/escalation waits are decided on the thread page) and the
-          complete-delete; the bulk bar mirrors the waiting section's. */}
+      {/* In flight: the DISPLAY SET — every in-flight issue (working plus the
+          human-waiting ones, which hold no slot). A waiting issue whose
+          decision has already been registered is no longer counted as waiting
+          for human action; its row carries the decision receipt instead. The
+          row actions: Stop now (work stages only — gate/escalation waits are
+          decided on the thread page) and the complete-delete; the bulk bar
+          mirrors the waiting section's. */}
       <section aria-labelledby="active-heading" className="scroll-mt-24 space-y-3">
         <h2
           id="active-heading"
@@ -1168,6 +1183,13 @@ export function IssueQueueSections({
           <p className="text-xs text-muted-foreground">
             {waitingForHuman} waiting for a human decision — they hold no
             concurrency slot; the queue keeps flowing while you decide.
+          </p>
+        )}
+        {decisionsRegistered > 0 && (
+          <p className="text-xs text-muted-foreground">
+            {decisionsRegistered} registered{" "}
+            {decisionsRegistered === 1 ? "decision is" : "decisions are"} queued
+            and waiting for a free slot — no human action is pending.
           </p>
         )}
         {loading && (
@@ -1264,15 +1286,21 @@ export function IssueQueueSections({
                       )}
                     </td>
                     <td className="col-status">
-                      {r.status ? (
-                        <StatusBadge
-                          status={r.status}
-                          stage={r.stage}
-                          stageKind={r.stage_kind}
-                        />
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
+                      {(() => {
+                        const decision = queuedDecisionByThread.get(r.thread_id);
+                        if (decision) {
+                          return <QueuedDecisionBadge decision={decision} />;
+                        }
+                        return r.status ? (
+                          <StatusBadge
+                            status={r.status}
+                            stage={r.stage}
+                            stageKind={r.stage_kind}
+                          />
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        );
+                      })()}
                     </td>
                     {/* The timing cell (issue #35): started + took — replaces
                         the old "Updated" column. Legacy rows without
@@ -1501,14 +1529,16 @@ export function IssueQueueSections({
                           untitled issue
                         </span>
                       )}
-                      {r.resume_queued && (
-                        <span
-                          className="ms-2 inline-block shrink-0 rounded-full bg-accent/15 px-2 py-0.5 text-xs text-accent"
-                          title="A human decision is queued — the dispatcher resumes the issue at the top when a slot frees"
-                        >
-                          resume queued
-                        </span>
-                      )}
+                      {r.resume_queued &&
+                        (() => {
+                          const decision = queuedDecisionFromResume(r.resume);
+                          return decision ? (
+                            <QueuedDecisionBadge
+                              decision={decision}
+                              className="ms-2 mt-1"
+                            />
+                          ) : null;
+                        })()}
                     </td>
                     <td className="col-repo">
                       {r.repo ? (

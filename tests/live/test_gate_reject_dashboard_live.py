@@ -300,7 +300,7 @@ def test_gate_card_picker_blocks_without_destination_and_sends_the_choice(
     # stack — the test_attention_sound pattern).
     picker.select_option("implement")
     page.get_by_role("button", name="Reject", exact=True).click()
-    page.wait_for_selector("text=Decision queued", timeout=20_000)
+    page.wait_for_selector("text=Decision registered:", timeout=20_000)
     _tick()
     _wait_recorded(stack, tid, "implement")
     # The card re-renders for the next round once the resume lands (the
@@ -323,7 +323,7 @@ def test_gate_card_picker_blocks_without_destination_and_sends_the_choice(
     page.fill("#gate-note", "rethink the approach from scratch")
     picker.select_option("plan")
     page.get_by_role("button", name="Reject", exact=True).click()
-    page.wait_for_selector("text=Decision queued", timeout=20_000)
+    page.wait_for_selector("text=Decision registered:", timeout=20_000)
     _tick()
     _wait_interrupt(stack, tid, "gate1")
 
@@ -365,7 +365,7 @@ def test_single_candidate_gate_preselects_the_destination(page, stack, cleanup):
     # Queued-decision dispatch (as above): the preselection rides the
     # queued DECISION item; the banner proves it landed, then one worker
     # pass resumes the thread (issue #24).
-    page.wait_for_selector("text=Decision queued", timeout=20_000)
+    page.wait_for_selector("text=Decision registered:", timeout=20_000)
     _tick()
     # The gate re-pauses at the SAME kind (gate1) — the recorded decision
     # is the completion signal, not the interrupt kind.

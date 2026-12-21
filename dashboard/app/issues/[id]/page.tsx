@@ -17,7 +17,13 @@ import { Spinner } from "@/components/spinner";
 import { IconAlertTriangle, IconArrowRight, IconCheckCircle, IconClock, IconPause, IconTrash, IconX } from "@/components/icons";
 import { StageSessionLinks, useThreadSessions } from "@/components/stage-sessions";
 import { storeDelete, storeGet, storePut, storeSearch, type StoreItem } from "@/lib/store";
-import { compareQueueOrder, isPausedMeta } from "@/lib/queue";
+import {
+  compareQueueOrder,
+  decisionActionLabel,
+  isPausedMeta,
+  queuedDecisionFromResume,
+  type QueuedDecision,
+} from "@/lib/queue";
 import { cleanupIssueWorktrees } from "@/lib/worktree-cleanup";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
@@ -271,6 +277,9 @@ export default function ThreadDetailPage() {
   const [state, setState] = useState<ThreadState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [acting, setActing] = useState(false);
+  /** What the current action is doing — a decision registration must not look
+   * like a pipeline run starting. Null falls back to the generic running copy. */
+  const [actingLabel, setActingLabel] = useState<string | null>(null);
   const [stages, setStages] = useState<StageConfig[] | null>(null);
   const [configName, setConfigName] = useState<string | null>(null);
   // GitHub owner (commits link on the implement panel).
@@ -312,13 +321,15 @@ export default function ThreadDetailPage() {
     position: number;
     total: number;
   } | null>(null);
-  // Decision queued: the issue is PAUSED at a decision point (escalated /
-  // awaiting_gate) and its human decision re-entered the queue at the top
-  // (a queue item carrying the resume payload — the thread released its
-  // slot when it paused, so the dispatcher resumes it when a slot frees).
-  // The banner says so and the poller stays alive until the dispatcher
-  // picks the item up.
+  // Decision registered: the issue is PAUSED at a decision point (escalated /
+  // awaiting_gate) and its human decision re-entered the queue at the top (a
+  // queue item carrying the resume payload — the thread released its slot when
+  // it paused, so the dispatcher resumes it when a slot frees). The state keeps
+  // the chosen action so the banner, cards, and node panels can name the
+  // registered decision; the poller stays alive until the dispatcher picks the
+  // item up.
   const [decisionQueued, setDecisionQueued] = useState<{
+    decision: QueuedDecision;
     position: number;
     total: number;
   } | null>(null);
@@ -497,16 +508,17 @@ export default function ThreadDetailPage() {
           return;
         }
         // Paused at a decision point: the banner shows ONLY while the item
-        // carries a resume payload (a stray plain item there is garbage the
-        // worker prunes — the card stays the only path).
+        // carries a parsable resume payload (a stray plain item there is
+        // garbage the worker prunes — the card stays the only path). The
+        // payload's action names the registered decision in the receipt.
         const found = idx >= 0 ? ordered[idx] : null;
-        const hasResume = !!(
-          found?.value &&
-          typeof found.value === "object" &&
-          (found.value as { resume?: unknown }).resume
-        );
-        setDecisionQueued(hasResume ? spot : null);
-        decisionQueuedRef.current = hasResume && spot !== null;
+        const decision = found
+          ? queuedDecisionFromResume(
+              (found.value as { resume?: unknown } | null)?.resume,
+            )
+          : null;
+        setDecisionQueued(decision && spot ? { ...spot, decision } : null);
+        decisionQueuedRef.current = !!decision && spot !== null;
       } catch {
         // A store blip defaults to not paused — the worker's own tolerance
         // (missing/malformed flag = dispatch normally).
@@ -899,6 +911,11 @@ export default function ThreadDetailPage() {
     // finally's refresh (which clears the error banner on success).
     let strandedPre = false;
     const terminal = decision.action === "cancel" || decision.action === "done";
+    setActingLabel(
+      terminal
+        ? "Closing issue…"
+        : `Registering ${decisionActionLabel(decision.action)} decision…`,
+    );
     try {
       // Model override on escalation: rewrite this thread's pinned config
       // snapshot (agent stages' work.model) BEFORE re-queueing/resuming —
@@ -959,6 +976,7 @@ export default function ThreadDetailPage() {
     } finally {
       controller.abort();
       setActing(false);
+      setActingLabel(null);
       actingRef.current = false;
       // refresh() clears the error banner on success — any rejection is set
       // AFTER it (below), so a failed decision is never silently swallowed.
@@ -973,11 +991,16 @@ export default function ThreadDetailPage() {
     }
     if (!rejection) {
       if (!terminal) {
+        const label = decisionActionLabel(decision.action);
+        const previousAction = decisionQueued?.decision.action ?? null;
         toast({
           variant: "success",
-          title: "Decision queued",
+          title:
+            previousAction && previousAction !== decision.action
+              ? `Decision changed: ${label}`
+              : `Decision registered: ${label}`,
           description:
-            "The pipeline resumes at the next free slot — the issue re-entered the queue at the top.",
+            "The decision is queued at the top — the pipeline resumes at the next free slot. Choose again below to change it.",
         });
       }
       return;
@@ -1782,9 +1805,18 @@ export default function ThreadDetailPage() {
         </p>
       )}
 
-      {/* Live status for screen readers while a decision runs. */}
+      {/* Live status for screen readers while a decision runs or is waiting
+       * for a slot after it was registered. */}
       <p aria-live="polite" className="visually-hidden">
-        {acting ? "Running" : ""}
+        {acting
+          ? actingLabel ?? "Running"
+          : decisionQueued
+            ? `Decision registered: ${decisionActionLabel(
+                decisionQueued.decision.action,
+              )}. Queued at position ${decisionQueued.position} of ${
+                decisionQueued.total
+              }.`
+            : ""}
       </p>
 
       <StageIndicator
@@ -1792,6 +1824,7 @@ export default function ThreadDetailPage() {
         next={state?.next ?? []}
         interrupts={interrupts}
         acting={acting}
+        actingLabel={actingLabel}
         stopTarget={stopTarget}
         onStop={() => stopTarget && stopNode(stopTarget)}
         draft={status === "draft"}
@@ -1843,6 +1876,7 @@ export default function ThreadDetailPage() {
             }}
             attempts={values.attempts}
             currentModel={currentModel ?? undefined}
+            queuedDecision={decisionQueued}
             sourceKind={escalationSourceStage?.kind}
             sourceCommand={escalationSourceCommand}
             onDecide={decide}
@@ -1960,9 +1994,14 @@ export default function ThreadDetailPage() {
           nodeMarker.run === stageAttempts + 1
             ? nodeMarker
             : null;
-        const border =
-          pending || isSubject || isEscalationSource
-            ? "border-warning/60"
+        // A registered decision no longer needs attention: the gate/escalation
+        // panels drop their warning treatment and name the queued action.
+        const needsDecision =
+          (pending || isSubject || isEscalationSource) && !decisionQueued;
+        const border = needsDecision
+          ? "border-warning/60"
+          : (pending || isSubject || isEscalationSource)
+            ? "border-border"
             : isRunning
               ? "border-accent"
               : isFailed
@@ -1979,18 +2018,34 @@ export default function ThreadDetailPage() {
                 {stage.id}
               </span>
               {pending && (
-                <span className="ms-2 text-xs font-medium text-warning">
-                  awaiting decision
+                <span
+                  className={`ms-2 text-xs font-medium ${
+                    decisionQueued ? "text-muted-foreground" : "text-warning"
+                  }`}
+                >
+                  {decisionQueued
+                    ? `decision registered: ${decisionActionLabel(
+                        decisionQueued.decision.action,
+                      )}`
+                    : "awaiting decision"}
                 </span>
               )}
-              {isSubject && (
+              {isSubject && !decisionQueued && (
                 <span className="ms-2 text-xs font-medium text-warning">
                   up for review at {pendingGateId}
                 </span>
               )}
               {isEscalationSource && (
-                <span className="ms-2 text-xs font-medium text-warning">
-                  escalation source
+                <span
+                  className={`ms-2 text-xs font-medium ${
+                    decisionQueued ? "text-muted-foreground" : "text-warning"
+                  }`}
+                >
+                  {decisionQueued
+                    ? `decision registered: ${decisionActionLabel(
+                        decisionQueued.decision.action,
+                      )}`
+                    : "escalation source"}
                 </span>
               )}
               {isFailed && (
@@ -2258,6 +2313,7 @@ export default function ThreadDetailPage() {
                         }}
                         attempts={values.attempts}
                         currentModel={currentModel ?? undefined}
+                        queuedDecision={decisionQueued}
                         mergeOnApprove={
                           stageList[stageList.indexOf(stage) - 1]?.kind === "pr"
                         }
@@ -2917,6 +2973,7 @@ function StageIndicator({
   next,
   interrupts,
   acting,
+  actingLabel,
   stopTarget,
   onStop,
   draft,
@@ -2933,6 +2990,9 @@ function StageIndicator({
   next: string[];
   interrupts: ThreadState["interrupts"];
   acting: boolean;
+  /** The pending action's own label — a decision registration must not be
+   * mistaken for the pipeline starting to run. */
+  actingLabel?: string | null;
   stopTarget: string | null;
   onStop: () => void;
   draft: boolean;
@@ -2943,9 +3003,14 @@ function StageIndicator({
   /** The QUEUE is stopped (pipeline/meta -> queue_paused): the banners must
    * say nothing starts until the queue is resumed. */
   queuePaused: boolean;
-  /** A decision on this PAUSED issue is queued at the top (its resume
-   * payload waits for a slot): the interrupt banners carry its position. */
-  decisionQueued: { position: number; total: number } | null;
+  /** A decision on this PAUSED issue is registered and queued at the top (its
+   * resume payload waits for a slot): the interrupt banners carry the chosen
+   * action and the queue position. */
+  decisionQueued: {
+    decision: QueuedDecision;
+    position: number;
+    total: number;
+  } | null;
   onStopQueue: () => void;
   onStartNow: () => void;
 }) {
@@ -2957,15 +3022,21 @@ function StageIndicator({
   if (acting) {
     return (
       <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
-        <Spinner label="Pipeline running" size="0.875rem" />
+        <Spinner label={actingLabel ?? "Pipeline running"} size="0.875rem" />
         <span>
-          {stage && (
+          {actingLabel ? (
+            actingLabel
+          ) : (
             <>
-              Current stage:{" "}
-              <span className="font-mono text-xs text-foreground">{stage}</span> —{" "}
+              {stage && (
+                <>
+                  Current stage:{" "}
+                  <span className="font-mono text-xs text-foreground">{stage}</span> —{" "}
+                </>
+              )}
+              Running…
             </>
           )}
-          Running…
         </span>
         {stopButton}
       </div>
@@ -3059,26 +3130,43 @@ function StageIndicator({
 
   if (interrupts.length > 0) {
     const kind = (interrupts[0].value as { kind?: string }).kind ?? "gate";
-    // A decision on this paused issue is queued at the top (its resume
-    // payload waits for a slot): the banner carries the decision's queue
-    // position instead of the plain "awaiting" line. The card below stays
-    // mounted — deciding again overwrites the queued item.
-    const queuedSuffix = decisionQueued
-      ? ` — position ${decisionQueued.position} of ${decisionQueued.total}`
-      : "";
+    // A registered decision no longer asks for human attention: the banner
+    // drops the gate/escalation warning palette and names the queued action.
+    // The card below stays mounted — deciding again overwrites the item.
     const pausedSuffix = queuePaused
       ? " The queue is stopped, so nothing resumes until you resume the queue."
       : "";
+    if (decisionQueued) {
+      const label = decisionActionLabel(decisionQueued.decision.action);
+      return (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+          <IconCheckCircle size={14} className="shrink-0 text-success" aria-hidden="true" />
+          <span className="min-w-0">
+            <span className="font-medium text-foreground">
+              Decision registered: {label}
+            </span>{" "}
+            — queued at position {decisionQueued.position} of{" "}
+            {decisionQueued.total}; the pipeline resumes at the next free
+            slot.{pausedSuffix} Decide again below to change it.
+          </span>
+          {kind !== "escalation" && (
+            <button
+              type="button"
+              onClick={() => openNodePanel(kind)}
+              className="ms-auto min-h-10 rounded border border-border-strong px-2.5 text-xs font-medium hover:bg-muted"
+            >
+              Open gate
+            </button>
+          )}
+        </div>
+      );
+    }
     if (kind === "escalation") {
       // The escalation card renders right below with the actions.
       return (
         <div className="flex items-center gap-2 rounded-lg border border-danger/50 bg-danger/10 px-3 py-2 text-sm text-danger">
           <IconAlertTriangle size={14} />
-          <span className="min-w-0">
-            {decisionQueued
-              ? `Decision queued${queuedSuffix} — the pipeline resumes at the next free slot.${pausedSuffix} Decide again below to change it.`
-              : "Escalated — choose how to proceed below."}
-          </span>
+          <span className="min-w-0">Escalated — choose how to proceed below.</span>
         </div>
       );
     }
@@ -3086,23 +3174,13 @@ function StageIndicator({
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-warning/50 bg-warning/10 px-3 py-2 text-sm text-warning">
         <IconPause size={14} />
         <span className="min-w-0">
-          {decisionQueued ? (
-            <>
-              Current stage: <span className="font-mono text-xs">{kind}</span>{" "}
-              — decision queued{queuedSuffix}; the pipeline resumes at the next
-              free slot.{pausedSuffix}
-            </>
-          ) : (
-            <>
-              Current stage: <span className="font-mono text-xs">{kind}</span> —
-              awaiting your decision.
-            </>
-          )}
+          Current stage: <span className="font-mono text-xs">{kind}</span> —
+          awaiting your decision.
         </span>
         <button
           type="button"
           onClick={() => openNodePanel(kind)}
-          className="ms-auto rounded border border-warning/60 px-2 py-0.5 text-xs font-medium hover:bg-warning/20"
+          className="ms-auto min-h-10 rounded border border-warning/60 px-2.5 py-1 text-xs font-medium hover:bg-warning/20"
         >
           Open gate
         </button>
