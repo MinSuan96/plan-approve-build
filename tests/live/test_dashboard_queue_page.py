@@ -38,7 +38,13 @@ running from the checkout under test:
   registered it appears EXACTLY ONCE, under "Waiting in queue" with its
   decision badge. The in-flight summary paragraphs ("… waiting for a human
   decision …" / "… registered decision … waiting for a free slot …") are
-  gone.
+  gone. Testing-stage additions pin the rest of the contract: the
+  ESCALATED half of the human-waiting set (placement + the "Open decision"
+  action + the decision-registration move), the bulk-selection boundary
+  (only draft rows are selectable in "Not in queue"), the in-flight
+  selection prune against the RENDERED set (a row that moves sections
+  mid-selection never stays selected invisibly), and the section headings'
+  counts agreeing with the rows their tables render.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the
@@ -1412,4 +1418,342 @@ def test_remove_on_a_decision_row_is_a_plain_drop(page, seeded, stack, _client):
         drafts = {i["key"] for i in stack.store_search(["pipeline", "drafts"])}
         assert tid not in drafts, "a decision row's Unqueue must not index a draft"
     finally:
+        _teardown_paused(_client, stack, tid)
+
+
+# --------------------------------------------------------------------------
+# Testing-stage additions — the issue #48 coverage audit. The contract above
+# pins the GATE-paused half; these pin the rest of the changed surface: the
+# ESCALATED half (placement + its row actions), the draft bulk-selection
+# boundary, the in-flight selection prune against the RENDERED set, and the
+# headings' counts agreeing with the rows their tables render. Same
+# leftover-tolerance rule as the rest of the module: every assertion is
+# scoped to the test's own thread ids (the heading-count test compares the
+# heading with its own table — both sides move together with any leftover).
+# --------------------------------------------------------------------------
+
+
+def test_escalated_issue_moves_to_not_in_queue_with_open_decision(
+    page, seeded, stack, _client
+):
+    """Issue #48 on the ESCALATED half of the human-waiting set: an
+    escalated issue with no queue item renders under "Not in queue" (never
+    "In flight", never waiting), its row offers **Open decision** instead of
+    a queue action (it is not queueable until a human decides) and NO
+    selection checkbox, and registering the decision moves the row to
+    "Waiting in queue" with its badge — exactly one lifecycle section at
+    every step."""
+    config = stack.put_config("it-qp-esc48", [PLAN_STAGE, GATE1])
+    # Arm BEFORE the start: the plan stage's agent prompt dies like a
+    # crashed server -> stage_error escalation -> the run pauses at the
+    # escalation decision point (the
+    # test_escalation_decision_writes_a_queue_item_not_a_run pattern).
+    stack.mock_fail(prompts=1)
+    tid = stack.create_thread()
+    stack.start(tid, "IT queuepage esc48", config_name=config["name"], config=config)
+    state = stack.state(tid)
+    assert state["values"]["status"] == "escalated", state["values"].get("status")
+    try:
+        _goto_queue(page)
+        section = 'section[aria-labelledby="draft-heading"]'
+        # Under "Not in queue"...
+        row = page.locator(f'{section} tbody tr:has(a[href="/issues/{tid}"])')
+        row.wait_for(timeout=20_000)
+        # ...never under In flight and never in the waiting list.
+        assert page.locator(
+            f'section[aria-labelledby="active-heading"] a[href="/issues/{tid}"]'
+        ).count() == 0, "an escalated issue must not render under In flight"
+        assert page.locator(
+            f'section[aria-labelledby="waiting-heading"] a[href="/issues/{tid}"]'
+        ).count() == 0, "the issue has no queue item — it is not waiting"
+        # The row's actions: Open decision (the decision card lives on the
+        # thread page), NOT Queue now — and no checkbox: the row is not
+        # queueable, so the draft bulk flow must never select it.
+        assert row.get_by_role("button", name="Open decision").count() == 1
+        assert row.get_by_role("button", name="Queue now").count() == 0
+        assert row.locator('input[type="checkbox"]').count() == 0
+        # The timing cell names the thread's updated time (the pause's last
+        # touch) — the same contract the gate-paused row pins.
+        assert "updated" in row.locator("td.col-timing").inner_text()
+        # Open decision navigates to the thread page.
+        row.get_by_role("button", name="Open decision").click()
+        page.wait_for_url(f"**/issues/{tid}", timeout=20_000)
+        # Back on /issues: register the decision the way the escalation
+        # card's Retry does — a DECISION item (order 0 + the resume
+        # payload). The thread-page flow itself is pinned by
+        # test_escalation_decision_writes_a_queue_item_not_a_run; the store
+        # write here isolates the LIST's projection. The row leaves "Not in
+        # queue" for "Waiting in queue" — exactly one section, badge and
+        # all.
+        page.goto(f"{DASHBOARD_URL}/issues")
+        page.wait_for_selector(
+            'section[aria-labelledby="waiting-heading"]', timeout=30_000
+        )
+        r = _client.put(
+            f"{STACK}/store/items",
+            json={
+                "namespace": QUEUE_NS,
+                "key": tid,
+                "value": {
+                    "enqueued_at": "2026-01-01T00:00:09Z",
+                    "order": 0,
+                    "resume": {"action": "continue"},
+                },
+            },
+        )
+        assert r.status_code < 300, r.text
+        waiting_row = page.locator(_waiting_row(tid))
+        waiting_row.wait_for(timeout=20_000)
+        assert (
+            waiting_row.locator("td.col-status").get_by_text("Decision: Retry").count()
+            == 1
+        ), "the escalated row's registered decision must badge in Waiting in queue"
+        assert page.locator(
+            f'{section} a[href="/issues/{tid}"]'
+        ).count() == 0, "a registered decision must leave Not in queue"
+        assert page.locator(
+            f'section[aria-labelledby="active-heading"] a[href="/issues/{tid}"]'
+        ).count() == 0, "a registered decision's row must never render under In flight"
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_decision_row_is_not_draft_selectable(page, seeded, stack, _client):
+    """Issue #48's bulk-selection boundary in "Not in queue": only DRAFT rows
+    are selectable (the bulk Queue flow) — a human-waiting decision row has
+    no checkbox and keeps "Queue N" from silently skipping a selected item.
+    The draft row beside it keeps its checkbox + Queue now action."""
+    config = stack.put_config("it-qp-sel48", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage sel48", "it-qp-sel48",
+        "it-qp-sel48", config,
+    )
+    # A draft row beside it — the draft-index shape the section renders.
+    r = _client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, r.text
+    draft_tid = r.json()["thread_id"]
+    s = _client.post(
+        f"{STACK}/threads/{draft_tid}/state",
+        json={
+            "values": {
+                "title": "IT queuepage sel48 draft",
+                "issue": "IT queuepage sel48 draft — seeded for the bulk-selection probe.",
+                "repo": "it-qp-sel48",
+                "plan": "",
+                "gate": None,
+                "feedback": None,
+                "round": 0,
+                "status": "draft",
+            }
+        },
+    )
+    assert s.status_code < 300, s.text
+    d = _client.put(
+        f"{STACK}/store/items",
+        json={
+            "namespace": ["pipeline", "drafts"],
+            "key": draft_tid,
+            "value": {"draft_since": "2026-01-01T00:00:08Z"},
+        },
+    )
+    assert d.status_code < 300, d.text
+    section = 'section[aria-labelledby="draft-heading"]'
+    try:
+        _goto_queue(page)
+        decision_row = page.locator(f'{section} tbody tr:has(a[href="/issues/{tid}"])')
+        decision_row.wait_for(timeout=20_000)
+        draft_row = page.locator(
+            f'{section} tbody tr:has(a[href="/issues/{draft_tid}"])'
+        )
+        draft_row.wait_for(timeout=20_000)
+        # The draft row: checkbox + Queue now. The decision row: neither —
+        # Open decision instead (it is not queueable).
+        assert draft_row.locator('input[type="checkbox"]').count() == 1
+        assert draft_row.get_by_role("button", name="Queue now").count() == 1
+        assert decision_row.locator('input[type="checkbox"]').count() == 0
+        assert decision_row.get_by_role("button", name="Open decision").count() == 1
+        # Select-all selects exactly the DRAFT rows. The bulk bar's count
+        # must equal the checkboxes rendered in the section — leftover
+        # drafts from earlier modules ride on BOTH sides, so the invariant
+        # is residual-proof: every selectable row is selected, and the
+        # decision row can never join the selection.
+        select_all = page.get_by_label("Select all drafts")
+        assert not select_all.is_checked()
+        select_all.check()
+        bar = page.locator(f'{section} div[role="status"]')
+        bar.wait_for(timeout=15_000)
+        m = re.search(r"(\d+)\s+drafts?\s+selected", bar.inner_text())
+        assert m, f"bulk bar text: {bar.inner_text()!r}"
+        selected_n = int(m.group(1))
+        checkbox_n = page.locator(f'{section} tbody input[type="checkbox"]').count()
+        assert selected_n >= 1, "the seeded draft must be selectable"
+        assert selected_n == checkbox_n, (
+            f"select-all selected {selected_n} of {checkbox_n} selectable rows"
+        )
+        assert bar.get_by_role("button", name=f"Queue {selected_n}").count() == 1
+        # Deselect: the bar goes away (leave no selection for the next test —
+        # the page fixture is module-scoped).
+        select_all.uncheck()
+        page.wait_for_selector(f'{section} div[role="status"]', state="detached", timeout=15_000)
+    finally:
+        try:
+            _client.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": ["pipeline", "drafts"], "key": draft_tid},
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+        try:
+            _drop_thread(_client, draft_tid)
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
+        _teardown_paused(_client, stack, tid)
+
+
+def test_in_flight_selection_prunes_when_the_row_leaves_the_rendered_set(
+    page, seeded, stack, _client
+):
+    """Issue #48's prune boundary: the in-flight selection is pruned against
+    the RENDERED set (isInFlightStatus), not the snapshot's broad active
+    list — a row that moves sections mid-selection (a working issue pausing
+    at its gate) must not stay selected invisibly: the bulk bar would count
+    a row no table renders.
+
+    The transition is driven SYNTHETICALLY (the repo's display-seed pattern —
+    the running_thread fixture seeds a state-only "running" thread): a REAL
+    run paused at the gate makes the thread a snapshot candidate (its run
+    status is "interrupted"); the state status then flips running ->
+    awaiting_gate, the exact snapshot transition a live gate pause produces.
+    No timing window to race: the row only renders while the state says
+    running."""
+    config = stack.put_config("it-qp-prune48", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage prune48", "it-qp-prune48",
+        "it-qp-prune48", config,
+    )
+    section = 'section[aria-labelledby="active-heading"]'
+    bar_sel = f'{section} div[role="status"]'
+    try:
+        _goto_queue(page)
+        # Baseline: gate-paused (state awaiting_gate) -> "Not in queue".
+        page.locator(
+            f'section[aria-labelledby="draft-heading"] a[href="/issues/{tid}"]'
+        ).first.wait_for(timeout=20_000)
+        # Flip the state to "running": the thread stays a candidate (its run
+        # is interrupted) but now renders under In flight.
+        s = _client.post(
+            f"{STACK}/threads/{tid}/state",
+            json={"values": {"status": "running"}},
+        )
+        assert s.status_code < 300, s.text
+        row = page.locator(f'{section} tbody tr:has(a[href="/issues/{tid}"])')
+        row.wait_for(timeout=30_000)  # the next poll (<=10s) renders it
+        # Select it while it renders in flight — the bulk bar shows.
+        row.locator('input[type="checkbox"]').check()
+        bar = page.locator(bar_sel)
+        bar.wait_for(timeout=15_000)
+        assert "1 issue selected" in bar.inner_text(), bar.inner_text()
+        # Flip back to "awaiting_gate": the row leaves the RENDERED set —
+        # the next poll must prune the selection (the bar disappears) and
+        # the row must land under "Not in queue". A prune against the broad
+        # active list would keep the invisible selection: the bar would
+        # linger counting a row no table renders.
+        s = _client.post(
+            f"{STACK}/threads/{tid}/state",
+            json={"values": {"status": "awaiting_gate"}},
+        )
+        assert s.status_code < 300, s.text
+        page.wait_for_selector(bar_sel, state="detached", timeout=30_000)
+        page.locator(
+            f'section[aria-labelledby="draft-heading"] a[href="/issues/{tid}"]'
+        ).first.wait_for(timeout=20_000)
+        assert page.locator(f'{section} a[href="/issues/{tid}"]').count() == 0
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_section_heading_counts_match_rendered_rows(page, seeded):
+    """The headings' counts come from the SAME derived sets the tables
+    render (issue #48): "In flight (N)" counts the isInFlightStatus rows —
+    not the snapshot's broad active list — and "Not in queue (N)" counts
+    drafts PLUS the unqueued human-waiting rows. A heading that disagrees
+    with its own table is a visible bug; on this quiet stack (no resident
+    worker, no writes during the test) the two DOM reads cannot drift."""
+    _goto_queue(page)
+    heading = page.locator("#active-heading").inner_text()
+    m = re.search(r"In flight \((\d+)\)", heading)
+    assert m, f"in-flight heading text: {heading!r}"
+    n = int(m.group(1))
+    rows = page.locator('section[aria-labelledby="active-heading"] tbody tr').count()
+    if n == 0:
+        assert rows == 0, heading
+        assert page.locator("text=Nothing is running").count() >= 1, (
+            f"the empty in-flight section renders no empty state: {heading!r}"
+        )
+    else:
+        assert rows == n, f"{heading!r} but the table renders {rows} rows"
+    heading2 = page.locator("#draft-heading").inner_text()
+    m2 = re.search(r"Not in queue \((\d+)\)", heading2)
+    assert m2, f"not-in-queue heading text: {heading2!r}"
+    n2 = int(m2.group(1))
+    rows2 = page.locator('section[aria-labelledby="draft-heading"] tbody tr').count()
+    if n2 == 0:
+        assert rows2 == 0, heading2
+        assert page.locator("text=No drafts or pending decisions").count() >= 1, (
+            f"the empty not-in-queue section renders no empty state: {heading2!r}"
+        )
+    else:
+        assert rows2 == n2, f"{heading2!r} but the table renders {rows2} rows"
+
+
+def test_stale_draft_index_entry_loses_to_the_decision_row(page, seeded, stack, _client):
+    """Issue #48's one-row-per-thread rule: a draft-index item whose thread
+    already paused mid-pipeline (the index lags the state until the worker's
+    next reconcile sweep) must NOT double-place the issue — the section
+    renders the DECISION row (Open decision, no checkbox, the thread's
+    updated time), never a draft row beside it."""
+    config = stack.put_config("it-qp-stale48", [PLAN_STAGE, GATE1])
+    tid = _seed_paused_at_gate(
+        _client, stack, "IT queuepage stale48", "it-qp-stale48",
+        "it-qp-stale48", config,
+    )
+    # The stale draft-index item — a production shape only between the
+    # pause and the worker's next reconcile sweep (the sweep prunes it;
+    # the IT stack runs no resident worker, so it persists here).
+    d = _client.put(
+        f"{STACK}/store/items",
+        json={
+            "namespace": ["pipeline", "drafts"],
+            "key": tid,
+            "value": {"draft_since": "2026-01-01T00:00:07Z"},
+        },
+    )
+    assert d.status_code < 300, d.text
+    section = 'section[aria-labelledby="draft-heading"]'
+    try:
+        _goto_queue(page)
+        rows = page.locator(f'{section} tbody tr:has(a[href="/issues/{tid}"])')
+        rows.first.wait_for(timeout=20_000)
+        assert rows.count() == 1, (
+            f"the stale draft item double-placed the issue: {rows.count()} rows"
+        )
+        row = rows.first
+        # The rendered row is the DECISION form, not the draft form.
+        assert row.get_by_role("button", name="Open decision").count() == 1
+        assert row.get_by_role("button", name="Queue now").count() == 0
+        assert row.locator('input[type="checkbox"]').count() == 0
+        assert "updated" in row.locator("td.col-timing").inner_text()
+    finally:
+        try:
+            _client.request(
+                "DELETE",
+                f"{STACK}/store/items",
+                json={"namespace": ["pipeline", "drafts"], "key": tid},
+            )
+        except Exception:  # noqa: BLE001 - teardown is best effort
+            pass
         _teardown_paused(_client, stack, tid)
