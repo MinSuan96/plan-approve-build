@@ -603,7 +603,7 @@ def test_gate_decision_clearing_interrupt_stays_silent(page, _client, seed_threa
     # it), and the interrupt clears.
     page.wait_for_selector("[data-interrupt-id]", timeout=20_000)
     page.click("[data-interrupt-id] button:text-is('Approve')")
-    page.wait_for_selector("text=Decision queued", timeout=20_000)
+    page.wait_for_selector("text=Decision registered:", timeout=20_000)
     _tick()
     page.wait_for_selector("[data-interrupt-id]", state="detached", timeout=60_000)
     # Give the poller a couple of ticks on the cleared state: the effect

@@ -637,7 +637,7 @@ def test_escalation_card_shows_the_issue_model_as_current(page, stack, _client):
         # resumes it (no resident worker on the IT stack — the
         # test_attention_sound pattern).
         page.get_by_role("button", name="Escalate", exact=True).click()
-        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        page.wait_for_selector("text=Decision registered:", timeout=20_000)
         _tick()
         # The resumed run lands at the escalation interrupt; the thread
         # page's poller swaps the GateCard for the EscalationCard.
@@ -794,7 +794,7 @@ def test_gate_decision_model_contract_through_the_picker(page, stack, _client):
         # real worker resumes it (no resident worker on the IT stack — the
         # test_attention_sound pattern).
         page.get_by_role("button", name="Approve", exact=True).click()
-        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        page.wait_for_selector("text=Decision registered:", timeout=20_000)
         _tick()
         # The post-gate agent stage starts a NEW session — model-less.
         new_sid: str | None = None
@@ -834,7 +834,7 @@ def test_gate_decision_model_contract_through_the_picker(page, stack, _client):
         # the moment the banner lands; the tick is what gets the post-gate
         # stage running on the chosen model.
         page.get_by_role("button", name="Approve", exact=True).click()
-        page.wait_for_selector("text=Decision queued", timeout=20_000)
+        page.wait_for_selector("text=Decision registered:", timeout=20_000)
         _tick()
         # The pin's agent stages carry the chosen model (the rewrite happens
         # BEFORE the resume; the gate stage itself is untouched) ...
