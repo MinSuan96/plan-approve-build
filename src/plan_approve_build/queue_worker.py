@@ -82,6 +82,23 @@ Queue contract:
   neither). Writers upsert their own items synchronously at the transitions
   (create / enqueue / demote / delete); the thread state stays the source of
   truth.
+- **Platform-kill watchdog**: runs that died from OUTSIDE the graph leave
+  threads ZOMBIE — the thread row ``error``, the state still claiming an
+  in-flight stage. The watchdog (``_escalate_killed_runs``, housekeeping —
+  runs every tick regardless of pause) repairs BOTH shapes: the PENDING-TASK
+  kill zombie (issue 13 — the job-timeout cap or the lease reaper killed the
+  run, the pending task survived) gets the escalation write + a command-form
+  recovery run re-executing the node; the NEXT-LESS lost-resume zombie
+  (issue 36 — a resume crashed mid-write-application, CONSUMING the
+  escalation interrupt without applying its writes: ``next`` empty, no
+  interrupt, nothing can decide the thread) gets the operator's manual
+  surgery automated (a state write through the lost node's router —
+  ``as_node`` — + a checkpoint-only resume run landing on the decision
+  node's real interrupt). Platform-origin error texts (reaper / job
+  timeout) are tagged honestly on the card, the raw text riding along.
+  Restart hygiene: quiesce in-flight runs BEFORE ``docker compose up
+  --build`` — an orphaned run burns the reaper's retry budget fast
+  (docs/report/2026-12-21-issue-36-bricked-thread.md).
 - **Zombie runs**: a cancel path that writes a terminal status over a paused
   run leaves the run frozen at ``interrupted`` forever — the thread sits in
   Aegra's busy/interrupted candidate sets and EVERY state-fetch pass keeps
@@ -245,6 +262,26 @@ AGENT_ERROR_SCAN_CAP = 50
 # consecutive ticks WITHOUT starving (acting threads leave the zombie set).
 KILL_SCAN_CAP = 50
 
+# Platform-origin run-error texts the watchdog FRAMES HONESTLY instead of
+# letting them read like genuine stage failures on the escalation card
+# (issue 36, recommendation 3): the lease reaper's terminal retry-budget
+# message and the job-timeout kill. The RAW text always rides along inside
+# the tagged string (the live kill test's substring contract depends on it).
+_REAPER_MAX_RETRIES_ERROR = "Max retries exceeded after repeated worker failures"
+_JOB_TIMEOUT_ERROR = "Job exceeded maximum execution time"
+# The pending-task path's default error text (no run error text available):
+# the job-timeout kill is the shape this path was built for (issue 13).
+_DEFAULT_KILL_ERROR = (
+    "platform job timeout — the run exceeded the deployment's "
+    "job-timeout cap (BG_JOB_TIMEOUT_SECS)"
+)
+# The next-less path's default: the run died AROUND a stage's writes (a
+# crashed resume / write application), not on the job-timeout cap.
+_DEFAULT_LOST_ERROR = (
+    "platform: the run died without a stage failure — the pipeline "
+    "crashed around a stage's updates; the stage never failed on its own"
+)
+
 # Zombie-run sweep (the interrupt-side twin of the kill watchdog above):
 # threads whose RUN is frozen at "interrupted" while the pipeline state is
 # terminal — a cancel path wrote the terminal status over a paused run
@@ -296,6 +333,71 @@ def _timestamp_is_old(value: Any, max_age_secs: float = ZOMBIE_STALE_SECS) -> bo
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
     return (datetime.now(timezone.utc) - ts).total_seconds() >= max_age_secs
+
+
+def _platform_error_text(message: str | None, default: str) -> str:
+    """Frame the latest run's error text for the escalation card. Platform-
+    ORIGIN messages read like genuine stage failures when copied verbatim
+    (issue 36): the lease reaper's retry-budget exhaustion ("Max retries
+    exceeded...") is a LOST-RUN message — a worker restart orphaned the run
+    — and the job-timeout kill is a deployment cap, not the stage's doing.
+    Keep the raw text (the truth) but tag what the message really is; a
+    genuine stage/graph error passes through UNCHANGED; empty/missing falls
+    back to the caller's default text."""
+    raw = message.strip() if isinstance(message, str) else ""
+    if not raw:
+        return default
+    if raw.startswith(_REAPER_MAX_RETRIES_ERROR):
+        return (
+            "platform: run lost during a worker restart — the stage never "
+            f'failed on its own ("{raw}")'
+        )
+    if raw.startswith(_JOB_TIMEOUT_ERROR):
+        return f'{_DEFAULT_KILL_ERROR} ("{raw}")'
+    return raw
+
+
+def _lost_zombie_node(state: dict) -> str | None:
+    """The node whose router recomputes ``next`` for the next-less zombie
+    repair (issue 36) — the ``as_node`` of the recovery state write. Aegra
+    applies the values as if THAT node had written them, and its router then
+    runs: every work-stage router (and the compiler-internal ``merge`` node)
+    checks ``stage_error`` FIRST and routes to ``escalated``, so any work
+    node is a safe target. Resolution order:
+
+    1. ``escalation.node`` — the incident's path: written when the
+       escalation was created; it SURVIVES a crashed resume (the resume's
+       writes were rejected).
+    2. ``stage_error.node`` — the defensive sibling (always written together
+       with ``escalation`` by the stage/stop/watchdog paths).
+    3. the last ``timeline`` event's node, scanning backwards — SKIPPING
+       terminal nodes (``escalated``/``done``: a crashed resume's partial
+       write lands there) and GATE events (their delta carries a ``"gate"``
+       key; a gate router follows the recorded decision instead of
+       ``stage_error``, so a gate is never a safe ``as_node``).
+
+    ``None`` when nothing resolves — the caller logs loudly and skips the
+    thread (no fabrication; the manual API surgery stays the fallback)."""
+    values = state.get("values") or {}
+    for key in ("escalation", "stage_error"):
+        context = values.get(key)
+        if isinstance(context, dict):
+            node = context.get("node")
+            if isinstance(node, str) and node.strip():
+                return node.strip()
+    for event in reversed(values.get("timeline") or []):
+        if not isinstance(event, dict):
+            continue
+        node = event.get("node")
+        delta = event.get("delta")
+        if not isinstance(node, str) or not node.strip():
+            continue
+        if node in ("escalated", "done"):
+            continue  # a terminal node — the crashed resume's last write
+        if isinstance(delta, dict) and "gate" in delta:
+            continue  # a gate decision — never a safe as_node (see above)
+        return node.strip()
+    return None
 
 
 def _queue_sort_key(value: Any, thread_id: str) -> tuple:
@@ -652,16 +754,27 @@ class QueueWorker:
     # -- the platform-kill watchdog --------------------------------------------
 
     async def _escalate_killed_runs(self) -> None:
-        """Aegra's job-timeout cap (``BG_JOB_TIMEOUT_SECS``) kills a run from
-        OUTSIDE: no node code runs, the run finalizes ``error`` ("Job exceeded
-        maximum execution time"), and the thread is left a ZOMBIE — state
-        frozen at planning/running, no interrupt, no decision point (issue 13).
-        This pass finds each zombie, writes the escalation breadcrumb + a
-        consumable kill marker, and starts a command-form run: the re-executed
-        node consumes the marker (agents.py's entry check) and returns the
-        escalation dict WITHOUT re-prompting the agent — the existing router
-        carries it to the decision node, whose real interrupt renders the
-        existing card; continue/restart/cancel then work as for any escalation.
+        """Find and repair the platform-killed ZOMBIES: threads whose run
+        died from OUTSIDE the graph while the pipeline state still claims an
+        in-flight stage (thread row ``error``). TWO shapes — both leave the
+        thread unrecoverable through every other path if nothing acts:
+
+        - the PENDING-TASK kill (issue 13): Aegra's job-timeout cap
+          (``BG_JOB_TIMEOUT_SECS``) or the lease reaper kills the run — no
+          node code runs, the run finalizes ``error``, the PENDING TASK
+          survives. The repair: the escalation breadcrumb + a consumable
+          kill marker + a command-form run — the re-executed node consumes
+          the marker (agents.py's entry check) and returns the escalation
+          dict WITHOUT re-prompting the agent.
+        - the NEXT-LESS lost resume (issue 36 — a resume crashed mid-write-
+          application, CONSUMING the escalation interrupt without applying
+          its writes: status frozen mid-run, ``next`` empty, no interrupt,
+          nothing can decide the thread). The repair is the operator's
+          manual surgery, automated (``_escalate_one_nextless``).
+
+        Either way the existing router carries the graph to the decision
+        node, whose real interrupt renders the existing card;
+        continue/restart/cancel then work as for any escalation.
         """
         r = await self.client.post(
             "/threads/search",
@@ -686,7 +799,10 @@ class QueueWorker:
 
     async def _escalate_one_killed(self, thread_id: str) -> bool:
         """Escalate ONE killed-run thread if it is a zombie. Returns whether
-        the pass acted (the caller's cap counts actions, not examinations)."""
+        the pass acted (the caller's cap counts actions, not examinations).
+        The zombie's shape decides the repair: a surviving pending task takes
+        the command-form path below; the next-less shape (issue 36) goes to
+        ``_escalate_one_nextless``."""
         state = await self._thread_state(thread_id)
         if state is None:
             return False  # deleted between search and fetch
@@ -696,17 +812,11 @@ class QueueWorker:
         # ticks skip it (idempotent).
         if values.get("status") not in ("planning", "running"):
             return False
-        pending = state.get("next") or []
-        killed = str(pending[0]) if pending else ""
-        if not killed:
-            return False  # no pending task to re-execute — nothing to drive
         # The kill's own error text (the runs list is newest-first; best
-        # effort — the generic text stands when the fetch fails).
-        error = (
-            "platform job timeout — the run exceeded the deployment's "
-            "job-timeout cap (BG_JOB_TIMEOUT_SECS)"
-        )
+        # effort — the path's default text stands when the fetch fails).
+        raw_message = None
         run_id = None
+        latest_status = None
         try:
             rr = await self.client.get(f"/threads/{thread_id}/runs")
             if rr.is_success:
@@ -714,11 +824,19 @@ class QueueWorker:
                 latest = runs[0] if runs else {}
                 if isinstance(latest, dict):
                     run_id = latest.get("run_id")
-                    message = latest.get("error_message")
-                    if isinstance(message, str) and message.strip():
-                        error = message.strip()
-        except Exception:  # noqa: BLE001 — best effort; the generic text stands
+                    raw_message = latest.get("error_message")
+                    latest_status = latest.get("status")
+        except Exception:  # noqa: BLE001 — best effort; the default text stands
             pass
+        pending = state.get("next") or []
+        if not pending:
+            # The next-less lost-resume shape (issue 36): no task to
+            # re-execute — the repair RE-CREATES the next edge instead.
+            return await self._escalate_one_nextless(
+                thread_id, state, raw_message, run_id, latest_status
+            )
+        killed = str(pending[0])
+        error = _platform_error_text(raw_message, _DEFAULT_KILL_ERROR)
         # The breadcrumb + the consumable kill marker (the recovery run's node
         # consumes the marker; the decision's continue/restart clear it).
         r = await self.client.post(
@@ -768,6 +886,161 @@ class QueueWorker:
             log.error(
                 "watchdog: recovery-run creation for %s failed (HTTP %s) — "
                 "escalation state written, no retry; the thread needs a "
+                "manual start",
+                thread_id,
+                r.status_code,
+            )
+        return True
+
+    async def _escalate_one_nextless(
+        self,
+        thread_id: str,
+        state: dict,
+        error: str | None,
+        run_id: str | None,
+        latest_status: str | None,
+    ) -> bool:
+        """Repair ONE next-less lost-resume zombie (issue 36 — see
+        ``_escalate_killed_runs`` for the shape). ``error`` is the latest
+        run's RAW error message (None when the runs fetch failed);
+        ``latest_status`` its status (None when the fetch failed). Same
+        discipline as the pending-task pass: one state write + one run
+        attempt per tick, no retry loops (the returned bool counts toward
+        ``KILL_SCAN_CAP``).
+
+        The repair is the operator's manual surgery, automated (the shape
+        and both API calls verified against the pinned aegra-api in the
+        incident report): ``POST /threads/{id}/state`` with the values +
+        ``as_node`` — Aegra applies them as if the node had written them,
+        and its router (every work router checks ``stage_error`` FIRST)
+        recomputes ``next`` to ``["escalated"]`` — then ``POST
+        /threads/{id}/runs`` CHECKPOINT-ONLY (input stays None → Pregel
+        resumes from ``next``; the escalated node executes and hits its
+        real ``interrupt()`` — the decision card). A command-form run
+        CANNOT do this: ``goto`` re-executes a PENDING task — there is
+        none."""
+        if state.get("interrupts"):
+            return False  # a pending interrupt — the card IS the decision
+        if latest_status is not None and str(latest_status) != "error":
+            # Defensive: the search already filters to error ROWS, but a
+            # latest run that is still live or already restored means
+            # something else owns the thread — never repair on top of it.
+            # The runs-fetch failure leaves it None and proceeds.
+            return False
+        node = _lost_zombie_node(state)
+        if node is None:
+            log.error(
+                "watchdog: next-less zombie %s — no resolvable node for the "
+                "repair write (no escalation context, no stage_error, no "
+                "non-gate/non-terminal timeline node): left for manual "
+                "repair",
+                thread_id,
+            )
+            return False
+        error = _platform_error_text(error, _DEFAULT_LOST_ERROR)
+        values = state.get("values") or {}
+        if values.get("escalation"):
+            # The escalation context SURVIVED the crash (the resume's writes
+            # were rejected): PRESERVE it exactly like the manual repair did
+            # — the card keeps showing the ORIGINAL error. The breadcrumb
+            # records the repair; stage_error is written ONLY when missing
+            # (defensive — the routers route on its truthiness).
+            write: dict = {
+                "status": "escalated",
+                "timeline": [timeline_event(node, {"status": "escalated"})],
+            }
+            if not values.get("stage_error"):
+                write["stage_error"] = {"node": node, "error": error}
+        else:
+            # No escalation context anywhere (a work node's writes were
+            # rejected BEFORE any escalation existed): write the FULL set
+            # like the pending-task pass — but NO platform_kill marker (the
+            # marker exists so a platform-KILLED node short-circuits instead
+            # of re-prompting; the repair run lands directly on the decision
+            # node, and continue must re-run the named node FOR REAL).
+            write = {
+                "status": "escalated",
+                "stage_error": {"node": node, "error": error},
+                "escalation": {
+                    "node": node,
+                    "reason": "stage_error",
+                    "error": error,
+                },
+                "timeline": [
+                    timeline_event(node, {"status": "escalated", "error": error})
+                ],
+            }
+        r = await self.client.post(
+            f"/threads/{thread_id}/state",
+            json={"values": write, "as_node": node},
+        )
+        r.raise_for_status()  # a failure propagates to the per-thread guard
+        # The NEW checkpoint's id (the state write's envelope) — what the
+        # resume run must start from.
+        checkpoint_id = None
+        try:
+            checkpoint = (r.json() or {}).get("checkpoint") or {}
+            cid = checkpoint.get("checkpoint_id") if isinstance(checkpoint, dict) else None
+            if isinstance(cid, str) and cid.strip():
+                checkpoint_id = cid.strip()
+        except Exception:  # noqa: BLE001 — the GET fallback below covers it
+            pass
+        if checkpoint_id is None:
+            # One state GET (ThreadState.checkpoint_id) — response-shape
+            # drift must not strand the repair.
+            try:
+                refreshed = await self._thread_state(thread_id)
+            except Exception:  # noqa: BLE001 — still nothing: loud skip
+                refreshed = None
+            if isinstance(refreshed, dict):
+                cid = refreshed.get("checkpoint_id")
+                if not (isinstance(cid, str) and cid.strip()):
+                    checkpoint = refreshed.get("checkpoint")
+                    cid = (
+                        checkpoint.get("checkpoint_id")
+                        if isinstance(checkpoint, dict)
+                        else None
+                    )
+                if isinstance(cid, str) and cid.strip():
+                    checkpoint_id = cid.strip()
+        if checkpoint_id is None:
+            log.error(
+                "watchdog: re-escalation state written for %s but no "
+                "checkpoint id came back (dead run %s) — the recovery run "
+                "was NOT started; the thread needs a manual start",
+                thread_id,
+                run_id,
+            )
+            return True  # the status flip at least leaves the zombie set
+        # The recovery run — CHECKPOINT-ONLY (input stays None): Pregel
+        # resumes from the recomputed ``next`` (["escalated"]) and the
+        # decision node's real interrupt renders the card. A 409 means
+        # something else already started the thread — the state write
+        # stands; no retry.
+        r = await self.client.post(
+            f"/threads/{thread_id}/runs",
+            json={
+                "assistant_id": ASSISTANT,
+                "checkpoint": {"checkpoint_id": checkpoint_id},
+            },
+        )
+        if r.is_success:
+            log.warning(
+                "watchdog: re-escalated a next-less zombie on %s (node %s: %s)",
+                thread_id,
+                node,
+                error,
+            )
+        elif r.status_code == 409:
+            log.info(
+                "watchdog: thread %s already busy — re-escalation state "
+                "stands, recovery run skipped",
+                thread_id,
+            )
+        else:
+            log.error(
+                "watchdog: re-escalation run creation for %s failed (HTTP %s) "
+                "— escalation state written, no retry; the thread needs a "
                 "manual start",
                 thread_id,
                 r.status_code,

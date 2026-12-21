@@ -25,6 +25,10 @@ from plan_approve_build.queue_worker import (
     MIRROR_SCAN_CAP,
     QueueWorker,
     ZOMBIE_SCAN_CAP,
+    _DEFAULT_KILL_ERROR,
+    _DEFAULT_LOST_ERROR,
+    _lost_zombie_node,
+    _platform_error_text,
 )
 
 QUEUE_NS = ("users", "anonymous", "pipeline", "queue")
@@ -65,11 +69,23 @@ class FakeAegra:
         # thread_id -> the thread's runs (NEWEST first — Aegra orders them so;
         # the watchdog reads the killed run's error text from the head).
         self.run_history: dict[str, list[dict]] = {}
+        # thread_ids whose RUNS GET answers 500 (fault injection: the
+        # watchdog's best-effort error-text fetch — the path's default text
+        # must stand when it fails).
+        self.runs_errors: set[str] = set()
         # thread_ids whose state GET answers 500 (fault injection: one bad
         # thread must never block the watchdog's scan).
         self.state_errors: set[str] = set()
         # Recorded thread state updates: (thread_id, values).
         self.state_updates: list[tuple[str, dict]] = []
+        # Recorded thread state POSTs with the FULL body (thread_id, body) —
+        # the ``as_node`` the watchdog's repair write carries rides here
+        # (``state_updates`` keeps the values-only view the older tests read).
+        self.state_posts: list[tuple[str, dict]] = []
+        # thread_ids whose state POST answers WITHOUT the checkpoint
+        # envelope (fault injection: the watchdog's GET fallback must
+        # supply the checkpoint id for the resume run).
+        self.state_post_no_checkpoint: set[str] = set()
         # Threads DELETED via the API (the zombie sweep's finalization).
         self.deleted_threads: list[str] = []
         # Every state GET the fake ANSWERED, in order (thread_id) — the
@@ -225,15 +241,34 @@ class FakeAegra:
                         "values": t["values"],
                         "next": t.get("next") or [],
                         "interrupts": t.get("interrupts") or [],
+                        # The real ThreadState carries the current
+                        # checkpoint id (the watchdog repair's fallback).
+                        "checkpoint_id": f"ckpt-{thread_id}-current",
                     }
                 )
             if method == "POST":
                 self.mutations.append(("POST", path, body))
                 self.state_updates.append((thread_id, body.get("values") or {}))
+                self.state_posts.append((thread_id, body))
                 t = self.threads.get(thread_id)
                 if t is not None:
                     t["values"].update(body.get("values") or {})
-                return _json({"values": body.get("values") or {}})
+                if thread_id in self.state_post_no_checkpoint:
+                    # Fault injection: no checkpoint envelope — the
+                    # watchdog's GET fallback must supply the id.
+                    return _json({"values": body.get("values") or {}})
+                # The real endpoint's envelope (ThreadStateUpdateResponse):
+                # the checkpoint aupdate_state just created.
+                n = sum(1 for tid, _ in self.state_posts if tid == thread_id)
+                return _json(
+                    {
+                        "checkpoint": {
+                            "checkpoint_id": f"ckpt-{thread_id}-{n}",
+                            "thread_id": thread_id,
+                            "checkpoint_ns": "",
+                        }
+                    }
+                )
 
         if method == "DELETE" and path.startswith("/threads/"):
             # Thread deletion (the zombie sweep's finalization). No body.
@@ -245,6 +280,8 @@ class FakeAegra:
 
         if method == "GET" and path.endswith("/runs") and path.startswith("/threads/"):
             thread_id = path[len("/threads/") : -len("/runs")]
+            if thread_id in self.runs_errors:
+                return _json({"detail": "boom"}, 500)
             return _json(self.run_history.get(thread_id) or [])
         if method == "POST" and path.endswith("/runs"):
             thread_id = path[len("/threads/") : -len("/runs")]
@@ -1319,6 +1356,7 @@ def _zombie(
     *,
     pipeline_status: str = "running",
     next_nodes: tuple = ("implement",),
+    error_message: str = "Job exceeded maximum execution time",
     **extra_values,
 ) -> None:
     """One errored thread whose state still claims an in-flight stage — the
@@ -1334,7 +1372,7 @@ def _zombie(
         {
             "run_id": f"run_{thread_id}",
             "status": "error",
-            "error_message": "Job exceeded maximum execution time",
+            "error_message": error_message,
         }
     ]
 
@@ -1343,19 +1381,20 @@ def test_watchdog_escalates_a_zombie_thread():
     fake = FakeAegra()
     _zombie(fake)
     tick(fake)
+    # The kill's job-timeout text arrives TAGGED (the friendly default +
+    # the raw text in parentheses — issue 36, recommendation 3: a platform
+    # kill must not read like a genuine stage failure on the card).
+    tagged = f'{_DEFAULT_KILL_ERROR} ("Job exceeded maximum execution time")'
     # The breadcrumb + the consumable kill marker...
     assert len(fake.state_updates) == 1
     thread_id, values = fake.state_updates[0]
     assert thread_id == "z1"
     assert values["status"] == "escalated"
-    assert values["stage_error"] == {
-        "node": "implement",
-        "error": "Job exceeded maximum execution time",
-    }
+    assert values["stage_error"] == {"node": "implement", "error": tagged}
     assert values["escalation"] == {
         "node": "implement",
         "reason": "stage_error",
-        "error": "Job exceeded maximum execution time",
+        "error": tagged,
     }
     kill = values["platform_kill"]
     assert kill["node"] == "implement"
@@ -1367,6 +1406,23 @@ def test_watchdog_escalates_a_zombie_thread():
     assert fake.runs == [
         ("z1", {"assistant_id": "pipeline", "command": {"goto": "implement"}})
     ]
+
+
+def test_watchdog_tags_a_reaper_error_on_the_pending_task_path():
+    # The lease reaper's terminal message (a worker-restart orphan's
+    # retry-budget exhaustion) no longer reads like a genuine pr-stage
+    # failure — and the RAW text rides along inside the tag (the live
+    # kill test's substring contract).
+    fake = FakeAegra()
+    _zombie(fake, error_message="Max retries exceeded after repeated worker failures")
+    tick(fake)
+    error = fake.state_updates[0][1]["escalation"]["error"]
+    assert error == (
+        "platform: run lost during a worker restart — the stage never "
+        'failed on its own ("Max retries exceeded after repeated worker '
+        'failures")'
+    )
+    assert "Max retries exceeded after repeated worker failures" in error
 
 
 def test_watchdog_generic_error_text_when_the_kill_text_is_unavailable():
@@ -1381,7 +1437,11 @@ def test_watchdog_generic_error_text_when_the_kill_text_is_unavailable():
 
 def test_watchdog_skips_non_zombie_error_threads():
     # Error threads whose state does NOT claim an in-flight stage are not
-    # zombies: terminal/queued statuses and no pending task.
+    # zombies: terminal/queued statuses and value-less states. A next-less
+    # thread (no pending task) is no longer skipped by shape alone (issue
+    # 36): it is skipped ONLY when nothing resolves the lost node — the
+    # resolvable shapes are repaired (section 13b); this one carries no
+    # escalation context, no stage_error, and no timeline.
     fake = FakeAegra()
     for status in ("done", "cancelled", "escalated", "draft", "queued"):
         fake.add_thread(
@@ -1472,6 +1532,374 @@ def test_watchdog_scan_cap_backlog_does_not_starve():
     assert len(fake.state_updates) == 50
     tick(fake)
     assert len(fake.state_updates) == 60
+
+
+# --------------------------------------------------------------------------
+# 13b. the next-less lost-resume zombie (issue 36): a resume crashed
+#      mid-write-application (LangGraph InvalidUpdateError) CONSUMED the
+#      escalation interrupt WITHOUT applying its writes — the thread row
+#      says error, the pipeline state still claims an in-flight stage, but
+#      next is empty, no interrupt remains, and NO component could ever
+#      decide it. The watchdog repairs it the way the operator did
+#      manually (docs/report/2026-12-21-issue-36-bricked-thread.md): a
+#      state write through the lost node's router (as_node) + a
+#      checkpoint-only resume run.
+# --------------------------------------------------------------------------
+
+# The crash's own error text (the latest run's): a GENUINE graph error —
+# the tagger must pass it through verbatim, never reframe it.
+_CRASH_ERROR = (
+    "InvalidUpdateError: At key 'status': Can receive only one value per step"
+)
+
+
+def test_platform_error_text_tags_the_platform_origins_and_passes_the_rest():
+    # reaper: framed honestly, the raw text preserved inside (the live
+    # kill test's substring contract depends on it).
+    reaper = "Max retries exceeded after repeated worker failures"
+    assert _platform_error_text(reaper, _DEFAULT_LOST_ERROR) == (
+        "platform: run lost during a worker restart — the stage never "
+        f'failed on its own ("{reaper}")'
+    )
+    # job timeout: the friendly default + the raw text in parentheses.
+    timeout = "Job exceeded maximum execution time"
+    assert _platform_error_text(timeout, _DEFAULT_LOST_ERROR) == (
+        f'{_DEFAULT_KILL_ERROR} ("{timeout}")'
+    )
+    # A genuine stage/graph error: passed through VERBATIM (the card must
+    # keep telling the truth about real failures).
+    assert _platform_error_text(_CRASH_ERROR, _DEFAULT_KILL_ERROR) == _CRASH_ERROR
+    # Empty/missing: the caller's default stands.
+    assert _platform_error_text(None, _DEFAULT_LOST_ERROR) == _DEFAULT_LOST_ERROR
+    assert _platform_error_text("   ", _DEFAULT_KILL_ERROR) == _DEFAULT_KILL_ERROR
+
+
+def _nextless_zombie(
+    fake: FakeAegra,
+    thread_id: str = "n1",
+    *,
+    pipeline_status: str = "running",
+    latest_run_status: str = "error",
+    error_message: str = _CRASH_ERROR,
+    **extra_values,
+) -> None:
+    """One errored thread in the ISSUE 36 shape: the thread row says error,
+    the pipeline state still claims an in-flight stage, but the crashed
+    resume left NO pending task and NO interrupt — nothing runs, nothing
+    polls, no card renders."""
+    fake.add_thread(
+        thread_id,
+        thread_status="error",
+        pipeline_status=pipeline_status,
+        extra_values=dict(extra_values),
+        next_nodes=[],
+    )
+    fake.run_history[thread_id] = [
+        {
+            "run_id": f"run_{thread_id}",
+            "status": latest_run_status,
+            "error_message": error_message,
+        }
+    ]
+
+
+def test_watchdog_re_escalates_the_issue_36_incident_shape():
+    # The incident: pr escalated on the reaper's message, the user's Retry
+    # crashed mid-apply (the interrupt consumed, the writes rejected) —
+    # the escalation context SURVIVED (the resume's writes never landed).
+    fake = FakeAegra()
+    reaper = "Max retries exceeded after repeated worker failures"
+    _nextless_zombie(
+        fake,
+        "n1",
+        escalation={"node": "pr", "reason": "stage_error", "error": reaper},
+        stage_error={"node": "pr", "error": reaper},
+        timeline=[
+            # the watchdog's first escalation breadcrumb, then the CRASHED
+            # resume's partial write — the last event before the zombie.
+            {
+                "node": "pr",
+                "at": "2026-12-20T16:20:52+00:00",
+                "delta": {"status": "escalated", "error": reaper},
+            },
+            {
+                "node": "escalated",
+                "at": "2026-12-20T16:21:32+00:00",
+                "delta": {"status": "running"},
+            },
+        ],
+    )
+    tick(fake)
+    # ONE state write: the status flip + a breadcrumb — the escalation
+    # context is PRESERVED exactly like the manual repair (the card keeps
+    # showing the ORIGINAL error; no fresh stage_error/escalation, no
+    # platform_kill marker — the repair run lands directly on the decision
+    # node, and continue must re-run pr FOR REAL).
+    assert len(fake.state_updates) == 1
+    thread_id, values = fake.state_updates[0]
+    assert thread_id == "n1"
+    assert values["status"] == "escalated"
+    assert set(values) == {"status", "timeline"}
+    assert values["timeline"][0]["node"] == "pr"
+    assert values["timeline"][0]["delta"] == {"status": "escalated"}
+    # The write carries the LOST node as ``as_node``: Aegra applies the
+    # values as if pr had written them, and pr's router (stage_error ->
+    # escalated) recomputes next: ["escalated"].
+    assert len(fake.state_posts) == 1
+    post_thread_id, post_body = fake.state_posts[0]
+    assert post_thread_id == "n1"
+    assert post_body["as_node"] == "pr"
+    # ...and the recovery run is CHECKPOINT-ONLY: the NEW checkpoint's id
+    # from the state write's envelope, input stays None — Pregel resumes
+    # from next and the escalated node's REAL interrupt renders the card.
+    assert fake.runs == [
+        (
+            "n1",
+            {"assistant_id": "pipeline", "checkpoint": {"checkpoint_id": "ckpt-n1-1"}},
+        )
+    ]
+
+
+def test_watchdog_nextless_repair_writes_a_fresh_context_when_none_exists():
+    # No escalation context anywhere (a work node's writes were rejected
+    # BEFORE any escalation existed): the write carries the FULL set — a
+    # fresh stage_error + escalation + the breadcrumb with the error note.
+    # The crash's genuine error text passes through the tagger VERBATIM.
+    fake = FakeAegra()
+    _nextless_zombie(fake, "n2", stage_error={"node": "implement", "error": "boom"})
+    tick(fake)
+    values = fake.state_updates[0][1]
+    assert values["status"] == "escalated"
+    assert values["stage_error"] == {"node": "implement", "error": _CRASH_ERROR}
+    assert values["escalation"] == {
+        "node": "implement",
+        "reason": "stage_error",
+        "error": _CRASH_ERROR,
+    }
+    assert values["timeline"][0]["node"] == "implement"
+    assert values["timeline"][0]["delta"] == {
+        "status": "escalated",
+        "error": _CRASH_ERROR,
+    }
+    # NO kill marker: continue must re-run the named node FOR REAL (the
+    # marker would short-circuit it back to the decision).
+    assert "platform_kill" not in values
+    assert fake.state_posts[0][1]["as_node"] == "implement"
+    assert len(fake.runs) == 1
+
+
+def test_watchdog_nextless_repair_resolves_the_node_from_the_timeline():
+    # No context at all: the backward timeline scan skips the terminal
+    # node (the crashed resume's last write) and the GATE event (a gate
+    # router follows the recorded decision, not stage_error — never a
+    # safe as_node) and lands on the work stage.
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n3",
+        timeline=[
+            {
+                "node": "implement",
+                "at": "2026-12-20T16:10:00+00:00",
+                "delta": {"status": "running"},
+            },
+            {
+                "node": "gate1",
+                "at": "2026-12-20T16:15:00+00:00",
+                "delta": {"gate": {"action": "approve", "note": None}},
+            },
+            {
+                "node": "escalated",
+                "at": "2026-12-20T16:21:32+00:00",
+                "delta": {"status": "running"},
+            },
+        ],
+    )
+    tick(fake)
+    assert fake.state_posts[0][1]["as_node"] == "implement"
+    assert len(fake.runs) == 1
+
+
+def test_lost_zombie_node_resolution_order():
+    # escalation context wins; stage_error is the defensive sibling; the
+    # timeline is the last resort (terminal nodes and gate events skipped).
+    assert (
+        _lost_zombie_node(
+            {
+                "values": {
+                    "escalation": {"node": "pr"},
+                    "stage_error": {"node": "plan"},
+                }
+            }
+        )
+        == "pr"
+    )
+    assert _lost_zombie_node({"values": {"stage_error": {"node": "plan"}}}) == "plan"
+    assert (
+        _lost_zombie_node(
+            {
+                "values": {
+                    "timeline": [
+                        {"node": "gate1", "delta": {"gate": {"action": "approve"}}},
+                        {"node": "verify", "delta": {"status": "pass"}},
+                        {"node": "escalated", "delta": {"status": "running"}},
+                    ]
+                }
+            }
+        )
+        == "verify"
+    )
+    # Nothing resolvable -> None (the caller skips the thread, never
+    # fabricates a write).
+    assert _lost_zombie_node({"values": {}}) is None
+    assert (
+        _lost_zombie_node(
+            {"values": {"timeline": [{"node": "done", "delta": {"status": "done"}}]}}
+        )
+        is None
+    )
+
+
+def test_watchdog_nextless_with_no_resolvable_node_is_skipped():
+    # No escalation context, no stage_error, and a timeline that is
+    # missing / empty / gate-only / terminal-only: the thread is left for
+    # manual repair (a loud log) — never a fabricated write, no exception.
+    for timeline in (
+        None,
+        [],
+        [{"node": "gate1", "at": "t", "delta": {"gate": {"action": "approve"}}}],
+        [{"node": "escalated", "at": "t", "delta": {"status": "running"}}],
+        [{"node": "done", "at": "t", "delta": {"status": "done"}}],
+    ):
+        fake = FakeAegra()
+        extra = {} if timeline is None else {"timeline": timeline}
+        _nextless_zombie(fake, "n4", **extra)
+        tick(fake)
+        assert fake.state_updates == []
+        assert fake.state_posts == []
+        assert fake.runs == []
+
+
+def test_watchdog_nextless_skips_a_pending_interrupt():
+    # A pending interrupt: the card IS the decision point — the repair
+    # only fires when NOTHING can decide the thread.
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n5",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    fake.threads["n5"]["interrupts"] = [{"id": "i1", "value": {"kind": "escalation"}}]
+    tick(fake)
+    assert fake.state_updates == []
+    assert fake.runs == []
+
+
+def test_watchdog_nextless_skips_when_the_latest_run_is_not_errored():
+    # Defensive: the search filters to error ROWS, but a latest run that
+    # is still live (busy) or already restored (interrupted) means
+    # something else owns the thread — never repair on top of it.
+    for status in ("busy", "interrupted"):
+        fake = FakeAegra()
+        _nextless_zombie(
+            fake,
+            "n6",
+            latest_run_status=status,
+            escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        )
+        tick(fake)
+        assert fake.state_updates == []
+        assert fake.runs == []
+
+
+def test_watchdog_nextless_proceeds_when_the_runs_fetch_fails():
+    # The runs fetch is best effort: a failure leaves the latest status
+    # UNKNOWN — the thread-row search already filtered to error rows, so
+    # the repair proceeds with the path's default text.
+    fake = FakeAegra()
+    _nextless_zombie(fake, "n7", stage_error={"node": "pr", "error": "boom"})
+    fake.runs_errors.add("n7")
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    values = fake.state_updates[0][1]
+    assert values["escalation"]["error"] == _DEFAULT_LOST_ERROR
+    assert len(fake.runs) == 1
+
+
+def test_watchdog_nextless_repair_is_idempotent_across_ticks():
+    # The escalated status leaves the zombie set: later ticks skip the
+    # thread (no second write, no second recovery run).
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n8",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    tick(fake)
+    tick(fake)
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    assert len(fake.runs) == 1
+
+
+def test_watchdog_nextless_409_is_tolerated():
+    # Something else already started the thread: the repair state stands,
+    # nothing is started, no exception.
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n9",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    fake.run_status["n9"] = 409
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    assert fake.started == []
+
+
+def test_watchdog_nextless_run_failure_keeps_the_state_write():
+    # Loud log, state stays written, no exception, no retry — and the next
+    # tick's zombie check skips the thread (escalated status).
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n10",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    fake.run_status["n10"] = 500
+    tick(fake)
+    assert len(fake.state_updates) == 1
+    assert fake.started == []
+    tick(fake)
+    assert len(fake.runs) == 1  # exactly one attempt, no retry loop
+
+
+def test_watchdog_nextless_falls_back_to_the_state_get_for_the_checkpoint_id():
+    # The state POST's envelope is Aegra's response shape — if it ever
+    # drifts (no checkpoint id), ONE state GET supplies the current
+    # checkpoint id for the resume run.
+    fake = FakeAegra()
+    _nextless_zombie(
+        fake,
+        "n11",
+        escalation={"node": "pr", "reason": "stage_error", "error": "boom"},
+        stage_error={"node": "pr", "error": "boom"},
+    )
+    fake.state_post_no_checkpoint.add("n11")
+    tick(fake)
+    assert fake.runs == [
+        (
+            "n11",
+            {
+                "assistant_id": "pipeline",
+                "checkpoint": {"checkpoint_id": "ckpt-n11-current"},
+            },
+        )
+    ]
 
 
 # --------------------------------------------------------------------------
