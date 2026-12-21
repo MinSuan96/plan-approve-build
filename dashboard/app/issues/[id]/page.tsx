@@ -38,6 +38,7 @@ import {
   compareQueueOrder,
   decisionActionLabel,
   isPausedMeta,
+  PAUSED_KEY,
   queuedDecisionFromResume,
   type QueuedDecision,
 } from "@/lib/queue";
@@ -191,7 +192,8 @@ const DRAFTS_NS = ["pipeline", "drafts"];
 // the list reflects the flip immediately.
 const THREADS_NS = ["pipeline", "threads"];
 // The pipeline meta settings (pipeline/meta): holds the queue's pause flag
-// (key "queue_paused" — written by the Issues page's Stop queue button) plus the
+// (key "queue_paused" — written by the Issues page's Stop queue button AND
+// the decision-registered banner's stop/resume toggle, issue #46) plus the
 // concurrency limit and defaults. The queued banner reads the pause flag so
 // it can say the issue won't start until the queue is resumed.
 const META_NS = ["pipeline", "meta"];
@@ -334,6 +336,27 @@ function mergeLatestStageModel(
   return best;
 }
 
+/** The pause-first guidance (issue #46): decide() refuses to overwrite a
+ * REGISTERED decision while the queue runs — the dispatcher can consume the
+ * queue item on ANY tick (its pause check happens once per tick), and an
+ * overwrite racing that consumption buries the change silently. The user
+ * stops the queue first (the decision-registered banner's toggle or the
+ * Issues page's queue controls), then chooses again. Surfaced through the
+ * pre-flight rejection path (status 0 → setError AFTER the finally's
+ * refresh — the decide()/enqueueThread ordering that keeps a refusal
+ * visible). */
+const PAUSE_FIRST_GUIDANCE =
+  "Stop the queue first — the dispatcher can consume the registered decision on any tick. Use Stop queue on the banner above (or the Issues page), then choose the new decision.";
+
+/** The residual-race guidance (issue #46): a dispatcher tick that passed its
+ * pause check BEFORE the stop landed could consume the OLD decision within
+ * that tick's window — the store offers no conditional writes, so the UI
+ * cannot make the two writers atomic. The post-write check on the change
+ * path surfaces it (the dequeueThread convention: a race is surfaced, never
+ * claimed as a clean change). */
+const DECISION_RACE_GUIDANCE =
+  "The dispatcher resumed the issue with the previous decision just before your change landed — Stop the running node or handle the issue from its current state.";
+
 export default function ThreadDetailPage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
@@ -409,9 +432,10 @@ export default function ThreadDetailPage() {
   // when the dispatcher resumes it.
   const decisionQueuedRef = useRef(false);
   // Whether the QUEUE is stopped (pipeline/meta -> queue_paused — the same
-  // flag the worker reads and the Issues page's Stop button writes): the queued banner
-  // must say the issue won't start until the queue is resumed, not promise a
-  // start. Same fetch cycle as the position — it flips live too.
+  // flag the worker reads, the Issues page's Stop button writes, AND the
+  // decision-registered banner's toggle writes (issue #46)): the queued
+  // banner must say the issue won't start until the queue is resumed, not
+  // promise a start. Same fetch cycle as the position — it flips live too.
   const [queuePaused, setQueuePaused] = useState(false);
   // The thread's created_at (the Aegra thread row — the issue's CREATION
   // time; one GET on mount, hidden on failure): the header meta strip's
@@ -939,6 +963,69 @@ export default function ThreadDetailPage() {
     }
   }
 
+  /** Issue #46 — the pause-first gate's FRESH reads (belt-and-braces against
+   * a stale tab / poll — the enqueueThread pattern). ``decisionIsRegistered``:
+   * the queue item carrying a parsable ``resume`` payload IS the registered
+   * state (the same shape the decision-queued banner reads). A failed read
+   * degrades to "not registered" — the write itself fails loudly if the store
+   * is down, and a FIRST decision must never be blocked by a store blip.
+   * ``queueIsStopped``: the meta flag (literal true — the shared isPausedMeta
+   * semantics the worker and the banners use). A failed read degrades to NOT
+   * stopped — refusing the change is the safe default (a false refusal is
+   * recoverable with a retry; a false allow can bury the decision). */
+  async function decisionIsRegistered(): Promise<boolean> {
+    try {
+      const item = (await storeGet(QUEUE_NS, threadId)) as
+        | { resume?: unknown }
+        | null;
+      return !!item && !!queuedDecisionFromResume(item.resume);
+    } catch {
+      return false;
+    }
+  }
+
+  async function queueIsStopped(): Promise<boolean> {
+    try {
+      return isPausedMeta(await storeSearch(META_NS, 100));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Stop / resume the WHOLE queue from the thread page (issue #46) — the
+   * same flag the Issues page's queue controls write (pipeline/meta →
+   * queue_paused, the shared PAUSED_KEY). The decision-registered banner
+   * needs the control right here: changing a registered decision requires
+   * the queue to be STOPPED (the dispatcher can consume the item on any
+   * tick), so the protocol's first step must be reachable without leaving
+   * the decision. The local flip lands IMMEDIATELY — the banner and the
+   * copy react without waiting for the poller (the queue-position effect's
+   * re-read converges to the same value). */
+  async function toggleQueuePause() {
+    setActing(true);
+    const next = !queuePaused;
+    try {
+      await storePut(META_NS, PAUSED_KEY, { paused: next });
+      setQueuePaused(next);
+      toast({
+        variant: "success",
+        title: next ? "Queue paused" : "Queue resumed",
+        description: next
+          ? "No new issues will start — running issues are unaffected. Takes effect on the dispatcher's next tick."
+          : "The dispatcher starts queued issues again from its next tick.",
+      });
+    } catch (e) {
+      toast({
+        variant: "error",
+        title: "Could not update the queue",
+        description: String(e),
+      });
+    } finally {
+      setActing(false);
+      await refresh();
+    }
+  }
+
   // One decision channel for both interrupt kinds: gate decisions
   // ({action, note, reject_target?}) and escalation decisions ({action, feedback?, model?,
   // command?}). ``command`` (a shell-stage retry override) passes through to
@@ -950,13 +1037,17 @@ export default function ThreadDetailPage() {
   // hold one), so an immediate resume could push active work past the
   // concurrency limit. The decision instead RE-QUEUES the thread AT THE TOP
   // (order 0 + the resume payload — a DECISION item) and the queue worker
-  // resumes it when a slot frees — concurrency respected. Re-deciding just
-  // overwrites the item (same key; last decision wins).
+  // resumes it when a slot frees — concurrency respected. CHANGING a
+  // registered decision overwrites the item (same key; last decision wins)
+  // ONLY with the queue STOPPED — the pause-first gate below (issue #46):
+  // the dispatcher can consume the item on any tick, and an overwrite
+  // racing that consumption buries the change silently.
   //
   // TERMINAL decisions (escalation cancel / done) keep the immediate
   // stream: closing an issue must never wait behind a full queue, and
   // their resume run only cleans up (no agent compute — terminal at the
-  // end, never slot-counted).
+  // end, never slot-counted). They ride the SAME pause-first gate when a
+  // decision is already registered — exactly one resume path exists.
   async function decide(decision: {
     action: string;
     note?: string | null;
@@ -980,6 +1071,10 @@ export default function ThreadDetailPage() {
     // written, no banner to revert) — the guidance is set after the
     // finally's refresh (which clears the error banner on success).
     let strandedPre = false;
+    // Issue #46: whether THIS call overwrites a REGISTERED decision (the
+    // fresh queue-item read at the top of the try) — the residual-race
+    // check after the write runs on the change path only.
+    let decisionChange = false;
     const terminal = decision.action === "cancel" || decision.action === "done";
     setActingLabel(
       terminal
@@ -987,13 +1082,27 @@ export default function ThreadDetailPage() {
         : `Registering ${decisionActionLabel(decision.action)} decision…`,
     );
     try {
+      // The pause-first gate (issue #46): a decision CHANGE — overwriting a
+      // registered decision item — must not race the dispatcher, which can
+      // consume the item on ANY tick (its pause check happens once per
+      // tick). Refuse the overwrite while the queue runs; the user stops
+      // the queue first (the banner's toggle or the Issues page), then
+      // chooses again. FRESH reads both (see decisionIsRegistered /
+      // queueIsStopped). BEFORE the model override: a refused change must
+      // not rewrite the issue's pinned config either. Terminal decisions
+      // ride the same gate — exactly one resume path exists.
+      decisionChange = await decisionIsRegistered();
+      if (decisionChange && !(await queueIsStopped())) {
+        rejection = { status: 0, body: PAUSE_FIRST_GUIDANCE };
+      }
       // Model override on escalation: rewrite this thread's pinned config
       // snapshot (agent stages' work.model) BEFORE re-queueing/resuming —
       // the factory reads the pin each run, and reused sessions reconcile
       // to the new model. The decision itself carries no model (already
-      // applied).
+      // applied). Skipped when the pause-first gate refused the change
+      // (``rejection`` set — a refused change rewrites nothing).
       const { model, ...resumeDecision } = decision;
-      if (model) {
+      if (!rejection && model) {
         try {
           await applyModelToPin(model);
           // A manual model choice answers the degraded-load warning: record
@@ -1050,6 +1159,41 @@ export default function ThreadDetailPage() {
           } catch (e) {
             rejection = { status: 0, body: `queue write failed: ${e}` };
           }
+          // Residual race (issue #46) — the CHANGE path only: a dispatcher
+          // tick that passed its pause check BEFORE the stop landed could
+          // consume the OLD decision within that tick's window (the store
+          // is a plain KV — no conditional writes — so the UI cannot make
+          // the two writers atomic). Best-effort post-write check (the
+          // dequeueThread race-check pattern): if the item is gone or a run
+          // started, the pipeline resumed with the PREVIOUS decision —
+          // surface it, never claim a clean "Decision changed". A failed
+          // check must never fail the write itself.
+          if (!rejection && decisionChange) {
+            try {
+              const item = (await storeGet(QUEUE_NS, threadId)) as
+                | { resume?: unknown }
+                | null;
+              const consumed =
+                !item || !queuedDecisionFromResume(item.resume);
+              let runStarted = false;
+              if (!consumed) {
+                const runsRes = await fetch(
+                  `/api/aegra/threads/${threadId}/runs`,
+                );
+                if (runsRes.ok) {
+                  const runs = (await runsRes.json()) as { status?: string }[];
+                  runStarted = runs.some(
+                    (r) => r.status === "running" || r.status === "pending",
+                  );
+                }
+              }
+              if (consumed || runStarted) {
+                rejection = { status: 0, body: DECISION_RACE_GUIDANCE };
+              }
+            } catch {
+              /* best effort — a failed check must never fail the write */
+            }
+          }
         }
       }
     } catch (e) {
@@ -1085,14 +1229,16 @@ export default function ThreadDetailPage() {
               ? `Decision changed: ${label}`
               : `Decision registered: ${label}`,
           description:
-            "The decision is queued at the top — the pipeline resumes at the next free slot. Choose again below to change it.",
+            "The decision is queued at the top — the pipeline resumes at the next free slot. To change it, stop the queue first, then decide again below.",
         });
       }
       return;
     }
     if (rejection.status === 0) {
-      // Pre-flight failure (the model override or the queue write) — the
-      // decision never reached the pipeline.
+      // Pre-flight failure — the pause-first gate's refusal, the model
+      // override, the queue write, or the residual-race check: the decision
+      // never reached the pipeline (or the pipeline resumed with the
+      // PREVIOUS decision — the race guidance says exactly that).
       setError(rejection.body);
       return;
     }
@@ -2054,6 +2200,7 @@ export default function ThreadDetailPage() {
         decisionQueued={decisionQueued}
         onStopQueue={() => void dequeueThread()}
         onStartNow={() => void startThreadNow()}
+        onToggleQueuePause={() => void toggleQueuePause()}
       />
 
       {/* The degraded-load warning: the thread's LATEST auto-model
@@ -3277,6 +3424,7 @@ function StageIndicator({
   decisionQueued,
   onStopQueue,
   onStartNow,
+  onToggleQueuePause,
 }: {
   values: ThreadState["values"];
   next: string[];
@@ -3305,6 +3453,10 @@ function StageIndicator({
   } | null;
   onStopQueue: () => void;
   onStartNow: () => void;
+  /** Stop / resume the WHOLE queue from the decision-registered banner
+   * (issue #46): changing a registered decision requires the queue to be
+   * stopped first, so the control lives right where the decision does. */
+  onToggleQueuePause: () => void;
 }) {
   const stage = next?.[0];
   const stopButton = stopTarget ? (
@@ -3424,7 +3576,11 @@ function StageIndicator({
     const kind = (interrupts[0].value as { kind?: string }).kind ?? "gate";
     // A registered decision no longer asks for human attention: the banner
     // drops the gate/escalation warning palette and names the queued action.
-    // The card below stays mounted — deciding again overwrites the item.
+    // The card below stays mounted — but CHANGING the registered decision
+    // requires the queue to be STOPPED (issue #46: the dispatcher can
+    // consume the item on any tick and bury the change), so the banner
+    // carries the stop/resume toggle — the protocol's first step, right
+    // where the change happens.
     const pausedSuffix = queuePaused
       ? " The queue is stopped, so nothing resumes until you resume the queue."
       : "";
@@ -3439,13 +3595,33 @@ function StageIndicator({
             </span>{" "}
             — queued at position {decisionQueued.position} of{" "}
             {decisionQueued.total}; the pipeline resumes at the next free
-            slot.{pausedSuffix} Decide again below to change it.
+            slot.{pausedSuffix}
+            {queuePaused
+              ? " You can decide again below to change it."
+              : " To change it, stop the queue first, then decide again below."}
           </span>
+          <button
+            type="button"
+            onClick={onToggleQueuePause}
+            title={
+              queuePaused
+                ? "Resume dispatching — the worker starts queued issues again from its next tick"
+                : "Stop queue — the worker starts nothing new until you resume (running issues are unaffected). Changing the registered decision requires the stopped queue."
+            }
+            className={
+              queuePaused
+                ? "ms-auto inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded bg-accent px-3 text-sm font-medium text-accent-foreground hover:opacity-90"
+                : "ms-auto inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded border border-border-strong px-3 text-sm font-medium hover:bg-muted"
+            }
+          >
+            <IconPause size={14} />
+            {queuePaused ? "Start queue" : "Stop queue"}
+          </button>
           {kind !== "escalation" && (
             <button
               type="button"
               onClick={() => openNodePanel(kind)}
-              className="ms-auto min-h-10 rounded border border-border-strong px-2.5 text-xs font-medium hover:bg-muted"
+              className="min-h-10 rounded border border-border-strong px-2.5 text-xs font-medium hover:bg-muted"
             >
               Open gate
             </button>

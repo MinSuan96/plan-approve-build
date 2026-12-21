@@ -12,7 +12,9 @@ export interface QueuedDecisionPosition {
 /** The persistent receipt shown once a human decision has been registered but
  * before the dispatcher resumes the issue. It deliberately uses the NEUTRAL
  * surface: the issue no longer waits for human attention, it waits for a slot.
- * The decision controls stay mounted below so the user can still change it. */
+ * The decision controls stay mounted below — but CHANGING the registered
+ * decision requires the queue to be stopped first (issue #46: the dispatcher
+ * can consume the item on any tick; the copy names the protocol). */
 export function DecisionRegisteredNote({
   decision,
   position,
@@ -27,7 +29,8 @@ export function DecisionRegisteredNote({
       </p>
       <p className="mt-1 text-xs text-muted-foreground">
         Queued at position {position} of {total} — the pipeline resumes when a
-        slot frees. You can change this decision below until then.
+        slot frees. To change this decision, stop the queue first (Stop queue
+        on the banner above, or on the Issues page), then choose again below.
       </p>
     </div>
   );
