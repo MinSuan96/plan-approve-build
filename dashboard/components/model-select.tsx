@@ -73,6 +73,10 @@ interface CuratedModelSelectProps {
    * page renders its OWN warning under the picker in that state (issue #34 —
    * "no model selected" copy); the gate/escalation cards keep the hint. */
   hideEmptyHint?: boolean;
+  /** Programmatic accessible name for callers without a visible ``<label>``
+   * (the warning banner's compact control row). Callers with a visible label
+   * should keep using ``id`` + ``htmlFor`` instead. */
+  ariaLabel?: string;
 }
 
 const DEFAULT_SELECT_CLASS =
@@ -105,6 +109,7 @@ export function CuratedModelSelect({
   suffix = "current",
   selectClassName,
   hideEmptyHint,
+  ariaLabel,
 }: CuratedModelSelectProps) {
   const { models, loaded } = useCuratedModels();
   const curated = currentModel ? models.filter((m) => m !== currentModel) : models;
@@ -116,6 +121,7 @@ export function CuratedModelSelect({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         disabled={disabled}
+        aria-label={ariaLabel}
         className={selectClassName ?? DEFAULT_SELECT_CLASS}
       >
         <option value="">

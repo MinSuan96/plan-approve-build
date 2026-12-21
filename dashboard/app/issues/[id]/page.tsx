@@ -3223,6 +3223,7 @@ function ModelWarningBanner({
             onChange={setSelected}
             disabled={applying}
             currentModel={currentModel}
+            ariaLabel="Model to apply to this issue's agent stages"
             selectClassName="min-h-10 w-full rounded border border-warning/40 bg-background px-2.5 py-1.5 font-mono text-xs focus:border-accent focus:outline-none disabled:opacity-60"
           />
         </div>
@@ -3232,7 +3233,7 @@ function ModelWarningBanner({
           disabled={!canApply || applying}
           className="min-h-10 rounded border border-warning/50 px-3 py-1.5 text-xs font-medium hover:bg-warning/10 disabled:opacity-60"
         >
-          {applying ? "Applying…" : "Apply &amp; dismiss"}
+          {applying ? "Applying…" : "Apply & dismiss"}
         </button>
         <span className="min-w-0 text-xs">
           Applies to the agent stages of this issue; the running stage switches

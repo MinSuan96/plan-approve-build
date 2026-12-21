@@ -207,6 +207,11 @@ def test_thread_page_dismisses_and_rechecks_the_model_warning() -> None:
     assert '"recheck_cleared"' in page
     assert "MODEL_WARNING_NS" in page
     assert "removeSideItems([...MODEL_WARNING_NS])" in page
+    # The banner's controls are human- AND machine-readable: the button's
+    # visible text is a literal ampersand (not a JSX entity) and the compact
+    # picker carries an aria-label (no visible label in the control row).
+    assert '"Apply & dismiss"' in page
+    assert 'ariaLabel="Model to apply to this issue\'s agent stages"' in page
 
 
 def test_thread_page_model_metadata_merges_live_tracking() -> None:
@@ -216,6 +221,12 @@ def test_thread_page_model_metadata_merges_live_tracking() -> None:
     assert "mergeLatestStageModel(" in page
     assert "sessionData.sessions" in page
     assert "values.stage_models" in page
+
+
+def test_model_select_supports_an_aria_label() -> None:
+    source = _MODEL_SELECT.read_text(encoding="utf-8")
+    assert "ariaLabel?: string" in source
+    assert "aria-label={ariaLabel}" in source
 
 
 def test_active_sessions_route_uses_basic_auth_and_session_routes_only() -> None:
