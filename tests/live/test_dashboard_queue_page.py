@@ -30,7 +30,10 @@ running from the checkout under test:
   a human-waiting (gate-paused) issue without counting it as a slot holder;
   and a DECISION item (a paused issue's queued decision) renders the
   "Decision: …" registered badge in its Status column (not beside the issue
-  title), whose "Resume now" resumes the real graph with the decision.
+  title), whose "Resume now" resumes the real graph with the decision;
+  a malformed resume payload falls back to the ordinary status badge, and the
+  longest decision label stays inside the 360/430 px stacked cards without
+  page-level horizontal scroll.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the
@@ -963,6 +966,55 @@ def _teardown_paused(client: httpx.Client, stack, tid: str) -> None:
             pass
 
 
+def _seed_paused_decision(
+    client: httpx.Client,
+    title: str,
+    repo: str,
+    resume: dict,
+    *,
+    enqueued_at: str = "2026-01-01T00:00:09Z",
+) -> str:
+    """A gate-paused thread whose decision is already queued, seeded directly
+    (no run needed: the Status-column contract reads the thread status and the
+    queue item's ``resume`` payload)."""
+    r = client.post(
+        f"{STACK}/threads",
+        json={"metadata": {"graph": "pipeline", "graph_id": "pipeline"}},
+    )
+    assert r.status_code < 300, f"thread create failed: {r.status_code} {r.text}"
+    tid = r.json()["thread_id"]
+    s = client.post(
+        f"{STACK}/threads/{tid}/state",
+        json={
+            "values": {
+                "title": title,
+                "issue": f"{title} — seeded for the decision-status probes.",
+                "repo": repo,
+                "plan": "",
+                "gate": None,
+                "feedback": None,
+                "round": 0,
+                "status": "awaiting_gate",
+            }
+        },
+    )
+    assert s.status_code < 300, f"state write failed: {s.status_code} {s.text}"
+    q = client.put(
+        f"{STACK}/store/items",
+        json={
+            "namespace": QUEUE_NS,
+            "key": tid,
+            "value": {
+                "enqueued_at": enqueued_at,
+                "order": 0,
+                "resume": resume,
+            },
+        },
+    )
+    assert q.status_code < 300, f"queue item write failed: {q.status_code} {q.text}"
+    return tid
+
+
 def test_in_flight_lists_human_waiting_without_counting_slots(page, seeded, stack, _client):
     """Issue #24's display contract: a human-waiting issue (gate pause) is
     LISTED in the In flight section (the issues needing attention stay where
@@ -1191,6 +1243,101 @@ def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client)
             f"the resumed run never consumed the decision (status {status!r})"
         )
     finally:
+        _teardown_paused(_client, stack, tid)
+
+
+def test_malformed_queued_decision_falls_back_to_status(page, seeded, stack, _client):
+    """A queue item whose ``resume`` payload cannot be parsed is NOT a
+    registered decision: every /issues table must fall back to the underlying
+    status badge instead of inventing (or hiding) a decision receipt."""
+    tid = _seed_paused_decision(
+        _client,
+        "IT queuepage malformed decision",
+        "it-qp-malformed",
+        {"action": 42},
+    )
+    try:
+        _goto_queue(page)
+        row = page.locator(_waiting_row(tid))
+        row.wait_for(timeout=20_000)
+        assert row.locator("td.col-status").get_by_text("waiting", exact=True).count() == 1
+        assert row.locator("td.col-status").get_by_text("Decision:").count() == 0
+        assert row.locator("td.col-issue").get_by_text("Decision:").count() == 0
+
+        reveal = page.get_by_role("button", name="Show all issues")
+        if reveal.count():
+            reveal.click()
+        page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
+        all_row = page.locator(
+            f'section#all-issues tbody tr:has(a[href="/issues/{tid}"])'
+        )
+        all_row.wait_for(timeout=25_000)
+        assert all_row.locator("td.col-status").get_by_text("waiting", exact=True).count() == 1
+        assert all_row.locator("td.col-status").get_by_text("Decision:").count() == 0
+    finally:
+        _teardown_paused(_client, stack, tid)
+
+
+@pytest.mark.parametrize("width", [360, 430], ids=["360px", "430px"])
+def test_decision_status_badge_fits_mobile_cards(page, seeded, stack, _client, width):
+    """The Status column's registered-decision badge must stay inside the
+    stacked mobile card and never introduce page-level horizontal scroll, even
+    for the longest decision label ("Decision: Restart pipeline")."""
+    tid = _seed_paused_decision(
+        _client,
+        "IT queuepage decision mobile",
+        "it-qp-decision-mobile",
+        {"action": "restart", "note": None},
+    )
+    page.set_viewport_size({"width": width, "height": 844})
+    try:
+        _goto_queue(page)
+        row = page.locator(_waiting_row(tid))
+        row.wait_for(timeout=20_000)
+        badge = row.locator("td.col-status").get_by_text("Decision: Restart pipeline")
+        badge.wait_for(timeout=20_000)
+
+        reveal = page.get_by_role("button", name="Show all issues")
+        if reveal.count():
+            reveal.click()
+        page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
+        all_row = page.locator(
+            f'section#all-issues tbody tr:has(a[href="/issues/{tid}"])'
+        )
+        all_row.wait_for(timeout=25_000)
+        all_badge = all_row.locator("td.col-status").get_by_text(
+            "Decision: Restart pipeline"
+        )
+        all_badge.wait_for(timeout=20_000)
+
+        scroll = page.evaluate(
+            "() => ({w: document.documentElement.scrollWidth, "
+            "c: document.documentElement.clientWidth})"
+        )
+        assert scroll["w"] <= scroll["c"] + 1, (
+            f"horizontal page scroll at {width}px with a decision badge: {scroll}"
+        )
+        for label, target in (("waiting", row), ("all issues", all_row)):
+            card = target.bounding_box()
+            cell_box = target.locator("td.col-status").bounding_box()
+            badge_box = target.locator(
+                "td.col-status"
+            ).get_by_text("Decision: Restart pipeline").bounding_box()
+            assert card is not None and cell_box is not None and badge_box is not None
+            assert badge_box["x"] >= card["x"] - 1, (
+                f"{label} decision badge overflows the card left edge at "
+                f"{width}px: {badge_box} vs {card}"
+            )
+            assert badge_box["x"] + badge_box["width"] <= card["x"] + card["width"] + 1, (
+                f"{label} decision badge overflows the card right edge at "
+                f"{width}px: {badge_box} vs {card}"
+            )
+            assert badge_box["x"] >= cell_box["x"] - 1, (
+                f"{label} decision badge escapes its Status cell at {width}px: "
+                f"{badge_box} vs {cell_box}"
+            )
+    finally:
+        page.set_viewport_size({"width": 1280, "height": 800})
         _teardown_paused(_client, stack, tid)
 
 
