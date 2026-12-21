@@ -11,6 +11,8 @@
 // Plain module (no "use client"): imported by the /api/queue route handler
 // AND by client components.
 
+import type { StageConfig } from "./pipeline";
+
 /** The pipeline statuses that HOLD a concurrency slot — a mirror of
  * SLOT_STATUSES in queue_worker.py: the issue is actively working. A
  * human-waiting issue (awaiting_gate / escalated) does NOT hold one — it
@@ -29,6 +31,35 @@ export const ACTIVE_STATUSES = new Set([
   "awaiting_gate",
   "escalated",
 ]);
+
+/** Gate actions whose decision merges the PR immediately: approve/skip are the
+ * current contract, merge/merge_and_deploy are the legacy ship-gate aliases the
+ * gate node still accepts (and normalizes to approve). */
+export const MERGE_GATE_ACTIONS = new Set([
+  "approve",
+  "skip",
+  "merge",
+  "merge_and_deploy",
+]);
+
+/** True when ``action`` is a merge-triggering decision at the gate that
+ * directly follows a ``pr`` stage. The compiler wires that gate's approve/skip
+ * (and the legacy merge aliases) into its internal merge node, so the thread
+ * page can resume it immediately instead of writing a decision queue item.
+ * Escalation interrupts, unknown/missing gate ids, and gates elsewhere in the
+ * topology stay on the queued path. */
+export function isMergeGateDecision(
+  action: string,
+  interruptKind: string | null | undefined,
+  stages: StageConfig[],
+): boolean {
+  if (!MERGE_GATE_ACTIONS.has(action)) return false;
+  if (typeof interruptKind !== "string" || !interruptKind) return false;
+  const index = stages.findIndex(
+    (stage) => stage.kind === "gate" && stage.id === interruptKind,
+  );
+  return index > 0 && stages[index - 1]?.kind === "pr";
+}
 
 /** A queued human decision (the queue item's ``resume`` payload). The dashboard
  * only needs the action to render a receipt; the worker owns validation and

@@ -37,6 +37,7 @@ import {
 import {
   compareQueueOrder,
   decisionActionLabel,
+  isMergeGateDecision,
   isPausedMeta,
   PAUSED_KEY,
   queuedDecisionFromResume,
@@ -175,8 +176,10 @@ const CONFIGS_NS = ["pipeline", "configs"];
 // {"enqueued_at": ISO-8601} — the moment Start was pressed — plus the
 // optional "order" (manual/top rank; sorts first) and "resume" (a
 // DECISION item: a paused thread's queued decision, dispatched as a resume
-// run). The queue worker (src/plan_approve_build/queue_worker.py)
-// dispatches them; decide() below writes the decision items.
+// run). The queue worker (src/plan_approve_build/queue_worker.py) dispatches
+// them; decide() below writes decision items for queued decisions. PR-gate
+// merge decisions are the exception: they resume immediately, so they never
+// write (and clear any stale) queue item.
 const QUEUE_NS = ["pipeline", "queue"];
 // The draft index (pipeline/drafts): one item per draft thread, value
 // {"draft_since": ISO-8601}. The Issues page's "Not in queue" list is built
@@ -1031,7 +1034,7 @@ export default function ThreadDetailPage() {
   // command?}). ``command`` (a shell-stage retry override) passes through to
   // the resume payload untouched — the backend consumes it from state.
   //
-  // NON-TERMINAL decisions (gate approve/reject/skip/escalate; escalation
+  // Most NON-TERMINAL decisions (gate reject/escalate; escalation
   // continue/restart) no longer resume the run directly: the paused thread
   // RELEASED its slot the moment it interrupted (a human decision must not
   // hold one), so an immediate resume could push active work past the
@@ -1043,11 +1046,18 @@ export default function ThreadDetailPage() {
   // the dispatcher can consume the item on any tick, and an overwrite
   // racing that consumption buries the change silently.
   //
+  // The PR gate's merge-triggering decisions are the deliberate exception:
+  // approve/skip (plus the legacy merge aliases) route into the compiler's
+  // internal merge node, so they resume immediately and never wait for a
+  // dispatcher slot. A conflicting merge still takes the existing PR-stage
+  // bounce/re-approval path; only the pre-merge queue wait is removed.
+  //
   // TERMINAL decisions (escalation cancel / done) keep the immediate
   // stream: closing an issue must never wait behind a full queue, and
   // their resume run only cleans up (no agent compute — terminal at the
-  // end, never slot-counted). They ride the SAME pause-first gate when a
-  // decision is already registered — exactly one resume path exists.
+  // end, never slot-counted). TERMINAL closes and immediate PR-gate merges
+  // ride the SAME pause-first gate when a decision is already registered —
+  // exactly one resume path exists; the bypass only removes the queue wait.
   async function decide(decision: {
     action: string;
     note?: string | null;
@@ -1067,19 +1077,32 @@ export default function ThreadDetailPage() {
     // mid-stream is the normal disconnect noise the state poll absorbs (the
     // run's outcome renders from the checkpointed state, not this stream).
     let rejection: { status: number; body: string } | null = null;
-    // The stranded pre-check caught the shape BEFORE queueing (no item
-    // written, no banner to revert) — the guidance is set after the
-    // finally's refresh (which clears the error banner on success).
+    // The stranded pre-check caught the shape BEFORE queueing or starting
+    // the immediate merge (no new item written, no receipt to revert) —
+    // the guidance is set after the finally's refresh (which clears the
+    // error banner on success).
     let strandedPre = false;
     // Issue #46: whether THIS call overwrites a REGISTERED decision (the
     // fresh queue-item read at the top of the try) — the residual-race
     // check after the write runs on the change path only.
     let decisionChange = false;
+    const stageList = stages ?? FALLBACK_STAGES;
+    const pendingInterrupt = state?.interrupts?.[0];
+    const interruptKind = pendingInterrupt
+      ? ((pendingInterrupt.value as { kind?: string }).kind ?? null)
+      : null;
+    const mergeGateDecision = isMergeGateDecision(
+      decision.action,
+      interruptKind,
+      stageList,
+    );
     const terminal = decision.action === "cancel" || decision.action === "done";
     setActingLabel(
       terminal
         ? "Closing issue…"
-        : `Registering ${decisionActionLabel(decision.action)} decision…`,
+        : mergeGateDecision
+          ? "Merging PR…"
+          : `Registering ${decisionActionLabel(decision.action)} decision…`,
     );
     try {
       // The pause-first gate (issue #46): a decision CHANGE — overwriting a
@@ -1124,17 +1147,41 @@ export default function ThreadDetailPage() {
           rejection = { status: 0, body: `Model override failed: ${e}` };
         }
       }
-      if (!rejection && terminal) {
-        // Drain the resumed run's stream: liveness + early error surfacing.
-        // Run activity itself comes from the checkpointed state timeline
-        // (the poller refreshes while ``actingRef`` is set), so the history
-        // survives reloads instead of living only in this browser session.
-        for await (const _evt of streamRun(
-          threadId,
-          { command: { resume: resumeDecision } },
-          controller.signal,
-        )) {
-          // intentionally empty — state polling renders the activity
+      if (!rejection && (terminal || mergeGateDecision)) {
+        // Terminal closes and PR-gate merge decisions share the immediate
+        // resume path. A merge decision must not wait for a dispatcher slot:
+        // its first graph step is the deterministic merge node. Keep the
+        // stranded pre-check here too — the immediate stream's 400 is the
+        // late fallback, not the primary signpost.
+        if (mergeGateDecision && (await threadIsStranded())) {
+          strandedPre = true;
+        } else {
+          if (mergeGateDecision) {
+            // A previous decision may still have a queue item for this
+            // thread. Clear the local receipt first, then best-effort delete
+            // the item so the dispatcher cannot resume a stale payload after
+            // the immediate run has moved on.
+            setDecisionQueued(null);
+            decisionQueuedRef.current = false;
+            try {
+              await storeDelete(QUEUE_NS, threadId);
+            } catch {
+              // Best effort: the immediate resume is the required action. A
+              // failed delete leaves the worker's kind/status guards to
+              // prune the stale item on its next tick.
+            }
+          }
+          // Drain the resumed run's stream: liveness + early error surfacing.
+          // Run activity itself comes from the checkpointed state timeline
+          // (the poller refreshes while ``actingRef`` is set), so the history
+          // survives reloads instead of living only in this browser session.
+          for await (const _evt of streamRun(
+            threadId,
+            { command: { resume: resumeDecision } },
+            controller.signal,
+          )) {
+            // intentionally empty — state polling renders the activity
+          }
         }
       } else if (!rejection) {
         // Stranded pre-check: queueing a decision on a stranded thread
@@ -1212,14 +1259,22 @@ export default function ThreadDetailPage() {
       await refresh();
     }
     if (strandedPre) {
-      // The pre-check caught the stranded shape BEFORE queueing — no item
-      // was written and no banner will revert. Show the guidance (after
-      // the finally's refresh, which clears the error banner on success).
+      // The pre-check caught the stranded shape BEFORE queueing or starting
+      // the immediate merge — no new item was written and no receipt will
+      // revert. Show the guidance (after the finally's refresh, which
+      // clears the error banner on success).
       setError(strandedGuidance(decision.action));
       return;
     }
     if (!rejection) {
-      if (!terminal) {
+      if (mergeGateDecision) {
+        toast({
+          variant: "success",
+          title: "Merge started immediately",
+          description:
+            "The PR gate decision resumed now — the merge is running without waiting for a queue slot.",
+        });
+      } else if (!terminal) {
         const label = decisionActionLabel(decision.action);
         const previousAction = decisionQueued?.decision.action ?? null;
         toast({
@@ -1244,12 +1299,16 @@ export default function ThreadDetailPage() {
     }
     // Stranded thread: an earlier run errored while its interrupt stayed
     // pending, so Aegra refuses every resume ("Cannot resume: thread is
-    // not in interrupted state"). NON-TERMINAL decisions never reach here
-    // — decide() pre-checks the stranded shape BEFORE queueing (above)
-    // and shows the guidance there. This is the TERMINAL leftover:
-    // cancel/done keep the immediate stream, and the 400 there is honoured
-    // by closing the issue directly.
+    // not in interrupted state"). Queued decisions pre-check the stranded
+    // shape BEFORE writing their item (above). The two immediate paths reach
+    // this 400 only as a late fallback: terminal closes it directly, and a
+    // PR-gate merge decision shows the same guidance a pre-check would have
+    // shown instead of the generic rejection copy.
     const stranded = rejection.status === 400 && /cannot resume/i.test(rejection.body);
+    if (stranded && mergeGateDecision) {
+      setError(strandedGuidance(decision.action));
+      return;
+    }
     if (
       stranded &&
       (decision.action === "cancel" || decision.action === "done")
