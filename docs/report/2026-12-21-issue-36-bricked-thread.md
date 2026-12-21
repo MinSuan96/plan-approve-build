@@ -4,7 +4,7 @@
 - **Environment:** live stack (`docker compose`: `plan_approve_build-api` / `-queue-worker` / `-dashboard` / `-mcp` + Postgres + Redis), image rebuilt from `main` + local queue changes at **16:20:13 UTC**
 - **Affected:** thread **36** — "queue-ordering-24" (pipeline `simple-base`: plan → gate1 → implement → verify → test → review → pr)
 - **Severity:** thread unrecoverable through the UI (zombie state). No data lost. Repaired manually the same day via API surgery.
-- **Status:** issue 36 is `escalated` again with a working decision card. Product gaps below remain open.
+- **Status:** issue 36 is `escalated` again with a working decision card. The branch `issue/report-investigated-and-fix-44` automates the recovery and the error-message fidelity (recommendations 1 + 3 — see [Resolution](#resolution)); the remaining product gaps stay open.
 
 ## Summary
 
@@ -85,3 +85,19 @@ The repair is the manual version of what recommendation 1 below should automate.
   - `dashboard/app/issues/[id]/page.tsx:778-867` (`decide()` — the Retry wire call; stranded handling)
 - **Corrupted checkpoint shape (pre-repair):** `values.status="running"`, `next=[]`, `interrupts=[]`, one task `escalated` carrying a `result` (the continue output) whose channel writes were never applied; metadata step 22, source `update`.
 - **Timeline breadcrumbs:** 16:20:52 `node=pr {status: escalated, error: "Max retries..."}` (watchdog write); 16:21:32 `node=escalated {status: running}` (the crashed resume's partial write — the last event before the zombie state).
+
+## Resolution
+
+Branch `issue/report-investigated-and-fix-44` (queue worker + tests + docs). What it implements:
+
+- **Recommendation 1 (zombie-shape recovery) — the automatic option.** The kill watchdog's predicate no longer requires a pending task: a thread in THIS incident's shape — thread row `error` + pipeline status `planning`/`running` + `next: []` + no interrupt + latest run `error` — is re-escalated within one tick (~5 s), with no user action and no dashboard change. `_escalate_one_nextless` automates the surgery above, byte-for-byte in shape: `POST /threads/<id>/state` with the values + `as_node` (the lost node — resolved as `escalation.node` → `stage_error.node` → the last non-gate, non-terminal `timeline` node; `stage_error` routes the graph to `escalated`, recomputing `next`) + `POST /threads/<id>/runs` **checkpoint-only** from the state write's new checkpoint id (Pregel resumes from `next`; the escalated node's real `interrupt()` renders the decision card). Guards: a pending interrupt or a non-`error` latest run → skip; nothing resolvable → a loud skip (the manual surgery stays the documented fallback); idempotent by the status flip. The queue page's "holding a slot" drop-out was correct by design and resolves itself: `escalated` ∈ `ACTIVE_STATUSES`.
+- **Recommendation 3 (error-message fidelity).** Platform-origin run errors no longer read like genuine stage failures on the escalation card: the reaper's retry-budget message becomes "platform: run lost during a worker restart — the stage never failed on its own", the job-timeout kill keeps the friendly default — each with the RAW text preserved in parentheses; genuine stage/graph errors pass through verbatim.
+- **Recommendation 2's "at minimum"** (detect a resume that crashed around a consumed interrupt and re-escalate): the same watchdog pass — this incident shape IS "a resume run errored while its decision was being consumed", and the next-less predicate now sees it.
+- **Test coverage — unit AND live.** `tests/test_queue.py` section 13b pins every guard and variant over `FakeAegra` (the exact incident shape, both write variants, node resolution with the gate/terminal skips, the interrupt/non-error-run skips, the failed-runs-fetch default, idempotency, 409/500, the checkpoint-id fallbacks, the tagger through both paths). `tests/live/test_watchdog_nextless_repair.py` then drives the REAL `QueueWorker.tick()` against the booted stack: the incident's observable shape IS faithfully seedable through the stack's OWN public API (a genuine escalation → an invalid-decision resume that errors the run + the row → a state write through the terminal node that clears the pending task AND the interrupt), and the full loop is proven end-to-end — the `as_node` write recomputing `next` on the real graph, the checkpoint-only resume reaching the decision node's real interrupt, the preserved context, the second tick's idempotency, and the repaired thread's DECIDABILITY (cancel finalizes it).
+
+What stays open (noted, not implemented here):
+
+- **Recommendation 2's "ideally"** (checkpoint pre-flight / idempotent escalated-node resume): preventing the `InvalidUpdateError` itself lives in Aegra/LangGraph write-application internals — not changeable in this repo. The crash's AFTERMATH is what the watchdog repairs.
+- **Recommendation 4** (restart hygiene / reaper budget): the lease reaper lives in the external `aegra-api` dependency (pinned `>=0.13.2`). The restart-hygiene guidance (quiesce in-flight runs before `docker compose up --build` — an orphan burns the retry budget fast) ships as a doc note: the worker's module docstring and `docs/architecture.md`.
+- **Recommendation 5** (OpenCode 503 health precheck): filed as an observation; a dispatch-side platform health check is a separate feature.
+- **The `awaiting_gate` next-less variant** (a crashed GATE resume): a different repair — the gate's decision point must be restored, not escalated (the gate router follows the recorded decision, ignoring `stage_error`). Those threads keep today's exits (the stranded guidance + direct close); noted as a follow-up.
