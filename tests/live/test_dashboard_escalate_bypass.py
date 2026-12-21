@@ -7,11 +7,16 @@ write the order-0 queue item. The graph's escalation hop itself is the
 deterministic gate node → escalation decision point, which this stack has
 no reason to re-run for real (the mocked paused checkpoint stands in for
 it). This module therefore keeps the REAL dashboard, REAL store, and REAL
-thread identity, but fulfils only the two Aegra boundaries the probe
-mocks: the paused-state read and the resume stream. The assertions are the
-client contract the change introduces — the exact resume request,
-stale-item deletion, immediate toast, pause-first refusal, the queued
-reject control, and the 360px layout — not a reproduction of the graph.
+thread identity, but fulfils only the Aegra boundaries a probe mocks: the
+paused-state read, the resume stream, and (for the stranded pre-check
+probe) the thread's runs list. The assertions are the client contract the
+change introduces — the exact resume request, stale-item deletion,
+immediate toast (fresh AND over a registered decision), the pause-first
+refusal, the pause-agnostic fresh bypass, both stranded signposts (the
+pre-check and the late 400), the queued reject control, and the 360px
+layout — not a reproduction of the graph. The REAL graph's escalate hop
+is proven end-to-end (zero mocked boundaries) by
+``test_dashboard_escalate_real_resume.py``.
 
 Boot the stack per :mod:`tests.live.conftest`, then run the whole live suite:
 
@@ -40,7 +45,13 @@ PINS_NS = ["pipeline", "pins"]
 META_NS = ["pipeline", "meta"]
 
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
+PR_STAGE = {"id": "pr", "kind": "pr"}
 GATE_STAGE = {"id": "gate1", "kind": "gate"}
+DEPLOY_STAGE = {
+    "id": "ship",
+    "kind": "deploy",
+    "work": {"command": "it-escalate-pr-gate-deploy", "server": "testing"},
+}
 CONFIG_NAME = "it-dashboard-escalate-bypass"
 TITLE = "IT escalate queue bypass"
 
@@ -104,6 +115,12 @@ def _wait_queue_absent(stack, tid: str, timeout: float = 20.0) -> None:
     pytest.fail(f"the immediate escalate decision left a queue item for {tid}")
 
 
+def _pause_queue(stack) -> None:
+    """Stop the queue through the store's real meta flag (the same write the
+    page's Stop queue toggle makes)."""
+    stack.store_put(META_NS, "queue_paused", {"paused": True})
+
+
 def _resume_queue(stack) -> None:
     """Delete the queue's pause flag (a test that stopped the queue must
     leave the shared stack running for the next module)."""
@@ -147,16 +164,19 @@ def _seed_gate(
     seed_stale_decision: bool = True,
     stream_status: int = 200,
     stream_body: str = "event: message\ndata: {\"type\":\"complete\"}\n\n",
+    stages: list[dict] | None = None,
+    interrupt_value: dict | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Seed the real pin/store and fulfil the paused-state + resume boundaries.
 
-    Returns the captured stream payloads.  The topology is deliberately
-    ``plan -> gate`` — NO ``pr`` stage: every gate offers Escalate
-    (gate.py NORMAL_ACTIONS), so the bypass must fire on this plain gate
-    while the mocked checkpoint keeps the probe independent of a running
-    graph.
+    Returns the captured stream payloads.  The default topology is
+    deliberately ``plan -> gate`` — NO ``pr`` stage: every gate offers
+    Escalate (gate.py NORMAL_ACTIONS), so the bypass must fire on this plain
+    gate while the mocked checkpoint keeps the probe independent of a running
+    graph.  ``stages`` / ``interrupt_value`` re-shape the seeded topology (the
+    PR-gate probe reuses it for the merge-bypass's own topology).
     """
-    config = stack.put_config(CONFIG_NAME, [PLAN_STAGE, GATE_STAGE])
+    config = stack.put_config(CONFIG_NAME, stages or [PLAN_STAGE, GATE_STAGE])
     stack.store_put(PINS_NS, tid, {"name": config["name"], "config": config})
     if seed_stale_decision:
         stack.store_put(
@@ -194,7 +214,8 @@ def _seed_gate(
                     "interrupts": [
                         {
                             "id": "it-escalate-bypass-interrupt",
-                            "value": {
+                            "value": interrupt_value
+                            or {
                                 "kind": "gate1",
                                 "after": "plan",
                                 "reject_targets": ["plan"],
@@ -371,6 +392,161 @@ def test_gate_reject_still_writes_the_order_zero_decision_item(page, stack) -> N
             "reject_target": "plan",
         }, item
         assert stream_calls == [], stream_calls
+    finally:
+        for route in routes:
+            page.unroute(route)
+        _cleanup(stack, tid)
+
+
+def test_fresh_escalate_bypasses_while_the_queue_is_stopped(page, stack) -> None:
+    """A FRESH Escalate (nothing registered) is immediate REGARDLESS of the
+    queue's pause state — the pause-first gate (issue #46) only guards a
+    CHANGE over a REGISTERED decision. Stop the queue through the store's
+    real meta flag, then escalate: the resume fires at once, no item is
+    written, and no refusal copy appears."""
+    tid = stack.create_thread()
+    try:
+        _pause_queue(stack)
+        stream_calls, routes = _seed_gate(
+            page, stack, tid, seed_stale_decision=False
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        escalate = page.get_by_role("button", name="Escalate", exact=True)
+        escalate.wait_for(state="visible", timeout=20_000)
+
+        escalate.click()
+
+        page.wait_for_selector("text=Escalated immediately", timeout=20_000)
+        assert len(stream_calls) == 1, stream_calls
+        assert stream_calls[0]["command"]["resume"]["action"] == "escalate"
+        assert tid not in _queue_values(stack), _queue_values(stack)
+        assert page.get_by_text("Stop the queue first").count() == 0
+    finally:
+        for route in routes:
+            page.unroute(route)
+        _resume_queue(stack)
+        _cleanup(stack, tid)
+
+
+def test_escalate_stranded_pre_check_shows_guidance_before_streaming(
+    page, stack
+) -> None:
+    """The immediate branch's stranded pre-check covers escalate too (the
+    condition grew to ``mergeGateDecision || escalateGateDecision``): an
+    errored latest run — Aegra refuses every resume — shows the stranded
+    guidance BEFORE any stream. No resume leaves the browser, no queue
+    item is written."""
+    tid = stack.create_thread()
+    try:
+        stream_calls, routes = _seed_gate(
+            page, stack, tid, seed_stale_decision=False
+        )
+        # threadIsStranded() reads the thread's runs: the latest one
+        # errored (the stranded shape — an earlier run died while its
+        # interrupt stayed pending).
+        runs_route = f"**/api/aegra/threads/{tid}/runs"
+        page.route(
+            runs_route,
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    [{"run_id": "it-escalate-stranded", "status": "error"}]
+                ),
+            ),
+        )
+        routes.append(runs_route)
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        escalate = page.get_by_role("button", name="Escalate", exact=True)
+        escalate.wait_for(state="visible", timeout=20_000)
+
+        escalate.click()
+
+        page.wait_for_selector(
+            "text=This issue's pipeline is stranded", timeout=20_000
+        )
+        assert stream_calls == [], stream_calls
+        assert tid not in _queue_values(stack), _queue_values(stack)
+        assert page.get_by_text("Escalated immediately").count() == 0
+    finally:
+        for route in routes:
+            page.unroute(route)
+        _cleanup(stack, tid)
+
+
+def test_escalate_late_stranded_400_shows_guidance_and_never_queues(
+    page, stack
+) -> None:
+    """The late fallback shares the merge bypass's signpost: a 400 "Cannot
+    resume" from the immediate escalate stream shows the stranded guidance
+    instead of the generic "Decision rejected (400)" copy — and still never
+    queues (the extended ``stranded && (merge || escalate)`` condition)."""
+    tid = stack.create_thread()
+    try:
+        stream_calls, routes = _seed_gate(
+            page,
+            stack,
+            tid,
+            seed_stale_decision=False,
+            stream_status=400,
+            stream_body="Cannot resume: thread is not in interrupted state",
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        escalate = page.get_by_role("button", name="Escalate", exact=True)
+        escalate.wait_for(state="visible", timeout=20_000)
+
+        escalate.click()
+
+        page.wait_for_selector(
+            "text=This issue's pipeline is stranded", timeout=20_000
+        )
+        assert len(stream_calls) == 1, stream_calls
+        assert stream_calls[0]["command"]["resume"]["action"] == "escalate"
+        assert tid not in _queue_values(stack), _queue_values(stack)
+        assert page.get_by_text("Decision rejected (400)").count() == 0
+    finally:
+        for route in routes:
+            page.unroute(route)
+        _cleanup(stack, tid)
+
+
+def test_escalate_bypasses_at_a_pr_gate_too(page, stack) -> None:
+    """The bypass is gate-CLASS, not topology: at the PR gate — the very
+    topology the MERGE bypass lives on (``plan -> pr -> gate -> deploy``) —
+    the SAME Escalate click resumes immediately, beside the card's merge
+    buttons (Approve & deploy / Skip ship). The two immediate classes
+    coexist on one card without interfering: escalate is NOT a merge
+    action (MERGE_GATE_ACTIONS stays free of it), and the merge toast
+    never fires for it."""
+    tid = stack.create_thread()
+    try:
+        stream_calls, routes = _seed_gate(
+            page,
+            stack,
+            tid,
+            seed_stale_decision=False,
+            stages=[PLAN_STAGE, PR_STAGE, GATE_STAGE, DEPLOY_STAGE],
+            interrupt_value={
+                "kind": "gate1",
+                "after": "pr",
+                "skip": "ship",
+                "reject_targets": ["plan", "pr"],
+            },
+        )
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        # The PR gate's merge buttons are present alongside Escalate — the
+        # most confusable topology for the two immediate classes.
+        page.get_by_role(
+            "button", name="Approve & deploy", exact=True
+        ).wait_for(state="visible", timeout=20_000)
+        escalate = page.get_by_role("button", name="Escalate", exact=True)
+        escalate.click()
+
+        page.wait_for_selector("text=Escalated immediately", timeout=20_000)
+        assert len(stream_calls) == 1, stream_calls
+        assert stream_calls[0]["command"]["resume"]["action"] == "escalate"
+        assert tid not in _queue_values(stack), _queue_values(stack)
+        assert page.get_by_text("Merge started immediately").count() == 0
     finally:
         for route in routes:
             page.unroute(route)
