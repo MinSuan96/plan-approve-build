@@ -875,7 +875,7 @@ export default function SettingsPage() {
                 id="gh-owner"
                 value={gh.owner}
                 onChange={(v) => setGh((g) => ({ ...g, owner: v }))}
-                placeholder="MinSuan96"
+                placeholder="User"
               />
             </Field>
             <Field label="Token" htmlFor="gh-token" hint="A PAT with repo access. Stored in the store; never echoed back.">
