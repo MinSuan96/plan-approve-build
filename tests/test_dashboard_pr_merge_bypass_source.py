@@ -1,11 +1,14 @@
 """Static pin for the PR-gate decision queue bypass.
 
-The thread page must distinguish three decision classes:
+The thread page must distinguish four decision classes:
 
 * terminal cleanup (cancel / done) — immediate stream, unchanged;
 * a gate directly after a ``pr`` stage choosing approve / skip (or one of the
   legacy merge aliases) — immediate stream, because merging a PR must never
   wait for a dispatcher slot;
+* the gate card's Escalate decision at ANY gate — immediate stream (its own
+  pin: ``test_dashboard_escalate_bypass_source.py``); the resume carries no
+  agent compute, it only moves the thread to the escalation decision point;
 * every other gate / escalation decision — the existing order-0 DECISION item.
 
 This is a source-level pin (the repository has no JavaScript unit runner);
@@ -84,7 +87,7 @@ def test_merge_gate_decision_resumes_immediately_without_a_queue_item() -> None:
     )
     immediate = _between(
         decide,
-        "if (!rejection && (terminal || mergeGateDecision)) {",
+        "if (!rejection && (terminal || mergeGateDecision || escalateGateDecision)) {",
         "} else if (!rejection) {",
     )
 
@@ -95,7 +98,10 @@ def test_merge_gate_decision_resumes_immediately_without_a_queue_item() -> None:
     )
     # The immediate merge branch keeps the stranded pre-check and clears any
     # stale decision receipt/item before streaming the resume command.
-    assert "if (mergeGateDecision && (await threadIsStranded()))" in immediate
+    assert (
+        "if ((mergeGateDecision || escalateGateDecision) && (await threadIsStranded()))"
+        in immediate
+    )
     assert "setDecisionQueued(null);" in immediate
     assert "decisionQueuedRef.current = false;" in immediate
     assert "await storeDelete(QUEUE_NS, threadId);" in immediate
@@ -127,8 +133,8 @@ def test_other_non_terminal_decisions_keep_the_order_zero_queue_item() -> None:
     # Terminal cleanup remains an immediate-stream class, and its receipt is
     # not replaced by the queued-decision toast.
     assert 'const terminal = decision.action === "cancel" || decision.action === "done";' in decide
-    assert "if (!rejection && (terminal || mergeGateDecision))" in decide
-    assert "if (mergeGateDecision)" in decide
+    assert "if (!rejection && (terminal || mergeGateDecision || escalateGateDecision))" in decide
+    assert "if (mergeGateDecision || escalateGateDecision)" in decide
     assert "Merge started immediately" in decide
     assert "Decision registered:" in decide
 
@@ -141,7 +147,7 @@ def test_late_stranded_merge_rejection_uses_stranded_guidance() -> None:
         "/** Close the issue WITHOUT the graph",
     )
     assert "const stranded = rejection.status === 400" in decide
-    assert "if (stranded && mergeGateDecision)" in decide
+    assert "if (stranded && (mergeGateDecision || escalateGateDecision))" in decide
     assert "setError(strandedGuidance(decision.action));" in decide
     # The queued-decision branch still pre-checks before writing.
     assert "if (await threadIsStranded())" in decide

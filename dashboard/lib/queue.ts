@@ -61,6 +61,25 @@ export function isMergeGateDecision(
   return index > 0 && stages[index - 1]?.kind === "pr";
 }
 
+/** True when ``action`` is the gate card's Escalate decision: the resume
+ * carries no agent compute — the graph runs the deterministic gate node
+ * into the escalation decision point and interrupts again — so the thread
+ * page resumes it immediately instead of writing a decision queue item.
+ * ANY gate qualifies (every gate offers Escalate — gate.py NORMAL_ACTIONS);
+ * the escalation decision point itself and unknown/missing kinds stay on
+ * the queued path. */
+export function isEscalateGateDecision(
+  action: string,
+  interruptKind: string | null | undefined,
+  stages: StageConfig[],
+): boolean {
+  if (action !== "escalate") return false;
+  if (typeof interruptKind !== "string" || !interruptKind) return false;
+  return stages.some(
+    (stage) => stage.kind === "gate" && stage.id === interruptKind,
+  );
+}
+
 /** A queued human decision (the queue item's ``resume`` payload). The dashboard
  * only needs the action to render a receipt; the worker owns validation and
  * consumption of the remaining fields. */

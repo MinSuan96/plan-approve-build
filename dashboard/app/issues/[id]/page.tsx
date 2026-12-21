@@ -37,6 +37,7 @@ import {
 import {
   compareQueueOrder,
   decisionActionLabel,
+  isEscalateGateDecision,
   isMergeGateDecision,
   isPausedMeta,
   PAUSED_KEY,
@@ -178,8 +179,9 @@ const CONFIGS_NS = ["pipeline", "configs"];
 // DECISION item: a paused thread's queued decision, dispatched as a resume
 // run). The queue worker (src/plan_approve_build/queue_worker.py) dispatches
 // them; decide() below writes decision items for queued decisions. PR-gate
-// merge decisions are the exception: they resume immediately, so they never
-// write (and clear any stale) queue item.
+// merge decisions and the gate card's Escalate decision are the exceptions:
+// they resume immediately, so they never write (and clear any stale) queue
+// item.
 const QUEUE_NS = ["pipeline", "queue"];
 // The draft index (pipeline/drafts): one item per draft thread, value
 // {"draft_since": ISO-8601}. The Issues page's "Not in queue" list is built
@@ -1034,17 +1036,17 @@ export default function ThreadDetailPage() {
   // command?}). ``command`` (a shell-stage retry override) passes through to
   // the resume payload untouched — the backend consumes it from state.
   //
-  // Most NON-TERMINAL decisions (gate reject/escalate; escalation
-  // continue/restart) no longer resume the run directly: the paused thread
-  // RELEASED its slot the moment it interrupted (a human decision must not
-  // hold one), so an immediate resume could push active work past the
-  // concurrency limit. The decision instead RE-QUEUES the thread AT THE TOP
-  // (order 0 + the resume payload — a DECISION item) and the queue worker
-  // resumes it when a slot frees — concurrency respected. CHANGING a
-  // registered decision overwrites the item (same key; last decision wins)
-  // ONLY with the queue STOPPED — the pause-first gate below (issue #46):
-  // the dispatcher can consume the item on any tick, and an overwrite
-  // racing that consumption buries the change silently.
+  // Most NON-TERMINAL decisions (gate reject; escalation continue/restart)
+  // no longer resume the run directly: the paused thread RELEASED its slot
+  // the moment it interrupted (a human decision must not hold one), so an
+  // immediate resume could push active work past the concurrency limit. The
+  // decision instead RE-QUEUES the thread AT THE TOP (order 0 + the resume
+  // payload — a DECISION item) and the queue worker resumes it when a slot
+  // frees — concurrency respected. CHANGING a registered decision overwrites
+  // the item (same key; last decision wins) ONLY with the queue STOPPED —
+  // the pause-first gate below (issue #46): the dispatcher can consume the
+  // item on any tick, and an overwrite racing that consumption buries the
+  // change silently.
   //
   // The PR gate's merge-triggering decisions are the deliberate exception:
   // approve/skip (plus the legacy merge aliases) route into the compiler's
@@ -1052,12 +1054,18 @@ export default function ThreadDetailPage() {
   // dispatcher slot. A conflicting merge still takes the existing PR-stage
   // bounce/re-approval path; only the pre-merge queue wait is removed.
   //
+  // So is the gate card's ESCALATE decision (issue #53): its resume carries
+  // NO agent compute — the graph runs the deterministic gate node into the
+  // escalation decision point and interrupts again — so escalation is
+  // immediate like the merge bypass, never queued behind a dispatcher slot.
+  //
   // TERMINAL decisions (escalation cancel / done) keep the immediate
   // stream: closing an issue must never wait behind a full queue, and
   // their resume run only cleans up (no agent compute — terminal at the
-  // end, never slot-counted). TERMINAL closes and immediate PR-gate merges
-  // ride the SAME pause-first gate when a decision is already registered —
-  // exactly one resume path exists; the bypass only removes the queue wait.
+  // end, never slot-counted). TERMINAL closes and the immediate PR-gate
+  // merge / gate-escalate resumes ride the SAME pause-first gate when a
+  // decision is already registered — exactly one resume path exists; the
+  // bypass only removes the queue wait.
   async function decide(decision: {
     action: string;
     note?: string | null;
@@ -1078,9 +1086,9 @@ export default function ThreadDetailPage() {
     // run's outcome renders from the checkpointed state, not this stream).
     let rejection: { status: number; body: string } | null = null;
     // The stranded pre-check caught the shape BEFORE queueing or starting
-    // the immediate merge (no new item written, no receipt to revert) —
-    // the guidance is set after the finally's refresh (which clears the
-    // error banner on success).
+    // the immediate merge/escalate resume (no new item written, no receipt
+    // to revert) — the guidance is set after the finally's refresh (which
+    // clears the error banner on success).
     let strandedPre = false;
     // Issue #46: whether THIS call overwrites a REGISTERED decision (the
     // fresh queue-item read at the top of the try) — the residual-race
@@ -1096,13 +1104,20 @@ export default function ThreadDetailPage() {
       interruptKind,
       stageList,
     );
+    const escalateGateDecision = isEscalateGateDecision(
+      decision.action,
+      interruptKind,
+      stageList,
+    );
     const terminal = decision.action === "cancel" || decision.action === "done";
     setActingLabel(
       terminal
         ? "Closing issue…"
         : mergeGateDecision
           ? "Merging PR…"
-          : `Registering ${decisionActionLabel(decision.action)} decision…`,
+          : escalateGateDecision
+            ? "Escalating…"
+            : `Registering ${decisionActionLabel(decision.action)} decision…`,
     );
     try {
       // The pause-first gate (issue #46): a decision CHANGE — overwriting a
@@ -1147,16 +1162,18 @@ export default function ThreadDetailPage() {
           rejection = { status: 0, body: `Model override failed: ${e}` };
         }
       }
-      if (!rejection && (terminal || mergeGateDecision)) {
-        // Terminal closes and PR-gate merge decisions share the immediate
-        // resume path. A merge decision must not wait for a dispatcher slot:
-        // its first graph step is the deterministic merge node. Keep the
-        // stranded pre-check here too — the immediate stream's 400 is the
-        // late fallback, not the primary signpost.
-        if (mergeGateDecision && (await threadIsStranded())) {
+      if (!rejection && (terminal || mergeGateDecision || escalateGateDecision)) {
+        // Terminal closes, PR-gate merge decisions, and the gate card's
+        // Escalate decision share the immediate resume path. A merge decision
+        // must not wait for a dispatcher slot: its first graph step is the
+        // deterministic merge node; an escalate resume carries NO agent
+        // compute — it only moves the thread to the escalation decision
+        // point. Keep the stranded pre-check here too — the immediate
+        // stream's 400 is the late fallback, not the primary signpost.
+        if ((mergeGateDecision || escalateGateDecision) && (await threadIsStranded())) {
           strandedPre = true;
         } else {
-          if (mergeGateDecision) {
+          if (mergeGateDecision || escalateGateDecision) {
             // A previous decision may still have a queue item for this
             // thread. Clear the local receipt first, then best-effort delete
             // the item so the dispatcher cannot resume a stale payload after
@@ -1274,6 +1291,13 @@ export default function ThreadDetailPage() {
           description:
             "The PR gate decision resumed now — the merge is running without waiting for a queue slot.",
         });
+      } else if (escalateGateDecision) {
+        toast({
+          variant: "success",
+          title: "Escalated immediately",
+          description:
+            "The gate decision resumed now — the issue moved to the escalation decision point without waiting for a queue slot.",
+        });
       } else if (!terminal) {
         const label = decisionActionLabel(decision.action);
         const previousAction = decisionQueued?.decision.action ?? null;
@@ -1300,12 +1324,12 @@ export default function ThreadDetailPage() {
     // Stranded thread: an earlier run errored while its interrupt stayed
     // pending, so Aegra refuses every resume ("Cannot resume: thread is
     // not in interrupted state"). Queued decisions pre-check the stranded
-    // shape BEFORE writing their item (above). The two immediate paths reach
+    // shape BEFORE writing their item (above). The immediate paths reach
     // this 400 only as a late fallback: terminal closes it directly, and a
-    // PR-gate merge decision shows the same guidance a pre-check would have
-    // shown instead of the generic rejection copy.
+    // PR-gate merge / gate-escalate resume shows the same guidance a
+    // pre-check would have shown instead of the generic rejection copy.
     const stranded = rejection.status === 400 && /cannot resume/i.test(rejection.body);
-    if (stranded && mergeGateDecision) {
+    if (stranded && (mergeGateDecision || escalateGateDecision)) {
       setError(strandedGuidance(decision.action));
       return;
     }
