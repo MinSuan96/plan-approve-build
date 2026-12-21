@@ -78,6 +78,21 @@ export function queuedDecisionFromResume(resume: unknown): QueuedDecision | null
   return { action };
 }
 
+/** Join the queue's parsed DECISION payloads onto their thread ids. Every
+ * /issues table uses this one lookup, so a registered decision and the row's
+ * status badge can never disagree. Malformed payloads stay absent and fall
+ * back to the normal status badge. */
+export function queuedDecisionByThread(
+  items: { thread_id: string; resume?: unknown }[],
+): Map<string, QueuedDecision> {
+  const decisions = new Map<string, QueuedDecision>();
+  for (const item of items) {
+    const decision = queuedDecisionFromResume(item.resume);
+    if (decision) decisions.set(item.thread_id, decision);
+  }
+  return decisions;
+}
+
 /** Human-readable decision labels. These match the decision buttons on the
  * thread page's gate/escalation cards, so a receipt names the same action the
  * user clicked. */
