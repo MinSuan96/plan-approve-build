@@ -12,8 +12,9 @@ stack — ``tests/live/test_decision_change_requires_pause.py``):
 
 1. ``decide()`` refuses a CHANGE (a fresh queue-item read says a decision
    is already registered) while the queue runs — BEFORE the model
-   override (a refused change rewrites no pin) — with guidance naming the
-   stop-first protocol.
+   override (a refused change rewrites no pin) AND before the immediate
+   TERMINAL stream (a refused cancel/done creates no resume run) — with
+   guidance naming the stop-first protocol.
 2. The thread page's decision-registered banner carries the Stop/Start
    queue toggle (the same ``pipeline/meta`` → ``queue_paused`` flag the
    Issues page writes, via the shared ``PAUSED_KEY``).
@@ -71,6 +72,11 @@ def test_decide_gates_on_fresh_reads_before_the_model_override() -> None:
     )
     # The model override is guarded by the gate's rejection.
     assert "if (!rejection && model) {" in decide
+    # TERMINAL decisions ride the SAME gate: the immediate terminal stream
+    # is guarded by the rejection too (a refused cancel/done creates NO
+    # resume run — exactly one resume path exists; the live suite's
+    # terminal test proves the behavior).
+    assert "if (!rejection && terminal) {" in decide
     # The fresh reads themselves: the queue item's parsable resume payload
     # IS the registered state; the meta flag uses the shared literal-true
     # semantics (isPausedMeta — the worker's tolerance).

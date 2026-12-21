@@ -10,18 +10,30 @@ item). The protocol this module proves over the REAL stack:
 
 1. The FIRST decision on a paused-at-gate issue needs no pause (nothing is
    registered yet — nothing to race with).
-2. A decision CHANGE while the queue runs is refused with guidance — the
+2. The FIRST decision while the queue is ALREADY stopped needs no pause
+   either (the gate fires on CHANGES only — acceptance criterion 4: the
+   pause flag cannot refuse a registration that has nothing to race with).
+3. A decision CHANGE while the queue runs is refused with guidance — the
    registered item is verifiably untouched in the store.
-3. "Stop queue" on the THREAD PAGE's decision-registered banner writes
+4. "Stop queue" on the THREAD PAGE's decision-registered banner writes
    ``pipeline/meta`` → ``queue_paused`` (literal true — the same flag the
    Issues page writes) and flips the banner to the paused variant.
-4. With the queue stopped the change lands: "Decision changed" toast, the
+5. With the queue stopped the change lands: "Decision changed" toast, the
    item carries the NEW action.
-5. "Start queue" resumes dispatching; ONE dispatch pass of the real worker
+6. "Start queue" resumes dispatching; ONE dispatch pass of the real worker
    (the IT stack runs no resident worker) resumes the thread with the NEW
    decision — the routing evidence: escalate moves the thread to the
    escalation decision point.
-6. The banner stays mobile-safe at 360 px (no horizontal page scroll, the
+7. The ESCALATION CARD's decision channel rides the SAME gate (one decide()
+   choke point): its first decision needs no pause, its change while the
+   queue runs is refused (guidance, item untouched), and with the queue
+   stopped the change lands.
+8. TERMINAL decisions (cancel) ride the SAME gate too: refused while a
+   decision is registered + the queue runs (PROVABLY no resume run created —
+   the gate precedes the immediate terminal stream), and with the queue
+   stopped the cancel lands on its immediate path (the issue closes, never
+   queueing).
+9. The banner stays mobile-safe at 360 px (no horizontal page scroll, the
    toggle is a >= 40 px touch target — dashboard/AGENTS.md).
 
 Boot the stack per :mod:`tests.live.conftest` (isolated Postgres, mock
@@ -61,6 +73,9 @@ DASHBOARD_PASSWORD = os.environ.get("PAB_DASHBOARD_PASSWORD", "")
 QUEUE_NS = ["pipeline", "queue"]
 META_NS = ["pipeline", "meta"]
 PINS_NS = ["pipeline", "pins"]
+THREADS_NS = ["pipeline", "threads"]  # the thread mirror — _tick()'s reconcile
+# pass backfills one per thread; the cleanup deletes it with the thread (the
+# IT stack runs no resident worker, so nothing else ever prunes it).
 
 # The minimal shape: plan -> gate1. gate1's reject destination offers the
 # single candidate "plan" (preselected); the escalate action needs no form
@@ -219,8 +234,10 @@ def page():
 @pytest.fixture
 def cleanup(_client: httpx.Client):
     """Track the thread + the seeded store items for teardown. The thread's
-    queue item goes too (a failed test can leave the decision item behind —
-    the module must never inherit it)."""
+    queue item AND its mirror item go too (a failed test can leave them
+    behind — the module must never inherit them; the IT stack's _tick()
+    reconcile backfills a mirror per thread and no resident worker prunes
+    it)."""
     threads: list[str] = []
     items: list[tuple[list[str], str]] = []
     yield threads, items
@@ -228,6 +245,7 @@ def cleanup(_client: httpx.Client):
         _delete_thread(_client, tid)
         _delete(_client, PINS_NS, tid)
         _delete(_client, QUEUE_NS, tid)
+        _delete(_client, THREADS_NS, tid)
     for namespace, key in items:
         _delete(_client, namespace, key)
 
@@ -263,11 +281,15 @@ def test_decision_change_requires_queue_stop(page, stack, _client, cleanup):
         # The receipt + the banner name the pause-first protocol.
         page.wait_for_selector("text=/stop the queue first/i", timeout=20_000)
 
-        # 2. A CHANGE while the queue runs is refused — the guidance names
-        #    the protocol, and the registered decision is VERIFIABLY
-        #    untouched in the store (the thread never resumed).
+        # 2. A CHANGE while the queue runs is refused — the guidance ERROR
+        #    (scoped to the alert: the banner copy ALSO contains "stop the
+        #    queue first", so a bare text= wait would match it and prove
+        #    nothing), and the registered decision is VERIFIABLY untouched
+        #    in the store (the thread never resumed).
         page.get_by_role("button", name="Escalate", exact=True).click()
-        page.wait_for_selector("text=Stop the queue first", timeout=20_000)
+        page.wait_for_selector(
+            'p[role="alert"] >> text=Stop the queue first', timeout=20_000
+        )
         item = _get(_client, QUEUE_NS, tid)
         assert item is not None and item["resume"]["action"] == "reject", (
             f"the registered decision must be untouched, got {item!r}"
@@ -313,8 +335,193 @@ def test_decision_change_requires_queue_stop(page, stack, _client, cleanup):
         _clear_paused(_client)
 
 
+def test_first_decision_while_paused_needs_no_stop(page, stack, _client, cleanup):
+    """Acceptance criterion 4: the gate fires on CHANGES ONLY. With the queue
+    ALREADY stopped (the flag set through the store — the user stopped it for
+    unrelated work, or from the Issues page), the FIRST decision on a
+    freshly paused issue registers without the guidance: nothing is
+    registered yet, so nothing can race the dispatcher."""
+    threads, _items = cleanup
+    tid = _run_to_gate(stack, "it-decision-pause-first", "first-while-paused")
+    threads.append(tid)
+    try:
+        # Stop the queue BEFORE any decision exists — the thread runs to its
+        # gate regardless (the pause only freezes DISPATCH, not active runs).
+        _put(_client, META_NS, "queue_paused", {"paused": True})
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.locator("#gate-note").wait_for(timeout=30_000)
+
+        # The first decision registers while the queue is stopped — no
+        # guidance, no refusal (the item carries the chosen action).
+        page.fill("#gate-note", "first decision while paused")
+        page.get_by_role("button", name="Reject", exact=True).click()
+        page.wait_for_selector("text=Decision registered:", timeout=20_000)
+        item = _get(_client, QUEUE_NS, tid)
+        assert item is not None, "the first decision must register while paused"
+        assert item["resume"]["action"] == "reject", (
+            f"the first decision must register as chosen, got {item!r}"
+        )
+        # And NO pause-first guidance anywhere: the refusal is for CHANGES.
+        assert (
+            page.locator('p[role="alert"] >> text=Stop the queue first').count() == 0
+        ), "the pause-first gate refused a FIRST decision — it must fire on CHANGES only"
+        # The banner's toggle reflects the externally-set pause (the page
+        # reads the flag on mount) — it offers to START the queue.
+        page.wait_for_selector("text=Start queue", timeout=20_000)
+    finally:
+        _clear_paused(_client)
+
+
 # --------------------------------------------------------------------------
-# 2. Mobile 360 px: the banner stays phone-safe.
+# 2. The escalation card + TERMINAL decisions ride the SAME gate.
+# --------------------------------------------------------------------------
+
+
+def _escalate_thread(stack, config_name: str, tag: str) -> str:
+    """Start a real issue whose plan stage dies like a crashed server ->
+    stage_error escalation -> the thread pauses at the ESCALATION decision
+    point (the test_dashboard_queue_page pattern; runs/wait returns on the
+    interrupt)."""
+    stack.mock_fail(prompts=1)
+    tid = stack.create_thread()
+    config = stack.put_config(config_name, STAGES)
+    stack.start(tid, f"Decision-change pause {tag}", config_name=config_name, config=config)
+    assert stack.values(tid).get("status") == "escalated", stack.values(tid).get("status")
+    assert stack.interrupt_kind(tid) == "escalation"
+    return tid
+
+
+def _run_ids(client: httpx.Client, tid: str) -> set:
+    r = client.get(f"{STACK}/threads/{tid}/runs")
+    assert r.status_code < 300, r.text
+    return {run["run_id"] for run in r.json()}
+
+
+def test_escalation_card_change_requires_queue_stop(page, stack, _client, cleanup):
+    """The escalation card's decision channel rides the SAME pause-first gate
+    (acceptance criterion 1: gate card, ESCALATION CARD, node panel — one
+    ``decide()`` choke point). The first decision (Retry) needs no pause; a
+    CHANGE (Restart pipeline) while the queue runs is refused with the
+    guidance (the registered item verifiably untouched); with the queue
+    stopped the change lands ("Decision changed", the item carries the new
+    action)."""
+    threads, _items = cleanup
+    tid = _escalate_thread(stack, "it-decision-pause-esc", "escalation-card")
+    threads.append(tid)
+    try:
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        retry = page.get_by_role("button", name="Retry", exact=True)
+        retry.wait_for(timeout=30_000)
+
+        # 1. The FIRST decision needs no pause (nothing registered yet).
+        retry.click()
+        page.wait_for_selector("text=Decision registered:", timeout=20_000)
+        item = _get(_client, QUEUE_NS, tid)
+        assert item is not None, "the decision item must exist after the first decision"
+        assert item["resume"] == {"action": "continue"}, item
+
+        # 2. A CHANGE while the queue runs is refused — the guidance error
+        #    is scoped to the alert (the banner copy ALSO contains "stop the
+        #    queue first", so a bare text= wait would match it and prove
+        #    nothing), and the registered item is verifiably untouched.
+        page.get_by_role("button", name="Restart pipeline", exact=True).click()
+        page.wait_for_selector(
+            'p[role="alert"] >> text=Stop the queue first', timeout=20_000
+        )
+        item = _get(_client, QUEUE_NS, tid)
+        assert item is not None and item["resume"] == {"action": "continue"}, (
+            f"the registered decision must be untouched, got {item!r}"
+        )
+
+        # 3. With the queue STOPPED the change lands: "Decision changed"
+        #    toast; the item carries the NEW action.
+        page.get_by_role("button", name="Stop queue", exact=True).click()
+        page.wait_for_selector("text=Start queue", timeout=20_000)
+        assert _get(_client, META_NS, "queue_paused") == {"paused": True}
+        page.get_by_role("button", name="Restart pipeline", exact=True).click()
+        page.wait_for_selector("text=Decision changed:", timeout=20_000)
+        item = _get(_client, QUEUE_NS, tid)
+        assert item is not None and item["resume"] == {"action": "restart"}, (
+            f"the item must carry the NEW action, got {item!r}"
+        )
+    finally:
+        _clear_paused(_client)
+
+
+def test_terminal_decision_change_requires_queue_stop(page, stack, _client, cleanup):
+    """TERMINAL decisions (escalation cancel) ride the SAME pause-first gate
+    (acceptance criterion 1: "terminal included") — exactly one resume path
+    exists. A cancel while a decision is registered + the queue runs is
+    REFUSED: no resume run is created (the immediate terminal stream never
+    fires), the thread stays at its escalation, the item is untouched. With
+    the queue stopped the cancel lands on its IMMEDIATE path: the issue
+    closes (status ``cancelled``) WITHOUT ever queueing — closing waits for
+    nothing."""
+    threads, _items = cleanup
+    tid = _escalate_thread(stack, "it-decision-pause-term", "terminal")
+    threads.append(tid)
+    runs_before = _run_ids(_client, tid)
+    try:
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        retry = page.get_by_role("button", name="Retry", exact=True)
+        retry.wait_for(timeout=30_000)
+
+        # 1. Register a NON-TERMINAL decision first (needs no pause) — the
+        #    terminal cancel then overwrites a REGISTERED decision: the gate
+        #    must fire for terminal actions too.
+        retry.click()
+        page.wait_for_selector("text=Decision registered:", timeout=20_000)
+        item = _get(_client, QUEUE_NS, tid)
+        assert item is not None and item["resume"] == {"action": "continue"}, item
+
+        # 2. The terminal change (cancel) while the queue runs is REFUSED —
+        #    guidance surfaced, and PROVEABLY no resume run was created (the
+        #    refusal precedes the immediate terminal stream).
+        page.get_by_role("button", name="Cancel issue").click()
+        page.get_by_role("button", name="Yes, cancel").click()
+        page.wait_for_selector(
+            'p[role="alert"] >> text=Stop the queue first', timeout=20_000
+        )
+        assert _run_ids(_client, tid) == runs_before, (
+            "the refused terminal decision created a resume run — the gate "
+            "must precede the immediate terminal stream"
+        )
+        item = _get(_client, QUEUE_NS, tid)
+        assert item is not None and item["resume"] == {"action": "continue"}, (
+            f"the registered decision must be untouched, got {item!r}"
+        )
+        assert stack.interrupt_kind(tid) == "escalation", (
+            "the refusal must not resume the thread"
+        )
+
+        # 3. Stop the queue (the banner toggle), then the cancel LANDS on
+        #    its immediate path: the issue closes (status cancelled) — a
+        #    terminal decision never queues, so the item still carries the
+        #    OLD action (the stale item is the worker's prune, not ours).
+        page.get_by_role("button", name="Stop queue", exact=True).click()
+        page.wait_for_selector("text=Start queue", timeout=20_000)
+        assert _get(_client, META_NS, "queue_paused") == {"paused": True}
+        page.get_by_role("button", name="Yes, cancel").click()
+        deadline = time.time() + 90
+        status = ""
+        while time.time() < deadline:
+            status = stack.values(tid).get("status")
+            if status == "cancelled":
+                break
+            time.sleep(1)
+        assert status == "cancelled", (
+            f"the terminal decision never completed (status {status!r})"
+        )
+        item = _get(_client, QUEUE_NS, tid)
+        assert item is not None and item["resume"] == {"action": "continue"}, (
+            f"a terminal decision must never touch the queue, got {item!r}"
+        )
+    finally:
+        _clear_paused(_client)
+
+
+# --------------------------------------------------------------------------
+# 3. Mobile 360 px: the banner stays phone-safe.
 # --------------------------------------------------------------------------
 
 
