@@ -201,9 +201,9 @@ def test_initialize_advertises_the_one_report_rule(mcp_url):
     escape hatch, and the tool surface is the six bare names."""
     init, _ = _run(_call_tools(mcp_url, []))
     instructions = init.instructions or ""
-    assert "reports ONCE" in instructions
-    assert "FIRST submit is recorded" in instructions
-    assert "NOT RECORDED" in instructions
+    assert "Call your stage's submit tool ONCE" in instructions
+    assert "FIRST submission is recorded" in instructions
+    assert "later submissions are refused" in instructions
     assert "report_error" in instructions
 
     # The tool list rides the same protocol (the unit suite checks schemas
@@ -435,7 +435,7 @@ def test_report_error_escape_hatch_over_the_real_protocol(mcp_url, stack):
 
         first, err, err2, after, sig, reg = _run(go())
         assert first.startswith("Recorded")
-        assert "failing and escalating" in err
+        assert "escalating the thread" in err
         # The error report overwrote the signal (the escape hatch lands).
         assert sig and sig["status"] == "error"
         assert sig["message"] == "wrong result"
@@ -485,7 +485,7 @@ def test_late_report_writes_the_agent_error_marker(mcp_url, stack):
 
         first, err, err2 = _run(go())
         assert first.startswith("Recorded")
-        assert "failing and escalating" in err
+        assert "escalating the thread" in err
         assert err2.startswith("Recorded")
 
         # The stamped session's late report landed the marker — in the real,

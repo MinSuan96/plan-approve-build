@@ -303,7 +303,8 @@ def test_late_report_via_the_real_protocol_escalates(mcp_url, stack):
         _, (submit_ack, err_ack) = go()
         assert submit_ack.startswith("Recorded"), submit_ack
         assert err_ack.startswith("Recorded"), err_ack
-        assert "failing and escalating" in err_ack
+        assert "escalating the thread" in err_ack
+        assert "recorded result was reported wrong" in err_ack
 
         # The marker is on file in the REAL store — the carrier the worker
         # and the gate consume (message + kind + the reporting stage's

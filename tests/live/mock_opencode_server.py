@@ -168,7 +168,7 @@ def build_respond(mock: MockOpenCode, rules: list[dict]):
             needle = rule.get("contains") or ""
             if needle and needle in first and rule.get("ordinal") == ordinal:
                 return rule.get("response", "")
-        return mock.default_respond(text, sid=session_id)
+        return mock.default_respond(text, session_id)
 
     return respond
 
