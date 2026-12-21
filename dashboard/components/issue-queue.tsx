@@ -22,12 +22,11 @@ import {
   SLOT_STATUSES,
   canStopRow,
   queueLabel,
-  queuedDecisionFromResume,
+  queuedDecisionByThread,
   type ActiveRow,
   type DraftRow,
   type QueueRow,
   type QueueSnapshot,
-  type QueuedDecision,
 } from "@/lib/queue";
 import { QueuedDecisionBadge } from "@/components/decision-registered";
 import { IconAlertTriangle, IconPause, IconPlus, IconTrash } from "@/components/icons";
@@ -1058,19 +1057,15 @@ export function IssueQueueSections({
   } = queue;
   const items = snapshot?.items ?? [];
   const active = snapshot?.active ?? [];
-  // Queued decisions joined onto their in-flight rows: once a human has
-  // decided, the issue is no longer "waiting for a human" — it is registered
-  // and waiting for a concurrency slot.
-  const queuedDecisionByThread = new Map<string, QueuedDecision>();
-  for (const r of items) {
-    const decision = queuedDecisionFromResume(r.resume);
-    if (decision) queuedDecisionByThread.set(r.thread_id, decision);
-  }
+  // Queued decisions joined onto their rows: once a human has decided, the
+  // issue is no longer "waiting for a human" — it is registered and waiting
+  // for a concurrency slot. The Status column names that decision.
+  const decisionByThread = queuedDecisionByThread(items);
   const humanRows = active.filter(
     (r) => r.status === "awaiting_gate" || r.status === "escalated",
   );
   const waitingForHuman = humanRows.filter(
-    (r) => !queuedDecisionByThread.has(r.thread_id),
+    (r) => !decisionByThread.has(r.thread_id),
   ).length;
   const decisionsRegistered = humanRows.length - waitingForHuman;
   const selectAllRef = useRef<HTMLInputElement>(null);
@@ -1287,7 +1282,7 @@ export function IssueQueueSections({
                     </td>
                     <td className="col-status">
                       {(() => {
-                        const decision = queuedDecisionByThread.get(r.thread_id);
+                        const decision = decisionByThread.get(r.thread_id);
                         if (decision) {
                           return <QueuedDecisionBadge decision={decision} />;
                         }
@@ -1529,16 +1524,6 @@ export function IssueQueueSections({
                           untitled issue
                         </span>
                       )}
-                      {r.resume_queued &&
-                        (() => {
-                          const decision = queuedDecisionFromResume(r.resume);
-                          return decision ? (
-                            <QueuedDecisionBadge
-                              decision={decision}
-                              className="ms-2 mt-1"
-                            />
-                          ) : null;
-                        })()}
                     </td>
                     <td className="col-repo">
                       {r.repo ? (
@@ -1554,15 +1539,22 @@ export function IssueQueueSections({
                         <span className="text-muted-foreground">—</span>
                       )}
                     </td>
-                    {/* The status column (standardized across the sections):
-                        a queued item's own status — "queued" in the normal
-                        case, whatever the state says when the row is stale. */}
+                    {/* The status column names the registered decision when one
+                        is queued; otherwise it shows the row's queue/thread
+                        status ("queued" in the normal case, whatever the state
+                        says when the row is stale). */}
                     <td className="col-status">
-                      {r.status ? (
-                        <StatusBadge status={r.status} />
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
+                      {(() => {
+                        const decision = decisionByThread.get(r.thread_id);
+                        if (decision) {
+                          return <QueuedDecisionBadge decision={decision} />;
+                        }
+                        return r.status ? (
+                          <StatusBadge status={r.status} />
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        );
+                      })()}
                     </td>
                     {/* The timing cell: when it joined the queue (the FIFO
                         order's key). */}

@@ -29,8 +29,8 @@ running from the checkout under test:
   through the REAL store and the ranks follow; the In flight section LISTS
   a human-waiting (gate-paused) issue without counting it as a slot holder;
   and a DECISION item (a paused issue's queued decision) renders the
-  "Decision: …" registered badge whose "Resume now" resumes the real graph with the
-  decision.
+  "Decision: …" registered badge in its Status column (not beside the issue
+  title), whose "Resume now" resumes the real graph with the decision.
 
 Boot the stack per :mod:`tests.live.conftest` (Postgres 5433, mock OpenCode
 4100, Aegra 2097), THEN the dashboard from THIS checkout (it serves the
@@ -1139,8 +1139,30 @@ def test_resume_row_renders_and_starts_now_resumes(page, seeded, stack, _client)
         _goto_queue(page)
         row = page.locator(_waiting_row(tid))
         row.wait_for(timeout=20_000)
-        # The marker + the resume-flavored override.
-        assert row.get_by_text("Decision: Approve").count() == 1
+        # The decision is the row's STATUS, not an extra badge under the
+        # issue title. The In flight table (the paused thread is also listed
+        # there while it waits for a slot) follows the same rule.
+        assert row.locator("td.col-status").get_by_text("Decision: Approve").count() == 1
+        assert row.locator("td.col-issue").get_by_text("Decision: Approve").count() == 0
+        active_row = page.locator(
+            f'section[aria-labelledby="active-heading"] tbody tr:has(a[href="/issues/{tid}"])'
+        )
+        assert active_row.locator("td.col-status").get_by_text("Decision: Approve").count() == 1
+
+        # The lazy-loaded All issues table shows the same registered decision
+        # rather than the underlying awaiting_gate status.
+        reveal = page.get_by_role("button", name="Show all issues")
+        if reveal.count():
+            reveal.click()
+        page.wait_for_selector("text=/All issues \\(\\d+\\)/", timeout=25_000)
+        all_row = page.locator(
+            f'section#all-issues tbody tr:has(a[href="/issues/{tid}"])'
+        )
+        all_row.wait_for(timeout=25_000)
+        assert all_row.locator("td.col-status").get_by_text("Decision: Approve").count() == 1
+        assert all_row.locator("td.col-status").get_by_text("waiting", exact=True).count() == 0
+
+        # The resume-flavored override.
         row.get_by_role("button", name="Resume now").click()
         page.wait_for_selector("text=Resumed now", timeout=15_000)
         # The item is gone the moment the resume is made...

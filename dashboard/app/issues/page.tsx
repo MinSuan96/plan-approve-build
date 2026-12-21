@@ -22,7 +22,8 @@ import {
 } from "@/components/issue-queue";
 import { useToast } from "@/components/toast";
 import { playAttentionChime } from "@/lib/notification-sound";
-import { canStopRow, type ActiveRow } from "@/lib/queue";
+import { canStopRow, queuedDecisionByThread, type ActiveRow } from "@/lib/queue";
+import { QueuedDecisionBadge } from "@/components/decision-registered";
 import { storeDelete, storePut, storeSearch } from "@/lib/store";
 import { cleanupIssueWorktrees, type CleanupResult } from "@/lib/worktree-cleanup";
 import { IconAlertTriangle, IconPlus, IconTrash, IconX } from "@/components/icons";
@@ -326,6 +327,10 @@ export default function IssuesPage() {
     void refresh();
   }, [refresh]);
   const queue = useIssueQueue({ onQueueMutation: handleQueueMutation });
+  // The same parsed queue decisions the queue sections use, joined onto the
+  // exhaustive All issues rows. This is presentation only: filtering and
+  // pagination still use the underlying pipeline status.
+  const decisionByThread = queuedDecisionByThread(queue.snapshot?.items ?? []);
 
   useEffect(() => {
     refresh();
@@ -1282,15 +1287,23 @@ export default function IssuesPage() {
                         )}
                       </td>
                       <td className="col-status">
-                        {/* The live-stage join (the API routes' marker
-                            lookup): the badge shows the stage-level label
-                            (implementing / verifying / ...) while a stage is
-                            in flight, the coarse status otherwise. */}
-                        <StatusBadge
-                          status={rowStatus(r)}
-                          stage={r.stage}
-                          stageKind={r.stage_kind}
-                        />
+                        {/* A registered decision replaces the ambiguous waiting
+                            badge. Otherwise the live-stage join (the API
+                            routes' marker lookup) shows the stage-level label
+                            while a stage is in flight, then the coarse status. */}
+                        {(() => {
+                          const decision = decisionByThread.get(r.thread_id);
+                          if (decision) {
+                            return <QueuedDecisionBadge decision={decision} />;
+                          }
+                          return (
+                            <StatusBadge
+                              status={rowStatus(r)}
+                              stage={r.stage}
+                              stageKind={r.stage_kind}
+                            />
+                          );
+                        })()}
                       </td>
                       {/* The timing cell (issue #35): started + took —
                           replaces the old "Created" column. Rows that never
