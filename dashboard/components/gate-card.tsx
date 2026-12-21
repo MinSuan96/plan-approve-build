@@ -35,8 +35,10 @@ interface GateCardProps {
   currentModel?: string;
   /** A decision already registered for this gate and waiting for a queue
    * slot. When present, the card drops its warning treatment and names the
-   * registered action; the buttons stay available so the decision can still
-   * be changed before the dispatcher resumes the issue. */
+   * registered action; the buttons stay mounted, but a CHANGE requires the
+   * queue to be stopped first (issue #46 — decide() refuses the overwrite
+   * while the dispatcher could consume the item; the banner's stop/resume
+   * toggle is the protocol's first step). */
   queuedDecision?: (QueuedDecisionPosition & { decision: QueuedDecision }) | null;
   /** The gate DIRECTLY FOLLOWS a pr stage (the pr gate): approve merges the
    * PR (the compiler's merge node), then continues to the gate's next stage.

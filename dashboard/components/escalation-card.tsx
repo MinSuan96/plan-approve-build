@@ -28,8 +28,10 @@ interface EscalationCardProps {
   currentModel?: string;
   /** A decision already registered for this escalation and waiting for a
    * queue slot. When present, the card drops its danger treatment and names
-   * the registered action; the controls stay available so the decision can
-   * still be changed before the dispatcher resumes the issue. */
+   * the registered action; the controls stay mounted, but a CHANGE requires
+   * the queue to be stopped first (issue #46 — decide() refuses the
+   * overwrite while the dispatcher could consume the item; the banner's
+   * stop/resume toggle is the protocol's first step). */
   queuedDecision?: (QueuedDecisionPosition & { decision: QueuedDecision }) | null;
   /** Kind of the stage the escalation came from (verify/deploy get the
    * shell-retry UI; agent stages keep the model + feedback block). */
