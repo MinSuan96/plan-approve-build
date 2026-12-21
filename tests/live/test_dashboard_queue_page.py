@@ -644,28 +644,29 @@ def test_dispatcher_started_toast_when_item_leaves_queue(page, seeded, stack, _c
 # --------------------------------------------------------------------------
 # Testing-stage addition (issue/field-rename): the issues page's stacked card
 # moved to its own col-pipeline hook so it says "Pipeline:" like ITS desktop
-# header. The queue sections' desktop headers literally read "Config", so their
-# stacked card must KEEP the shared col-config rule's "Config:" label — this
-# live test pins that scoping boundary in the rendered DOM (the unit suite's
+# header. The queue sections have since moved onto the SAME col-pipeline hook
+# (their desktop headers read "Pipeline" too — the old col-config/"Config:"
+# pairing is retired), so their stacked card must say "Pipeline:" as well.
+# This live test pins that pairing in the rendered DOM (the unit suite's
 # source-level pin in tests/test_dashboard_issue_pipeline_label.py cannot see
 # the computed ::before content).
 # --------------------------------------------------------------------------
 
 
-def test_mobile_stacked_card_config_label_stays_config(page, seeded):
-    """Desktop/mobile pairing on the consolidated Issues page: the waiting table's header
-    column reads "Config", so the 360 px stacked card's injected label must
-    stay "Config:" — never the issues page's "Pipeline:" (the shared
-    col-config rule must not be widened)."""
+def test_mobile_stacked_card_pipeline_label_matches_desktop_header(page, seeded):
+    """Desktop/mobile pairing on the consolidated Issues page: the waiting
+    table's header column reads "Pipeline", so the 360 px stacked card's
+    injected label must read "Pipeline:" — never the retired "Config:" (the
+    queue sections share the col-pipeline hook with the All issues table)."""
     tid = seeded["alpha"]
     _goto_queue(page)
     # Desktop half of the pairing: the waiting table's header column reads
-    # Config (thead is hidden once the rows stack, so check it first).
+    # Pipeline (thead is hidden once the rows stack, so check it first).
     headers = page.eval_on_selector_all(
         'section[aria-labelledby="waiting-heading"] thead th',
         "els => els.map(el => el.innerText.trim())",
     )
-    assert "Config" in headers, f"waiting table lacks a Config header: {headers}"
+    assert "Pipeline" in headers, f"waiting table lacks a Pipeline header: {headers}"
     page.set_viewport_size({"width": 360, "height": 844})
     try:
         _goto_queue(page)
@@ -675,15 +676,15 @@ def test_mobile_stacked_card_config_label_stays_config(page, seeded):
             f"row is not stacked into a card at 360px (display={display})"
         )
         before = page.eval_on_selector(
-            f"{row_sel} td.col-config",
+            f"{row_sel} td.col-pipeline",
             "el => getComputedStyle(el, '::before').content",
         )
-        assert "Config" in before, (
-            f"queue stacked card lacks the Config label (content={before!r})"
+        assert "Pipeline" in before, (
+            f"queue stacked card lacks the Pipeline label (content={before!r})"
         )
-        assert "Pipeline" not in before, (
-            "queue stacked card shows the issues page's Pipeline label — the "
-            f"shared col-config rule was widened (content={before!r})"
+        assert "Config" not in before, (
+            "queue stacked card shows the retired Config label — the "
+            f"col-config pairing is gone (content={before!r})"
         )
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
