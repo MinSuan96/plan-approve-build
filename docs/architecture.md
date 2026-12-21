@@ -4,10 +4,38 @@ Technical reference for **plan-approve-build**: how the system actually works �
 the graph factory, the compiled pipeline, state, routing, stage executors, the
 OpenCode integration layer, the store, the dashboard, and the tests.
 
-- Product-level description: [README.md](README.md)
-- Environment setup: [SETUP.md](SETUP.md)
+- Product-level description + table of contents: [../README.md](../README.md)
+- Environment setup: [setup.md](setup.md)
+
+**Doc convention**: every section opens with a plain-language **"In plain
+language"** intro (what the section describes, why it exists, what problem it
+solves) before the machine-readable tables and diagrams. Follow-up ideas
+recorded but not built live in [todo/](todo/).
+
+## Table of contents
+
+1. [System overview](#1-system-overview) — the five components, the request path, the issue queue, the source map
+2. [Entry point & config resolution](#2-entry-point--config-resolution) — the factory graph, user scoping, the resolution order, the pin rules
+3. [Pipeline config schema](#3-pipeline-config-schema) — `PipelineConfig` / `StageConfig` / gate + work settings, validation, the built-in baseline
+4. [The compiler & routing](#4-the-compiler--routing) — node registration, routers, targeting, round caps, the escalation decision point, the `base` pipeline
+5. [State](#5-state) — the field reference, `GateDecision`, the two note channels
+6. [Stage execution](#6-stage-execution) — the work-node wrapper contract, the per-kind executors, the MCP signal bus, the session model, the shell stages
+7. [Git & workspace lifecycle](#7-git--workspace-lifecycle) — repo resolution, checkout, worktrees, permissions, the security posture
+8. [OpenCode integration layer](#8-opencode-integration-layer) — the clients, the services object, the prompts, the pipeline MCP server
+9. [Store layout](#9-store-layout) — every namespace, its keys, and its content
+10. [Dashboard](#10-dashboard) — the auth proxy, the SSE client, the store helpers, the page ↔ store mapping
+11. [Interfaces & deployment](#11-interfaces--deployment) — the CLI, the server config, the containers, the environment variables
+12. [Testing strategy](#12-testing-strategy) — what each test file pins
 
 ## 1. System overview
+
+**In plain language**: the system is five moving parts — an orchestration
+server that keeps every issue's state and survives restarts, coding-agent
+servers that do the actual work, a web UI where you watch and decide, a
+dispatcher that respects your concurrency limit, and GitHub for the release.
+This section maps each part to its code, shows how a request flows from
+browser to agent, and documents the issue queue that fronts every run. The
+rest of the document then goes one layer deeper at a time.
 
 Five components:
 
@@ -247,6 +275,12 @@ submit issue  →  draft  (no run, no branch/worktree)
   Aegra's per-thread run mutex plus the pre-start state check mean an issue
   is never started twice.
 
+> **Performance note**: several of the mechanisms above (the thread mirror,
+> the draft index, the capped sweeps) exist because Aegra serializes state
+> reads at ~45 ms each — the known perf observations and candidate
+> improvements are collected in
+> [todo/performance-improvements.md](todo/performance-improvements.md).
+
 ### Source map
 
 | Path | Role |
@@ -264,6 +298,12 @@ submit issue  →  draft  (no run, no branch/worktree)
 | `tests/` | Unit tests (mock transport) + integration tests (live server) |
 
 ## 2. Entry point & config resolution
+
+**In plain language**: every run of the pipeline is built from a JSON config
+stored in the database — not baked into the code — and the first time a thread
+runs, that config is frozen ("pinned") so later edits never disturb work in
+flight. This section covers how the server finds a thread's config, the order
+it falls back through, and the rule that keeps state reads from writing pins.
 
 `aegra.json` binds the graph:
 
@@ -327,6 +367,13 @@ directly (default: the built-in pipeline) — used by the tests and local runs;
 the Aegra server uses the `graph` factory above.
 
 ## 3. Pipeline config schema
+
+**In plain language**: a pipeline config is a deliberately small, validated
+recipe — a fixed menu of stage kinds in a near-linear order — and that
+constraint is exactly what makes it safe to edit from the dashboard without a
+graph editor. This section is the field-by-field reference: what each field
+means, what the validator rejects, and what the built-in `base` pipeline looks
+like.
 
 `pipeline_schema.py` is deliberately constrained: fixed stage kinds,
 near-linear topology, exactly two branch mechanisms (reject-loop, escalation).
@@ -462,6 +509,12 @@ keep their snapshots. Known gap: an issue created via the raw API between a
 deploy and the first dashboard open still resolves the stale `base`.
 
 ## 4. The compiler & routing
+
+**In plain language**: the compiler turns a config into the actual state
+machine — wiring every stage, gate, and failure loop together, including the
+rules that keep automatic retries bounded and hand over to a human when the
+cap is hit. This section documents the nodes, the routers, the targeting
+helpers, and the escalation decision point.
 
 `compile_pipeline(config, checkpointer=None, services=None)`
 (`compiler.py`) turns a config into a LangGraph `StateGraph(PipelineState)`
@@ -635,6 +688,11 @@ follows the `pr` stage), `done`, `escalated`.
 
 ## 5. State
 
+**In plain language**: state is the issue's dossier — everything the run
+knows, checkpointed after every node, so a crash or a days-long gate pause
+loses nothing. This section is the field reference, plus the two note channels
+that carry human feedback through the loops.
+
 `state.py` defines `PipelineState` (a `TypedDict`, `total=False`) — kept
 stage-oriented so the dashboard can render stage progress without schema
 changes: node names map 1:1 to pipeline stages, and every gate interrupt
@@ -752,6 +810,13 @@ record: at the pr gate a skip merges the PR, then lands past the skipped stage
 `nodes/events.py:timeline_event`; every executor appends one.
 
 ## 6. Stage execution
+
+**In plain language**: every stage — agent or shell — runs inside a tracked
+OpenCode session with the same guarantees: a stop always works, a rerun
+archives the old output before it starts, a crash never loses a session, and
+an agent's result arrives as a structured MCP report rather than a chat
+message that might never come. This section documents the wrapper contract,
+each stage's executor, the signal bus, and the session / crash-recovery model.
 
 ### The `work_node` wrapper contract
 
@@ -1014,6 +1079,14 @@ agent stage.
 
 ### The reporting contract (the MCP signal bus)
 
+**In plain language**: agents talk to the system through a dedicated MCP
+server, not through chat — each stage ends by calling its report tool, and the
+node waits for THAT tool call instead of the session going idle. The same bus
+carries the human's stop/delete intents and late error reports. Ideas for
+extending the bus beyond stage reporting (agent questions, multiple plans,
+implement-stage CI evidence, issue context) are recorded in
+[todo/mcp-feature-additions.md](todo/mcp-feature-additions.md).
+
 Agent stages do NOT report through chat messages — the **pipeline MCP server**
 (`mcp_server.py`, run with the stack as the `pipeline_mcp` container) is their
 primary channel to the system. Each stage's template ends with the tool
@@ -1241,6 +1314,14 @@ the web UI like any agent stage:
   output as evidence.
 
 ## 7. Git & workspace lifecycle
+
+**In plain language**: every issue gets a disposable branch and worktree on
+each server it needs; the AGENTS own the git that moves history, and the
+pipeline owns provisioning and cleanup only. This section covers repo
+resolution, the branch naming and self-heal rules, the worktree lifecycle at
+every exit, the per-session permission tiers, and the security posture —
+including the recorded idea of letting agents own the remaining GitHub network
+ops ([todo/agents-handle-github-network.md](todo/agents-handle-github-network.md)).
 
 Servers carry a **workspace** (a folder of repos); which repo an issue works
 on is an issue property (`state.repo`, picked on the new-issue page), resolved
@@ -1473,6 +1554,12 @@ Known trade-offs, in order of weight:
 
 ## 8. OpenCode integration layer
 
+**In plain language**: the pipeline talks to the coding agents through a thin
+HTTP client over OpenCode's API — sessions, shell, worktrees, permissions —
+plus a minimal GitHub client for the release flow. This section documents each
+client, the service object injected into every node, the prompt templates, and
+the pipeline MCP server service.
+
 ### `OpenCodeClient` (`opencode/client.py`)
 
 A thin **synchronous** httpx wrapper over one OpenCode server (verified
@@ -1648,10 +1735,18 @@ The agent→system signaling bus as a service (the contract itself:
   latency, so a publish failure is logged, never raised (and no
   `REDIS_URL` → the stack runs store-polling only). Runs with the stack
   (`pipeline_mcp` in `docker-compose.override.yml`); OpenCode connects to it
-  as a remote MCP server named `pipeline` (SETUP.md → "Pipeline MCP
-  server").
+  as a remote MCP server named `pipeline` ([setup.md](setup.md) → "The
+  `pipeline` MCP server").
 
 ## 9. Store layout
+
+**In plain language**: everything the pipeline keeps besides the thread state
+itself — configs, pins, server settings, queue items, session tracking, full
+shell output, and the signal bus's markers — lives in the LangGraph store under
+a fixed set of namespaces. This table is the single reference for where
+everything lives; the derived indexes here (thread mirror, draft index) are
+also where the known performance work is tracked
+([todo/performance-improvements.md](todo/performance-improvements.md)).
 
 All namespaces are relative — the Aegra HTTP API auto-scopes them under
 `users/<user_id>`; the factory graph prefixes the same root explicitly via
@@ -1690,6 +1785,12 @@ dashboard offers a one-shot migration (copy each `v{n}` to a named config,
 repoint pins, set `default`).
 
 ## 10. Dashboard
+
+**In plain language**: the dashboard is the human surface — a Next.js app that
+proxies everything to the orchestration server behind a single-password login,
+renders the live timeline over SSE, and hosts the issue, pipeline-config, and
+infrastructure pages. This section documents the auth proxy, the SSE client,
+the store helpers, and what each page reads and writes.
 
 A Next.js 16 app (TypeScript, Tailwind 4) in `dashboard/`. The browser talks
 **only** to the dashboard; it proxies Aegra behind a single-password login.
@@ -1782,6 +1883,12 @@ graph — issue/thread deletion, config-deletion cancellation).
 
 ## 11. Interfaces & deployment
 
+**In plain language**: the system ships as containers — API, database, cache,
+dashboard, dispatcher, and the agent-reporting MCP server — with a small CLI
+over the same API the dashboard uses. This section covers the CLI, the server
+config, the container layout, and every environment variable. (How to bring
+the stack up step by step: [setup.md §4, §8–§9](setup.md).)
+
 ### CLI (`cli.py`)
 
 A small CLI over the Agent Protocol REST API via `langgraph-sdk` — exactly
@@ -1847,6 +1954,14 @@ Binds `graphs.pipeline` → `./src/plan_approve_build/graph.py:graph`;
 `dashboard/.env.local` in development.
 
 ## 12. Testing strategy
+
+**In plain language**: the test suite is built to run green with no servers —
+the unit tests drive the real graph code against mock transports, and the live
+suites opt in through an environment gate when a real stack is up. This section
+maps each test file to what it pins, so a regression fails loudly and you know
+exactly which file to look at. The gap inventory (dashboard has no JS test
+runner yet, live/E2E expansion, agent-behavior contracts) is recorded in
+[todo/test-coverage-everything.md](todo/test-coverage-everything.md).
 
 `uv run pytest` runs everything; the integration file skips itself when no
 server is up, so the suite is green server-free.

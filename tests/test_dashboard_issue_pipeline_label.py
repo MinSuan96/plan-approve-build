@@ -13,9 +13,10 @@ contract so the hook/label pairing cannot drift when the live gate is closed:
 
 - the issues page's config cell carries ``col-pipeline`` — never ``col-config``;
 - globals.css injects "Pipeline: " for ``td.col-pipeline``;
-- the queue sections' cells carry ``col-pipeline`` too (the queue actions
-  expansion renamed their column from Config to Pipeline, so the shared
-  rule's label matches both headers) — never the old ``col-config`` hook.
+- the consolidated page's queue sections use the SAME ``col-pipeline`` hook +
+  "Pipeline: " label — their desktop headers read "Pipeline" (the queue
+  sections' old ``col-config`` / "Config:" pairing is retired: no component
+  carries the hook anymore).
 """
 
 from __future__ import annotations
@@ -78,22 +79,22 @@ def test_globals_css_stacked_labels_match_desktop_headers() -> None:
         "globals.css must inject 'Pipeline: ' for td.col-pipeline (the issues "
         "page's desktop header)"
     )
-    # The queue sections' cells carry the SAME col-pipeline hook (the queue
-    # actions expansion renamed their column from Config to Pipeline — their
-    # desktop headers read "Pipeline" now, so their mobile cards read
-    # "Pipeline:" too). The old col-config hook is gone from the component
-    # AND from globals.css's stacked-card rules.
+    # The consolidated page's queue sections moved onto the same hook and
+    # label as the All issues table (their desktop headers read "Pipeline",
+    # so their mobile cards must too) — the col-config pairing is retired:
+    # no component carries the hook, and globals.css no longer has its
+    # stacked-card rule.
     queue = _QUEUE_COMPONENT.read_text(encoding="utf-8")
     assert 'className="col-pipeline"' in queue, (
-        "the queue sections' cells must carry the col-pipeline hook (their "
-        "header reads Pipeline)"
-    )
-    assert "<th>Pipeline</th>" in queue or "Pipeline</th>" in queue, (
-        "the queue sections' headers must say Pipeline"
+        "the queue sections' cells must carry the col-pipeline hook"
     )
     assert "col-config" not in queue, (
-        "the queue sections must not keep the old col-config hook — their "
-        "column was renamed to Pipeline"
+        "the queue sections must not carry the retired col-config hook — "
+        "their desktop headers read Pipeline, so their mobile label comes "
+        "from the col-pipeline rule"
+    )
+    assert '<th scope="col">Pipeline</th>' in queue, (
+        "the queue sections' desktop headers read Pipeline"
     )
     assert "col-config" not in css, (
         "globals.css must not keep the col-config stacked-card rule — the "

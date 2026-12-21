@@ -774,23 +774,22 @@ def test_dispatcher_started_toast_when_item_leaves_queue(page, seeded, stack, _c
 
 
 # --------------------------------------------------------------------------
-# Testing-stage addition (issue/field-rename), adapted to the queue actions
-# expansion: the issues page's stacked card moved to its own col-pipeline
-# hook so it says "Pipeline:" like ITS desktop header — and the expansion
-# renamed the queue sections' column to Pipeline too, so their stacked card
-# shares the SAME hook + label. This live test pins the rendered pairing on
-# the queue section (the unit suite's source-level pin in
-# tests/test_dashboard_issue_pipeline_label.py cannot see the computed
-# ::before content).
+# Testing-stage addition (issue/field-rename): the issues page's stacked card
+# moved to its own col-pipeline hook so it says "Pipeline:" like ITS desktop
+# header. The queue sections have since moved onto the SAME col-pipeline hook
+# (their desktop headers read "Pipeline" too — the old col-config/"Config:"
+# pairing is retired), so their stacked card must say "Pipeline:" as well.
+# This live test pins that pairing in the rendered DOM (the unit suite's
+# source-level pin in tests/test_dashboard_issue_pipeline_label.py cannot see
+# the computed ::before content).
 # --------------------------------------------------------------------------
 
 
-def test_mobile_stacked_card_pipeline_label_matches_queue_header(page, seeded):
+def test_mobile_stacked_card_pipeline_label_matches_desktop_header(page, seeded):
     """Desktop/mobile pairing on the consolidated Issues page: the waiting
-    table's header column reads "Pipeline" (the queue actions expansion
-    renamed the column), so the 360 px stacked card's injected label must
-    read "Pipeline:" too — the shared col-pipeline rule now covers both
-    sections, and the old "Config:" label must be gone."""
+    table's header column reads "Pipeline", so the 360 px stacked card's
+    injected label must read "Pipeline:" — never the retired "Config:" (the
+    queue sections share the col-pipeline hook with the All issues table)."""
     tid = seeded["alpha"]
     _goto_queue(page)
     # Desktop half of the pairing: the waiting table's header column reads
@@ -816,7 +815,8 @@ def test_mobile_stacked_card_pipeline_label_matches_queue_header(page, seeded):
             f"queue stacked card lacks the Pipeline label (content={before!r})"
         )
         assert "Config" not in before, (
-            f"queue stacked card still shows the old Config label (content={before!r})"
+            "queue stacked card shows the retired Config label — the "
+            f"col-config pairing is gone (content={before!r})"
         )
     finally:
         page.set_viewport_size({"width": 1280, "height": 800})
