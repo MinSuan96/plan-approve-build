@@ -77,9 +77,8 @@ def make_review_node(
         # implement precedes — the plan's output (no diff to run; the plan
         # review still resolves the branch refs as CONTEXT).
         target = review_kind
-        gate_feedback_section = prompts.feedback_section(
-            state.get("gate_note"),
-            "Human gate feedback — verify it is addressed",
+        feedback_section = prompts.review_feedback_section(
+            state.get("gate_note"), state.get("feedback")
         )
         if target == "diff":
             client = services.client_for("dev")
@@ -110,13 +109,14 @@ def make_review_node(
             # or the report is missing.
             test_evidence_section = ""
             if test_evidence:
-                report = (state.get("test_output") or "").strip()
+                report = prompts.tagged_section(
+                    "Test report", "test_report", state.get("test_output")
+                )
                 if report:
                     test_evidence_section = (
-                        "\n<test_report>\n" + report + "\n</test_report>\n"
-                        "The report above is the test stage's evidence about "
-                        "this change from its last run — the diff may have "
-                        "moved since; the diff is what you review.\n"
+                        report
+                        + "This is evidence from the test stage's last run; "
+                        "the current diff is the review subject.\n"
                     )
             prompt = prompts.render(
                 work.prompt,
@@ -126,19 +126,12 @@ def make_review_node(
                 branch=state.get("branch", ""),
                 base=base,
                 test_evidence_section=test_evidence_section,
-                # The latest human gate-reject note (own channel — implement
-                # consumes/clears ``feedback`` before review runs): the reviewers
-                # check the concern is addressed in the diff, not just the plan.
-                gate_feedback_section=gate_feedback_section,
+                feedback_section=feedback_section,
             )
-            # A retry RESUMES the reviewer sessions (they already carry the brief)
-            # — what is new: the code moved since their last round (re-diff!),
-            # the human gate note (if any) and the test evidence (if any). A
-            # (re)created session gets the full prompt.
             retry_prompt = prompts.continue_prompt(
-                f"the code changed since your last round — re-run "
-                f"`git diff {base}...HEAD` and re-review",
-                gate_feedback_section + test_evidence_section,
+                f"your review was re-run — re-run "
+                f"`git diff {base}...HEAD` and re-review the current diff",
+                feedback_section + test_evidence_section,
             )
         else:
             # Plan review: the plan stage's OUTPUT is the review subject —
@@ -163,11 +156,11 @@ def make_review_node(
                 plan=plan,
                 base_ref=refs["base_ref"],
                 target_ref=refs["target_ref"],
-                gate_feedback_section=gate_feedback_section,
+                feedback_section=feedback_section,
             )
             retry_prompt = prompts.continue_prompt(
-                "the plan was revised since your last round — re-review it",
-                gate_feedback_section + f"\n<plan>\n{plan}\n</plan>\n",
+                "your review was re-run — re-review the current plan",
+                feedback_section + f"\n<plan>\n{plan}\n</plan>\n",
             )
 
         count = work.reviewers or 1

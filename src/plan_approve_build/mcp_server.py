@@ -80,18 +80,9 @@ log = logging.getLogger("plan_approve_build.mcp_server")
 # prompt templates reference those names, and SETUP.md mandates this name.
 SERVER_NAME = "pipeline"
 
-INSTRUCTIONS = """The plan-approve-build pipeline's stage-reporting server.
+INSTRUCTIONS = """Pipeline stage reporting.
 
-Every agent connected here runs a pipeline stage. The pipeline does NOT read
-chat messages: a stage's result is the argument of its submit tool
-(`plan_submit`, `implement_submit`, `review_submit`, `test_submit`,
-`pr_submit`). Call the tool for YOUR stage when your work is done, then end
-your turn — an idle turn without a report is NOT a finished stage. A stage
-reports ONCE: only its FIRST submit is recorded — a later submission from the
-same session is refused (NOT RECORDED); if the recorded result is wrong, call
-`report_error` to halt the pipeline and resubmit in a later round. If you
-cannot complete the work, call `report_error` with the reason and stop.
-The stage agent itself reports; tools are authorized per OpenCode session."""
+Chat is not the result. Call your stage's submit tool ONCE when done; only the FIRST submission is recorded and later submissions are refused. If you cannot finish, or the recorded result is wrong, call `report_error`, then stop. Tools are authorized per OpenCode session."""
 
 
 # -- the store client -------------------------------------------------------------
@@ -186,6 +177,17 @@ def _session_id(ctx: Context | None) -> str | None:
     return str(sid) if sid else None
 
 
+ERROR_DETAIL_MAX_CHARS = 300
+
+
+def _error_detail(exc: BaseException) -> str:
+    """Collapse and bound exception text shown to an agent."""
+    text = " ".join(str(exc or "").split())
+    if len(text) > ERROR_DETAIL_MAX_CHARS:
+        text = text[:ERROR_DETAIL_MAX_CHARS].rstrip() + "…"
+    return text
+
+
 async def _submit(
     store: StoreClient,
     session_id: str | None,
@@ -199,40 +201,33 @@ async def _submit(
     retry a failed write, or stop)."""
     if not session_id:
         return (
-            "ERROR: this tool call carries no OpenCode session id — the pipeline "
-            "cannot tell which stage is reporting. Do not retry blindly; tell the "
-            "user the pipeline MCP server is unreachable in its expected form."
+            "ERROR: no OpenCode session id — cannot identify the reporting stage. "
+            "Do not retry; the pipeline MCP server is not connected as expected."
         )
     try:
         reg = await store.get_item(list(REGISTRY_NS), session_id)
     except Exception as exc:  # noqa: BLE001 — a store blip is retryable, not fatal
         log.exception("registry read failed for session %s (%s)", session_id, tool)
         return (
-            f"ERROR: the pipeline store is unreachable ({exc}). "
+            f"ERROR: the pipeline store is unreachable ({_error_detail(exc)}). "
             "Retry the same tool call."
         )
     if not reg or not reg.get("thread_id") or not reg.get("stage_key"):
         return (
             f"ERROR: OpenCode session {session_id} is not registered with the "
-            "pipeline — only a pipeline stage agent may report. Do not retry; "
-            "the stage's operator must check the pipeline MCP registration on "
-            "this OpenCode server (`opencode mcp list`)."
+            "pipeline. Do not retry; check MCP registration with `opencode mcp list`."
         )
     expected = TOOL_KINDS.get(tool)
     if expected is not None and reg.get("kind") != expected:
         return (
-            f"ERROR: this session is registered for stage '{reg.get('stage_id')}' "
-            f"(kind '{reg.get('kind')}'); '{tool}' belongs to '{expected}' sessions. "
-            f"Call the tool for YOUR stage — or report_error if you cannot finish it."
+            f"ERROR: stage '{reg.get('stage_id')}' (kind '{reg.get('kind')}') cannot "
+            f"use '{tool}'; it belongs to '{expected}' sessions. Call your stage tool "
+            f"or report_error if you cannot finish."
         )
-    # The one-shot guard: a stage's FIRST submit is the one that lands — the
-    # waiting node takes the first signal it sees and never re-arms, so a
-    # second submit (a "does the tool work?" probe, then the real report)
-    # would be silently ignored while the agent believes it landed. Refuse it
-    # instead of overwriting, and point at report_error: the pipeline fails /
-    # escalates the stage, and a restarted run (a fresh registration — a
-    # later round) accepts a new submission. report_error itself is exempt
-    # (TOOL_KINDS maps it to None): it is the escape hatch the refusal names.
+    # The one-shot guard: the waiting node takes the FIRST signal and never
+    # re-arms, so refuse later submissions instead of silently ignoring them.
+    # A later round re-registers the session and accepts a fresh submission.
+    # report_error is exempt (TOOL_KINDS maps it to None).
     if expected is not None and reg.get("submitted_at"):
         log.info(
             "duplicate submit refused: session=%s stage=%s tool=%s",
@@ -242,11 +237,9 @@ async def _submit(
         )
         return (
             f"NOT RECORDED — stage '{reg.get('stage_id')}' has already reported: "
-            "only a stage's FIRST submission is recorded (the pipeline has "
-            "already taken it). Do NOT retry this tool. If the recorded result "
-            "is wrong, call report_error — the pipeline fails and escalates the "
-            "stage, and a restarted run (a later round) accepts a fresh "
-            "submission."
+            "only the FIRST submission is recorded. Do NOT retry this tool. If the "
+            "recorded result is wrong, call report_error. A later round accepts a "
+            "fresh submission after re-registration."
         )
     payload = {
         **payload,
@@ -260,8 +253,8 @@ async def _submit(
     except Exception as exc:  # noqa: BLE001 — the agent retries the call
         log.exception("signal write failed for session %s (%s)", session_id, tool)
         return (
-            f"ERROR: the result could not be recorded (store write failed: {exc}). "
-            "Retry the same tool call."
+            f"ERROR: the result could not be recorded (store write failed: "
+            f"{_error_detail(exc)}). Retry the same tool call."
         )
     # The event-bus wake: the marker is in the store (the truth); the poke
     # tells the waiting node to look NOW (best effort — a lost poke only
@@ -307,7 +300,7 @@ async def _submit(
             )
             return (
                 f"ERROR: the error report could not be escalated (store write "
-                f"failed: {exc}). Retry the same tool call."
+                f"failed: {_error_detail(exc)}). Retry the same tool call."
             )
     # Stamp the one-shot guard AFTER the signal write succeeded (stage-submit
     # tools only — report_error never stamps). Ordering matters: a failed
@@ -333,13 +326,18 @@ async def _submit(
         payload.get("status"),
     )
     if payload.get("status") == STATUS_ERROR:
+        if reg.get("submitted_at"):
+            return (
+                "Recorded — the pipeline is escalating the thread because a "
+                "recorded result was reported wrong. Stop working now."
+            )
         return (
             "Recorded — the pipeline is failing and escalating this stage. "
             "Stop working now; do not retry or continue."
         )
     return (
-        f"Recorded — the pipeline has your result for stage '{reg.get('stage_id')}'. "
-        "End your turn now; do not start new work."
+        f"Recorded — stage '{reg.get('stage_id')}' result received. "
+        "End your turn; do not start new work."
     )
 
 
@@ -357,28 +355,21 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
 
     @server.tool()
     async def plan_submit(plan: str, ctx: Context) -> str:
-        """Submit the PLAN stage's result. Signature: plan_submit(plan:
-        string) — `plan` (required) carries the final implementation plan
-        markdown. Call this when the plan is final — the tool call IS the
-        stage's output (the pipeline never reads chat messages); a human
-        approver sees `plan` verbatim. A stage reports ONCE: only the FIRST
-        submission from this session is recorded; any later submit is refused
-        (NOT RECORDED). If the recorded result is wrong, call `report_error`
-        instead of resubmitting."""
+        """Submit the PLAN result.
+        Signature: `plan_submit(plan: string)` — `plan` is the final plan markdown.
+        Call ONCE. Only the FIRST submission is recorded; later submissions are
+        refused (NOT RECORDED). If the recorded result is wrong, call `report_error`."""
         return await _submit(
             store, _session_id(ctx), "plan_submit", complete_payload(plan), publisher
         )
 
     @server.tool()
     async def implement_submit(summary: str, ctx: Context) -> str:
-        """Submit the IMPLEMENTATION stage's result. Signature:
-        implement_submit(summary: string) — `summary` (required) is a short
-        summary of what you changed (the work itself is committed AND pushed
-        to the issue branch by you). The tool call IS the stage's output (the
-        pipeline never reads chat messages). A stage reports ONCE: only the
-        FIRST submission from this session is recorded; any later submit is
-        refused (NOT RECORDED). If the recorded result is wrong, call
-        `report_error` instead of resubmitting."""
+        """Submit the IMPLEMENTATION result.
+        Signature: `implement_submit(summary: string)` — `summary` briefly describes
+        what changed. Commit and push before calling. Call ONCE. Only the FIRST
+        submission is recorded; later submissions are refused (NOT RECORDED). If the
+        recorded result is wrong, call `report_error`."""
         return await _submit(
             store,
             _session_id(ctx),
@@ -394,17 +385,12 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
         report: str = "",
         ctx: Context = None,  # type: ignore[assignment]  # injected by annotation
     ) -> str:
-        """Submit the REVIEW verdict. Signature: review_submit(verdict:
-        "clean"|"findings", findings: string[]|null, report: string) —
-        `verdict` (required) is "clean" (nothing genuinely matters) or
-        "findings"; `findings` (optional) lists them — one actionable entry
-        each (what is wrong, why it matters, what to change; the implement
-        stage reads these); `report` (optional) is your readable review prose
-        for the panel. The tool call IS the stage's output (the pipeline
-        never reads chat messages). A stage reports ONCE: only the FIRST
-        submission from this session is recorded; any later submit is refused
-        (NOT RECORDED). If the recorded result is wrong, call `report_error`
-        instead of resubmitting."""
+        """Submit the REVIEW result.
+        Signature: `review_submit(verdict: "clean"|"findings", findings: string[]|null, report: string)`
+        — `verdict` is required; `findings` lists actionable issues; `report` is
+        review prose. Call ONCE. Only the FIRST submission is recorded; later
+        submissions are refused (NOT RECORDED). If the recorded result is wrong,
+        call `report_error`."""
         return await _submit(
             store,
             _session_id(ctx),
@@ -420,17 +406,12 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
         report: str = "",
         ctx: Context = None,  # type: ignore[assignment]
     ) -> str:
-        """Submit the TEST verdict. Signature: test_submit(verdict:
-        "pass"|"fail", findings: string[]|null, report: string) — `verdict`
-        (required) is "pass" or "fail"; `findings` (optional) lists the
-        FAILED checks (each carrying its error/exit code and the key output —
-        the implement stage debugs from these; empty for a pass); `report`
-        (optional) is your readable test report for the panel (checks,
-        evidence, committed tests, teardown). The tool call IS the stage's
-        output (the pipeline never reads chat messages). A stage reports
-        ONCE: only the FIRST submission from this session is recorded; any
-        later submit is refused (NOT RECORDED). If the recorded result is
-        wrong, call `report_error` instead of resubmitting."""
+        """Submit the TEST result.
+        Signature: `test_submit(verdict: "pass"|"fail", findings: string[]|null, report: string)`
+        — `verdict` is required; `findings` lists failed checks with error/exit code
+        and key output; `report` records checks, evidence, commits, and teardown.
+        Call ONCE. Only the FIRST submission is recorded; later submissions are
+        refused (NOT RECORDED). If the recorded result is wrong, call `report_error`."""
         return await _submit(
             store,
             _session_id(ctx),
@@ -446,16 +427,12 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
         pr_url: str | None = None,
         ctx: Context = None,  # type: ignore[assignment]  # SDK-injected by annotation
     ) -> str:
-        """Submit the PULL REQUEST result. Signature: pr_submit(body: string,
-        pr_number: int|null, pr_url: string|null) — `body` (required) is the
-        body markdown you created the PR with; `pr_number`/`pr_url`
-        (optional) are the PR's number and URL (you created it through the
-        GitHub CLI). Also the report for conflict-resolution runs (a short
-        summary of what you resolved — no PR fields needed there). The tool
-        call IS the stage's output (the pipeline never reads chat messages).
-        A stage reports ONCE: only the FIRST submission from this session is
-        recorded; any later submit is refused (NOT RECORDED). If the recorded
-        result is wrong, call `report_error` instead of resubmitting."""
+        """Submit the PULL REQUEST result.
+        Signature: `pr_submit(body: string, pr_number: int|null, pr_url: string|null)`
+        — `body` is the PR markdown; `pr_number` and `pr_url` identify the created PR.
+        Conflict-resolution runs may send only `body`. Call ONCE. Only the FIRST
+        submission is recorded; later submissions are refused (NOT RECORDED). If the
+        recorded result is wrong, call `report_error`."""
         return await _submit(
             store,
             _session_id(ctx),
@@ -470,19 +447,12 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
         kind: str = "fatal",
         ctx: Context = None,  # type: ignore[assignment]  # SDK-injected by annotation
     ) -> str:
-        """Report that the stage CANNOT complete (missing access, unresolvable
-        ambiguity, broken environment, ...) or that its RECORDED result is
-        wrong. Signature: report_error(message: string, kind: string =
-        "fatal") — `message` (required) is why the stage cannot finish (or
-        what is wrong with the recorded result); `kind` (optional, default
-        "fatal") tags the report ("fatal", "blocked", "config", ... —
-        informational). Allowed for EVERY stage and NEVER subject to the
-        one-shot guard: you may call it even after your stage's submit was
-        recorded (the report then escalates the thread even though its stage
-        node already finished). What happens: the pipeline fails the stage
-        and brings the thread to the escalation decision point, where a
-        HUMAN decides (retry / restart / cancel / done). STOP working after
-        calling this — do not retry or continue."""
+        """Report that the stage cannot finish or that its recorded result is wrong.
+        Signature: `report_error(message: string, kind: string = "fatal")` — `message`
+        explains the problem; `kind` tags it. Allowed for EVERY stage and NEVER
+        subject to the one-shot guard. Before a submit it fails/escalates the waiting
+        stage; after a recorded submit it escalates the thread to the escalation
+        decision point. STOP working after calling it."""
         return await _submit(
             store,
             _session_id(ctx),

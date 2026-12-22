@@ -21,6 +21,7 @@ from plan_approve_build.mcp_server import (
     BearerAuthMiddleware,
     SignalPublisher,
     StoreClient,
+    _error_detail,
     _session_id,
     _submit,
     build_server,
@@ -128,6 +129,12 @@ def test_session_id_comes_from_the_request_meta():
     assert _session_id(StubCtx({})) is None
     assert _session_id(StubCtx(None)) is None
     assert _session_id(None) is None
+
+
+def test_store_error_detail_is_bounded():
+    detail = _error_detail(RuntimeError("x" * 1_000))
+    assert len(detail) <= 301
+    assert detail.endswith("…")
 
 
 # -- the tool core -------------------------------------------------------------------
@@ -354,7 +361,7 @@ def test_report_error_is_never_guarded():
         return err, err_signal, after
 
     err, err_signal, after = _run(go())
-    assert "failing and escalating" in err
+    assert "escalating the thread" in err
     assert err_signal["status"] == STATUS_ERROR
     assert err_signal["message"] == "oops"
     assert after.startswith("Recorded")
@@ -415,7 +422,7 @@ def test_report_error_after_a_recorded_submit_writes_the_marker():
     first, err = _run(go())
     assert first.startswith("Recorded")
     assert err.startswith("Recorded")
-    assert "failing and escalating" in err
+    assert "escalating the thread" in err
     marker = aegra.agent_error()
     assert marker is not None
     assert marker["message"] == "wrong result"

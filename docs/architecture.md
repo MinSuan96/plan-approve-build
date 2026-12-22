@@ -1010,7 +1010,8 @@ agent stage.
   — ONE shared template constant), so the review node and the loop mechanics
   are kind-agnostic. **N parallel reviewer sessions**
   (`work.reviewers`, default 1; `run_parallel`; session keys `<stage>:<i>`).
-  The prompt includes the human `gate_note` channel. Each report arrives
+  The prompt includes one combined feedback section built from `gate_note` and
+  retry `feedback` (duplicates are collapsed). Each report arrives
   structured (verdict + findings — [§6](#6-stage-execution)); findings are
   aggregated and tagged `[reviewer N]`.
   Clean → next; findings → bounce (capped → escalation, reason
@@ -1774,44 +1775,50 @@ that).
 
 Hardcoded templates per stage (`PLAN`, `IMPLEMENT`, `REVIEW`, `PLAN_REVIEW`,
 `TEST`, `PR`, `REDO_SYNC`, `FINISH_INTERRUPTED`, `CONTINUE`,
-`DEPLOY_PLACEHOLDER`) — prompts are part
-of the engine, not the topology. `work.prompt` overrides a stage's template via
-`render(override, default, **variables)`: variables interpolate when the
-template contains them (unused variables are fine); an override with stray
-braces (e.g. a JSON example) that would crash `str.format` is used
-**verbatim** instead, so a misconfigured prompt degrades rather than fails
-the stage. **The override applies to the stage's FIRST round only** — a retry
-resumes the session with the built-in `CONTINUE` continuation (only what is
-new: the reason + injected feedback/note/previous failures), regardless of
-the override; a (re)created session (model change) still gets the full
-template. Dropping a
-**contract** variable (e.g. `{branch}` or the reporting contract in
-review/test) changes what the agent sees — an override that drops the tool
-contract leaves the stage unable to report (it times out and escalates; the
-bus never falls back to reading prose). The plan / implement / plan-review
-templates also carry **`{base_ref}` / `{target_ref}`** contract variables (the
-issue's base/target branch refs — resolved from the selections normalized at
-provisioning, always non-empty).
-`feedback_section` renders the feedback block when
-present (empty string otherwise). Injected content (issue, plan, feedback,
-evidence) is wrapped in XML tags (``<issue>``, ``<plan>``, ``<feedback>``, …)
-so markdown headings inside the content can't be confused with the prompt's
-own structure; the templates' own sections (``## Your task``) stay plain
-markdown. Every agent template ends with its **tool reporting contract**
-([§6](#6-stage-execution)): the stage reports through its `pipeline_*` MCP
-tool and ends its turn when the tool confirms — the report prose around the
-tool call is free-form markdown, and the machine-read parts (verdict,
-findings) travel structured. The review DIFF is not injected — the reviewer runs
-``git diff`` itself; the exceptions are a PLAN review (``PLAN_REVIEW``: the
-plan IS the subject, injected tagged — an empty plan is itself a finding) and
-the test evidence that rides into an implement review when a test stage
-precedes it (injected tagged as ``<test_report>``). The `REVIEW`,
-`PLAN_REVIEW`, and `TEST` templates state their contracts — the two review
-templates compose the SAME contract constant, so the review node is
-kind-agnostic; the pr stage's
-`work.prompt` overrides the round-1 sync+drafting prompt only — the internal
-recovery prompts (`REDO_SYNC` — the shared re-sync retry, `FINISH_INTERRUPTED`
-— crash re-entry) are built-in, not overridable.
+`DEPLOY_PLACEHOLDER`) are part of the engine, not the topology.
+`work.prompt` overrides a stage template through
+`render(override, default, **variables)`. Variables interpolate when present;
+unused variables are ignored. An override with braces that make `str.format`
+fail is used verbatim rather than crashing the stage.
+
+The node supplies this variable contract:
+
+- PLAN / IMPLEMENT: `issue`, `branch`, `base_ref`, `target_ref`; IMPLEMENT also
+  receives `plan`. Both receive a rendered `feedback_section`.
+- REVIEW: `issue`, `plan`, `branch`, `base`, `feedback_section`, and optional
+  `test_evidence_section`. PLAN_REVIEW uses `base_ref` / `target_ref` instead of
+  `branch` / `base`.
+- TEST: `issue`, `plan`, `implement_summary`, `branch`, `base`, optional
+  `command_section` and `ci_evidence_section`, plus `feedback_section` and
+  `previous_failures_section`.
+- PR: `issue`, `plan`, `implement_summary`, `title`, `base_ref`, `target_ref`,
+  `branch`, `verify_summary`, `review_summary`, `test_summary`, and
+  `feedback_section`. The title falls back to the issue's first non-empty line.
+  The pre-sync diffstat is deliberately not injected; the agent refreshes it
+  after syncing when it needs one.
+- REDO_SYNC / FINISH_INTERRUPTED: fresh branch refs plus `feedback_section`
+  when feedback exists. CONTINUE receives only `reason` and the newly injected
+  sections.
+
+**The override applies to the first session send only.** A resumed retry gets
+the built-in short `CONTINUE` prompt; a recreated session (including a model
+change) receives the full rendered template. Keeping the `pipeline_*` reporting
+tool in an override is essential — an override that drops it leaves the stage
+unable to report and it fails through its timeout escalation.
+
+Injected values are tagged (`<issue>`, `<plan>`, `<feedback>`,
+`<previous_failures>`, `<test_report>`, …) so Markdown inside a value cannot
+become prompt structure. Feedback, findings, and reports are bounded by
+`SECTION_MAX_CHARS` with a visible truncation marker; CI evidence keeps its
+existing 20,000-character cap. Empty sections render as empty strings rather
+than leaving headings behind.
+
+Every agent template states its reporting tool once ([§6](#6-stage-execution)).
+The review diff is not injected: REVIEW runs `git diff` itself. PLAN_REVIEW
+receives the current plan, and an implement review may receive the preceding
+test report as `<test_report>` evidence. REVIEW and PLAN_REVIEW compose the
+same reporting-contract constant. PR recovery prompts are built-in and are not
+overridable by `work.prompt`.
 
 ### The pipeline MCP server (`mcp_server.py` / `mcp_signals.py`)
 
@@ -1835,7 +1842,10 @@ The agent→system signaling bus as a service (the contract itself:
   request `_meta`, looks it up in the registry, validates the tool against
   the stage's kind, and writes the signal item — every failure answer is an
   actionable string the agent sees (retry the call / tell the user), never a
-  crash. `StoreClient` talks to the Aegra store HTTP API (the same routes the
+  crash. Interpolated store exception text is bounded. The server instructions
+  and tool descriptions state the reporting contract once per surface; a late
+  `report_error` escalates the thread rather than claiming an already-finished
+  stage failed. `StoreClient` talks to the Aegra store HTTP API (the same routes the
   queue worker uses). `SignalPublisher` (`redis.asyncio`, env `REDIS_URL`)
   pokes the thread's event channel after EVERY successful store write —
   best effort: a lost poke only costs the node its fallback-cadence

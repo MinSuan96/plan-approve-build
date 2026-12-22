@@ -352,7 +352,7 @@ def test_gate2_reject_loops_to_implement_not_review():
     review_prompts = mock.prompts_for(result["sessions"]["review:0"])
     assert len(review_prompts) == 2
     assert "cleanup pass" in review_prompts[1]
-    assert "Human gate feedback" in review_prompts[1]
+    assert "<feedback>" in review_prompts[1]
 
 
 def test_gate_note_cleared_on_approval_no_leak():
@@ -1203,8 +1203,8 @@ def test_provisioning_publishes_the_branch_and_agents_push_their_own_work():
     prompt = mock.prompts_for(implement_session)[0]
     normalized_prompt = " ".join(prompt.split())
     # The agent pushes its own work, scoped to the issue branch only.
-    assert "PUSH it to the issue branch" in normalized_prompt
-    assert "never the target branch" in normalized_prompt
+    assert "push to the issue branch ONLY" in normalized_prompt
+    assert "Never push the target branch" in normalized_prompt
     assert "Do NOT push" not in prompt
 
 
@@ -1344,8 +1344,8 @@ def test_empty_selections_are_normalized_at_provisioning():
     commands = [s["command"] for s in mock.shells.values()]
     assert any(f"git branch {_branch('normalize')} origin/main" in c for c in commands)
     plan_prompt = mock.prompts_for(result["sessions"]["plan"])[0]
-    assert "cut from the base branch (origin/main)" in plan_prompt
-    assert "merge into the target branch (origin/main)" in plan_prompt
+    assert "cut from origin/main and merging into origin/main" in plan_prompt
+    assert "merging into origin/main" in plan_prompt
     assert "git rebase origin/main" in plan_prompt
     assert "main/master" not in plan_prompt
 
@@ -1372,16 +1372,12 @@ def test_prompts_carry_the_issue_branch_refs():
         {**_initial(), "base_branch": "develop", "target_branch": "release/1.x"}, cfg
     )
     plan_prompt = mock.prompts_for(result["sessions"]["plan"])[0]
-    assert "cut from the base branch (origin/develop)" in plan_prompt
-    assert "merge into the target branch (origin/release/1.x)" in plan_prompt
+    assert "cut from origin/develop and merging into origin/release/1.x" in plan_prompt
     assert "git rebase origin/develop" in plan_prompt
     impl_prompt = mock.prompts_for(result["sessions"]["implement"])[0]
-    assert "cut from the base branch (origin/develop)" in impl_prompt
-    assert "never the target branch (origin/release/1.x)" in impl_prompt
-    assert (
-        "Rebase the issue branch onto the head of its base branch (origin/develop)"
-        in impl_prompt
-    )
+    assert "cut from origin/develop and merging into origin/release/1.x" in impl_prompt
+    assert "Never push the target branch (origin/release/1.x)" in impl_prompt
+    assert "rebase the issue branch onto origin/develop" in impl_prompt
 
 
 def test_issue_target_branch_drives_review_and_pr():
@@ -1844,7 +1840,7 @@ def test_review_prompt_templates():
         branch="issue/x",
         base="main",
         test_evidence_section="",
-        gate_feedback_section="",
+        feedback_section="",
     )
     assert "git diff main...HEAD" in diff_text
     assert "issue/x" in diff_text
@@ -1857,7 +1853,7 @@ def test_review_prompt_templates():
         plan="P",
         base_ref="origin/develop",
         target_ref="origin/release/1.x",
-        gate_feedback_section="",
+        feedback_section="",
     )
     assert "git diff" not in plan_text
     assert "<plan>" in plan_text and "\nP\n</plan>" in plan_text
@@ -2009,6 +2005,46 @@ def test_test_prompt_without_ci_output_omits_the_evidence():
     assert result["status"] == "done"
     prompt = mock.prompts_for(result["sessions"]["t"])[0]
     assert "<ci_evidence>" not in prompt
+
+
+def test_test_node_sends_feedback_and_findings_on_fresh_and_resumed_prompts():
+    """A fresh (and therefore model-recreated) test session gets the full
+    template with both dynamic sections; a resumed session gets them in its
+    continuation."""
+    from plan_approve_build.nodes.test import make_test_node
+    from plan_approve_build.pipeline_schema import WorkSettings
+
+    services, mock, gh = mock_services()
+    branch = _branch("test-dynamic")
+    mock.remote_branches.add(branch)
+    node = make_test_node(
+        "t", services, WorkSettings(), next_is_gate=False, bounce_target="t"
+    )
+    cfg = {"configurable": {"thread_id": "test-dynamic"}}
+    state = {
+        **_initial(),
+        "branch": branch,
+        "feedback": "FRESH_FEEDBACK",
+        "test_findings": ["FRESH_FAILURE"],
+    }
+
+    fresh = node.invoke(state, cfg)
+    fresh_prompt = mock.prompts_for(fresh["sessions"]["t"])[0]
+    assert "TESTING stage" in fresh_prompt
+    assert "FRESH_FEEDBACK" in fresh_prompt
+    assert "FRESH_FAILURE" in fresh_prompt
+
+    resumed_state = {
+        **state,
+        **fresh,
+        "feedback": "RESUMED_FEEDBACK",
+        "test_findings": state["test_findings"],
+    }
+    resumed = node.invoke(resumed_state, cfg)
+    resumed_prompt = mock.prompts_for(resumed["sessions"]["t"])[1]
+    assert "TESTING stage" not in resumed_prompt
+    assert "RESUMED_FEEDBACK" in resumed_prompt
+    assert "FRESH_FAILURE" in resumed_prompt
 
 
 def test_ci_evidence_prefers_the_store_full_output():
@@ -2199,6 +2235,58 @@ def test_pr_prompt_carries_the_sync_and_publish_contract():
     assert "git push --force-with-lease" in joined  # the agent pushes
     assert "gh pr create" in joined  # the PR lifecycle runs through gh
     assert "pipeline_pr_submit" in prompt  # the reporting contract
+    assert "<diffstat>" not in prompt  # no stale pre-sync summary
+    assert "<title>" in prompt and ISSUE in prompt  # title falls back to the issue's first line
+    assert "CI: passed" in prompt
+    assert "Review: clean" in prompt
+    assert "Testing: passed" in prompt
+
+
+def test_pr_conflict_and_interrupted_prompts_carry_feedback():
+    from plan_approve_build.nodes.pr import make_pr_node
+    from plan_approve_build.pipeline_schema import WorkSettings
+
+    services, mock, gh = mock_services()
+    branch = _branch("pr-feedback")
+    mock.remote_branches.add(branch)
+    node = make_pr_node("pr", services, WorkSettings(), next_is_gate=False)
+    cfg = {"configurable": {"thread_id": "pr-feedback"}}
+    state = {
+        **_initial(),
+        "branch": branch,
+        "conflict": "merge conflicts detected",
+        "feedback": "PR_FEEDBACK",
+    }
+
+    conflict = node.invoke(state, cfg)
+    conflict_prompt = mock.prompts_for(conflict["sessions"]["pr"])[0]
+    assert "merge conflicts" in conflict_prompt
+    assert "PR_FEEDBACK" in conflict_prompt
+
+    armed = {"value": False}
+
+    def handler(command, cwd):
+        cleaned = (command or "").strip()
+        if "git-path rebase-merge" in cleaned and not armed["value"]:
+            armed["value"] = True
+            return (0, "yes")
+        return mock.default_shell(command, cwd)
+
+    interrupted_services, interrupted_mock, _ = mock_services()
+    interrupted_mock.remote_branches.add(branch)
+    interrupted_mock.shell_handler = handler
+    interrupted_node = make_pr_node(
+        "pr", interrupted_services, WorkSettings(), next_is_gate=False
+    )
+    interrupted_cfg = {"configurable": {"thread_id": "pr-feedback-interrupted"}}
+    interrupted = interrupted_node.invoke(
+        {**state, "feedback": "INTERRUPTED_FEEDBACK"}, interrupted_cfg
+    )
+    interrupted_prompt = interrupted_mock.prompts_for(
+        interrupted["sessions"]["pr"]
+    )[0]
+    assert "MID-rebase" in interrupted_prompt
+    assert "INTERRUPTED_FEEDBACK" in interrupted_prompt
 
 
 def test_merge_conflict_recovery_after_resolution():
@@ -2399,6 +2487,186 @@ def test_feedback_section_wraps_content_in_tags():
     assert prompts.feedback_section("   ") == ""
 
 
+def test_prompt_templates_render_their_complete_variable_contract():
+    """Every built-in prompt resolves all documented variables and retains its
+    reporting tool. Empty injected sections leave no stray tags."""
+    from plan_approve_build.nodes import prompts
+
+    feedback = prompts.feedback_section("FEEDBACK_SENTINEL")
+    previous = prompts.list_section(
+        "Previous failures", "previous_failures", ["PREVIOUS_SENTINEL"]
+    )
+    command = "\n<boot_command>\nCOMMAND_SENTINEL\n</boot_command>\n"
+    ci = "\n<ci_evidence>\nCI_SENTINEL\n</ci_evidence>\n"
+    test_report = "\n<test_report>\nREPORT_SENTINEL\n</test_report>\n"
+    cases = [
+        (
+            prompts.PLAN,
+            {
+                "branch": "BRANCH_SENTINEL",
+                "base_ref": "BASE_SENTINEL",
+                "target_ref": "TARGET_SENTINEL",
+                "issue": "ISSUE_SENTINEL",
+                "feedback_section": feedback,
+            },
+            "PLANNING stage",
+            "pipeline_plan_submit",
+        ),
+        (
+            prompts.IMPLEMENT,
+            {
+                "branch": "BRANCH_SENTINEL",
+                "base_ref": "BASE_SENTINEL",
+                "target_ref": "TARGET_SENTINEL",
+                "issue": "ISSUE_SENTINEL",
+                "plan": "PLAN_SENTINEL",
+                "feedback_section": feedback,
+            },
+            "IMPLEMENTATION stage",
+            "pipeline_implement_submit",
+        ),
+        (
+            prompts.REVIEW,
+            {
+                "issue": "ISSUE_SENTINEL",
+                "plan": "PLAN_SENTINEL",
+                "branch": "BRANCH_SENTINEL",
+                "base": "BASE_SENTINEL",
+                "test_evidence_section": test_report,
+                "feedback_section": feedback,
+            },
+            "READ-ONLY code reviewer",
+            "pipeline_review_submit",
+        ),
+        (
+            prompts.PLAN_REVIEW,
+            {
+                "issue": "ISSUE_SENTINEL",
+                "plan": "PLAN_SENTINEL",
+                "base_ref": "BASE_SENTINEL",
+                "target_ref": "TARGET_SENTINEL",
+                "feedback_section": feedback,
+            },
+            "READ-ONLY plan reviewer",
+            "pipeline_review_submit",
+        ),
+        (
+            prompts.TEST,
+            {
+                "issue": "ISSUE_SENTINEL",
+                "plan": "PLAN_SENTINEL",
+                "implement_summary": "SUMMARY_SENTINEL",
+                "branch": "BRANCH_SENTINEL",
+                "base": "BASE_SENTINEL",
+                "command_section": command,
+                "ci_evidence_section": ci,
+                "feedback_section": feedback,
+                "previous_failures_section": previous,
+            },
+            "TESTING stage",
+            "pipeline_test_submit",
+        ),
+        (
+            prompts.PR,
+            {
+                "issue": "ISSUE_SENTINEL",
+                "plan": "PLAN_SENTINEL",
+                "implement_summary": "SUMMARY_SENTINEL",
+                "title": "TITLE_SENTINEL",
+                "verify_summary": "CI_STATUS_SENTINEL",
+                "review_summary": "REVIEW_STATUS_SENTINEL",
+                "test_summary": "TEST_STATUS_SENTINEL",
+                "base_ref": "BASE_SENTINEL",
+                "target_ref": "TARGET_SENTINEL",
+                "branch": "BRANCH_SENTINEL",
+                "feedback_section": feedback,
+            },
+            "PULL REQUEST stage",
+            "pipeline_pr_submit",
+        ),
+        (
+            prompts.REDO_SYNC.format(
+                base_ref="BASE_SENTINEL",
+                target_ref="TARGET_SENTINEL",
+                branch="BRANCH_SENTINEL",
+                feedback_section=feedback,
+            ),
+            {},
+            "merge conflicts",
+            "pipeline_pr_submit",
+        ),
+        (
+            prompts.FINISH_INTERRUPTED.format(
+                operation="rebase",
+                target_ref="TARGET_SENTINEL",
+                branch="BRANCH_SENTINEL",
+                feedback_section=feedback,
+            ),
+            {},
+            "MID-rebase",
+            "pipeline_pr_submit",
+        ),
+        (
+            prompts.continue_prompt("REASON_SENTINEL", feedback),
+            {},
+            "REASON_SENTINEL",
+            "`pipeline` MCP tool",
+        ),
+    ]
+
+    for template, variables, role, tool in cases:
+        rendered = (
+            template
+            if template.startswith(("You are being re-run:", "Your previous"))
+            else prompts.render(None, template, **variables)
+        )
+        assert "{" not in rendered and "}" not in rendered
+        assert role in rendered
+        assert tool in rendered
+        for value in variables.values():
+            assert value in rendered
+
+    assert prompts.feedback_section("") == ""
+    assert prompts.list_section("Previous failures", "previous_failures", []) == ""
+    # Rendering with empty optional sections leaves no dangling section tags.
+    test_text = prompts.render(
+        None,
+        prompts.TEST,
+        issue="I",
+        plan="P",
+        implement_summary="S",
+        branch="B",
+        base="BASE",
+        command_section="",
+        ci_evidence_section="",
+        feedback_section="",
+        previous_failures_section="",
+    )
+    for tag in ("boot_command", "ci_evidence", "feedback", "previous_failures"):
+        assert f"<{tag}>" not in test_text
+
+
+def test_injected_prompt_sections_are_bounded_with_a_visible_marker():
+    from plan_approve_build.nodes import prompts
+
+    section = prompts.feedback_section("x" * (prompts.SECTION_MAX_CHARS + 100))
+    assert "<feedback>" in section
+    assert "… [truncated]" in section
+    assert len(section) < prompts.SECTION_MAX_CHARS + 200
+
+
+def test_review_feedback_section_combines_without_duplicating():
+    from plan_approve_build.nodes import prompts
+
+    same = prompts.review_feedback_section("same", "same")
+    assert same.count("<feedback>") == 1
+    assert same.count("same") == 1
+
+    different = prompts.review_feedback_section("gate", "retry")
+    assert different.count("<feedback>") == 1
+    assert "gate" in different and "retry" in different
+
+
 def test_review_prompt_has_the_agent_run_the_diff_itself():
     """The diff is NOT pasted into the review prompt — the reviewer runs
     git diff in the worktree (shell allowed, edits denied)."""
@@ -2412,7 +2680,7 @@ def test_review_prompt_has_the_agent_run_the_diff_itself():
         branch="issue/x",
         base="main",
         test_evidence_section="",
-        gate_feedback_section="",
+        feedback_section="",
     )
     assert "git diff main...HEAD" in text
     assert "<diff>" not in text
@@ -2435,6 +2703,8 @@ def test_test_prompt_requires_teardown():
         base="main",
         command_section="",
         ci_evidence_section="",
+        feedback_section="",
+        previous_failures_section="",
     )
     assert "keeps running after you finish" not in text  # no keep-alive
     assert "EPHEMERAL" in text
@@ -2464,6 +2734,8 @@ def test_test_prompt_carries_the_gap_and_commit_contract():
         base="main",
         command_section="",
         ci_evidence_section="",
+        feedback_section="",
+        previous_failures_section="",
     )
     assert "coverage auditor" in text and "test author" in text  # the roles
     assert "not bound by it" in text  # exploration is a mandate, not a menu
@@ -4802,6 +5074,8 @@ def test_test_prompt_checkout_command_survives_the_slash():
         base="main",
         command_section="",
         ci_evidence_section="",
+        feedback_section="",
+        previous_failures_section="",
     )
     assert f"git checkout -B {branch} origin/{branch}" in text
     assert f"git cherry origin/{branch}" in text
