@@ -12,7 +12,7 @@
 Relaxing "moomoo only" to "at least one of moomoo, Webull, Alpaca, IBKR" changes the answer materially: the strongest framework is no longer the one with the best (stale) moomoo path. It is the one with maintained, first-party live execution for the two brokers that have clean, well-documented public APIs.
 
 1. **Primary: QuantConnect LEAN — if the priority is US equities / options / futures via Alpaca or Interactive Brokers.** LEAN is the only ≥10k-star candidate with first-party, recently-pushed live brokerage plugins for *two* of the four brokers (`QuantConnect/Lean.Brokerages.Alpaca`, pushed 2026-12-21; `QuantConnect/Lean.Brokerages.InteractiveBrokers`, Apache-2.0, pushed 2026-12-21), plus native backtesting, native charting (`QCAlgorithm.Plotting` / `Chart`), Python *and* C# strategies, and Docker deployment. It has **no moomoo path** and only a brokerage *model* (fees / order properties) for Webull — no Webull execution plugin was found — so it is a US-broker pick, not a moomoo pick.
-2. **Runner-up: vn.py (VeighNa) — if moomoo / Hong Kong access matters.** vn.py is the only candidate whose ecosystem has a Futu/moomoo gateway at all (`veighna-global/vnpy_futu`), plus an IBKR gateway (`vnpy/vnpy_ib`, MIT, pushed 2026-10-05). The catch is load-bearing: the upstream Futu gateway is **stale** (last push 2022-11-09, Python 3.7–3.10 badges) and predates vn.py 4.6.0 (Python 3.13/3.14), so it must be ported or replaced before any live use. vn.py also has no Alpaca or Webull gateway; both would be new `GatewayBase` work. Pick it only if the moomoo/HK requirement is real, and budget for the Futu port.
+2. **Runner-up: vn.py (VeighNa) — if moomoo / Hong Kong access matters.** vn.py's requirement-6 pass rests on the recent third-party IBKR gateway (`vnpy/vnpy_ib`, MIT, pushed 2026-10-05) only. Its Futu/moomoo gateway, `veighna-global/vnpy_futu`, is **stale** (last push 2022-11-09, Python 3.7–3.10 badges) and predates vn.py 4.6.0 (Python 3.13/3.14), so moomoo is a port/repair work item (shown as `B` in §5), not a maintained integration. vn.py also has no Alpaca or Webull gateway; both would be new `GatewayBase` work. Pick it only if the moomoo/HK requirement is real, and budget for the Futu port.
 3. **Conditional alternative: NautilusTrader — if deterministic, event-driven, production-grade execution matters more than a GUI or charting.** It has a native Interactive Brokers adapter (`crates/adapters/interactive_brokers`, with live example notebooks) and a unified backtest/live engine, but **no Alpaca, moomoo, or Webull adapter**, **no native charting**, a Rust core with Python as control plane, and a steep learning curve. It is an IBKR-first, build-the-rest-yourself pick.
 
 Do **not** pick Freqtrade, Hummingbot, Backtrader, Qlib, OpenBB, VectorBT, Zipline, FinRL, or TradingAgents as the primary framework for this requirement set, for the gate reasons in §5 — several are excellent at one thing (Freqtrade/Hummingbot crypto trading, VectorBT backtesting, Qlib research), but each fails at least one hard gate below, most commonly the broker gate or the live-trading gate.
@@ -135,7 +135,7 @@ Each section follows the same shape: what it is / strategy authoring / self-host
 - **Graph:** native charting — `vnpy/chart/` (axis/item/manager/widget) and `examples/candle_chart/`, plus the GUI's candle-chart widget. Live and backtest charts are both covered.
 - **Brokers:** **Moomoo/Futu — third-party OSS, stale.** `veighna-global/vnpy_futu` (58 stars, MIT, `FutuGateway(BaseGateway)` over `futu-api`) was last pushed **2022-11-09** with Python 3.7–3.10 badges — it predates vn.py 4.x and will not be assumed to install or work on vn.py 4.6.0. A newer fork, `hexonal/vnpy_futu` (0 stars, pushed 2026-08-10), targets a *fork* of vnpy, not upstream — unproven. **IBKR — third-party OSS, recent.** `vnpy/vnpy_ib` (83 stars, MIT, pushed 2026-10-05, based on TWS API `ibapi` 10.45.1.1). **Alpaca — no path found** (no `vnpy_alpaca`, no search hit). **Webull — no path found.**
 - **Build gaps:** Futu gateway port/repair to vn.py 4.6.0 + current `moomoo-api`/`futu-api`, effort **M** if the gateway's API surface maps cleanly, **L** if vn.py's gateway contract changed materially since 2022 (verify in the pilot, do not assume). Alpaca gateway = new `GatewayBase` subclass (`vnpy/trader/gateway.py`) over `alpaca-py`, effort **M–L**. Webull = same pattern over the Webull OpenAPI SDK, effort **M–L**, gated on Webull paper availability.
-- **Benefits:** only framework with any moomoo/Futu gateway; strong China/HK futures + equities heritage; native charting and backtesting; MIT.
+- **Benefits:** only framework with any moomoo/Futu gateway at all (stale — to be ported, §5); strong China/HK futures + equities heritage; native charting and backtesting; MIT.
 - **Downsides:** Futu gateway is the exact thing the old moomoo-only requirement wanted, and it is stale; GUI/desktop-centred, no Docker in-repo; China-futures origin means US equity/options ergonomics are weaker than LEAN's; gateway plugins live outside the core repo.
 
 ### 4.3 NautilusTrader — conditional alternative
@@ -156,7 +156,7 @@ Each section follows the same shape: what it is / strategy authoring / self-host
 - **Backtest:** native and deep — `freqtrade backtesting` with fees, protections, hyperopt, lookahead/recursive analysis, daily/weekly/monthly breakdowns. Documented in detail on the Freqtrade docs site.
 - **Graph:** native — `freqtrade plot-dataframe` / `plot-profit`, freqUI charts, and a `docker/Dockerfile.plot` variant.
 - **Brokers:** **none of the four.** The README's supported-exchanges lists are crypto spot/futures venues reached through CCXT; no stock-broker support (Alpaca, IBKR, moomoo, Webull) appears in the exchange list or the tree. CCXT does not cover these stock brokers, so the "CCXT exchange plugin" extension point does not transfer to stock trading.
-- **Build gaps:** a stock-broker adapter would be a new asset-class path, not a configuration change — effort **L**, main risk is that Freqtrade's pair/order model assumes crypto spot/futures semantics. **Verdict: buildable in the weakest sense only; do not count it as passing requirement 6.** This is the clearest consequence of relaxing the broker set: Freqtrade passes requirements 1–5 and 3–4 strongly, and fails 6 outright on scope.
+- **Build gaps:** a stock-broker adapter would be a new asset-class path, not a configuration change — effort **L**, main risk is that Freqtrade's pair/order model assumes crypto spot/futures semantics. There is no documented stock-broker extension point, so under the §1 definition this is **not** a "buildable" pass. This is the clearest consequence of relaxing the broker set: Freqtrade passes requirements 1–5 strongly, and fails 6 outright on scope.
 - **Benefits:** best-in-set crypto backtesting, plotting, hyperopt, and dry-run discipline.
 - **Downsides:** crypto-only; GPL-3.0; no path to any of the four required brokers.
 
@@ -176,9 +176,9 @@ Each section follows the same shape: what it is / strategy authoring / self-host
 - **Self-hosting:** pip install; no Docker in the repo. Self-hostable, but maintenance is the issue: last push **2024-08-19**, no GitHub Releases (latest tag `1.94.15.104`).
 - **Backtest:** native, event-driven, multi-feed/multi-timeframe, with resampling and replay.
 - **Graph:** native — `backtrader/plot/` (`cerebro.plot()`), plus analysers (Sharpe, drawdown, SQN, returns).
-- **Brokers:** **IBKR — built-in** `backtrader/brokers/ibbroker.py` (needs `IbPy`) plus third-party `ultra1971/backtrader_ib_insync` (79 stars, GPL-3.0, pushed 2026-02-28) and older `hackingthemarkets/backtrader-interactive-brokers` (51 stars). **Alpaca — third-party OSS** `alpacahq/alpaca-backtrader-api` (709 stars, Apache-2.0, pushed 2026-06-23) with a paper/live toggle — but it sits on the **archived** `alpaca-trade-api` (v3), so the foundation is stale even though the wrapper is recent. **Moomoo / Webull — no path found.**
+- **Brokers:** **IBKR — built-in but stale-core, plus a recent third-party wrapper.** `backtrader/brokers/ibbroker.py` (needs `IbPy`) is in the core repo, but the core's last push was 2024-08-19, so under the §1 definition (native = first-party *and maintained*) it does not count as maintained native; the pass rests on the third-party `ultra1971/backtrader_ib_insync` (79 stars, GPL-3.0, pushed 2026-02-28), with older `hackingthemarkets/backtrader-interactive-brokers` (51 stars) as background. **Alpaca — third-party OSS** `alpacahq/alpaca-backtrader-api` (709 stars, Apache-2.0, pushed 2026-06-23) with a paper/live toggle — but it sits on the **archived** `alpaca-trade-api` (v3), so the foundation is stale even though the wrapper is recent. **Moomoo / Webull — no path found.**
 - **Build gaps:** moomoo/Webull = new `Broker` + `DataFeed` subclasses over `moomoo-api` / the Webull SDK, effort **M–L**, main risk is Backtrader's unmaintained core (Python-version and dependency drift).
-- **Benefits:** simple, well-understood API; built-in IBKR broker; native plotting.
+- **Benefits:** simple, well-understood API; a built-in (stale-core) IBKR broker plus a recent `ib_insync` wrapper; native plotting.
 - **Downsides:** effectively unmaintained (2024); GPL-3.0; Alpaca path rests on an archived SDK; IBKR path rests on `IbPy` / a third-party `ib_insync` wrapper.
 
 ### 4.7 VectorBT — superb backtest/chart tool, not a live-trading framework
@@ -187,7 +187,7 @@ Each section follows the same shape: what it is / strategy authoring / self-host
 - **Self-hosting:** pip / Docker (`polakowo/vectorbt` image). Licence is **Apache-2.0 with the Commons Clause** — no right to Sell it (see §2.1); self-hosted research use is unaffected, commercial resale/hosting is not.
 - **Backtest:** native and the fastest in the set — vectorised, parameter sweeps, portfolio-level fees/drawdowns, QuantStats integration.
 - **Graph:** native and excellent — interactive Plotly charts for prices, indicators, trades, and portfolio performance.
-- **Brokers:** **none, and no live execution layer** (tree search for live: 0 hits). VectorBT generates signals; turning a signal into a live order means writing your own execution loop around `alpaca-py` / `ib_async` / `moomoo-api` / the Webull SDK, with your own position reconciliation and error handling. Effort **L** for a production live loop; there is no documented execution extension point in the repo to build on.
+- **Brokers:** **none, and no live execution layer** (tree search for live: 0 hits). VectorBT generates signals; turning a signal into a live order means writing your own execution loop around `alpaca-py` / `ib_async` / `moomoo-api` / the Webull SDK, with your own position reconciliation and error handling. Effort **L** for a production live loop; there is no documented execution extension point in the repo to build on, so this own-loop work is **not** a §1 "buildable" pass — the matrix (§5) therefore records `—` for all four brokers, exactly as for Qlib.
 - **Verdict:** passes 2–5 (with the licence caveat), fails 1 and 6 as a framework. Use it as a backtesting/charting *component* feeding a real execution engine (e.g. LEAN or Nautilus), not as the framework itself.
 
 ### 4.8 Qlib — research platform, not a trading engine
@@ -225,35 +225,34 @@ Each section follows the same shape: what it is / strategy authoring / self-host
 | Framework | Moomoo | Webull | Alpaca | IBKR | Req 6 verdict |
 |---|---|---|---|---|---|
 | LEAN | — | M (model only) | **N** (first-party plugin) | **N** (first-party plugin) | **Pass** — 2 native |
-| vn.py | T, stale (2022) + B | B | B | T (2026-10-05) | **Pass** — via IBKR T + moomoo B/T |
+| vn.py | B (port; stale T 2022) | B | B | T (2026-10-05) | **Pass** — via IBKR T only |
 | NautilusTrader | B | B | B (T unproven) | **N** (adapter) | **Pass** — 1 native |
-| Backtrader | B | B | T (archived-SDK base) | N (built-in) + T | **Pass** — IBKR |
+| Backtrader | B | B | T (archived-SDK base) | N (stale core) + T (2026-02-28) | **Pass** — via recent T; built-in N is stale-core |
 | Freqtrade | — | — | — | — | **Fail** — crypto only |
 | Hummingbot | B | B | B | B | **Pass (weak)** — build-only |
 | Qlib | — | — | — | — | **Fail** — no live execution |
 | OpenBB | — | — | — | — | **Fail** — no execution |
-| VectorBT | B (own loop) | B (own loop) | B (own loop) | B (own loop) | **Fail as framework** — no execution extension point |
+| VectorBT | — | — | — | — | **Fail as framework** — no execution extension point |
 | Zipline | — | — | — | — | **Fail** |
 | FinRL | — | — | T, paper only | — | **Fail** — paper-only, live successor <10k |
 | TradingAgents | — | — | — | — | **Fail** |
 | CCXT | — | — | — | — | **Fail** — library, crypto only |
 
-"B" for Hummingbot, VectorBT, and the no-path cells of vn.py/Nautilus means the work is real and estimated in §6 — it is not a synonym for "easy". A framework whose only pass is "B" should be treated as a build project, not a turnkey integration.
+"B" for Hummingbot and the no-path cells of vn.py/Nautilus means the work is real and estimated in §6 — it is not a synonym for "easy". A framework whose only pass is "B" should be treated as a build project, not a turnkey integration. VectorBT and Qlib have no documented execution extension point (§4.7, §4.8), so their cells are `—`, not `B` — writing an own execution loop around a broker SDK is work, but it is not a §1 buildable pass.
 
 ## 6. Scoring and build-ourselves assessment
 
-Scores: 0 = absent, 1 = partial / build-required, 2 = native and strong. Only gate survivors are scored; gate failures are listed with their failing gate instead of a misleading total.
+Scores: 0 = absent, 1 = partial / build-required, 2 = native and strong. **Only gate survivors are scored** — frameworks passing every hard gate in §5 (LEAN, vn.py, NautilusTrader, Backtrader, Hummingbot). The **Build effort for gaps** column is qualitative (S/M/L) and is *not* scored, so there is deliberately no Total column: a total would require an unstated mapping from S/M/L to points and would not be reproducible. Read the four scored columns directly, in order of importance for this issue (broker quality first, then backtest/graph, then maintenance).
 
-| Framework | Backtest | Graph (charting) | Broker quality | Maintenance | Build effort for gaps | Total /10 |
-|---|---:|---:|---:|---:|---:|---:|
-| LEAN | 2 | 2 | 2 (Alpaca + IBKR native) | 2 | S (Webull/moomoo only if needed) | **10** |
-| vn.py | 2 | 2 | 1 (IBKR T, moomoo stale) | 2 | M (Futu port) | **8** |
-| NautilusTrader | 2 | 0 | 1 (IBKR native only) | 2 | L (adapters) + M (charts) | **7** |
-| Backtrader | 2 | 2 | 1 (IBKR built-in, Alpaca stale base) | 0 (stale 2024) | M–L | **6** |
-| Hummingbot | 2 | 0 | 0 (crypto only) | 2 | L (stock connectors) | **4** |
-| VectorBT | 2 | 2 | 0 (no execution) | 2 | L (own live loop) | **6** — fails hard gates 1, 6 |
-| Qlib | 2 (simulator) | 1 (notebooks) | 0 | 2 | L (own execution layer) | **5** — fails hard gates 1, 6 |
-| Freqtrade | 2 | 2 | 0 (none of the four) | 2 | L (asset-class change) | **6** — fails hard gate 6 |
+| Framework | Backtest | Graph (charting) | Broker quality | Maintenance | Build effort for gaps (not scored) |
+|---|---:|---:|---:|---:|---|
+| LEAN | 2 | 2 | 2 (Alpaca + IBKR native) | 2 | S (Webull/moomoo only if needed) |
+| vn.py | 2 | 2 | 1 (IBKR T only; moomoo is a port) | 2 | M (Futu port) |
+| NautilusTrader | 2 | 0 | 1 (IBKR native only) | 2 | L (adapters) + M (charts) |
+| Backtrader | 2 | 2 | 1 (IBKR via recent T; Alpaca stale base) | 0 (stale 2024) | M–L |
+| Hummingbot | 2 | 0 | 0 (crypto only; build-only) | 2 | L (stock connectors) |
+
+Not scored — hard-gate failures (listed here, not given scores, so a strong backtest/graph score cannot mask a gate failure): Freqtrade (gate 6 — none of the four brokers); VectorBT (gates 1, 6 — no live execution, no execution extension point); Qlib (gates 1, 6 — simulator only, no broker path); OpenBB (gates 1, 3, 6 — data platform); Zipline (gates 1, 6, stale); FinRL (gates 1, 6 — paper-only Alpaca, live successor below the star gate); TradingAgents (gates 1, 3, 6 — research terminal); CCXT (not a framework — crypto-only library).
 
 ### Build-feasibility notes (only where the extension point was verified in code/docs)
 
@@ -267,7 +266,7 @@ Scores: 0 = absent, 1 = partial / build-required, 2 = native and strong. Only ga
 | Nautilus + charting | Exported results → own Plotly/matplotlib dashboard | M | No in-engine charting to extend |
 | Hummingbot + any stock broker | `ConnectorBase` (`hummingbot/connector/connector_base.pyx`) | L | Exchange-connector model vs stock-broker semantics |
 | Backtrader + Moomoo / Webull | `Broker` + `DataFeed` subclasses over `moomoo-api` / Webull SDK | M–L | Unmaintained core / dependency drift |
-| Qlib / VectorBT + live execution | **None documented** — signal files / arrays only | L (own loop) | Reconciliation, fills, and error handling are entirely yours |
+| Qlib / VectorBT + live execution | **None documented** — signal files / arrays only (not a §1 buildable pass; hence `—` in §5) | L if built from scratch | Reconciliation, fills, and error handling are entirely yours |
 
 A capability is counted as buildable above only where the extension point was seen in the repo tree or docs. "It could be built" without a named extension point is not a pass for requirements 3, 4, or 6.
 
