@@ -269,18 +269,18 @@ async def _submit(
     # reach any wait: it would be dead-lettered while the thread sits at a
     # gate (or moves on to a later stage whose wait reads a DIFFERENT stage
     # key). Write the thread-level agent-error marker (events/<thread_id> ->
-    # agent_error) next to the signal: the queue worker's escalation pass
-    # finds it and brings a paused thread to the escalation decision point,
-    # the gate merges the message into the escalation context on the
-    # ``escalate`` decision, and any stage's wait loop bails on it while
-    # active (a marker landing BEFORE the next stage's fresh-send clear is
-    # consumed by that clear — the gate-less chain's coverage limit,
-    # ARCHITECTURE.md §6). NOT
-    # best-effort: a lost marker silently re-creates the reported bug, so a
-    # write failure answers the retryable error (safe — report_error never
-    # stamps the guard, so the retry never meets it). An UNSTAMPED
-    # report_error keeps the signal-only path: the stage's OWN wait is still
-    # reading its key and raises directly.
+    # agent_error) next to the signal, including the caller's session/stage
+    # identity: the queue worker's escalation pass finds it and brings a
+    # paused thread to the escalation decision point, the gate merges the
+    # message AND that identity into the escalation context on the ``escalate``
+    # decision, and any active stage's wait loop bails on it while preserving
+    # the reporter as the escalation source (a marker landing BEFORE the next
+    # stage's fresh-send clear is consumed by that clear — the gate-less
+    # chain's coverage limit, ARCHITECTURE.md §6). NOT best-effort: a lost
+    # marker silently re-creates the reported bug, so a write failure answers
+    # the retryable error (safe — report_error never stamps the guard, so the
+    # retry never meets it). An UNSTAMPED report_error keeps the signal-only
+    # path: the stage's OWN wait is still reading its key and raises directly.
     if payload.get("status") == STATUS_ERROR and reg.get("submitted_at"):
         try:
             await store.put_item(
@@ -450,9 +450,11 @@ def build_server(store: StoreClient, publisher: SignalPublisher | None = None) -
         """Report that the stage cannot finish or that its recorded result is wrong.
         Signature: `report_error(message: string, kind: string = "fatal")` — `message`
         explains the problem; `kind` tags it. Allowed for EVERY stage and NEVER
-        subject to the one-shot guard. Before a submit it fails/escalates the waiting
-        stage; after a recorded submit it escalates the thread to the escalation
-        decision point. STOP working after calling it."""
+        subject to the one-shot guard. The escalation comes from THIS calling
+        stage: before a submit it fails the waiting stage; after a recorded
+        submit it carries this stage's identity to the escalation decision
+        point, even when a later stage consumes the report. STOP working after
+        calling it."""
         return await _submit(
             store,
             _session_id(ctx),

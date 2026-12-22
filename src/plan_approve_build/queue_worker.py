@@ -1158,8 +1158,8 @@ class QueueWorker:
           never fabricate a decision;
         - any OTHER pending interrupt (a gate) -> resume the thread with the
           gate's ``escalate`` decision (the gate node merges the agent's
-          message into the escalation context while the resumed run
-          executes);
+          message and caller identity into the escalation context while the
+          resumed run executes);
         - no interrupt (running/idle) -> leave the marker: an ACTIVE wait
           of the running stage may still bail on it, or the thread may
           pause at a gate with the marker pending (a later tick's gate
@@ -1235,8 +1235,9 @@ class QueueWorker:
             # A gate (any other pending interrupt): resume it with the
             # escalate decision — the thread lands at the escalation
             # decision point, where a HUMAN still decides. The gate node
-            # merges the agent's message into the escalation context while
-            # the resumed run executes (it consumes the marker then).
+            # merges the agent's message and caller identity into the
+            # escalation context while the resumed run executes (it consumes
+            # the marker then).
             r = await self.client.post(
                 f"/threads/{thread_id}/runs",
                 json={

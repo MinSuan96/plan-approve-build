@@ -406,12 +406,25 @@ class AgentReportedError(RuntimeError):
     (``report_error``). The stage fails: ``work_node`` turns this into the
     stage_error escalation — ``message`` rides into the retry feedback (the
     escalation's "continue" injects it) and ``kind`` tags the escalation
-    context. The agent stops after reporting (its prompt says so)."""
+    context. ``source_stage_id`` identifies the CALLING stage when the report
+    crossed a stage boundary (a late marker); without it the executing node is
+    the source. The agent stops after reporting (its prompt says so)."""
 
-    def __init__(self, message: str, kind: str = "fatal"):
+    def __init__(
+        self,
+        message: str,
+        kind: str = "fatal",
+        *,
+        source_stage_id: str | None = None,
+        source_stage_key: str | None = None,
+        session_id: str | None = None,
+    ):
         super().__init__(message)
         self.message = message
         self.kind = kind
+        self.source_stage_id = source_stage_id
+        self.source_stage_key = source_stage_key
+        self.session_id = session_id
 
 
 class AgentSignalTimeout(RuntimeError):
@@ -649,18 +662,23 @@ def _check_agent_error(services: Any, thread_id: str | None) -> None:
     pressed while the report lands still wins). The marker is thread-level,
     so EVERY wait active when a report lands bails on it — including an
     earlier stage's agent's late report (whose signal is keyed to the old
-    stage key and would otherwise never be read). Coverage limit: a marker
-    that landed BEFORE this stage's fresh send was already consumed by that
-    clear — a gate-less chain drops such reports (ARCHITECTURE.md §6).
-    ``work_node`` turns the raise into the standard stage_error
-    escalation — the message rides into the retry feedback, the kind tags the
-    context (the in-wait error-signal path's outcome, exactly)."""
+    stage key and would otherwise never be read). The marker's caller identity
+    rides into the error so ``work_node`` escalates from the REPORTING stage,
+    not whichever later node happens to consume the marker. Coverage limit: a
+    marker that landed BEFORE this stage's fresh send was already consumed by
+    that clear — a gate-less chain drops such reports (ARCHITECTURE.md §6).
+    ``work_node`` turns the raise into the standard stage_error escalation —
+    the message rides into the retry feedback, the kind tags the context (the
+    in-wait error-signal path's outcome, exactly)."""
     reported = _read_agent_error(services, thread_id)
     if reported is None:
         return
     raise AgentReportedError(
         str(reported.get("message") or "the agent reported an error without a message"),
         str(reported.get("kind") or "fatal"),
+        source_stage_id=reported.get("stage_id") or None,
+        source_stage_key=reported.get("stage_key") or None,
+        session_id=reported.get("session_id") or None,
     )
 
 
@@ -877,12 +895,17 @@ def _wait_via_polling(
 def _finish_signal(payload: dict) -> tuple[str, dict]:
     """The wait's result: an ERROR signal raises :class:`AgentReportedError`
     (the node fails into the escalation — the agent's message becomes the
-    error text); a COMPLETE one yields ``(output, payload)`` — ``output`` is
-    the payload's primary text (plan / summary / PR body / report)."""
+    error text and the payload's stage identity, when present, becomes the
+    escalation source); a COMPLETE one yields ``(output, payload)`` —
+    ``output`` is the payload's primary text (plan / summary / PR body /
+    report)."""
     if payload.get("status") == STATUS_ERROR:
         raise AgentReportedError(
             str(payload.get("message") or "the agent reported an error without a message"),
             str(payload.get("kind") or "fatal"),
+            source_stage_id=payload.get("stage_id") or None,
+            source_stage_key=payload.get("stage_key") or None,
+            session_id=payload.get("session_id") or None,
         )
     return str(payload.get("output") or ""), payload
 
@@ -2996,7 +3019,9 @@ def work_node(
 
     A crashed agent (API error, timeout, missing config) must not kill the
     run — it lands at the escalation decision point with the triggering node
-    recorded, so "continue" retries exactly that node.
+    recorded, so "continue" retries exactly that node. A late ``report_error``
+    keeps its CALLING stage as that source even when a later node consumes the
+    thread-level marker.
 
     A RERUN archives the stage's CURRENT output first (``kind`` names its
     output fields): the old output collapses into ``stage_history`` and the
@@ -3131,14 +3156,21 @@ def work_node(
                         timeline_event(stage_id, {"status": "escalated", "error": error})
                     ],
                 }
+            reported_from = None
             if isinstance(exc, AgentReportedError):
                 # The agent reported a failure through the pipeline MCP
                 # server: its message IS the error (it rides into the retry
-                # feedback via the escalation context), its kind tags it.
+                # feedback via the escalation context), its kind tags it. A
+                # late marker carries the CALLING stage's identity, so the
+                # escalation starts there even though this later node consumed
+                # the marker; legacy/unstamped identities fall back to the
+                # executing node.
                 error = exc.message
+                reported_from = exc.source_stage_id
             else:
                 error = f"{type(exc).__name__}: {exc}"
-            escalation: dict = {"node": stage_id, "reason": "stage_error", "error": error}
+            source_node = reported_from or stage_id
+            escalation: dict = {"node": source_node, "reason": "stage_error", "error": error}
             if isinstance(exc, AgentReportedError):
                 escalation["error_kind"] = exc.kind
             # The failure's class (opencode / github / other) — the
@@ -3148,14 +3180,21 @@ def work_node(
             # re-runs with the error as feedback (there are no per-failure
             # resume paths — the agents own the git ops).
             escalation["error_class"] = _error_class(exc)
+            event_delta: dict = {
+                "status": "escalated",
+                "error": tail(error, 300),
+            }
+            if reported_from and reported_from != stage_id:
+                # Keep the event on the executing node (that is where the run
+                # was when it bailed) while preserving the report's origin in
+                # the checkpointed audit trail.
+                event_delta["reported_from"] = reported_from
             return {
-                "stage_error": {"node": stage_id, "error": error},
+                "stage_error": {"node": source_node, "error": error},
                 "escalation": escalation,
                 "status": "escalated",
                 "stop_request": None,
-                "timeline": [
-                    timeline_event(stage_id, {"status": "escalated", "error": tail(error, 300)})
-                ],
+                "timeline": [timeline_event(stage_id, event_delta)],
                 # The rerun failed: keep the superseded output archived rather
                 # than resurrecting it as the live output.
                 **archived,

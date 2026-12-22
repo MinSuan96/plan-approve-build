@@ -2055,7 +2055,9 @@ def _seed_agent_error(fake: FakeAegra, thread_id: str, **extra) -> None:
     fake.store[((*EVENTS_NS, thread_id), "agent_error")] = value
 
 
-def _gate_thread(fake: FakeAegra, thread_id: str = "g1") -> None:
+def _gate_thread(
+    fake: FakeAegra, thread_id: str = "g1", interrupt_kind: str = "gate1"
+) -> None:
     """A thread paused at a GATE interrupt (the reported scenario: the stage
     recorded its submit, the graph moved on to the gate, the agent escalated
     late)."""
@@ -2063,7 +2065,7 @@ def _gate_thread(fake: FakeAegra, thread_id: str = "g1") -> None:
         thread_id,
         thread_status="interrupted",
         pipeline_status="awaiting_gate",
-        interrupts=[{"id": "int-1", "value": {"kind": "gate1"}}],
+        interrupts=[{"id": "int-1", "value": {"kind": interrupt_kind}}],
     )
 
 
@@ -2080,6 +2082,26 @@ def test_agent_error_resumes_a_gate_paused_thread():
     # it while the resumed run executes (deleting at POST time would race the
     # graph).
     assert ((*EVENTS_NS, "g1"), "agent_error") in fake.store
+
+
+def test_agent_error_origin_does_not_change_the_workers_gate_resume():
+    """A review-origin marker found at a later gate still resumes only that
+    GATE. Rewriting the resume target here would race the graph; the gate node
+    owns origin attribution when it consumes the marker."""
+    fake = FakeAegra()
+    _gate_thread(fake, "g-later", interrupt_kind="gate2")
+    _seed_agent_error(
+        fake,
+        "g-later",
+        session_id="ses_review",
+        stage_id="review",
+        stage_key="review:0",
+    )
+    tick(fake)
+    assert fake.runs == [("g-later", RESUME_ESCALATE)]
+    marker = fake.store[(((*EVENTS_NS, "g-later"), "agent_error"))]
+    assert marker["stage_id"] == "review"
+    assert marker["stage_key"] == "review:0"
 
 
 def test_agent_error_at_the_escalation_decision_is_pruned():

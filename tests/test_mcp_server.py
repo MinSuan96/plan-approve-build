@@ -655,6 +655,8 @@ def test_tool_descriptions_carry_the_signature_and_the_one_shot_rule():
     assert "message" in err and "kind" in err
     assert "EVERY stage" in err  # allowed for every stage
     assert "NEVER subject to the one-shot guard" in err  # the exemption
+    assert "escalation comes from THIS calling stage" in err  # source attribution
+    assert "even when a later stage consumes the report" in err
     assert "escalation decision point" in err  # the outcome
     assert "STOP working" in err  # stop after calling
 

@@ -3777,35 +3777,50 @@ def test_delete_marker_wins_over_a_concurrent_report():
 
 
 def test_gate_escalate_carries_a_late_agent_report():
-    """The escape hatch's landing: the agent reported AFTER its stage's
-    recorded submit, so the queue worker's pass resumes the gate with
-    ``escalate``; the gate's escalate branch merges the marker's message into
-    the escalation context — the decision card carries WHY the pipeline
-    stopped — and consumes the marker. The human still decides at the
-    decision point."""
+    """The escape hatch's landing: a REVIEW agent reported AFTER its stage's
+    recorded submit, while the thread later paused at the PR gate. The queue
+    worker's pass resumes that gate with ``escalate``; the gate merges the
+    marker's message AND caller identity into the escalation context, so the
+    decision comes from review rather than the gate's previous stage. The
+    marker is consumed and the human still decides."""
     services, mock, gh = mock_services()
-    config = _minimal_config()
+    thread_id = "late-report-1"
+    config = PipelineConfig.model_validate(
+        {
+            "name": "late-report",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "review", "kind": "review"},
+                {"id": "pr", "kind": "pr"},
+                {"id": "gate1", "kind": "gate"},
+            ],
+        }
+    )
     g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
-    cfg = {"configurable": {"thread_id": "late-report-1"}}
+    _seed_agent_pr(gh, thread_id)
+    cfg = {"configurable": {"thread_id": thread_id}}
     result = g.invoke(_initial(), cfg)
     assert result["__interrupt__"][0].value["kind"] == "gate1"
-    # The LATE report: the marker is on file (what the MCP server writes when
-    # the guard is already stamped — the stage's signal is dead-lettered).
+    # The LATE report: the marker is on file with the REVIEWER's identity
+    # (what the MCP server writes when the guard is already stamped — the
+    # stage's signal is dead-lettered). The gate below it follows ``pr``, so
+    # the source cannot be inferred from gate/previous alone.
     services.store.put(
-        tuple(services.events_ns) + ("late-report-1",),
+        tuple(services.events_ns) + (thread_id,),
         "agent_error",
         {
             "message": "the recorded result is wrong",
             "kind": "blocked",
-            "session_id": "ses_1",
-            "stage_id": "plan",
-            "stage_key": "plan",
+            "session_id": "ses_review",
+            "stage_id": "review",
+            "stage_key": "review:0",
             "at": "2026-12-19T00:00:00+00:00",
         },
     )
     result = g.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
     intr = result["__interrupt__"][0].value
     assert intr["kind"] == "escalation"
+    assert intr["node"] == "review"
     assert intr["error"] == "the recorded result is wrong"
     # The reason tag is what the dashboard's escalation card switches on to
     # RENDER the message (the card's default case — a manual gate escalation
@@ -3813,7 +3828,8 @@ def test_gate_escalate_carries_a_late_agent_report():
     assert intr["reason"] == "agent_report"
     assert result["escalation"] == {
         "gate": "gate1",
-        "previous": "plan",
+        "previous": "pr",
+        "node": "review",
         "reason": "agent_report",
         "error": "the recorded result is wrong",
         "error_kind": "blocked",
@@ -3821,9 +3837,117 @@ def test_gate_escalate_carries_a_late_agent_report():
     assert result["gate"] == {"action": "escalate", "note": None}
     # The marker was CONSUMED (deleted — the mock store exposes delete).
     assert any(
-        ns[-1] == "late-report-1" and key == "agent_error"
+        ns[-1] == thread_id and key == "agent_error"
         for ns, key in services.store.deleted
     )
+
+
+def test_late_report_escalates_from_the_reporting_stage_while_pr_waits():
+    """The reported race: review finishes, then its late ``report_error``
+    marker is consumed by the PR node's active wait. The consumer remains PR
+    for execution history, but the escalation source — display and the
+    continue target — is review."""
+    from plan_approve_build.mcp_signals import agent_error_payload
+
+    services, mock, gh = mock_services()
+    thread_id = "review-late-report"
+    config = PipelineConfig.model_validate(
+        {
+            "name": "review-late-report",
+            "stages": [
+                {"id": "plan", "kind": "plan"},
+                {"id": "review", "kind": "review"},
+                {"id": "pr", "kind": "pr"},
+            ],
+        }
+    )
+    graph = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    _seed_agent_pr(gh, thread_id)
+    cfg = {"configurable": {"thread_id": thread_id}}
+    default_report = mock.on_prompt
+    reviewer = {}
+
+    def report_after_review(sid, text):
+        item = services.store.get(tuple(services.mcp_registry_ns), sid)
+        registration = item.value if item else {}
+        if registration.get("kind") == "review":
+            reviewer.update(registration)
+            reviewer["session_id"] = sid
+            default_report(sid, text)
+            return
+        if registration.get("kind") == "pr":
+            # The marker lands after PR's fresh-send clear but before its wait
+            # reads it, exactly like a real late MCP call from review.
+            services.store.put(
+                tuple(services.events_ns) + (thread_id,),
+                "agent_error",
+                agent_error_payload(
+                    "the recorded result is wrong",
+                    "blocked",
+                    session_id=reviewer.get("session_id"),
+                    stage_id=reviewer.get("stage_id"),
+                    stage_key=reviewer.get("stage_key"),
+                ),
+            )
+            return
+        default_report(sid, text)
+
+    mock.on_prompt = report_after_review
+    result = graph.invoke(_initial(), cfg)
+
+    intr = result["__interrupt__"][0].value
+    assert intr["kind"] == "escalation"
+    assert intr["node"] == "review"
+    assert intr["reason"] == "stage_error"
+    assert intr["error"] == "the recorded result is wrong"
+    assert result["status"] == "escalated"
+    assert result["escalation"]["node"] == "review"
+    assert result["stage_error"]["node"] == "review"
+    # The timeline stays factual about WHO CONSUMED the marker; the extra
+    # delta preserves who reported it.
+    assert result["timeline"][-1]["node"] == "pr"
+    assert result["timeline"][-1]["delta"]["reported_from"] == "review"
+
+    # "Continue" retries the reported stage, not the consuming PR node. An
+    # agent-reported error is OPENCODE-class, so that retry intentionally uses
+    # a NEW review session rather than resuming the reporting one.
+    mock.on_prompt = default_report
+    result = graph.invoke(Command(resume={"action": "continue"}), cfg)
+    retried_review_session = result["sessions"].get("review:0")
+    assert retried_review_session
+    assert retried_review_session != reviewer["session_id"]
+    retry_prompts = mock.prompts_for(retried_review_session)
+    assert len(retry_prompts) == 1
+    assert "READ-ONLY" in retry_prompts[0]
+
+
+def test_gate_escalate_late_report_without_caller_identity_falls_back():
+    """A legacy marker without stage identity keeps the gate's existing
+    {gate, previous} attribution; the escalation router then resumes the gate
+    rather than inventing a source node."""
+    services, mock, gh = mock_services()
+    config = _minimal_config()
+    g = build_graph(checkpointer=MemorySaver(), config=config, services=services)
+    cfg = {"configurable": {"thread_id": "legacy-late-report"}}
+    g.invoke(_initial(), cfg)
+    services.store.put(
+        tuple(services.events_ns) + ("legacy-late-report",),
+        "agent_error",
+        {
+            "message": "the recorded result is wrong",
+            "kind": "blocked",
+            "at": "2026-12-19T00:00:00+00:00",
+        },
+    )
+    result = g.invoke(Command(resume={"action": "escalate", "note": None}), cfg)
+    assert result["__interrupt__"][0].value["node"] is None
+    assert result["escalation"] == {
+        "gate": "gate1",
+        "previous": "plan",
+        "reason": "agent_report",
+        "error": "the recorded result is wrong",
+        "error_kind": "blocked",
+    }
 
 
 def test_gate_escalate_without_a_marker_is_unchanged():
@@ -3942,6 +4066,11 @@ def test_agent_error_marker_bails_a_polling_wait():
         )
     assert ei.value.message == "the recorded result is wrong"
     assert ei.value.kind == "blocked"
+    # Legacy marker without caller identity: the executing node remains the
+    # escalation source.
+    assert ei.value.source_stage_id is None
+    assert ei.value.source_stage_key is None
+    assert ei.value.session_id is None
 
 
 def test_stale_agent_error_cleared_by_a_fresh_send():
@@ -5740,6 +5869,34 @@ def test_run_stage_agent_raises_on_an_error_signal():
         )
     assert ei.value.message == "the repo is unreachable"
     assert ei.value.kind == "blocked"
+    # An unstamped direct signal keeps the legacy behavior: the executing
+    # stage is its own escalation source.
+    assert ei.value.source_stage_id is None
+    assert ei.value.source_stage_key is None
+    assert ei.value.session_id is None
+
+
+def test_finish_signal_carries_a_stamped_report_identity():
+    """The in-wait ERROR path preserves the MCP registry's caller identity, so
+    a same-node report still escalates from that node and a cross-stage direct
+    payload can identify its true reporter."""
+    from plan_approve_build.mcp_signals import error_payload
+    from plan_approve_build.nodes.agents import AgentReportedError, _finish_signal
+
+    payload = error_payload(
+        "the recorded result is wrong",
+        "blocked",
+        session_id="ses_review",
+        stage_id="review",
+        stage_key="review:0",
+    )
+    with pytest.raises(AgentReportedError) as ei:
+        _finish_signal(payload)
+    assert ei.value.message == "the recorded result is wrong"
+    assert ei.value.kind == "blocked"
+    assert ei.value.source_stage_id == "review"
+    assert ei.value.source_stage_key == "review:0"
+    assert ei.value.session_id == "ses_review"
 
 
 def test_run_stage_agent_times_out_without_a_signal():

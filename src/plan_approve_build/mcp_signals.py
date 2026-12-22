@@ -71,17 +71,20 @@ HALT_KEY = "halt"
 # MCP server's ``report_error`` ONLY when the calling session's registry
 # entry ALREADY carries ``submitted_at`` — the stage's signal has been
 # consumed by its (now-finished) wait, so a signal-only report is dead-
-# lettered. Consumers, exactly once per report: the queue worker's
-# escalation pass (a thread paused at a gate is resumed with ``escalate``),
-# the gate node (merges the message into the escalation context on the
-# ``escalate`` decision), and the stage wait loops (a late report from an
-# earlier stage's agent bails the CURRENT wait — the marker is thread-level,
-# so EVERY wait active when it lands sees it). Cleared by the fresh-send
-# clear like the halt marker: a "continue" past the escalation IS the
-# human's answer to the report, so a stale request must never re-bail the
-# retried stage. LIMIT: the clear cannot tell that case from a marker
-# landing BEFORE the next stage's fresh send in a gate-less chain — such a
-# report is consumed there and reaches no wait (ARCHITECTURE.md §6).
+# lettered. The marker carries the reporter's session/stage identity so its
+# consumer can escalate from the CALLING stage rather than the node that
+# happens to receive the report. Consumers, exactly once per report: the
+# queue worker's escalation pass (a thread paused at a gate is resumed with
+# ``escalate``), the gate node (merges the message and caller identity into
+# the escalation context on the ``escalate`` decision), and the stage wait
+# loops (a late report from an earlier stage's agent bails the CURRENT wait
+# while preserving the reporter as the escalation source — the marker is
+# thread-level, so EVERY wait active when it lands sees it). Cleared by the
+# fresh-send clear like the halt marker: a "continue" past the escalation IS
+# the human's answer to the report, so a stale request must never re-bail the
+# retried stage. LIMIT: the clear cannot tell that case from a marker landing
+# BEFORE the next stage's fresh send in a gate-less chain — such a report is
+# consumed there and reaches no wait (ARCHITECTURE.md §6).
 AGENT_ERROR_KEY = "agent_error"
 
 
@@ -181,7 +184,8 @@ def error_payload(
     """An ERROR signal: the agent reports it cannot complete the stage. The
     node raises (:class:`~plan_approve_build.nodes.agents.AgentReportedError`)
     — ``message`` rides into the retry feedback, ``kind`` tags the escalation
-    context (informational in Phase 1; the escalation decision stays human)."""
+    context, and the stamped stage identity identifies the reporting stage
+    (informational in Phase 1; the escalation decision stays human)."""
     return {
         "status": STATUS_ERROR,
         "message": message,
@@ -206,10 +210,11 @@ def agent_error_payload(
     ``report_error`` when the stage ALREADY reported (its one-shot guard is
     stamped; the signal can no longer reach a wait). Same shape as
     :func:`error_payload` minus the signal ``status``: ``message`` rides into
-    the escalation context, ``kind`` tags it, the stage identity says WHO
-    reported. Consumed exactly once per report (the queue worker's escalation
-    pass / the gate's escalate merge / the wait loops — see the lifecycle
-    comment at :data:`AGENT_ERROR_KEY`)."""
+    the escalation context, ``kind`` tags it, and the stage identity identifies
+    WHO reported so consumers escalate from the calling stage rather than the
+    consuming node. Consumed exactly once per report (the queue worker's
+    escalation pass / the gate's escalate merge / the wait loops — see the
+    lifecycle comment at :data:`AGENT_ERROR_KEY`)."""
     return {
         "message": message,
         "kind": kind,
