@@ -399,7 +399,8 @@ What runs server-free:
   plan_approve_build.export_default`.
 - **OpenCode config pinning** (`tests/test_opencode_qmd_entry.py`) — fails
   when the committed `opencode.json` loses its `qmd` MCP entry or ships it
-  enabled: the optional QMD pilot must stay off by default (§11).
+  without `disabled: true` (or with a dead `enabled` key, which OpenCode
+  v2 ignores): the optional QMD pilot must stay off by default (§11).
 - **`conftest.py`** (root) pins the package under test to THIS checkout —
   the suite always imports the code it sits next to, even when the venv
   belongs to another checkout's editable install.
@@ -763,10 +764,14 @@ finds what is already on disk, it does not remember anything across sessions.
   should use `query`.
 
 - **Agent access**: the committed `opencode.json` ships the `qmd` MCP entry
-  **disabled by default** (`"enabled": false`), so a missing global install
-  can never break OpenCode startup or a stage. To enable on a host, set
-  `"enabled": true` for the `qmd` entry (OpenCode hot-reloads the file),
-  then `opencode mcp list` should show it connected. The tools are
+  **off by default** (`"disabled": true`), so a missing global install
+  can never make OpenCode attempt to spawn it. To enable on a host, set
+  `"disabled": false` (or remove the key) for the `qmd` entry (OpenCode
+  hot-reloads the file), then `opencode mcp list` should show it connected.
+  Use `disabled`, not an `enabled` field: OpenCode v2's config schema has
+  no `enabled` property on MCP entries, so an `"enabled": false` entry is
+  ignored and the server is still spawn-attempted (shows `failed` in
+  `opencode mcp list` when the binary is missing). The tools are
   `query`, `get`, `multi_get`, `status`, `metadata`; agents may also drive
   the CLI directly (`qmd query "..." --json`). On a host running several
   OpenCode servers, prefer the shared HTTP daemon so the GGUF models load

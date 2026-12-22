@@ -38,7 +38,7 @@
           "qmd",
           "mcp"
         ],
-        "enabled": false
+        "disabled": true
       }
     }
   },
