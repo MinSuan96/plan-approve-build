@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 
 import httpx
@@ -149,8 +150,10 @@ def _sweep(client: httpx.Client, tid: str) -> None:
         pass
 
 
-def _plan_registry_entry(stack, tid: str) -> tuple[str, dict]:
-    """The registry entry the NODE wrote for this thread's plan stage (the
+def _registry_entry(
+    stack, tid: str, stage_id: str = "plan"
+) -> tuple[str, dict]:
+    """The registry entry the NODE wrote for one stage (the
     ``_register_stage_session`` entry written BEFORE the prompt — the same
     entry the real MCP server resolves a tool call against). Returns
     ``(session_id, value)``."""
@@ -163,10 +166,10 @@ def _plan_registry_entry(stack, tid: str) -> tuple[str, dict]:
         value = item.get("value") or {}
         if (
             str(value.get("thread_id")) == str(tid)
-            and value.get("stage_id") == "plan"
+            and value.get("stage_id") == stage_id
         ):
             return item["key"], value
-    raise AssertionError(f"no plan-stage registry entry for thread {tid}")
+    raise AssertionError(f"no {stage_id}-stage registry entry for thread {tid}")
 
 
 def _sweep_thread(stack, tid: str, session_id: str | None, stage_key: str | None) -> None:
@@ -243,6 +246,94 @@ def test_late_report_escalates_a_gate_paused_thread(stack):
         _sweep(stack.client, tid)
 
 
+def test_late_review_report_keeps_its_origin_at_a_later_gate(mcp_url, stack, page):
+    """The reported cross-stage race over the REAL stack: review records its
+    result, the pipeline advances through implement and pauses at a later
+    gate, then the review session reports through the REAL MCP protocol. The
+    worker resumes the gate; the gate consumes the marker and must keep
+    REVIEW as the escalation source even though ``previous`` is IMPLEMENT."""
+    config = stack.put_config(
+        "it-agent-error-origin",
+        [
+            PLAN_STAGE,
+            {"id": "review", "kind": "review"},
+            {"id": "implement", "kind": "implement"},
+            GATE1,
+        ],
+    )
+    tid = stack.create_thread()
+    session_id: str | None = None
+    stage_key: str | None = None
+    try:
+        stack.start(
+            tid,
+            "Keep the late report's origin",
+            config_name=config["name"],
+            config=config,
+        )
+        assert stack.interrupt_kind(tid) == "gate1"
+
+        # The real node-written registry entry for the REVIEW session. The
+        # replayed review_submit stamps the one-shot guard exactly as the real
+        # reporting sequence would; report_error then writes the late marker.
+        session_id, reg = _registry_entry(stack, tid, "review")
+        stage_key = reg.get("stage_key")
+        message = "the recorded review conclusion is wrong"
+
+        def go():
+            return _run(
+                _call_tools(
+                    mcp_url,
+                    [
+                        (
+                            session_id,
+                            "review_submit",
+                            {
+                                "verdict": "clean",
+                                "findings": [],
+                                "report": "the recorded review conclusion",
+                            },
+                        ),
+                        (session_id, "report_error", {"message": message, "kind": "blocked"}),
+                    ],
+                )
+            )
+
+        _, (submit_ack, err_ack) = go()
+        assert submit_ack.startswith("Recorded"), submit_ack
+        assert err_ack.startswith("Recorded"), err_ack
+        assert "escalating the thread" in err_ack
+
+        marker = _agent_error_item(stack, tid)
+        assert marker is not None
+        assert marker["stage_id"] == "review"
+        assert marker["stage_key"] == stage_key
+
+        _tick()
+        state = _wait_escalated(stack.client, tid)
+
+        assert state["values"]["status"] == "escalated"
+        intr = state["interrupts"][0].get("value") or {}
+        assert intr["kind"] == "escalation"
+        assert intr["node"] == "review"
+        assert intr["gate"] == "gate1"
+        assert intr["previous"] == "implement"
+        assert intr["reason"] == "agent_report"
+        assert intr["error"] == message
+        assert state["values"]["escalation"]["node"] == "review"
+        assert not _marker_pending(stack.client, tid)
+
+        # The human-facing junction: the card names the REPORTING stage
+        # (review), not the gate it was acted on at (gate1) or the stage the
+        # graph had reached (implement).
+        page.goto(f"{DASHBOARD_URL}/issues/{tid}")
+        page.wait_for_selector("text=Escalated — your call", timeout=20_000)
+        card = page.locator("p", has_text="Escalated from").first
+        assert re.search(r"Escalated from\s+review\b", card.inner_text())
+    finally:
+        _sweep_thread(stack, tid, session_id, stage_key)
+
+
 def test_late_report_via_the_real_protocol_escalates(mcp_url, stack):
     """The reported scenario END TO END over the real surfaces in ONE chain:
     the agent's stage submit was recorded (the registry entry the NODE wrote
@@ -278,7 +369,7 @@ def test_late_report_via_the_real_protocol_escalates(mcp_url, stack):
         # The session the NODE registered for the plan stage — the real
         # server's tool calls resolve against this entry (the same lookup
         # the agent's calls make).
-        session_id, reg = _plan_registry_entry(stack, tid)
+        session_id, reg = _registry_entry(stack, tid)
         stage_key = reg.get("stage_key")
 
         message = "the recorded plan is wrong — the API contract changed"

@@ -161,6 +161,21 @@ async def _call_tools(url: str, calls: list[tuple[str, str, dict]]):
 
 
 def _run(calls):
+    """Run an MCP coroutine even when a module-scoped Playwright page has
+    started its sync-API loop on the calling thread (the same fresh-loop
+    pattern as ``test_agent_error_escalation._tick``)."""
+    if asyncio.events._get_running_loop() is not None:
+        import concurrent.futures
+
+        def _fresh_loop():
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(calls)
+            finally:
+                loop.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_fresh_loop).result()
     return asyncio.run(calls)
 
 
