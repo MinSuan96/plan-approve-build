@@ -25,10 +25,11 @@ Coverage (testing stage extended the original three-table module to ALL of
 the changed surface):
 
 - drafts, waiting and all-issues tables: the original three worst-case rows;
-- the ACTIVE table (concurrency-slot holders): a REAL thread with a legacy
-  UUID id, pinned to a plan->gate config and run until the gate1 pause — the
-  run status "interrupted" + state status "awaiting_gate" make it a genuine
-  slot holder, so the table renders and its capped link is measured;
+- the gate-paused thread (a human-waiting issue — NOT a slot holder): a REAL
+  thread with a legacy UUID id, pinned to a plan->gate config and run until
+  the gate1 pause — the run status "interrupted" + state status
+  "awaiting_gate" put it under "Not in queue" (issue #48: it holds no slot
+  and waits for a human), so its capped link is measured there;
 - the waiting table's MISSING-THREAD case (thread deleted while queued): a
   ghost queue item whose id has no thread — its muted id span carries the
   same cap + full-id title as the links, and a legacy-length id there must
@@ -95,7 +96,7 @@ LEGACY_TITLE = (
 )
 ACTIVE_TITLE = (
     "IT no-hscroll active: an intentionally very long issue title on a "
-    "thread holding a concurrency slot at a gate pause"
+    "thread paused at a gate waiting for a human decision"
 )
 LONG_REPO = "itnohscrollrepositoryslugthatcannotbreakwithoutawholespacesanywhere"
 
@@ -110,14 +111,14 @@ LEGACY_UUID = "12345678-1234-1234-1234-123456789abc"
 # index item behind — the waiting table renders its id in a muted span
 # (the missing-thread case), never as a link.
 GHOST_UUID = "deadbeef-cafe-fedc-ba98-76543210fedc"
-# The active table's thread: a REAL thread with a legacy UUID id, run to a
+# The gate-paused thread: a REAL thread with a legacy UUID id, run to a
 # gate pause (run status "interrupted" + state status "awaiting_gate" = a
-# concurrency-slot holder).
+# human-waiting issue — "Not in queue", never a slot holder; issue #48).
 ACTIVE_UUID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
-# The active thread's run: a minimal plan -> gate1 config (the
+# The gate-paused thread's run: a minimal plan -> gate1 config (the
 # attention-sound module's shape) — the plan stage completes against the
-# mock and the gate interrupts, pausing the thread as a slot holder.
+# mock and the gate interrupts, pausing the thread as a human-waiting issue.
 CONFIG = "it-no-hscroll-table"
 PLAN_STAGE = {"id": "plan", "kind": "plan"}
 GATE1 = {"id": "gate1", "kind": "gate"}
@@ -240,10 +241,10 @@ def seeded(_client: httpx.Client) -> dict:
     """The five worst-case rows covering every changed table: a numeric-id
     DRAFT, a numeric-id QUEUED thread, a LEGACY-UUID draft, a GHOST queue
     item (thread deleted while queued — the waiting table's missing-thread
-    span) and an ACTIVE thread (a real legacy-UUID thread run to a gate1
-    pause — a genuine concurrency-slot holder). The first three carry the
-    long title and the unbreakable long repo token. Teardown removes
-    everything it seeded, runs included."""
+    span) and a gate-PAUSED thread (a real legacy-UUID thread run to a
+    gate1 pause — a human-waiting issue under "Not in queue", issue #48).
+    The first three carry the long title and the unbreakable long repo
+    token. Teardown removes everything it seeded, runs included."""
     ids = {
         "draft": NUMERIC_DRAFT_ID,
         "queued": NUMERIC_QUEUED_ID,
@@ -286,8 +287,8 @@ def seeded(_client: httpx.Client) -> dict:
         # ACTIVE: create the legacy-UUID thread, then run it to the gate1
         # pause the way the dispatcher does — the run status "interrupted"
         # plus the state status "awaiting_gate" (set by the plan node before
-        # the gate) make it a genuine slot holder, so the ACTIVE table
-        # renders its row with the capped thread link.
+        # the gate) make it a human-waiting issue, so the "Not in queue"
+        # table renders its row with the capped thread link (issue #48).
         r = _client.post(
             f"{STACK}/threads",
             json={
@@ -476,15 +477,15 @@ def test_desktop_tables_never_scroll_horizontally(page, seeded, viewport):
         assert all(t == ghost for t in ghost_texts), (
             f"ghost span does not keep the full id in the DOM: {ghost_texts}"
         )
-        # The ACTIVE table (concurrency-slot holders): the gate-paused
-        # legacy-UUID thread holds a genuine slot, so its row renders with
-        # the same capped link + full-id title as every other table. Scoped
-        # to the table's section: the thread is ALSO an attention candidate
-        # (interrupted run), and the attention card is a full-width block
-        # link — not part of the table cap pattern.
+        # The gate-paused thread (a human-waiting issue — NOT in flight,
+        # issue #48): it renders under "Not in queue" with the same capped
+        # link + full-id title as every other table. Scoped to the section:
+        # the thread is ALSO an attention candidate (interrupted run), and
+        # the attention card is a full-width block link — not part of the
+        # table cap pattern.
         active = seeded["active"]
         active_links = page.locator(
-            f'section[aria-labelledby="active-heading"] a[href="/issues/{active}"]'
+            f'section[aria-labelledby="draft-heading"] a[href="/issues/{active}"]'
         )
         active_links.first.wait_for(timeout=20_000)
         active_widths = active_links.evaluate_all("els => els.map(e => e.offsetWidth)")
@@ -510,9 +511,9 @@ def test_desktop_tables_never_scroll_horizontally(page, seeded, viewport):
 def test_mobile_360_stacked_page_no_hscroll(page, seeded):
     """At 360 px the tables stack into cards; the wrap fix must not leak into
     that layout — the page never scrolls sideways with ALL five worst-case
-    rows present (draft, queued, legacy-UUID draft, ghost queue item, active
-    slot-holder row; mirrors the consolidation module's mobile probe, now
-    with the worst-case content)."""
+    rows present (draft, queued, legacy-UUID draft, ghost queue item,
+    gate-paused human-waiting row; mirrors the consolidation module's mobile
+    probe, now with the worst-case content)."""
     page.set_viewport_size({"width": 360, "height": 844})
     try:
         _goto_issues(page)

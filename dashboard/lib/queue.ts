@@ -17,14 +17,44 @@ import type { StageConfig } from "./pipeline";
  * SLOT_STATUSES in queue_worker.py: the issue is actively working. A
  * human-waiting issue (awaiting_gate / escalated) does NOT hold one — it
  * consumes zero compute while a human decides (the dashboard's slots-used
- * counter reads this set; the in-flight SECTION below shows the display
- * set instead, so the waiting issues stay visible). */
+ * counter reads this set; the in-flight SECTION renders isInFlightStatus —
+ * this set plus the dead "error" runs — so the waiting issues live under
+ * "Not in queue" instead). */
 export const SLOT_STATUSES = new Set(["planning", "running"]);
 
-/** The pipeline statuses of the issues the in-flight section SHOWS —
- * issues in progress plus the human-waiting ones (gate pauses and
+/** The pipeline statuses where an issue is PAUSED waiting for a HUMAN
+ * decision (a gate pause / an escalation). Such an issue holds NO slot —
+ * the run consumes zero compute while the human decides. Display contract
+ * (issue #48): it renders under "Not in queue" while it has NO queue item;
+ * once its decision is registered the DECISION item puts it under "Waiting
+ * in queue" (the badge names the decision). It is NEVER "In flight" in
+ * either state. */
+export const HUMAN_WAITING_STATUSES = new Set(["awaiting_gate", "escalated"]);
+
+/** True when ``status`` is a human-waiting pause (gate / escalation). */
+export function isHumanWaitingStatus(status?: string | null): boolean {
+  return HUMAN_WAITING_STATUSES.has(status ?? "");
+}
+
+/** True when a snapshot ``active`` row belongs in the in-flight SECTION:
+ * ACTUALLY doing work (SLOT_STATUSES) or visibly failed ("error" — a dead
+ * run never held a slot but stays visible until it is recovered). A
+ * human-waiting pause (awaiting_gate / escalated) is NOT in flight: it
+ * waits for a human and lives under "Not in queue" until its decision is
+ * registered (issue #48). */
+export function isInFlightStatus(status?: string | null): boolean {
+  const s = status ?? "";
+  return SLOT_STATUSES.has(s) || s === "error";
+}
+
+/** The BROAD snapshot candidate set /api/queue lists under ``active`` —
+ * issues in progress PLUS the human-waiting ones (gate pauses and
  * escalations; done/cancelled free theirs, error threads never held one).
- * Display only: the slots-used accounting reads SLOT_STATUSES. */
+ * The snapshot keeps this shape for compatibility; the in-flight SECTION
+ * renders only the ``isInFlightStatus`` rows (the working ones plus the
+ * error visibility exception) — the human-waiting rows belong to "Not in
+ * queue" until their decision is registered. The slots-used accounting
+ * reads SLOT_STATUSES. */
 export const ACTIVE_STATUSES = new Set([
   "planning",
   "running",
@@ -225,11 +255,12 @@ export function canStopRow(row: {
 }
 
 /** One row of the DRAFT INDEX (``pipeline/drafts``): a draft thread joined
- * with its display fields. This backs the Issues page's exhaustive "Not in
- * queue" list — drafts are a bounded set, so /api/queue reads them from the
- * index instead of fanning out over every thread. The checkpoint (thread
- * state) is the source of truth; the index is a derived cache the worker's
- * reconcile sweep prunes against it. */
+ * with its display fields. This backs the DRAFT half of the Issues page's
+ * "Not in queue" list (the other half: the unqueued human-waiting rows
+ * derived from ``active`` — issue #48) — drafts are a bounded set, so
+ * /api/queue reads them from the index instead of fanning out over every
+ * thread. The checkpoint (thread state) is the source of truth; the index
+ * is a derived cache the worker's reconcile sweep prunes against it. */
 export interface DraftRow {
   thread_id: string;
   /** Title, else the issue's first line (resolved server-side). */
@@ -249,12 +280,16 @@ export interface DraftRow {
 export interface QueueSnapshot {
   /** Waiting items, in dispatch order (ranks 1..N). */
   items: QueueRow[];
-  /** The in-flight issues (statuses ACTIVE_STATUSES — in progress PLUS the
-   * human-waiting ones, plus dead "error" runs for visibility — the waiting
-   * ones hold no slot; SLOT_STATUSES decides the slots-used count). */
+  /** The BROAD active-candidate rows (statuses ACTIVE_STATUSES — in
+   * progress PLUS the human-waiting ones, plus dead "error" runs for
+   * visibility). The in-flight SECTION renders only the ``isInFlightStatus``
+   * rows; the human-waiting ones render under "Not in queue" (no queue
+   * item) or "Waiting in queue" (a registered decision). SLOT_STATUSES
+   * decides the slots-used count. */
   active: ActiveRow[];
   /** Draft threads (the ``pipeline/drafts`` index), newest first — the
-   * exhaustive "Not in queue" list. */
+   * draft half of the "Not in queue" list (the unqueued human-waiting
+   * rows join it on the Issues page — issue #48). */
   drafts: DraftRow[];
   concurrency: number;
   paused: boolean;

@@ -510,13 +510,13 @@ def test_timing_cell_running_row_shows_started_without_a_completion_line(page, r
     assert "took" not in text, f"a running row must not show a completion line: {text}"
 
 
-def test_timing_cell_gated_row_shows_started(page, gated_thread):
-    """The queue section's timing cell: the In flight table shows the run's
-    started time (committed by the REAL run's first node) instead of the old
-    "Updated" relative time — the issue's "replace this with time started"
-    ask, on the section that holds live issues."""
+def test_timing_cell_gated_row_shows_the_thread_updated_time(page, gated_thread):
+    """The queue section's timing cell after issue #48: a gate-paused issue
+    is NOT in flight (it holds no slot and waits for a human) — it renders
+    under "Not in queue", whose timing cell names the thread's updated time
+    (the pause's last touch) instead of a run start."""
     _goto_issues(page)
-    section = page.locator('section[aria-labelledby="active-heading"]')
+    section = page.locator('section[aria-labelledby="draft-heading"]')
     headers = [t.strip() for t in section.locator("thead th").all_inner_texts()]
     assert "Timing" in headers, headers
     assert "Updated" not in headers, headers
@@ -525,4 +525,4 @@ def test_timing_cell_gated_row_shows_started(page, gated_thread):
     cell = row.locator("td.col-timing")
     cell.wait_for(state="visible", timeout=20_000)
     text = cell.inner_text()
-    assert "started" in text, text
+    assert "updated" in text, text
