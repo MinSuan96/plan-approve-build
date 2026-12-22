@@ -99,6 +99,7 @@ for:
 | `playwright` | local (`npx @playwright/mcp@latest --headless`) | Browser automation: the **test stage's** UI probes on the testing server, and any UI verification. Required on the **testing server's** OpenCode (see §7); without it the test agent falls back to non-browser probes (HTTP/CLI) and reports what it could not verify |
 | `pipeline` | remote (the stack's MCP server) | The agent→system reporting bus — every agent stage ends by calling its `pipeline_*` tool. Registered per OpenCode server, below |
 | `codegraph` | local (`codegraph serve --mcp`) | Code intelligence over the checkout — symbol search, call paths, blast radius in one call (see §3) |
+| `qmd` | local (`qmd mcp`) | **Optional pilot** — on-device hybrid search over the repo's curated Markdown (README, `docs/`, reports). Committed **disabled by default**; enabling it is a deliberate per-host choice (see §11) |
 
 The two documentation MCPs need no sign-in (public docs servers). To
 (re)create them:
@@ -396,6 +397,10 @@ What runs server-free:
   `dashboard/lib/default-pipeline.json` drifts from the Python
   `DEFAULT_PIPELINE_CONFIG`; regenerate with `uv run python -m
   plan_approve_build.export_default`.
+- **OpenCode config pinning** (`tests/test_opencode_qmd_entry.py`) — fails
+  when the committed `opencode.json` loses its `qmd` MCP entry or ships it
+  without `disabled: true` (or with a dead `enabled` key, which OpenCode
+  v2 ignores): the optional QMD pilot must stay off by default (§11).
 - **`conftest.py`** (root) pins the package under test to THIS checkout —
   the suite always imports the code it sits next to, even when the venv
   belongs to another checkout's editable install.
@@ -688,3 +693,107 @@ uv run pytest                # unit suite green (live suites skip without the ga
   (the MCP tools should answer) or mention a topic such as human-in-the-loop —
   the `aegra` or `langchain-build-agent` skill should be offered automatically;
   ask it a code question — the `codegraph` tools should answer from the index.
+- (Optional, §11) with QMD enabled: `qmd status` is healthy and a known
+  documentation query returns the right source.
+
+## 11. Optional: QMD documentation search (pilot)
+
+### Why
+
+[QMD](https://github.com/tobi/qmd) is an on-device hybrid search engine for
+Markdown (BM25 + vector + local LLM reranking, all local GGUF models). PAB's
+agents repeatedly re-discover the same documentation and reports; a curated
+QMD index over the repo's prose answers those lookups in one fast local call,
+with no remote service. This section is a **pilot**: everything here is
+optional, off by default, and must never become a hard dependency — a stage
+with no QMD installed must be completely unaffected. The evaluation that
+produced this section (QMD vs Mem0 vs Hindsight) is in
+[report/2026-12-22-issue-57-qmd-mem0-hindsight.md](report/2026-12-22-issue-57-qmd-mem0-hindsight.md).
+
+The division of labor with CodeGraph (§3): **QMD is for prose** — README,
+`docs/`, research and incident reports — and **CodeGraph stays the tool for
+code** — symbols, call paths, blast radius. QMD is retrieval, not memory: it
+finds what is already on disk, it does not remember anything across sessions.
+
+### Details
+
+- **Requirement**: Node.js >= 22. Pin the pilot to `@tobilu/qmd` v2.9.0
+  (MIT) — do not float the version:
+
+  ```sh
+  npm install -g @tobilu/qmd@2.9.0
+  qmd doctor          # runtime, sqlite-vec, embedding fingerprints, model probe
+  ```
+
+- **One collection per host, over the CANONICAL checkout** — never a
+  worktree (issue worktrees are disposable sandboxes that appear and
+  disappear; the index follows the default branch). Curate it: Markdown
+  only, nothing secret:
+
+  ```sh
+  # root-level entry points
+  qmd collection add <canonical-checkout> --name pab-root --mask "README.md,AGENTS.md"
+  # the documentation tree
+  qmd collection add <canonical-checkout>/docs --name pab-docs --mask "**/*.md"
+  ```
+
+  The `**/*.md` mask keeps non-Markdown files (including `.env*`) out of the
+  index; QMD additionally skips `node_modules`, `.git`, `.cache`, `vendor`,
+  `dist`, and `build` by default. If you later add directories, keep them
+  curated — a broad index can silently pick up secrets or generated files.
+
+- **Context** (helps the search and is returned with each match):
+
+  ```sh
+  qmd context add qmd://pab-root "plan-approve-build entry points (README, agent conventions)"
+  qmd context add qmd://pab-docs "plan-approve-build setup, architecture, and research/incident reports"
+  ```
+
+- **Build and verify**:
+
+  ```sh
+  qmd update              # index (or re-index) all collections
+  qmd embed               # vector embeddings for semantic search (idempotent)
+  qmd status              # health, collections, contexts
+  qmd query "how do agents report their stage results" -c pab-docs
+  ```
+
+  The last query should surface `docs/architecture.md` (the reporting
+  contract) or `docs/setup.md` §2. `qmd search` is BM25-only (fast),
+  `qmd vsearch` vector-only, `qmd query` the full hybrid pipeline — agents
+  should use `query`.
+
+- **Agent access**: the committed `opencode.json` ships the `qmd` MCP entry
+  **off by default** (`"disabled": true`), so a missing global install
+  can never make OpenCode attempt to spawn it. To enable on a host, set
+  `"disabled": false` (or remove the key) for the `qmd` entry (OpenCode
+  hot-reloads the file), then `opencode mcp list` should show it connected.
+  Use `disabled`, not an `enabled` field: OpenCode v2's config schema has
+  no `enabled` property on MCP entries, so an `"enabled": false` entry is
+  ignored and the server is still spawn-attempted (shows `failed` in
+  `opencode mcp list` when the binary is missing). The tools are
+  `query`, `get`, `multi_get`, `status`, `metadata`; agents may also drive
+  the CLI directly (`qmd query "..." --json`). On a host running several
+  OpenCode servers, prefer the shared HTTP daemon so the GGUF models load
+  once instead of per client:
+
+  ```sh
+  qmd mcp --http --daemon   # localhost:8181; stop with: qmd mcp stop
+  ```
+
+  and point the entry at it as a remote server (`http://localhost:8181/mcp`).
+
+- **Keeping it fresh**: after `origin/main` moves, sync the canonical
+  checkout (e.g. `git pull --ff-only`) and run `qmd update && qmd embed`.
+  QMD can run a refresh hook before every `qmd update` — only set it on a
+  checkout nothing else moves, because a non-zero exit aborts the whole
+  update:
+
+  ```sh
+  qmd collection update-cmd pab-docs 'git pull --ff-only'
+  ```
+
+- **Pilot exit criteria** (record the verdict in the report above): a known
+  documentation query returns the correct source; stage execution is
+  unaffected when QMD is absent or disabled; measured query latency and
+  stage duration are no worse than baseline; no secrets are indexed.
