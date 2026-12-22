@@ -12,11 +12,13 @@ A gate/escalation decision made on a paused thread usually takes the same
 path: the dashboard re-queues the thread AT THE TOP (a DECISION item carrying
 the decision's ``resume`` payload) and the worker RESUMES it (``command:
 {"resume": ...}``) when a slot frees — the thread released its slot the
-moment it paused, so a human decision never blocks the queue. PR-gate merge
-decisions (approve / skip and the legacy merge aliases) are the exception:
-the dashboard resumes them immediately because merging a PR must never wait
-in the queue. Queued DECISION items remain supported for every other
-decision and for items registered under the old contract.
+moment it paused, so a human decision never blocks the queue. Two decisions
+are the exceptions the dashboard resumes IMMEDIATELY: PR-gate merge
+decisions (approve / skip and the legacy merge aliases), because merging a
+PR must never wait in the queue, and gate-escalate decisions, because their
+resume carries no agent compute at all — it only lands the thread at the
+escalation decision point. Queued DECISION items remain supported for every
+other decision and for items registered under the old contract.
 
 Queue contract:
 
@@ -39,9 +41,11 @@ Queue contract:
   (``awaiting_gate`` / ``escalated`` — ``RESUMABLE_STATUSES``); a thread
   resumed elsewhere, moved on, or terminal prunes the item (the
   dispatcher never double-resumes). Terminal escalation decisions
-  (cancel / done) and PR-gate merge decisions never queue — the dashboard
-  runs them immediately. Other decisions still use DECISION items; legacy
-  items keep this dispatcher's existing status/kind guards.
+  (cancel / done), PR-gate merge decisions, and gate-escalate decisions
+  never queue — the dashboard runs them immediately. Other decisions still
+  use DECISION items; legacy items (including ``escalate`` decisions
+  registered under the old contract) keep this dispatcher's existing
+  status/kind guards.
 - **Slots**: only ``planning`` / ``running`` hold one
   (``SLOT_STATUSES``) — a human-waiting thread (``awaiting_gate`` /
   ``escalated``) consumes zero compute while a human decides, so it

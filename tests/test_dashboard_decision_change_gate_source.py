@@ -72,11 +72,14 @@ def test_decide_gates_on_fresh_reads_before_the_model_override() -> None:
     )
     # The model override is guarded by the gate's rejection.
     assert "if (!rejection && model) {" in decide
-    # TERMINAL decisions and immediate PR-gate merges ride the SAME gate:
-    # both immediate paths are guarded by the rejection too (a refused
-    # cancel/done/merge creates NO resume run — exactly one resume path
-    # exists; the live suites prove the behavior).
-    assert "if (!rejection && (terminal || mergeGateDecision)) {" in decide
+    # TERMINAL decisions, immediate PR-gate merges, and gate escalations
+    # ride the SAME gate: every immediate path is guarded by the rejection
+    # too (a refused cancel/done/merge/escalate creates NO resume run —
+    # exactly one resume path exists; the live suites prove the behavior).
+    assert (
+        "if (!rejection && (terminal || mergeGateDecision || escalateGateDecision)) {"
+        in decide
+    )
     # The fresh reads themselves: the queue item's parsable resume payload
     # IS the registered state; the meta flag uses the shared literal-true
     # semantics (isPausedMeta — the worker's tolerance).
